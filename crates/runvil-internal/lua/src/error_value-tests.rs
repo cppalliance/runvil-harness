@@ -9,8 +9,12 @@ use runvil_types::error::{Error, ErrorCode, ErrorFact, place};
 use runvil_vfs::{PathReason, VfsError};
 use serde_json::Value;
 
-use super::{ErrorKind, error_table, make_store_error, store_error_value_fields};
+use super::{
+    CONCAT_CHUNK_NAME, CONCAT_SOURCE, ErrorKind, METATABLE_REGISTRY, error_table,
+    install_metatable, make_store_error, store_error_value_fields,
+};
 use crate::error::{make_internal_error, make_lua_runtime_error};
+use crate::tests::assert_engine_chunk_name;
 
 #[path = "error_value-tests-raised.rs"]
 mod raised;
@@ -41,6 +45,47 @@ fn a_tables_message_puts_a_prompt_location_and_never_a_rust_one_before_the_prose
         fault.prose,
         "an internal failure's text shows no coordinates"
     );
+}
+
+#[test]
+fn the_concat_chunk_name_is_that_of_an_engine_chunk() {
+    assert_engine_chunk_name("CONCAT_CHUNK_NAME", CONCAT_CHUNK_NAME);
+}
+
+#[test]
+fn the_concat_chunk_is_loaded_once() {
+    // A second load of the chunk takes more bytes than one. The bytes of a
+    // build are held to those of a metatable that is made here by one load
+    // and one call, each in a VM of its own whose collector is stopped, so
+    // that each count is of what was made.
+    let built = mlua::Lua::new();
+    built.gc_stop();
+    let before = built.used_memory();
+    install_metatable(&built).expect("the metatable builds");
+    let built_bytes = built.used_memory() - before;
+
+    let lua = mlua::Lua::new();
+    lua.gc_stop();
+    let before = lua.used_memory();
+    let metatable = lua.create_table().expect("a table is made");
+    let tostring = lua
+        .create_function(|_lua, table: mlua::Table| table.raw_get::<mlua::Value>("message"))
+        .expect("a function is made");
+    metatable
+        .raw_set("__tostring", tostring)
+        .expect("the field is set");
+    let concat = lua
+        .load(CONCAT_SOURCE)
+        .set_name(CONCAT_CHUNK_NAME)
+        .into_function()
+        .and_then(|chunk| chunk.call::<mlua::Function>(()))
+        .expect("the chunk loads");
+    metatable
+        .raw_set("__concat", concat)
+        .expect("the field is set");
+    lua.set_named_registry_value(METATABLE_REGISTRY, &metatable)
+        .expect("the registry takes the metatable");
+    assert_eq!(built_bytes, lua.used_memory() - before);
 }
 
 #[test]
