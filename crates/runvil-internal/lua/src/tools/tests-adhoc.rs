@@ -157,6 +157,17 @@ fn each_refusal_raises_on_the_defining_line() {
         let refusal = root_text(&vm.eval_err(call));
         assert_eq!(refusal, format!("tools.adhoc: {expected}"), "{call}");
     }
+    // Of several unknown keys the refusal names the one that comes first
+    // in the shared order of keys, a boolean before a number, in every
+    // VM, each of which walks the attributes under its own hash seed. By
+    // the order of their texts it would name `1`.
+    let unknown = "tools.adhoc({ name = 'x', description = 'y', zz = 1, [1] = 1, [true] = 1 }, \
+                     function() end)";
+    for state in 0..16 {
+        let refusal = root_text(&lua_over(offer_set()).eval_err(unknown));
+        let named = "unknown key \"boolean\"; accepted keys are name, description, parameters";
+        assert_eq!(refusal, format!("tools.adhoc: {named}"), "state {state}");
+    }
     let ids: Vec<String> = vm
         .adhoc_tools()
         .bindings()
