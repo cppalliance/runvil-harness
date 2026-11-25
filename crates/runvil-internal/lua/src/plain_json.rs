@@ -61,6 +61,14 @@ pub(crate) fn json_of_each_text(text: &[u8]) -> serde_json::Result<Vec<Json>> {
         .collect()
 }
 
+/// What `from_value` says of `key` as a key of a table that it reads as
+/// a map, or `None` for a key that it takes. `mlua` hands the key to the
+/// reader of a name as it does inside such a table, so the words are its
+/// own, and nothing is made in the Lua heap.
+pub(crate) fn key_refusal(key: Value) -> Option<mlua::Error> {
+    Name.deserialize(mlua::serde::Deserializer::new(key)).err()
+}
+
 /// JSON data that reads every key of a map as a name.
 struct PlainJson(Json);
 
