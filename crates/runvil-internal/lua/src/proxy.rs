@@ -18,7 +18,7 @@ use mlua::{
 
 use crate::meta_names::MetaNames;
 use crate::walk_budget::ReadCost;
-use crate::weak::{ModeBudget, weakness_of};
+use crate::weak::{ModeBudget, Spent, weakness_of};
 
 /// Renders a table key for a refusal: a string as its text, an integer as
 /// its digits, and any other key by its type name.
@@ -232,19 +232,13 @@ pub(crate) fn view_data(
     names: &MetaNames,
     table: &Table,
 ) -> mlua::Result<Result<Table, String>> {
-    let mut budget = ModeBudget::new(lua);
-    let mut past_budget = None;
-    let read = view_data_within(lua, names, table, |cost| match cost {
-        ReadCost::View => Ok(()),
-        ReadCost::Mode(bytes) => budget.charge(bytes).map_err(|refusal| {
-            past_budget = Some(refusal.clone());
-            mlua::Error::external(refusal)
-        }),
-    });
-    match past_budget {
-        Some(refusal) => Ok(Err(refusal)),
-        None => Ok(read?.map_err(str::to_owned)),
-    }
+    let data = ModeBudget::new(lua).counting(|spend| {
+        view_data_within(lua, names, table, |cost| match cost {
+            ReadCost::View => Ok(()),
+            ReadCost::Mode(bytes) => spend(Spent::Mode(bytes)),
+        })
+    })?;
+    Ok(data.and_then(|data| data.map_err(str::to_owned)))
 }
 
 /// [`view_data`] for a caller that reads many tables in one Rust call:
