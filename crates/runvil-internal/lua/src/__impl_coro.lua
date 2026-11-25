@@ -6,7 +6,7 @@
 -- after install, so author code cannot yield directly), `var_snapshot` is
 -- the Engine helper returning the hidden `var` data table as a plain deep
 -- copy, `models`/`tools` are the section's namespace tables, passed in so
--- the chunk never reads a global, `error_value` builds the structured
+-- the chunk reads neither as a global, `error_value` builds the structured
 -- error table (`{ kind, message, ... }` under the Engine's shared
 -- metatable, whose `__tostring` is `message`), `stash_failure` records a
 -- block's raised value for the Engine before the guard re-raises it, and
@@ -47,6 +47,11 @@ local raw_pcall, raw_xpcall = pcall, xpcall
 
 -- error, captured so author code that rebinds `error` cannot move a raise.
 local error = error
+
+-- Captured for the same reason: a global of these names that a block
+-- replaces runs none of the author's code inside a function of this chunk,
+-- or inside a `tasks` function that calls one of its helpers.
+local select, tostring, type = select, tostring, type
 
 -- math.type, captured at install for the same reason: the shim's type
 -- names must not move when author code rebinds `math`.

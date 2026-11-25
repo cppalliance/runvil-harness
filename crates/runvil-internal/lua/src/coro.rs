@@ -175,9 +175,9 @@ impl StashedFailure {
 /// yield fails the driver's strict validation. All three chunks receive the
 /// [`recording_yield`] over it, so every yield records its call line. The
 /// `models` and `tools` tables are passed to the shim chunk as arguments, so
-/// the chunk never reads a global; the chunk shims `models.infer` and installs
-/// `tools.call`, and the `call` and `execute` shims come back for the Engine
-/// to install as globals. So does the chunk's `store` table, whose eight
+/// the chunk reads neither as a global; the chunk shims `models.infer` and
+/// installs `tools.call`, and the `call` and `execute` shims come back for the
+/// Engine to install as globals. So does the chunk's `store` table, whose eight
 /// functions each yield one store request: it is installed as the `store`
 /// global here, ahead of the Pack preludes, so no store function ever runs
 /// outside a block coroutine. The `tasks` namespace is a second chunk, run
@@ -560,8 +560,9 @@ mod tests {
         TASKS_SOURCE, YIELD_CHUNK_NAME, selection_captures,
     };
     use crate::models::LuaModelHandle;
-    use crate::test_vm::TestVm;
+    use crate::test_vm::{TestVm, block};
     use crate::tests::{assert_chunk_name_resolves, assert_engine_chunk_name};
+    use crate::{CoroStep, LuaBlockResult};
 
     #[test]
     fn the_shim_chunk_name_resolves_to_the_shim_file() {
@@ -592,6 +593,62 @@ mod tests {
             (looped.as_str(), compacted.as_str()),
             ("function", "function"),
             "the coroutine shim install alone leaves both shims on `models`"
+        );
+    }
+
+    #[test]
+    fn the_shim_functions_call_no_global_that_a_block_replaced() {
+        // Each call fails before its first yield, but for the join of one
+        // task id, which reads its whole set and fails at the yield. Some
+        // name the type of a value through a helper of the chunk that
+        // holds `pcall`. A replaced global that a function of either chunk
+        // called would run the author's code between the check of a table
+        // and the read of it. `pcall`, `xpcall`, and `models.infer` count
+        // their arguments.
+        let vm = TestVm::new().shims().build();
+        let replace = "local called = {}
+             for _, name in ipairs({ 'error', 'ipairs', 'pairs', 'select', 'tostring', 'type' }) do
+               local real = _G[name]
+               _G[name] = function(...) called[#called + 1] = name return real(...) end
+             end";
+        let called = vm.eval::<String>(&format!(
+            "{replace}
+             pcall(tasks.join, {{ 't1' }}, {{ timeout = 'soon' }})
+             pcall(tasks.join, {{ 't1' }})
+             pcall(tasks.spawn, 'a', {{ [5] = 1 }})
+             pcall(tasks.cancel, 5)
+             pcall(tasks.pending, 1)
+             pcall(tasks.receive, 1)
+             pcall(tasks.note, 5)
+             pcall(tasks.send, 't1', 5)
+             pcall(tasks.concurrency, 'x')
+             pcall(pcall)
+             pcall(xpcall, function() end)
+             xpcall(function() end, function() end)
+             pcall(models.infer, 'a', 'b')
+             return table.concat(called, ' ')"
+        ));
+        assert_eq!(called, "");
+        // An answer that fails with a value that is no error table is made
+        // one from the text of the value.
+        let asks = block(&format!(
+            "{replace}
+             local _, failure = pcall(models.infer, 'question')
+             return table.concat(called, ' ') .. '|' .. failure.message"
+        ));
+        let CoroStep::Yielded(thread, _) = vm.start_block_coro(&asks).expect("the block starts")
+        else {
+            panic!("the block yields its question");
+        };
+        let ended = vm
+            .resume_block_coro(&asks, &thread, (false, "refused by hand"))
+            .expect("the block ends");
+        let CoroStep::Done(result) = ended else {
+            panic!("the block ends at its return");
+        };
+        assert_eq!(
+            result,
+            LuaBlockResult::Returned(Some("|refused by hand".to_owned()))
         );
     }
 
