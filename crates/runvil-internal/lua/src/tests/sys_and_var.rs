@@ -262,7 +262,12 @@ fn reassigning_the_var_global_fails_read_back() {
                   setmetatable(_G, { __index = function(_, name)\n\
                     if name == 'var' then return kept end\n\
                   end })";
-    for source in ["var = 5", "var = {}", hidden] {
+    // The table in its place is the proxy or it is not: an `__eq` of the
+    // block's does not run, so its failure is not the one reported, and
+    // its `true` does not pass the table for the proxy.
+    let raising = "var = setmetatable({}, { __eq = function() error('the __eq ran') end })";
+    let equal = "var = setmetatable({}, { __eq = function() return true end })";
+    for source in ["var = 5", "var = {}", hidden, raising, equal] {
         let error =
             run(source, &json!({})).expect_err("reassigning the var global must fail at read-back");
         assert!(
