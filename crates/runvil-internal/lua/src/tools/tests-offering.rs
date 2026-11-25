@@ -195,6 +195,25 @@ fn each_refusal_names_its_verb_and_a_refused_call_records_nothing() {
                 "setmetatable({ 'web' }, { __len = function() return 0 end })",
                 format!("{verb} takes an array, got a table with the key 1"),
             ),
+            // The checks come in turn: a table among the entries, a key
+            // outside the array, an entry that the `__len` counts and no
+            // read gives, and an entry that names no tool.
+            (
+                "{ { 'web' }, name = 'web' }",
+                format!("{entry} table at index 1"),
+            ),
+            (
+                "setmetatable({ 'web', name = 'web' }, { __len = function() return 2 end })",
+                format!("{verb} takes an array, got a table with the key name"),
+            ),
+            (
+                "setmetatable({ 'web/serch' }, { __len = function() return 2 end })",
+                format!("{entry} nil at index 2"),
+            ),
+            (
+                "{ [0] = 'web', 'web' }",
+                format!("{verb} takes an array, got a table with the key 0"),
+            ),
             ("{ 'web', 'mcp' }", unavailable.clone()),
             ("{ 'web/search', 'wbe' }", unknown_pack("wbe")),
         ] {
@@ -224,10 +243,21 @@ fn an_array_with_several_keys_outside_it_is_refused_for_the_same_one_in_every_vm
                 "{ 'web', zulu = 1, mike = 1, alpha = 1, oscar = 1 }",
                 "alpha",
             ),
-            // `#t` is 3 in one VM and 5 in another, which read the nil at
-            // index 4 first.
+            // `#t` is 3 in one VM and 5 in another. The array ends at the
+            // first index the table lacks, whatever `#t` is, and an
+            // `__index` that gives a value there does not move the end.
             (
                 "{ [1] = 'web', [2] = 'web', [3] = 'web', [5] = 'web' }",
+                "5",
+            ),
+            (
+                "setmetatable({ [1] = 'web', [2] = 'web', [3] = 'web', [5] = 'web' }, \
+                 { __index = { [4] = 'web' } })",
+                "5",
+            ),
+            (
+                "setmetatable({ [1] = 'web', [2] = 'web', [3] = 'web', [5] = 'web', [7] = 'web' }, \
+                 { __index = { [4] = 'web', [6] = 'web' } })",
                 "5",
             ),
         ] {
