@@ -23,6 +23,7 @@
 use mlua::{Function, Lua, Table, Value};
 
 use crate::section::LibraryKey;
+use crate::weak::refuse_weak;
 
 /// The registry key of what makes a library's `call` and `tasks`: a table
 /// holding the `call_from`, `spawn_from`, and `fanout_from` functions and
@@ -74,9 +75,13 @@ pub(crate) fn register_prompt(lua: &Lua, prompt_from: Function) -> mlua::Result<
 /// it does for every other. The metatable is protected, so a library's
 /// code cannot read or replace it.
 ///
+/// The Engine's `tasks` is the `tasks` global of the VM, which a block can
+/// make weak, and nothing else holds some of its functions. So a weak one
+/// is refused: the collector would decide which fields the library gets.
+///
 /// # Errors
-/// Returns the Lua failure of building the table or of a registered
-/// function.
+/// Returns the refusal of a weak `tasks`, or the Lua failure of building
+/// the table or of a registered function.
 pub(crate) fn build(lua: &Lua, key: &LibraryKey) -> mlua::Result<Table> {
     let identity = key.identity();
     let env = lua.create_table()?;
@@ -87,8 +92,13 @@ pub(crate) fn build(lua: &Lua, key: &LibraryKey) -> mlua::Result<Table> {
         env.raw_set("call", make("call_from")?)?;
         // The Engine's `tasks` copied field by field, so setting the two
         // fields below changes the library's table alone.
+        let shared = shims.raw_get::<Table>("tasks")?;
+        refuse_weak(
+            &shared,
+            "require gives a library a copy of the tasks table, which must not be",
+        )?;
         let tasks = lua.create_table()?;
-        for pair in shims.raw_get::<Table>("tasks")?.pairs::<Value, Value>() {
+        for pair in shared.pairs::<Value, Value>() {
             let (name, value) = pair?;
             tasks.raw_set(name, value)?;
         }

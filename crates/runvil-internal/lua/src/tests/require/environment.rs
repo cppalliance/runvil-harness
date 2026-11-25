@@ -303,6 +303,28 @@ fn the_three_bound_names_are_the_librarys_own() {
 }
 
 #[test]
+fn a_weak_tasks_table_fails_the_load_of_a_library() {
+    // The `tasks` table alone holds some of its functions, so the
+    // collector would decide which of them the copy of a library gets.
+    let vm = env_vm(TestVm::new(), kit(&["return 1"]));
+    let value = returned(
+        &vm,
+        "setmetatable(tasks, { __mode = 'v' })\n\
+         local _, failure = pcall(require, '/kit')\n\
+         return tostring(failure)",
+    );
+    assert_eq!(
+        value.as_deref(),
+        Some(
+            "prompt:2: require gives a library a copy of the tasks table, which must not be a \
+             weak table, one whose metatable sets __mode: the entries the collector leaves in it \
+             are not the same in two runs. The Lua code failed at runtime. Fix the code at this \
+             location."
+        )
+    );
+}
+
+#[test]
 fn a_callers_rebound_call_is_not_what_library_code_calls() {
     // A library's `call` is its own, so a section's replacement of the
     // global is not what the library's code calls.
