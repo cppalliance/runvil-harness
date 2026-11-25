@@ -11,8 +11,9 @@
 -- metatable, whose `__tostring` is `message`), `stash_failure` records a
 -- block's raised value for the Engine before the guard re-raises it, and
 -- `normalize_failure` turns a Rust callback's raised failure (mlua's
--- opaque userdata) into the error table, passing every other value
--- through unchanged, `enter_adhoc_handler()` and `leave_adhoc_handler()`
+-- opaque userdata) into the error table and cuts the position of an
+-- Engine chunk off a string, passing every other value through
+-- unchanged, `enter_adhoc_handler()` and `leave_adhoc_handler()`
 -- step the counter the Engine's `jump` reads, so `jump` refuses while an
 -- adhoc tool's handler runs, and `cancel_requested()` reports whether the
 -- run's cancel flag is set: a failure caught under cancellation is the
@@ -75,8 +76,9 @@ end
 -- Engine function that fails directly from Rust (`tools.offer`, `models.get`,
 -- a `sys` or `var` guard) reaches author code as the same error table a
 -- shim raise does, instead of mlua's opaque userdata that `err.kind`
--- cannot index. Only a Rust-raised failure is rewritten; a string, an
--- author's own table, and an error table already built pass through
+-- cannot index. Only a Rust-raised failure is rewritten; a string loses
+-- the position of an Engine chunk in front of it and nothing else, and
+-- an author's own table and an error table already built pass through
 -- untouched. The raw pcall is yieldable, and so is this Lua frame, so a
 -- shim yield inside the protected function still suspends the block.
 -- Under cancellation the raw failure is raised again, so an author loop

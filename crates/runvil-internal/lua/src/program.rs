@@ -119,11 +119,13 @@ fn compile_block(lua: &Lua, source: &str, chunk_name: &str) -> mlua::Result<Vec<
 pub struct LuaProgram {
     source: String,
     bytecode: Vec<u8>,
-    /// Name the chunk was compiled under, which Lua renders in its errors as
-    /// `[string "{chunk_name}"]`: `line {source_line}` for a prompt block,
-    /// the explicit name for an internal chunk. Mapping finds a chunk's
-    /// lines by this name, so it must be unique among the programs one VM
-    /// maps through and stay under the 45 bytes Lua keeps whole.
+    /// Name the chunk was compiled under: `line {source_line}` for a prompt
+    /// block, which Lua renders in its errors as `[string "{chunk_name}"]`,
+    /// and the explicit name for an internal chunk, which starts with `@`
+    /// and renders as a file path. Mapping finds a chunk's lines by this
+    /// name, so it must be unique among the programs one VM maps through,
+    /// and short enough that Lua keeps it whole: under 45 bytes for a
+    /// prompt block, and at most 59 after the `@` for an internal chunk.
     chunk_name: String,
     /// Parser location string that mapped runtime errors name (for example
     /// ``section `Web Search` epilog``).
