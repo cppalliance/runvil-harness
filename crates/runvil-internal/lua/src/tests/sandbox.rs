@@ -2,7 +2,10 @@
 //! library without the dangerous globals, `setmetatable`'s refusals, and
 //! the `untrusted` global.
 
+use mlua::{HookTriggers, VmState};
+
 use super::*;
+use crate::error::author_prose;
 
 #[test]
 fn direct_output_is_absent_in_every_executable_lua_vm() {
@@ -121,6 +124,27 @@ fn table_sort_keeps_elements_that_compare_equal_in_their_order() {
         .collect::<Vec<_>>()
         .join(",");
     assert_eq!(sorted.returned.as_deref(), Some(stable.as_str()));
+    // The sort merges by `__lt` and by a plain `a < b` in loops of their
+    // own. Items with the same key keep their order under `__lt`, and so
+    // do an integer and a float of one value.
+    let sorted = run(
+        "local meta = { __lt = function(a, b) return a.key < b.key end }\n\
+         local list = {}\n\
+         for i = 1, 9 do list[i] = setmetatable({ key = i % 2, id = i }, meta) end\n\
+         table.sort(list)\n\
+         local ids = {}\n\
+         for i, element in ipairs(list) do ids[i] = element.id end\n\
+         local numbers = { 2, 1.0, 1, 1.0, 1 }\n\
+         table.sort(numbers)\n\
+         for i, number in ipairs(numbers) do numbers[i] = math.type(number) end\n\
+         return table.concat(ids, ',') .. '|' .. table.concat(numbers, ',')",
+        &json!({}),
+    )
+    .expect("the block runs");
+    assert_eq!(
+        sorted.returned.as_deref(),
+        Some("2,4,6,8,1,3,5,7,9|float,integer,float,integer,integer")
+    );
 }
 
 #[test]
@@ -156,11 +180,18 @@ fn table_sort_orders_by_less_than_or_by_the_comparison_function() {
 }
 
 #[test]
-fn table_sort_fails_on_the_callers_line_in_stock_luas_words() {
+fn table_sort_and_table_concat_fail_on_the_callers_line_in_stock_luas_words() {
     for (call, reason) in [
         (
             "table.sort({ 1, 'x' })",
             "attempt to compare string with number",
+        ),
+        // A list of three or more items of mixed types is refused for the
+        // pair that the merge compares first, where stock Lua's quicksort
+        // compares another pair and says `string with number`.
+        (
+            "table.sort({ 1, {}, 'x' })",
+            "attempt to compare table with number",
         ),
         (
             "table.sort(nil)",
@@ -170,11 +201,35 @@ fn table_sort_fails_on_the_callers_line_in_stock_luas_words() {
             "table.sort({ 2, 1 }, 5)",
             "bad argument #2 to 'sort' (function expected, got number)",
         ),
+        // A refused list is named as stock Lua names it, by the `__name`
+        // of its metatable. A record has no `__len`.
+        (
+            "messages:user('a') table.sort(messages[1])",
+            "bad argument #1 to 'sort' (table expected, got RecordView)",
+        ),
+        // The message list has `__index`, `__newindex`, and `__len`, so it
+        // is a list to the sort, as it is to the stock one. The sort then
+        // fails at what it does with the records.
+        (
+            "messages:user('a') messages:user('b') table.sort(messages)",
+            "attempt to compare two RecordView values",
+        ),
+        (
+            "messages:user('a') messages:user('b') \
+             table.sort(messages, function() return true end)",
+            "messages cannot be assigned to by index; add records with append(record), or \
+             rewrite history with models.compact(compactor, reason)",
+        ),
         // A `__len` that cannot be called fails where the sort takes the
-        // list's length.
+        // list's length. One that is a userdata is named by the `__name`
+        // of its metatable.
         (
             "table.sort(setmetatable({}, { __len = false }))",
-            "attempt to call a boolean value (metamethod 'len')",
+            "attempt to call a boolean value",
+        ),
+        (
+            "table.concat(setmetatable({}, { __len = messages }))",
+            "attempt to call a MessageList value",
         ),
         // A failure Lua raises in the sort's own read of the list, which a
         // comparison function does not put under a protected call.
@@ -183,9 +238,25 @@ fn table_sort_fails_on_the_callers_line_in_stock_luas_words() {
              function(a, b) return a < b end)",
             "attempt to index a number value",
         ),
+        (
+            "table.concat(5)",
+            "bad argument #1 to 'concat' (table expected, got number)",
+        ),
+        (
+            "table.concat({}, '', {})",
+            "bad argument #3 to 'concat' (number expected, got table)",
+        ),
+        (
+            "table.concat({ 1, {} })",
+            "invalid value (table) at index 2 in table for 'concat'",
+        ),
+        (
+            "table.concat(setmetatable({}, { __len = function() return 1 end, __index = 5 }))",
+            "attempt to index a number value",
+        ),
     ] {
         let error =
-            run(&format!("local first_line\n{call}"), &json!({})).expect_err("the sort fails");
+            run(&format!("local first_line\n{call}"), &json!({})).expect_err("the call fails");
         assert_eq!(error.prose, refused(reason), "{call}");
         assert_eq!(error.at.map(|at| at.start_line.get()), Some(2), "{call}");
     }
@@ -219,6 +290,7 @@ fn tostring_and_string_format_print_no_address() {
            tostring(named), tostring(rendered), tostring(nil), tostring(1.5),\n\
            string.format('%s %8s %-4s| %d%%', {}, log, rendered, 7),\n\
            ('%s'):format(named),\n\
+           string.format('%s %%p %s %% p', rendered, {}),\n\
          }, '|')",
         &json!({}),
     )
@@ -227,13 +299,13 @@ fn tostring_and_string_format_print_no_address() {
         shown.returned.as_deref(),
         Some(
             "table|function|userdata|MessageList|Named|rendered|nil|1.5\
-             |table function rendered| 7%|Named"
+             |table function rendered| 7%|Named|rendered %p table % p"
         )
     );
     // Stock Lua prints a `__name` as a C string, up to its first zero byte.
     // The whole name would fail a `%s` with a width, which takes no zero.
     let cut = run(
-        "return string.format('%4s|', setmetatable({}, { __name = 'a\\0b' }))",
+        "return string.format('%4s|', setmetatable({}, { __name = 'a\\0b\\0c' }))",
         &json!({}),
     )
     .expect("the block runs");
@@ -243,6 +315,46 @@ fn tostring_and_string_format_print_no_address() {
         error.prose,
         refused("string.format: conversion '%p' is not available, it prints a memory address")
     );
+    // The refusal is raised from the line of the call, as an argument
+    // error of the stock function is.
+    let caught = run(
+        "local _, failure = pcall(function()\n\
+           local text = string.format('%p', {})\n\
+           return text\n\
+         end)\n\
+         return failure",
+        &json!({}),
+    )
+    .expect("the block runs");
+    assert_eq!(
+        caught.returned.as_deref(),
+        Some(
+            "[string \"line 1\"]:2: string.format: conversion '%p' is not available, it prints \
+             a memory address"
+        )
+    );
+    // A `%p` behind a `%s` is refused before the `__tostring` of that
+    // argument runs, and before the stock function gets the part in front
+    // of the `%s`, whose `%d` it would refuse. The look for it starts at
+    // the byte behind the `%s` and goes on past a conversion that is no
+    // `%p`. A string is such an argument while the metatable of strings
+    // has a `__tostring`.
+    let early = run(
+        "local ran = false\n\
+         local shown = setmetatable({}, { __tostring = function() ran = true return 'x' end })\n\
+         local _, a = pcall(string.format, '%s %5p', shown, {})\n\
+         local _, b = pcall(string.format, '%d %s %5p', 'x', shown, {})\n\
+         local _, c = pcall(string.format, '%s%p', shown, {})\n\
+         local _, d = pcall(string.format, '%s%d%p', shown, 1, {})\n\
+         getmetatable('').__tostring = function(text) ran = true return text end\n\
+         local _, e = pcall(string.format, '%s %p', 'abc', {})\n\
+         getmetatable('').__tostring = nil\n\
+         return tostring(ran) .. '|' .. a .. '|' .. b .. '|' .. c .. '|' .. d .. '|' .. e",
+        &json!({}),
+    )
+    .expect("the block runs");
+    let refusal = "|string.format: conversion '%p' is not available, it prints a memory address";
+    assert_eq!(early.returned, Some(format!("false{}", refusal.repeat(5))));
     // The stock function's own refusals keep its name and the caller's line.
     let error = run(
         "local first_line\nreturn string.format('%d', {})",
@@ -277,100 +389,549 @@ fn tostring_and_string_format_print_no_address() {
 }
 
 #[test]
+fn a_name_is_copied_where_stock_lua_makes_the_text_of_the_value() {
+    // The Engine prints a `__name` that holds a zero byte up to that
+    // byte, which takes a copy of the name. The memory limit leaves room
+    // for half of that copy here, so a `%s` of the value alone fails with
+    // `not enough memory`. The copy is made when the stock function
+    // reaches the conversion, and a join makes none of a table with no
+    // `__tostring`. So what is refused with no copy is refused all the
+    // same: a `%p` behind the `%s`, a `%d` in front of it that takes no
+    // string, and the table in a join.
+    const NAME: usize = 1 << 20;
+    let vm = TestVm::new().build();
+    vm.exec(&format!(
+        "named = setmetatable({{}}, {{ __name = string.rep('n', {NAME}) .. '\\0' }})"
+    ));
+    let lua = vm.lua();
+    lua.gc_collect().expect("the collector runs");
+    lua.set_memory_limit(lua.used_memory() + NAME / 2)
+        .expect("the limit is set");
+    let failures = vm.eval::<String>(
+        "local _, alone = pcall(string.format, '%s', named)\n\
+         local _, behind = pcall(string.format, '%s %p', named, {})\n\
+         local _, front = pcall(string.format, '%d %s', 'x', named)\n\
+         local _, joined = pcall(table.concat, { 'a', named })\n\
+         return table.concat({ tostring(alone), behind, front, joined }, '|')",
+    );
+    let no_memory = author_prose("memory error: not enough memory", ErrorCode::LuaRuntime);
+    assert_eq!(
+        failures,
+        format!(
+            "{no_memory}|string.format: conversion '%p' is not available, it prints a memory \
+             address|bad argument #2 to 'string.format' (number expected, got string)|invalid \
+             value (table) at index 2 in table for 'concat'"
+        )
+    );
+}
+
+#[test]
+fn string_format_looks_through_the_rest_of_a_format_once() {
+    // The hook counts the instructions of one call. Each `%s` has an
+    // argument with a `__tostring`, and the `%%p` behind it makes the
+    // look for a `%p` walk the conversions that follow. With one look for
+    // a call, each four arguments more cost the same count of
+    // instructions. With a look at each argument, they cost more the
+    // longer the format is. A `p` in the text makes the look search the
+    // rest of the format once more than a `q` does, which is the same
+    // count more for four arguments and for eight.
+    //
+    // A table with no metatable has no `__tostring`, and neither has a
+    // table whose `__name` holds a zero byte, whose text the Engine makes.
+    // No look is made at either. A look walks the conversions that follow
+    // its argument, so it would cost more for eight such arguments in
+    // front of eight `%%p` than for the same behind them.
+    let vm = TestVm::new().build();
+    let run = Arc::new(AtomicUsize::new(0));
+    vm.lua()
+        .set_hook(HookTriggers::new().every_nth_instruction(1), {
+            let run = run.clone();
+            move |_lua, _debug| {
+                run.fetch_add(1, Ordering::Relaxed);
+                Ok(VmState::Continue)
+            }
+        })
+        .expect("the hook installs");
+    vm.exec(
+        "shown = setmetatable({}, { __tostring = function() return 'x' end })\n\
+         plain = {}\n\
+         named = setmetatable({}, { __name = 'a\\0b' })\n\
+         function formatted(front, behind, count, value)\n\
+           local arguments = {}\n\
+           for k = 1, count do arguments[k] = value end\n\
+           local format = string.rep(front, count) .. string.rep(behind, count)\n\
+           return string.format(format, table.unpack(arguments))\n\
+         end",
+    );
+    let instructions = |front: &str, behind: &str, count: usize, value: &str| {
+        run.store(0, Ordering::Relaxed);
+        vm.exec(&format!(
+            "formatted('{front}', '{behind}', {count}, {value})"
+        ));
+        run.load(Ordering::Relaxed)
+    };
+    let walked = |count| instructions("%s %%p ", "", count, "shown");
+    assert_eq!(walked(12) - walked(8), walked(8) - walked(4));
+    let more = |count| {
+        instructions("%s p ", "", count, "shown") - instructions("%s q ", "", count, "shown")
+    };
+    assert_ne!(more(4), 0);
+    assert_eq!(more(8), more(4));
+    for value in ["plain", "named"] {
+        assert_eq!(
+            instructions("%s ", "%%p ", 8, value),
+            instructions("%%p ", "%s ", 8, value),
+            "{value}"
+        );
+    }
+}
+
+#[test]
 fn the_replacements_answer_as_stock_lua_does() {
     // Each case runs in a section VM and in a stock Lua, and the two must
-    // give the same result or the same failure text. Two things are cut
-    // before the comparison. One is the address a stock Lua prints after
-    // the name of a table or a function. The other is the position of the
-    // case's own chunk in front of a failure: a stock function, which is
-    // C, puts none on a failure Lua raises inside it. Any other position
-    // stays, so a failure that names the Engine's own chunk is a mismatch.
-    const CASES: &[&str] = &[
-        r#"return (string.format('%5.2f|%-5d|%+d|%05d|%x|%c|%g|%i|%q', 1.5, 3, 4, 6, 255, 65, 1.5, 7, 'a"b'))"#,
-        "return (string.format('%s %s %s %10s|%-6s|%.2s', nil, true, 1.5, 'abc', 'abc', 'abc'))",
-        "return (string.format('%s|%.3s|%s|%d', {}, {}, function() end, 3))",
-        "return (string.format('%s %s', setmetatable({}, { __name = 'Named' }), setmetatable({}, { __name = 5 })))",
-        "return (string.format('100%% %%s %s', setmetatable({}, { __tostring = function() return 'T' end })))",
-        "return (string.format('%s', setmetatable({}, { __tostring = function() return {} end })))",
-        "return (string.format('%s', setmetatable({}, { __tostring = function() error('boom', 0) end })))",
-        // A `__tostring` that changes what a later argument prints as: the
-        // argument's own metatable, then another argument's.
-        "local value = setmetatable({}, { __tostring = function(self) setmetatable(self, nil) return 'first' end }) \
-         return (string.format('%s|%s', value, value))",
-        "local later = {} \
-         local first = setmetatable({}, { __tostring = function() \
-           setmetatable(later, { __tostring = function() return 'later' end }) return 'first' end }) \
-         return (string.format('%s|%s', first, later))",
-        // The stock function refuses an argument before it prints a later one.
-        "local calls = 0 \
-         local counted = setmetatable({}, { __tostring = function() calls = calls + 1 return 'x' end }) \
-         pcall(string.format, '%s %d %s', counted, 'x', counted) return calls",
-        "getmetatable('').__tostring = function(text) return '<' .. text .. '>' end \
-         return (string.format('%s %s %s', 'x', {}, setmetatable({}, { __tostring = function() return 't' end })))",
-        // A `__name` is printed up to its first zero byte, as a C string.
-        "local named = setmetatable({}, { __name = 'a\\0b' }) \
-         return (string.format('%s|', named) .. tostring(named))",
-        // A `__tostring` of the string metatable that returns no string. The
-        // case takes it out again, because the comparison prints strings.
-        "local strings = getmetatable('') \
-         strings.__tostring = function() return {} end \
-         local _, failure = pcall(function() return tostring('x') end) \
-         strings.__tostring = nil \
-         error(failure, 0)",
-        "return (string.format('%s %s', 1))",
-        "return (string.format('%d', 'x'))",
-        "return (string.format('%y', 1))",
-        "return (string.format())",
-        "return (string.format(nil))",
-        "return (string.format(5, {}))",
-        "return (tostring())",
-        "return (tostring(nil) .. tostring(2^63) .. tostring(-0.0) .. tostring(3) .. tostring(true))",
-        "return (tostring({}) .. '|' .. tostring(function() end) .. '|' .. tostring(setmetatable({}, { __name = 'Named' })))",
-        "return (tostring(setmetatable({}, { __tostring = function() return {} end })))",
-        "return (tostring(setmetatable({}, { __tostring = 5 })))",
-        "math.randomseed(42) local t = {} for i = 1, 500 do t[i] = math.random(1, 1000000) end \
-         table.sort(t) return table.concat(t, ' ')",
-        "local t = { 'pear', 'fig', 'apple', 'Apple' } table.sort(t, function(a, b) return a > b end) \
-         return table.concat(t, ' ')",
-        "table.sort({ 1, 'x', 2 })",
-        "table.sort()",
-        "table.sort({ 3, 1, 2 }, 5)",
-        "table.sort({ 1 }, 5)",
-        "table.sort({ 3, 1, 2 }, function() error('boom', 0) end)",
-        "local t = setmetatable({ 3, 1, 2 }, { __len = function() return 3.0 end }) table.sort(t) \
-         return table.concat(t, ' ', 1, 3)",
-        "table.sort(setmetatable({}, { __len = function() return 2.5 end }))",
-        "table.sort(setmetatable({}, { __len = function() return 3 end, __index = 5 }))",
-        "local a, b = math.randomseed(7, 9) return a .. ' ' .. b .. ' ' .. math.random(0)",
-        "math.randomseed('5') return math.random(0)",
-        "math.randomseed(1.5)",
-        "math.randomseed(nil)",
-        "math.randomseed(1, 'x')",
-        "return (table.concat({ 1, 2, 3 }, ', ', 2))",
-        "return (table.concat({}, {}))",
-        "return (table.concat({ 1, {}, 3 }))",
-    ];
-    let outcome = |case: &str, chunk: &str| {
-        format!(
-            "local function body()\n{case}\nend\n\
-             local ok, value = pcall(body)\n\
-             local outcome = (ok and 'returned ' or 'failed ') .. type(value) .. ' ' .. tostring(value)\n\
-             return (outcome:gsub('^(failed string ){chunk}:%d+: ', '%1'))"
-        )
-    };
+    // give the same result or the same failure text. Two things are made
+    // equal before the comparison. The address a stock Lua prints after
+    // the name of a table or a function is cut. The position of the
+    // case's own chunk in front of a failure reads as the line of the
+    // case, which is not the same line of the two chunks. A position
+    // stays one, so a failure with a position in one Lua and none in the
+    // other is a mismatch, and so is one that names the Engine's own
+    // chunk.
     for case in CASES {
-        let ours = run(&outcome(case, r#"%[string "line 1"%]"#), &json!({}))
-            .expect("the block runs")
-            .returned;
-        let stock = Lua::new()
-            .load(format!(
-                "local outcome = (function()\n{}\nend)()\nreturn (outcome:gsub('(%a): %w+', '%1'))",
-                outcome(case, "stock")
-            ))
-            .set_name("=stock")
-            .eval::<String>()
-            .expect("the stock Lua runs");
-        assert_eq!(ours.as_deref(), Some(stock.as_str()), "{case}");
+        assert_eq!(
+            in_a_section(case).as_deref(),
+            Some(in_stock_lua(case).as_str()),
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn an_argument_error_cannot_follow_a_tail_call_or_a_call_metamethod() {
+    // The calls that a replacement names otherwise than stock Lua does,
+    // where every other call is a case of the comparison with stock Lua.
+    // A replacement is a Lua function. A tail call of one leaves nothing
+    // of the call to read, so the name is the one of the library's
+    // field, and the guard of `_G` tail-calls a handler that is a
+    // function, as the Engine's `xpcall` tail-calls its handler. And Lua
+    // counts the value whose `__call` is the function among the
+    // arguments, which stock Lua leaves out.
+    // A replacement that is tail-called has no line of the call left
+    // either, where the stock function, which is C, runs under the
+    // caller's frame and names the line of the `return`.
+    for (case, ours, stock) in [
+        (
+            "local order = table.sort return order(5)",
+            "bad argument #1 to 'sort' (table expected, got number)",
+            "line 1: bad argument #1 to 'order' (table expected, got number)",
+        ),
+        (
+            "setmetatable(_G, { __index = string.format }) return undefined_name",
+            "line 1: bad argument #1 to 'format' (string expected, got table)",
+            "line 1: bad argument #1 to 'index' (string expected, got table)",
+        ),
+        (
+            "local _, failure = xpcall(function() error({}) end, string.format) error(failure, 0)",
+            "bad argument #1 to 'format' (string expected, got table)",
+            "bad argument #1 to 'string.format' (string expected, got table)",
+        ),
+        (
+            "local callee = setmetatable({ 2, 1 }, { __call = table.sort }) callee(5)",
+            "line 1: bad argument #2 to 'callee' (function expected, got number)",
+            "line 1: bad argument #1 to 'callee' (function expected, got number)",
+        ),
+    ] {
+        assert_eq!(
+            in_a_section(case),
+            Some(format!("failed string {ours}")),
+            "{case}"
+        );
+        assert_eq!(
+            in_stock_lua(case),
+            format!("failed string {stock}"),
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn a_failure_that_lua_raises_under_an_engine_lua_function_differs_from_stock_lua_as_stated() {
+    // A replacement and the guard of `_G` are Lua functions with no line,
+    // where stock Lua has a C function or no function at all. Lua names a
+    // C function that fails as the caller's code calls it, and puts the
+    // caller's line in front. So a stock function that a replacement runs
+    // as a metamethod is named by the event, where the stock function
+    // names it by the library. Under the guard a failure has no position:
+    // of a handler that Lua cannot index, and of a function of the
+    // library, a stock one or a replacement, that a handler table hands
+    // the read or the write to. A stock function that is the handler
+    // itself is tail-called, and is named by the library.
+    let index = "bad argument #1 to 'index' (string expected, got table)";
+    let newindex = "bad argument #1 to 'newindex' (string expected, got table)";
+    let rep = "bad argument #1 to 'string.rep' (string expected, got table)";
+    for (case, ours, stock) in [
+        (
+            "local joined = table.concat(setmetatable({}, { __index = string.rep, \
+             __len = function() return 1 end })) return joined",
+            index.to_owned(),
+            rep.to_owned(),
+        ),
+        (
+            "local low = { __lt = string.rep } \
+             table.sort({ setmetatable({}, low), setmetatable({}, low) })",
+            "bad argument #1 to 'lt' (string expected, got table)".to_owned(),
+            rep.to_owned(),
+        ),
+        (
+            "setmetatable(_G, { __index = string.rep }) local value = undefined_name return value",
+            rep.to_owned(),
+            format!("line 1: {index}"),
+        ),
+        (
+            "setmetatable(_G, { __index = 5 }) return undefined_name",
+            "attempt to index a number value".to_owned(),
+            "line 1: attempt to index a number value".to_owned(),
+        ),
+        (
+            "setmetatable(_G, { __newindex = true }) undefined_name = 1",
+            "attempt to index a boolean value".to_owned(),
+            "line 1: attempt to index a boolean value".to_owned(),
+        ),
+        (
+            "setmetatable(_G, { __newindex = setmetatable({}, { __newindex = string.format }) }) \
+             undefined_name = 1",
+            newindex.to_owned(),
+            format!("line 1: {newindex}"),
+        ),
+        (
+            "setmetatable(_G, { __index = setmetatable({}, { __index = string.rep }) }) \
+             return undefined_name",
+            index.to_owned(),
+            format!("line 1: {index}"),
+        ),
+        (
+            "setmetatable(_G, { __index = setmetatable({}, { __index = string.format }) }) \
+             return undefined_name",
+            index.to_owned(),
+            format!("line 1: {index}"),
+        ),
+    ] {
+        assert_eq!(
+            in_a_section(case),
+            Some(format!("failed string {ours}")),
+            "{case}"
+        );
+        assert_eq!(
+            in_stock_lua(case),
+            format!("failed string {stock}"),
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn pcall_and_xpcall_refuse_their_arguments_on_the_line_of_the_call() {
+    // The case is the second line of the section's chunk and the third of
+    // the stock Lua's, which has one line more in front.
+    for (call, refusal) in [
+        ("pcall()", "bad argument #1 to 'pcall' (value expected)"),
+        (
+            "xpcall(type, 5)",
+            "bad argument #2 to 'xpcall' (function expected, got number)",
+        ),
+    ] {
+        let case =
+            format!("return (select(2, pcall(function() local taken = {call} return taken end)))");
+        assert_eq!(
+            in_a_section(&case),
+            Some(format!("returned string [string \"line 1\"]:2: {refusal}")),
+            "{call}"
+        );
+        assert_eq!(
+            in_stock_lua(&case),
+            format!("returned string stock:3: {refusal}"),
+            "{call}"
+        );
+    }
+}
+
+#[test]
+fn a_replacement_stands_under_no_protected_call_while_the_authors_code_runs() {
+    // The handler of the author's `xpcall` runs where the failure is
+    // raised, so the variable the metamethod holds is still open, as it is
+    // under the stock function. A protected call in the replacement would
+    // close it first and raise the failure again from its own frame.
+    for (event, call) in [
+        ("__tostring", "tostring(value)"),
+        ("__tostring", "string.format('%d %s', 1, value)"),
+        ("__lt", "table.sort({ value, value })"),
+        ("__len", "table.sort(value)"),
+        ("__index", "table.sort(value)"),
+        (
+            "__newindex",
+            "table.sort(value, function() return true end)",
+        ),
+        ("__len", "table.concat(value)"),
+        ("__index", "table.concat(value)"),
+    ] {
+        let case = held_open(event, call);
+        let ours = in_a_section(&case);
+        assert_eq!(
+            ours.as_deref(),
+            Some("returned string open"),
+            "{event} {call}"
+        );
+        assert_eq!(
+            ours.as_deref(),
+            Some(in_stock_lua(&case).as_str()),
+            "{event} {call}"
+        );
+    }
+    // Stock `table.concat` takes no table, so these have no stock answer.
+    // The second fails on the line of the call: the position of the
+    // Engine's own chunk would stay in front of the text.
+    assert_eq!(
+        in_a_section(&held_open("__tostring", "table.concat({ value })")).as_deref(),
+        Some("returned string open")
+    );
+    assert_eq!(
+        in_a_section(
+            "return (table.concat({ setmetatable({}, { __tostring = function() return {} end }) }))"
+        )
+        .as_deref(),
+        Some("failed string line 1: '__tostring' must return a string")
+    );
+    // The `__tostring` of an element is read as Lua finds it, so a
+    // `__metatable` field does not cover it. The strings and the number
+    // around the element join from the first bound on.
+    assert_eq!(
+        in_a_section(
+            "return (table.concat({ 'x', 'a', 5, setmetatable({}, { \
+               __metatable = 'sealed', __tostring = function() return 'b' end }), 'c' }, '-', 2))"
+        )
+        .as_deref(),
+        Some("returned string a-5-b-c")
+    );
+    // A `__tostring` of an element gives the list a metatable, so the
+    // read of the next element is one that Lua can refuse.
+    assert_eq!(
+        in_a_section(
+            "local list = {} \
+             list[1] = setmetatable({}, { __tostring = function() \
+               setmetatable(list, { __index = 5 }) \
+               return 'first' \
+             end }) \
+             return (table.concat(list, ' ', 1, 2))"
+        )
+        .as_deref(),
+        Some("failed string attempt to index a number value")
+    );
+    // The Engine reads the failing line where the failure is raised, so a
+    // value with no position in it is placed on the metamethod's line.
+    for (event, call) in [
+        ("__tostring", "tostring(value)"),
+        ("__tostring", "string.format('%s', value)"),
+        ("__tostring", "table.concat({ value })"),
+        ("__lt", "table.sort({ value, value })"),
+        ("__len", "table.sort(value)"),
+        ("__index", "table.sort(value)"),
+    ] {
+        for (raised, reason) in [
+            ("error('boom', 0)", "boom"),
+            ("error('boom', 2)", "boom"),
+            ("error({})", "error object is a table value"),
+            ("error()", "<no error object>"),
+        ] {
+            let block = format!(
+                "local meta = {{ __len = function() return 2 end }}\n\
+                 meta.{event} = function()\n\
+                   {raised}\n\
+                 end\n\
+                 local value = setmetatable({{}}, meta)\n\
+                 return {call}"
+            );
+            let error = run(&block, &json!({})).expect_err("the metamethod fails");
+            assert_eq!(error.prose, refused(reason), "{event} {call} {raised}");
+            assert_eq!(
+                error.at.map(|at| at.start_line.get()),
+                Some(3),
+                "{event} {call} {raised}"
+            );
+        }
+    }
+    // A nil that the block raises itself is placed the same way.
+    let error = run("local held = 1\nerror()", &json!({})).expect_err("the block fails");
+    assert_eq!(error.prose, refused("<no error object>"));
+    assert_eq!(error.at.map(|at| at.start_line.get()), Some(2));
+}
+
+#[test]
+fn a_metamethod_waits_where_a_replacement_calls_it_from_lua() {
+    // A call that waits yields the block's coroutine. The replacements
+    // call a `__tostring`, a `__len`, and a `__lt` from Lua, and
+    // `table.concat` and `table.sort` read a list that has a metatable
+    // from Lua, and the sort writes it from Lua, where stock Lua does
+    // each from a C function, which a yield cannot cross.
+    let waited = run(
+        "store.write('text.txt', 'stored')\n\
+         local value = setmetatable({ 'b', 'a' }, {\n\
+           __tostring = function() return store.read('text.txt') end,\n\
+           __len = function() return #store.read('text.txt') - 4 end,\n\
+           __lt = function() return store.read('text.txt') ~= 'stored' end,\n\
+         })\n\
+         local read = setmetatable({}, {\n\
+           __len = function() return 2 end,\n\
+           __index = function() return store.read('text.txt') end,\n\
+         })\n\
+         local texts = { tostring(value), string.format('%s', value), table.concat({ value, value }, ','),\n\
+           table.concat(read, '+') }\n\
+         table.sort(value)\n\
+         table.sort({ value, value })\n\
+         local held = { 'd', 'c' }\n\
+         table.sort(setmetatable({}, {\n\
+           __len = function() return 2 end,\n\
+           __index = function(_, key) return store.read('text.txt') and held[key] end,\n\
+           __newindex = function(_, key, item) held[key] = store.read('text.txt') and item end,\n\
+         }))\n\
+         return table.concat(texts, '|') .. '|' .. table.concat(value) .. '|' .. table.concat(held)",
+        &json!({}),
+    )
+    .expect("the block runs");
+    assert_eq!(
+        waited.returned.as_deref(),
+        Some("stored|stored|stored,stored|stored+stored|ab|cd")
+    );
+}
+
+#[test]
+fn a_replacement_is_one_frame_with_no_position_to_the_authors_code() {
+    // `error(text, level)` counts frames from the code that calls it, and
+    // puts the position of the frame at `level` in front of the text.
+    // Under a stock function, which is C, level 1 is the metamethod,
+    // level 2 the stock function, which has no position, and level 3 the
+    // author's call. Level 4 is the `pcall` around that call, which is C.
+    let expected = [
+        r#"[string "line 1"]:2: boom"#,
+        "boom",
+        r#"[string "line 1"]:5: boom"#,
+        "boom",
+    ];
+    for (event, call, stock_takes_it) in [
+        ("__tostring", "tostring(value)", true),
+        ("__tostring", "string.format('%d %s', 1, value)", true),
+        ("__tostring", "table.concat({ value })", false),
+        ("__len", "table.concat(value)", true),
+        ("__index", "table.concat(value)", true),
+        ("__len", "table.sort(value)", true),
+        ("__index", "table.sort(value)", true),
+        ("__newindex", "table.sort(value)", true),
+        ("__lt", "table.sort({ value, value })", true),
+        ("comparison", "table.sort({ 2, 1 }, meta.comparison)", true),
+    ] {
+        for (level, expected) in (1..).zip(expected) {
+            // The list reads as 2, 1, so the stock sort, which writes
+            // only what it moves, writes it.
+            let block = format!(
+                "local meta = {{ __len = function() return 2 end, __index = function(_, key) return 3 - key end }}\n\
+                 meta.{event} = function() error('boom', {level}) end\n\
+                 local value = setmetatable({{}}, meta)\n\
+                 local _, failure = pcall(function()\n\
+                   local result = {call}\n\
+                   return result\n\
+                 end)\n\
+                 return failure"
+            );
+            let ours = run(&block, &json!({})).expect("the block runs").returned;
+            assert_eq!(ours.as_deref(), Some(expected), "{event} {call} {level}");
+            if stock_takes_it {
+                let stock = Lua::new()
+                    .load(&block)
+                    .set_name("line 1")
+                    .eval::<String>()
+                    .expect("the stock Lua runs");
+                assert_eq!(stock, expected, "stock {event} {call} {level}");
+            }
+        }
+    }
+    // A list that gets its metatable from the comparison function is
+    // written one item at a time too, so level 3 of its `__newindex` is
+    // the author's call: the sort writes one item at a time once a
+    // comparison function has run.
+    let late = "local list = { 2, 1 }\n\
+                local _, failure = pcall(function()\n\
+                  table.sort(list, function(a, b)\n\
+                    list[1], list[2] = nil, nil\n\
+                    setmetatable(list, { __newindex = function() error('boom', 3) end })\n\
+                    return a < b\n\
+                  end)\n\
+                end)\n\
+                return failure";
+    let ours = run(late, &json!({})).expect("the block runs").returned;
+    let stock = Lua::new()
+        .load(late)
+        .set_name("line 1")
+        .eval::<String>()
+        .expect("the stock Lua runs");
+    assert_eq!(
+        (ours.as_deref(), stock.as_str()),
+        (
+            Some(r#"[string "line 1"]:3: boom"#),
+            r#"[string "line 1"]:3: boom"#
+        )
+    );
+}
+
+#[test]
+fn a_close_handler_reads_a_failure_under_a_replacement_as_lua_raised_it() {
+    // A `__close` handler runs before the `pcall` around it returns, so it
+    // reads a failure before the Engine does. A replacement has no debug
+    // info, so level 2 of an `error` in a metamethod puts nothing in front
+    // of the text there either. A failure that Lua raises in the
+    // replacement starts with `?:?:` there, and nowhere else: under an
+    // `xpcall` the handler reads what the message handler returned, which
+    // got the text without that start.
+    for (meta, call, raised, caught) in [
+        (
+            "__tostring = function() error('boom', 2) end",
+            "tostring(value)",
+            "boom",
+            "boom",
+        ),
+        (
+            "__len = function() return 1 end, __index = 5",
+            "table.concat(value)",
+            "?:?: attempt to index a number value",
+            "attempt to index a number value",
+        ),
+    ] {
+        for (protected, handled, closing) in [
+            ("pcall(function()", "end)", raised),
+            (
+                "xpcall(function()",
+                "end, function(text) return text end)",
+                caught,
+            ),
+        ] {
+            let seen = run(
+                &format!(
+                    "local value = setmetatable({{}}, {{ {meta} }})\n\
+                     local seen\n\
+                     local _, failure = {protected}\n\
+                       local closing <close> = setmetatable({{}}, {{\n\
+                         __close = function(_, raised) seen = raised end }})\n\
+                       return {call}\n\
+                     {handled}\n\
+                     return seen .. '|' .. failure"
+                ),
+                &json!({}),
+            )
+            .expect("the block runs");
+            assert_eq!(
+                seen.returned,
+                Some(format!("{closing}|{caught}")),
+                "{protected} {call}"
+            );
+        }
     }
 }
 
@@ -448,22 +1009,31 @@ fn a_raised_value_with_no_text_fails_the_block_without_its_address() {
         ))
     );
     // A `__close` handler gets the failure as `mlua` raised it, before the
-    // `pcall` around it returns. It prints as the message `pcall` gives.
+    // `pcall` around it returns. It prints as the message `pcall` gives,
+    // and a refusal names its type as `type` does.
     let closed = run(
         "local seen\n\
          local _, failure = pcall(function()\n\
            local closing <close> = setmetatable({}, { __close = function(_, raised)\n\
              seen = { tostring(raised), string.format('%s', raised), table.concat({ raised }) }\n\
+             seen[4] = select(2, pcall(table.concat, raised))\n\
            end })\n\
            tools.offer(setmetatable({}, { __len = function() error({}) end }))\n\
          end)\n\
-         return table.concat({ failure.message, seen[1], seen[2], seen[3] }, '\\n')",
+         return table.concat({ failure.message, seen[1], seen[2], seen[3], seen[4] }, '\\n')",
         &json!({}),
     )
     .expect("the block catches the failure")
     .returned;
-    let message = format!("prompt:6: {}", refused("error object is a table value"));
-    assert_eq!(closed, Some([message.as_str(); 4].join("\n")));
+    let message = format!("prompt:7: {}", refused("error object is a table value"));
+    let not_a_list = "bad argument #1 to 'table.concat' (table expected, got userdata)";
+    assert_eq!(
+        closed,
+        Some(format!(
+            "{}\n{not_a_list}",
+            [message.as_str(); 4].join("\n")
+        ))
+    );
 }
 
 #[test]
@@ -576,4 +1146,562 @@ fn untrusted_global_rejects_a_non_string_argument() {
         error.code == ErrorCode::LuaRuntime,
         "a non-string argument must surface as a Lua error, got {error:?}"
     );
+}
+
+#[test]
+fn a_stack_overflow_has_no_position_of_an_engine_chunk_wherever_lua_meets_it() {
+    // Lua raises a stack overflow in the function that makes the call it
+    // has no room for: the author's `__tostring`, or a function of the
+    // Engine's under it. The locals move the frame the stack runs out in.
+    for pad in 0..PADS {
+        let locals = "local p = 0\n".repeat(pad);
+        let nest = format!(
+            "local t = setmetatable({{}}, {{ __tostring = function(self)\n{locals}\
+             local s = string.format('%d<%s>%d', 1, self, 2) return s end }})\n"
+        );
+        let raised = run(&format!("{nest}return string.format('%s', t)"), &json!({}))
+            .expect_err("the nest overflows");
+        assert_eq!(
+            raised.prose,
+            author_prose("stack overflow", ErrorCode::LuaRuntime),
+            "pad {pad}"
+        );
+        // The caught failure is the string that Lua raised. It starts
+        // with nothing, or with the line of the author's that made the
+        // call.
+        let caught = run(
+            &format!(
+                "{nest}local ok, failure = pcall(string.format, '%s', t)\n\
+                 return type(failure) .. '|' .. tostring(failure)"
+            ),
+            &json!({}),
+        )
+        .expect("the block runs")
+        .returned
+        .expect("the block returns a text");
+        let position = format!("[string \"line 1\"]:{}: ", pad + 2);
+        assert_eq!(
+            caught.replace(&position, ""),
+            "string|stack overflow",
+            "pad {pad}"
+        );
+    }
+}
+
+#[test]
+fn a_failure_that_is_not_the_stock_functions_own_passes_a_replacement_as_it_is() {
+    // The `pcall` of the stock function is the call that meets Lua's
+    // limit of nested C calls, so the failure it catches is Lua's and no
+    // refusal of the stock function. The replacement raises it again
+    // with no position put in front.
+    //
+    // The join of a value with `__tostring` meets the limit too: the
+    // replacement reads the elements itself and makes its one stock call
+    // after them, so no refusal of the stock function is caught at each
+    // level, which would set Lua's count of nested C calls back. The
+    // nest ends itself far past that limit, so a join that went on would
+    // fail with other words.
+    for call in [
+        "string.format('%d', 1)",
+        "table.concat({ 'a', 'b' })",
+        "table.concat({ value })",
+    ] {
+        let caught = run(
+            &format!(
+                "local value = setmetatable({{}}, {{ __tostring = function() return 'v' end }})\n\
+                 local depth = 0\n\
+                 local list list = setmetatable({{}}, {{ __len = function()\n\
+                 depth = depth + 1\n\
+                 if depth > 1000 then error('past the limit of nested C calls', 0) end\n\
+                 local text = {call}\n\
+                 return #list end }})\n\
+                 local ok, failure = pcall(function() return #list end)\n\
+                 return type(failure) .. '|' .. tostring(failure)"
+            ),
+            &json!({}),
+        )
+        .expect("the block runs")
+        .returned;
+        assert_eq!(caught.as_deref(), Some("string|C stack overflow"), "{call}");
+    }
+}
+
+#[test]
+fn a_block_joins_numbers_and_a_value_with_tostring_near_the_memory_limit() {
+    // Whether such a join fits depends on what the heap holds when the
+    // stock call starts: the buffer of that call grows with no
+    // collection, beside the strings that the stock function makes of
+    // the numbers. A replacement that first tries the stock function over
+    // the author's list leaves the string of every number in front of the
+    // value as garbage, and each of these joins then fails with `not
+    // enough memory`. The VM has the shims, as the VM of every block has,
+    // and the block holds a string of three sizes beside the list.
+    for held in [0, 16_000, 32_000] {
+        let vm = TestVm::new()
+            .limits(4 * 1024 * 1024, DEFAULT_LUA_LOG_EVENTS)
+            .shims()
+            .build();
+        let joined = vm.drive(&block(&format!(
+            "local held = string.rep('x', {held})\n\
+             local list = {{}}\n\
+             for i = 1, 80000 do list[i] = i end\n\
+             list[#list] = setmetatable({{}}, {{ __tostring = function() return 'v' end }})\n\
+             return tostring(#table.concat(list))"
+        )));
+        assert_eq!(
+            joined.and_then(returned_text).ok().flatten().as_deref(),
+            Some("388890"),
+            "a held string of {held} bytes"
+        );
+    }
+}
+
+#[test]
+fn a_memory_error_under_a_replacement_is_caught_and_the_block_goes_on() {
+    // The loop fills the heap, and each call asks a Rust function of the
+    // replacement about a value: `tostring` about the `__tostring` and
+    // the `__name` of a table, and the sort about the `__lt` of a
+    // string. So the allocation that passes the limit is one that such a
+    // function makes, when it makes any, or one of the block's with such
+    // a function next. The filler moves which one.
+    for pad in 0..MEMORY_PADS {
+        for call in ["tostring(hold)", "pcall(table.sort, { label, 1 })"] {
+            let vm = TestVm::new()
+                .limits(4 * 1024 * 1024, DEFAULT_LUA_LOG_EVENTS)
+                .shims()
+                .build();
+            let block = program(&format!(
+                "local filler = string.rep('x', {pad})\n\
+                 local hold = table.create(80000)\n\
+                 local label = 'row'\n\
+                 local ok, failure = pcall(function()\n\
+                   local i = 0\n\
+                   while true do\n\
+                     i = i + 1\n\
+                     local text = {call}\n\
+                     hold[i] = {{}}\n\
+                   end\n\
+                 end)\n\
+                 hold = nil\n\
+                 store.write('after.txt', 'the block went on')\n\
+                 return tostring(ok) .. ' | ' .. tostring(failure) .. ' | ' .. store.read('after.txt')"
+            ));
+            let went_on = "false | not enough memory | the block went on".to_owned();
+            assert_eq!(
+                vm.drive(&block).map_err(|error| error.message),
+                Ok(LuaBlockResult::Returned(Some(went_on))),
+                "pad {pad}, {call}"
+            );
+        }
+    }
+}
+
+/// How many frame sizes `a_stack_overflow_has_no_position_of_an_engine_chunk_wherever_lua_meets_it`
+/// tries.
+const PADS: usize = 8;
+
+/// How many lengths of filler
+/// `a_memory_error_under_a_replacement_is_caught_and_the_block_goes_on`
+/// tries.
+const MEMORY_PADS: usize = 16;
+
+/// The cases of `the_replacements_answer_as_stock_lua_does`.
+const CASES: &[&str] = &[
+    r#"return (string.format('%5.2f|%-5d|%+d|%05d|%x|%c|%g|%i|%q', 1.5, 3, 4, 6, 255, 65, 1.5, 7, 'a"b'))"#,
+    "return (string.format('%s %s %s %10s|%-6s|%.2s', nil, true, 1.5, 'abc', 'abc', 'abc'))",
+    "return (string.format('%s|%.3s|%s|%d', {}, {}, function() end, 3))",
+    "return (string.format('%s %s', setmetatable({}, { __name = 'Named' }), setmetatable({}, { __name = 5 })))",
+    "return (string.format('100%% %%s %s', setmetatable({}, { __tostring = function() return 'T' end })))",
+    "return (string.format('%s', setmetatable({}, { __tostring = function() return {} end })))",
+    "return (string.format('%s', setmetatable({}, { __tostring = function() error('boom', 0) end })))",
+    // A `__tostring` that changes what a later argument prints as: the
+    // argument's own metatable, then another argument's.
+    "local value = setmetatable({}, { __tostring = function(self) setmetatable(self, nil) return 'first' end }) \
+     return (string.format('%s|%s', value, value))",
+    "local later = {} \
+     local first = setmetatable({}, { __tostring = function() \
+       setmetatable(later, { __tostring = function() return 'later' end }) return 'first' end }) \
+     return (string.format('%s|%s', first, later))",
+    // The stock function refuses an argument before it prints a later one.
+    "local calls = 0 \
+     local counted = setmetatable({}, { __tostring = function() calls = calls + 1 return 'x' end }) \
+     pcall(string.format, '%s %d %s', counted, 'x', counted) return calls",
+    "getmetatable('').__tostring = function(text) return '<' .. text .. '>' end \
+     return (string.format('%s %s %s', 'x', {}, setmetatable({}, { __tostring = function() return 't' end })))",
+    // A `__name` is printed up to its first zero byte, as a C string,
+    // and a refusal names a type by it up to there.
+    "local named = setmetatable({}, { __name = 'a\\0b\\0c' }) \
+     return (string.format('%s|', named) .. tostring(named))",
+    "table.sort({ 1, 2 }, setmetatable({}, { __name = 'a\\0b\\0c' }))",
+    "table.concat(setmetatable({}, { __len = setmetatable({}, { __name = 'a\\0b\\0c' }) }))",
+    // A `__tostring` of the string metatable that returns no string. The
+    // case takes it out again, because the comparison prints strings.
+    "local strings = getmetatable('') \
+     strings.__tostring = function() return {} end \
+     local _, failure = pcall(function() return (tostring('x')) end) \
+     strings.__tostring = nil \
+     error(failure, 0)",
+    // The parts of a format on the two sides of a `__tostring`: the
+    // conversions keep their flags, and a refused argument its number.
+    "local value = setmetatable({}, { __tostring = function() return 'v' end }) \
+     return (string.format('%d|%5s|%-5s|%.1s|%%|%s|%x', 7, value, value, value, value, 255))",
+    "local value = setmetatable({}, { __tostring = function() return 'v' end }) \
+     return (string.format('%s %s %d', value, value, 'x'))",
+    "local value = setmetatable({}, { __tostring = function() return 'v' end }) \
+     return (string.format('%s %d', value))",
+    "return (string.format('%s %5s', 1, setmetatable({}, { __tostring = function() return 'a\\0b' end })))",
+    "return (string.format('%d %s', 1, setmetatable({}, { __tostring = function() return {} end })))",
+    "return (string.format('%s|%5s', setmetatable({}, { __tostring = function() return 1.0 end }), \
+       setmetatable({}, { __tostring = function() return 7 end })))",
+    // What the stock function refuses before it asks the argument for
+    // its text, and what it refuses after: a conversion too long by one
+    // byte, the longest one it reads, a flag `%s` does not take, and a
+    // `%` that is no conversion.
+    "local calls = 0 \
+     local counted = setmetatable({}, { __tostring = function() calls = calls + 1 return 'x' end }) \
+     local _, failure = pcall(string.format, '%s %000000000000000000000s', counted, counted) \
+     return calls .. ' ' .. failure",
+    "local calls = 0 \
+     local counted = setmetatable({}, { __tostring = function() calls = calls + 1 return 'x' end }) \
+     local _, failure = pcall(string.format, '%s %00000000000000000000s', counted, counted) \
+     return calls .. ' ' .. failure",
+    "local calls = 0 \
+     local counted = setmetatable({}, { __tostring = function() calls = calls + 1 return 'x' end }) \
+     local _, failure = pcall(string.format, '%s %#s %s', counted, counted, counted) \
+     return calls .. ' ' .. failure",
+    "local calls = 0 \
+     local counted = setmetatable({}, { __tostring = function() calls = calls + 1 return 'x' end }) \
+     local _, failure = pcall(string.format, '%s %5% %s', counted, counted, counted) \
+     return calls .. ' ' .. failure",
+    // A `__tostring` that is no function: Lua calls it through
+    // `__call`, at most 15 deep, or refuses it by the type of the first
+    // value it cannot call.
+    "local callee = setmetatable({}, { __call = function(_, value) return type(value) end }) \
+     local value = setmetatable({}, { __tostring = callee }) \
+     return (tostring(value) .. string.format('%s', value))",
+    "return (tostring(setmetatable({}, { __tostring = setmetatable({}, { __call = function() return {} end }) })))",
+    "return (string.format('%s', setmetatable({}, { __tostring = setmetatable({}, { __name = 'Named', __call = 5 }) })))",
+    "local callee = function() return 'called' end \
+     for _ = 1, 15 do callee = setmetatable({}, { __call = callee }) end \
+     return (tostring(setmetatable({}, { __tostring = callee })))",
+    "local callee = function() return 'called' end \
+     for _ = 1, 16 do callee = setmetatable({}, { __call = callee }) end \
+     return (tostring(setmetatable({}, { __tostring = callee })))",
+    "return (tostring(setmetatable({}, { __tostring = function() return 2^53 end })))",
+    "return (string.format('%s %s', 1))",
+    "return (string.format('%d', 'x'))",
+    "return (string.format('%y', 1))",
+    "return (string.format())",
+    "return (string.format(nil))",
+    "return (string.format(5, {}))",
+    "return (tostring())",
+    "return (tostring(nil) .. tostring(2^63) .. tostring(-0.0) .. tostring(3) .. tostring(true))",
+    "return (tostring({}) .. '|' .. tostring(function() end) .. '|' .. tostring(setmetatable({}, { __name = 'Named' })))",
+    "return (tostring(setmetatable({}, { __tostring = function() return {} end })))",
+    "return (tostring(setmetatable({}, { __tostring = 5 })))",
+    "math.randomseed(42) local t = {} for i = 1, 500 do t[i] = math.random(1, 1000000) end \
+     table.sort(t) return table.concat(t, ' ')",
+    "local t = { 'pear', 'fig', 'apple', 'Apple' } table.sort(t, function(a, b) return a > b end) \
+     return table.concat(t, ' ')",
+    "table.sort({ 1, 'x', 2 })",
+    // The default order of values that are no two numbers and no two
+    // strings: by `__lt`, of the left value first, or refused by the
+    // names of the two types.
+    "local meta = { __lt = function(a, b) return a.key < b.key end } \
+     local list = {} \
+     for i, key in ipairs({ 3, 1, 2 }) do list[i] = setmetatable({ key = key }, meta) end \
+     table.sort(list) \
+     return list[1].key .. list[2].key .. list[3].key",
+    "local strings = getmetatable('') \
+     strings.__lt = function(a, b) return tonumber(a) < tonumber(b) end \
+     local list = { 3, '1', 2 } \
+     local ok, failure = pcall(table.sort, list) \
+     strings.__lt = nil \
+     return tostring(failure) .. list[1] .. list[2] .. list[3]",
+    "table.sort({ {}, 1 })",
+    "table.sort({ setmetatable({}, { __name = 'Named' }), setmetatable({}, { __name = 'Named' }) })",
+    // A `__len` that cannot be called is named by its `__name`.
+    "table.sort(setmetatable({}, { __len = setmetatable({}, { __name = 'Named' }) }))",
+    "table.sort({ setmetatable({}, { __lt = false }), 1 })",
+    "local low = { __lt = false } \
+     table.sort({ setmetatable({}, low), setmetatable({}, low) })",
+    // Of two values with a `__lt` each, the left one of the comparison
+    // gives it: the sort asks whether the second item is less than the
+    // first.
+    "local good = setmetatable({}, { __lt = function() return true end }) \
+     local bad = setmetatable({}, { __lt = 5 }) \
+     table.sort({ good, bad })",
+    "local good = setmetatable({}, { __lt = function() return true end }) \
+     local bad = setmetatable({}, { __lt = 5 }) \
+     table.sort({ bad, good }) \
+     return 'sorted'",
+    "table.sort({ 1, setmetatable({}, { __lt = setmetatable({}, { __call = function() error('called', 0) end }) }) })",
+    "table.sort(setmetatable({}, { __len = false }))",
+    "table.sort(setmetatable({ 2, 1 }, { __len = setmetatable({}, { __call = function() return 2 end }) }))",
+    // A `__len` behind 15 `__call` metamethods is called, and a `__lt`
+    // behind 16 is refused for their number before the last is asked for
+    // its own.
+    "local callee = function() return 0 end \
+     for _ = 1, 15 do callee = setmetatable({}, { __call = callee }) end \
+     table.sort(setmetatable({}, { __len = callee }))",
+    "local callee = {} \
+     for _ = 1, 16 do callee = setmetatable({}, { __call = callee }) end \
+     local value = setmetatable({}, { __lt = callee }) \
+     table.sort({ value, value })",
+    "table.sort(setmetatable({}, { __len = function() return 0x7fffffff end }))",
+    "table.sort()",
+    "table.sort({ 3, 1, 2 }, 5)",
+    "table.sort({ 1 }, 5)",
+    "table.sort({ 3, 1, 2 }, function() error('boom', 0) end)",
+    "local t = setmetatable({ 3, 1, 2 }, { __len = function() return 3.0 end }) table.sort(t) \
+     return table.concat(t, ' ', 1, 3)",
+    "table.sort(setmetatable({}, { __len = function() return 2.5 end }))",
+    "table.sort(setmetatable({}, { __len = function() return 3 end, __index = 5 }))",
+    // The write of an element follows a chain of `__newindex` tables, to
+    // a table that takes it, to a value that cannot, or past the count
+    // Lua follows. The list reads as 2, 1, so the stock sort writes it.
+    "local taken = {} \
+     table.sort(setmetatable({}, { __len = function() return 2 end, \
+       __index = function(_, key) return 3 - key end, \
+       __newindex = setmetatable({}, { __newindex = taken }) })) \
+     return taken[1] .. taken[2]",
+    "table.sort(setmetatable({}, { __len = function() return 2 end, \
+       __index = function(_, key) return 3 - key end, __newindex = 5 }))",
+    "local list = setmetatable({}, { __len = function() return 2 end, \
+       __index = function(_, key) return 3 - key end }) \
+     getmetatable(list).__newindex = list \
+     table.sort(list)",
+    "local a, b = math.randomseed(7, 9) return a .. ' ' .. b .. ' ' .. math.random(0)",
+    "math.randomseed('5') return math.random(0)",
+    "math.randomseed(1.5)",
+    "math.randomseed(nil)",
+    "math.randomseed(1, 'x')",
+    "return (table.concat({ 1, 2, 3 }, ', ', 2))",
+    "return (table.concat({}, {}))",
+    "return (table.concat({ 1, {}, 3 }))",
+    "return (table.concat({ 1, 2 }, '', 2, 1) .. table.concat({}, 'x') .. table.concat({ 1, nil, 3 }, '', 3, 3))",
+    "return (table.concat({ 1, 2, 3 }, 5, '2', 3.0))",
+    "return (table.concat({ 1, 2, true }))",
+    "return (table.concat({ 1, 2, true }, '', 2))",
+    "return (table.concat({ 1, 2 }, ', ', 1, 3))",
+    "return (table.concat())",
+    "return (table.concat(nil))",
+    "return (table.concat('abc'))",
+    "return (table.concat({ 1, 2 }, ', ', 'x'))",
+    "return (table.concat({ 1, 2 }, ', ', 1.5))",
+    "return (table.concat({ 1, 2 }, ', ', 1, {}))",
+    "return (table.concat(setmetatable({}, { __len = false })))",
+    "return (table.concat(setmetatable({}, { __len = function() return 'x' end })))",
+    "return (table.concat(setmetatable({}, { __len = function() return 2 end, __index = 5 })))",
+    "return (table.concat(setmetatable({}, { __len = function() return 2 end, \
+       __index = function(_, key) return key end }), '-'))",
+    // The read of an element follows a chain of `__index` tables, to
+    // a value, to no value, or past the count Lua follows.
+    "local last = { 'a', 'b' } \
+     local list = setmetatable({}, { __len = function() return 2 end, \
+       __index = setmetatable({}, { __index = setmetatable({}, { __index = last }) }) }) \
+     return (table.concat(list, '-'))",
+    "return (table.concat(setmetatable({}, { __len = function() return 1 end, __index = 'text' })))",
+    "local list = setmetatable({}, { __len = function() return 1 end }) \
+     getmetatable(list).__index = list \
+     return (table.concat(list))",
+    // The stock function takes the length, then refuses a separator or
+    // a bound, and only then reads an element.
+    "local seen = {} \
+     local list = setmetatable({}, { \
+       __len = function() seen[#seen + 1] = 'length' return 1 end, \
+       __index = function() seen[#seen + 1] = 'read' return 'x' end }) \
+     pcall(table.concat, list, {}) \
+     pcall(table.concat, list, '', 'x') \
+     pcall(table.concat, list, '', 1, 1) \
+     return table.concat(seen, ' ')",
+    // A refused list is named by the `__name` of its metatable.
+    "getmetatable('').__name = 'Text' return (table.concat('abc'))",
+    "getmetatable('').__name = 'Text' table.sort('abc')",
+    "table.sort({ 2, 1 }, setmetatable({}, { __name = 'Comparator' }))",
+    "table.sort({ 2, 1 }, setmetatable({}, { __call = function(_, a, b) return a < b end }))",
+    "local strings = getmetatable('') \
+     strings.__newindex = function() end \
+     strings.__len = function() return 5 end \
+     table.sort('ba')",
+    // A list that is no table needs each event that the function uses: a
+    // sort an `__index`, a `__newindex`, and a `__len`, and a join the
+    // first and the last. The cases put the `__index` of strings back,
+    // because the comparison prints strings.
+    "getmetatable('').__len = function() return 3 end table.sort('cab')",
+    "local strings = getmetatable('') \
+     local index = strings.__index \
+     strings.__index = nil \
+     strings.__newindex = function() end \
+     strings.__len = function() return 3 end \
+     local _, failure = pcall(function() table.sort('cab') end) \
+     strings.__index = index \
+     error(failure, 0)",
+    "local strings = getmetatable('') \
+     local index = strings.__index \
+     strings.__index = nil \
+     strings.__len = function() return 3 end \
+     local _, failure = pcall(function() return (table.concat('cab')) end) \
+     strings.__index = index \
+     error(failure, 0)",
+    // Lua takes the length of a string with no look at its `__len`.
+    "local strings = getmetatable('') \
+     strings.__len = false \
+     strings.__index = function(text, at) \
+       return type(at) == 'number' and string.sub(text, at, at) or string[at] \
+     end \
+     return (table.concat('abc', '-'))",
+    // Lua finds the `__tostring` of a string by a raw read of the string
+    // metatable, so an `__index` of a metatable of that metatable gives
+    // none.
+    "setmetatable(getmetatable(''), { __index = function(_, key) \
+       if key == '__tostring' then return function() return 'indexed' end end \
+     end }) \
+     local shown = tostring('abc') .. '|' .. string.format('%s|%5s', 'abc', 'abc') \
+     setmetatable(getmetatable(''), nil) \
+     return shown",
+    // Every other value between two renderings goes to the stock
+    // function in one part.
+    "local value = setmetatable({}, { __tostring = function() return 'v' end }) \
+     local arguments = {} \
+     for at = 1, 240 do arguments[at] = at % 80 == 0 and value or at end \
+     return (string.format(string.rep('%s', 240, ' '), table.unpack(arguments)))",
+    // The Engine's `pcall` and `xpcall` refuse their own arguments as the
+    // stock ones do, and a handler that is missing as no value.
+    "pcall()",
+    "xpcall()",
+    "xpcall(function() end)",
+    "xpcall(function() end, nil)",
+    "xpcall(function() end, 5)",
+    "xpcall(function() end, setmetatable({}, { __name = 'Handler', __call = function() end }))",
+    "xpcall(function() end, setmetatable({}, { __name = 'Hidden', __metatable = false }))",
+    "return (select(2, pcall(pcall)))",
+    // An argument error names the function as the call is written: by a
+    // variable or a field, by its place in the library under a caller
+    // that is no Lua code, and with the value left out of the count for a
+    // call written `value:name(...)`.
+    "local order = table.sort order(5)",
+    "local library = { join = table.concat } library.join({}, {})",
+    "local guarded = xpcall guarded(type, 5)",
+    "return (select(2, pcall(table.sort, 5)))",
+    "return (select(2, pcall(table.concat, {}, {})))",
+    "return (select(2, pcall(string.format, '%d', 'x')))",
+    "return (select(2, pcall(math.randomseed, 'x')))",
+    "return (select(2, pcall(tostring)))",
+    "return (select(2, pcall(xpcall, type, 5)))",
+    "return (('%d'):format('x'))",
+    "local value = setmetatable({}, { __tostring = function() return 'v' end }) \
+     return (('%s %d'):format(value, 'x'))",
+    "local text = setmetatable({}, { __index = string }) return (text:format())",
+    "for _ in table.sort, 5 do end",
+    // A light userdata has a type name of its own in an argument error.
+    "xpcall(type, json.null)",
+    "local set = setmetatable set({}, 5)",
+    "local read = getmetatable read()",
+    // A metamethod that calls the replacement again reaches Lua's limit
+    // of nested C calls. Lua raises that failure, a string, and no Rust
+    // function of the replacement does.
+    "local list list = setmetatable({}, { __len = function() table.sort(list) return 0 end }) \
+     table.sort(list)",
+    "local low low = setmetatable({}, { __lt = function() table.sort({ low, low }) end }) \
+     table.sort({ low, low })",
+    "local list list = setmetatable({}, { __len = function() table.concat(list) return 0 end }) \
+     table.concat(list)",
+    // A replacement that is the metamethod another replacement runs is
+    // named as under a C function, by its name in the library.
+    "return table.concat(setmetatable({}, { __index = string.format, __len = function() return 1 end }))",
+    "local low = { __lt = string.format } \
+     table.sort({ setmetatable({}, low), setmetatable({}, low) })",
+    // A list of a number and a table is compared by the `__lt` of the
+    // table: Lua refuses one that it cannot call, and one that gives the
+    // list a `__newindex` has it run from the frame of the sort.
+    "table.sort({ 1, setmetatable({}, { __lt = false }) })",
+    "local list = { 1 } \
+     list[2] = setmetatable({}, { __lt = function() \
+       list[1], list[2] = nil, nil \
+       setmetatable(list, { __newindex = function() error('boom', 3) end }) \
+       return true \
+     end }) \
+     table.sort(list)",
+    // A comparison function that is a stock function refuses the items
+    // in its own name, under the sort as under the stock one.
+    "table.sort({ 'a', 'b' }, string.rep)",
+    // A weak table is read by its indices as any other.
+    "local list = setmetatable({ 'b', 'a' }, { __mode = 'kv' }) \
+     table.sort(list) \
+     local count = 0 \
+     for _ in ipairs(list) do count = count + 1 end \
+     return table.concat(list, ' ') .. count",
+    "local list list = setmetatable({}, { \
+       __len = function() return 1 end, \
+       __index = function() return table.concat(list) end, \
+     }) \
+     table.concat(list)",
+];
+
+/// A case of the comparison with stock Lua, as one chunk: the case's
+/// result or failure as a text. A position of the case's own chunk in
+/// front of a failure, which is named `chunk` in a Lua pattern, reads
+/// `line N: `, where N is the line of the case: the case starts `above`
+/// lines further down the chunk than its first line.
+fn outcome_chunk(case: &str, chunk: &str, above: usize) -> String {
+    format!(
+        "local function body()\n{case}\nend\n\
+         local ok, value = pcall(body)\n\
+         local outcome = (ok and 'returned ' or 'failed ') .. type(value) .. ' ' .. tostring(value)\n\
+         return (outcome:gsub('^(failed string ){chunk}:(%d+): ', function(front, line)\n\
+           return front .. 'line ' .. line - {above} .. ': '\n\
+         end))"
+    )
+}
+
+/// What `case` gives as a block of a section VM.
+fn in_a_section(case: &str) -> Option<String> {
+    run(
+        &outcome_chunk(case, r#"%[string "line 1"%]"#, 1),
+        &json!({}),
+    )
+    .expect("the block runs")
+    .returned
+}
+
+/// What `case` gives in a stock Lua, without the address that stock Lua
+/// prints after the name of a table or a function. The stock Lua has a
+/// `json.null` that is a light userdata, as the Engine's is.
+fn in_stock_lua(case: &str) -> String {
+    // C's `%p`, which Lua leaves to the platform: `0x` and hex digits, and
+    // with `msvc` the hex digits of a pointer with nothing in front.
+    let address = if cfg!(target_env = "msvc") {
+        "%x".repeat(2 * size_of::<usize>())
+    } else {
+        "0x%x+".to_owned()
+    };
+    let lua = Lua::new();
+    let json = lua.create_table().expect("the table is made");
+    json.set("null", Value::NULL).expect("the field is set");
+    lua.globals().set("json", json).expect("the global is set");
+    lua.load(format!(
+        "local outcome = (function()\n{}\nend)()\nreturn (outcome:gsub('(%a): {address}', '%1'))",
+        outcome_chunk(case, "stock", 2)
+    ))
+    .set_name("=stock")
+    .eval::<String>()
+    .expect("the stock Lua runs")
+}
+
+/// A case in which the metamethod `event` of `value` holds a variable to
+/// close and fails, and the handler of an `xpcall` around `call` reports
+/// whether the variable is still open.
+fn held_open(event: &str, call: &str) -> String {
+    format!(
+        "local closed = false \
+         local meta = {{ __len = function() return 2 end }} \
+         meta.{event} = function() \
+           local held <close> = setmetatable({{}}, {{ __close = function() closed = true end }}) \
+           error('boom', 0) \
+         end \
+         local value = setmetatable({{}}, meta) \
+         local _, seen = xpcall(function() return {call} end, function() return closed and 'closed' or 'open' end) \
+         return seen"
+    )
 }

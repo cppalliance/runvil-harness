@@ -2,7 +2,12 @@
 //! and the coroutine shim's `pcall` and `xpcall` neither swallow
 //! cancellation nor change an uncanceled failure.
 
+use std::sync::atomic::AtomicBool;
+
+use mlua::{HookTriggers, VmState};
+
 use super::*;
+use crate::error::root_text;
 
 #[test]
 fn long_running_lua_block_cancels_cooperatively() {
@@ -160,4 +165,119 @@ fn an_xpcall_message_handler_without_a_cancel_flag_still_receives_the_failure() 
         panic!("the block must return, got {step:?}");
     };
     assert_eq!(returned.as_deref(), Some("false|handled boom"));
+}
+
+#[test]
+fn table_concat_raises_an_abort_inside_its_stock_call_as_it_is() {
+    // The strings of a list go to the stock `table.concat` under `pcall`,
+    // in a list of the replacement's own. The hook aborts once, inside
+    // that call. The abort is no string, and a replacement that read it
+    // as the text of the stock function's refusal would fail with other
+    // words.
+    let vm = TestVm::new().build();
+    let aborted = Arc::new(AtomicBool::new(false));
+    vm.lua()
+        .set_hook(
+            HookTriggers::new().every_nth_instruction(1),
+            move |_lua, debug| {
+                let in_stock_chunk = debug
+                    .source()
+                    .source
+                    .is_some_and(|source| source.ends_with("__impl_stdlib_stock.lua"));
+                if in_stock_chunk && !aborted.swap(true, Ordering::Relaxed) {
+                    return Err(mlua::Error::runtime("aborted"));
+                }
+                Ok(VmState::Continue)
+            },
+        )
+        .expect("the hook installs");
+    let raised = vm.eval_err("return table.concat({ 'a', 'b' })");
+    assert_eq!(root_text(&raised), "aborted");
+}
+
+#[test]
+fn a_canceled_run_ends_a_sort_inside_the_copy_of_its_list() {
+    // The list is made by one call, so the block reaches the sort before
+    // the hook runs. The sort copies the list one item at a time, which
+    // is more instructions than lie between two runs of the hook, so it
+    // ends in the copy and makes no comparison. A copy in one call of
+    // `table.move` runs no instruction, and the sort would go on to its
+    // first comparison.
+    let handle = runvil_types::cancel::CancelHandle::new();
+    handle.cancel();
+    let vm = TestVm::new().shims().build();
+    vm.set_cancel(handle);
+    let compared = Arc::new(AtomicBool::new(false));
+    let compare = vm
+        .lua()
+        .create_function({
+            let compared = compared.clone();
+            move |_, ()| {
+                compared.store(true, Ordering::Relaxed);
+                Ok(false)
+            }
+        })
+        .expect("the function builds");
+    vm.lua()
+        .globals()
+        .raw_set("compare", compare)
+        .expect("the global is set");
+    let outcome = vm.start_block_coro(&program(
+        "local list = { string.byte(string.rep('x', 20000), 1, -1) }\n\
+         table.sort(list, compare)",
+    ));
+    assert_eq!(outcome.as_ref().err(), Some(&Error::canceled()));
+    assert!(
+        !compared.load(Ordering::Relaxed),
+        "the copy of the list of a sort must not hold a cancel"
+    );
+}
+
+#[test]
+fn table_sort_writes_its_result_back_one_item_at_a_time() {
+    // The hook counts the instructions of one sort of numbers alone and
+    // aborts a second sort of an equal list that many instructions in,
+    // less one for each item. The write of the result is the last work
+    // of a sort and takes more instructions than the list has items, so
+    // the abort leaves a list that is written in part. A write in one
+    // call of `table.move` is one instruction: the abort would come
+    // before it and leave the list as it was.
+    const ITEMS: usize = 64;
+    let vm = TestVm::new().build();
+    let run = Arc::new(AtomicUsize::new(0));
+    let stop = Arc::new(AtomicUsize::new(usize::MAX));
+    vm.lua()
+        .set_hook(HookTriggers::new().every_nth_instruction(1), {
+            let (run, stop) = (run.clone(), stop.clone());
+            move |_lua, _debug| {
+                if run.fetch_add(1, Ordering::Relaxed) == stop.load(Ordering::Relaxed) {
+                    return Err(mlua::Error::runtime("aborted"));
+                }
+                Ok(VmState::Continue)
+            }
+        })
+        .expect("the hook installs");
+    vm.exec(&format!(
+        "whole, part = {{}}, {{}}\n\
+         for k = 1, {ITEMS} do whole[k], part[k] = {ITEMS} + 1 - k, {ITEMS} + 1 - k end"
+    ));
+    run.store(0, Ordering::Relaxed);
+    vm.exec("table.sort(whole)");
+    let instructions = run.swap(0, Ordering::Relaxed);
+    stop.store(instructions - ITEMS, Ordering::Relaxed);
+    let raised = vm.eval_err("table.sort(part)");
+    assert_eq!(root_text(&raised), "aborted");
+    stop.store(usize::MAX, Ordering::Relaxed);
+    let part = vm.eval::<Vec<usize>>("return part");
+    let written = part
+        .iter()
+        .zip(1..)
+        .take_while(|(item, place)| *item == place)
+        .count();
+    let unwritten = (written + 1..=ITEMS)
+        .map(|place| ITEMS + 1 - place)
+        .collect::<Vec<_>>();
+    assert_eq!(part[written..], unwritten);
+    assert_ne!(written, 0, "the abort came before the first write");
+    assert_ne!(written, ITEMS, "the abort came after the last write");
 }
