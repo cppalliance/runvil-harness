@@ -949,6 +949,9 @@ fn a_raised_value_with_no_text_fails_the_block_without_its_address() {
     for (block, reason) in [
         ("error({})", "error object is a table value"),
         ("error(log)", "error object is a function value"),
+        // The address of `json.null` is the null pointer, which a C
+        // library prints in a shape of its own.
+        ("error(json.null)", "error object is a userdata value"),
         (
             "error(setmetatable({}, { __name = 'My Thing' }))",
             "error object is a My Thing value",

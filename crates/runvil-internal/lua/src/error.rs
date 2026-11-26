@@ -290,6 +290,12 @@ pub(crate) fn raised_text(text: &str) -> Cow<'_, str> {
 /// `bad byte: (address)`. On Windows both stay, and a string that ends in
 /// the shape [`is_address`] takes there changes the same way. A number
 /// with more hex digits than a pointer has is no address and stays.
+///
+/// `json.null` is the one value with the null pointer for its address,
+/// and it is a userdata with no `__name`. macOS prints that pointer as
+/// `0x0`. glibc prints it as `(nil)` and musl as `0`, so off Windows
+/// `userdata: (nil)` and `userdata: 0` are such a value too, and no other
+/// text that ends in `: (nil)` or in `: 0` is.
 fn without_address(text: &str) -> Cow<'_, str> {
     reworded(text, cfg!(windows)).map_or(Cow::Borrowed(text), Cow::Owned)
 }
@@ -440,6 +446,14 @@ const ADDRESS_STAND_IN: &str = "(address)";
 /// The most hex digits a pointer of this platform prints as.
 const ADDRESS_DIGITS: usize = 2 * size_of::<usize>();
 
+/// The name of the type of `json.null`, which has no `__name`.
+const NULL_TYPE: &str = "userdata";
+
+/// The null pointer as C's `%p` prints it where it puts no `0x` in
+/// front: `(nil)` in glibc and `0` in musl. Behind [`NULL_TYPE`] alone
+/// each is the text of a raised `json.null`.
+const NULL_ADDRESSES: [&str; 2] = ["(nil)", "0"];
+
 /// `text` with each address [`without_address`] finds taken out, in the
 /// shape `msvc` selects, or `None` when it finds none.
 fn reworded(text: &str, msvc: bool) -> Option<String> {
@@ -452,14 +466,16 @@ fn reworded(text: &str, msvc: bool) -> Option<String> {
         .chain([text.len()]);
     for end in ends {
         let part = &text[start..end];
-        match part
-            .rsplit_once(": ")
-            .filter(|(_, address)| is_address(address, msvc))
-        {
+        match part.rsplit_once(": ").filter(|(front, address)| {
+            is_address(address, msvc)
+                || (!msvc && *front == NULL_TYPE && NULL_ADDRESSES.contains(address))
+        }) {
             Some((front, _)) => {
                 changed = true;
+                // A part behind the first starts with the line break of
+                // a heading, so the name of a value is in the first.
                 let plain = !front.is_empty() && !front.contains(": ") && !front.contains('\n');
-                if start == 0 && plain {
+                if plain {
                     out.push_str("error object is a ");
                     out.push_str(front);
                     out.push_str(" value");

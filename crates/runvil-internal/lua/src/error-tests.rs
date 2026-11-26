@@ -168,8 +168,30 @@ fn every_address_that_ends_a_text_or_stands_before_a_traceback_is_taken_out() {
         (msvc_table.as_str(), false, None),
         ("table: 0x55d0c0a1e2f0", true, None),
         ("table: C2D0", true, None),
-        // A name that is empty, or holds a `: `, keeps its text.
+        // The null pointer of `json.null` as glibc and musl print it,
+        // which is an address where that type name alone is in front.
+        (
+            "userdata: (nil)",
+            false,
+            Some("error object is a userdata value"),
+        ),
+        (
+            "userdata: 0",
+            false,
+            Some("error object is a userdata value"),
+        ),
+        ("userdata: (nil)", true, None),
+        ("userdata: 0", true, None),
+        ("got: (nil)", false, None),
+        ("got: 0", false, None),
+        ("[string \"line 3\"]:2: userdata: (nil)", false, None),
+        ("a userdata: 0", false, None),
+        ("userdata count: 0", false, None),
+        ("userdata: 10", false, None),
+        // A name that is empty, or holds a `: ` or a line break, keeps
+        // its text.
         (": 0x1f", false, Some(": (address)")),
+        ("two\nlines: 0x1f", false, Some("two\nlines: (address)")),
         (
             "My: Thing: 0x600003a1c0c0",
             false,
