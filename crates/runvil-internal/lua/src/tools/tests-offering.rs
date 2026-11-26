@@ -2,11 +2,13 @@
 //! every accepted form, the string-shape rule, each refusal, the
 //! rendered-list refusal first, and the `tools` table they sit on.
 
-use crate::RenderedTools;
+use runvil_types::packs::{PackId, Prelude};
+
 use crate::error::root_text;
 use crate::test_vm::{TestVm, catalog_set, lua_over, offer_set, offers, raised, scoped, tool_at};
 use crate::vm::DEFAULT_LUA_LOG_EVENTS;
 use crate::weak::{WEAK_METATABLE, WEAK_TABLE};
+use crate::{RenderedTools, install_preludes};
 
 /// The adhoc tool `grab` the forms below offer as an object.
 const GRAB: &str =
@@ -315,6 +317,13 @@ fn a_weak_array_is_refused_before_its_first_read_and_after_each_metamethod() {
                    return array end)()",
                 WEAK_TABLE.to_owned(),
             ),
+            // A view of a weak table is refused as that table, and its
+            // `__len` is not asked.
+            (
+                "setmetatable({}, { __metatable = false, __len = function() return 0 end, \
+                   __index = setmetatable({ 'web' }, { __mode = 'v' }) })",
+                WEAK_TABLE.to_owned(),
+            ),
         ] {
             assert_eq!(
                 root_text(&vm.eval_err(&format!("{verb}({array})"))),
@@ -370,6 +379,15 @@ fn an_array_with_several_keys_outside_it_is_refused_for_the_same_one_in_every_vm
                  { __index = { [4] = 'web', [6] = 'web' } })",
                 "5",
             ),
+            // A view is read as the table behind it, whose `#t` has no
+            // part either: the `__len` of the view is not asked.
+            (
+                "(function() \
+                 local data = { [1] = 'web', [2] = 'web', [3] = 'web', [5] = 'web' } \
+                 return setmetatable({}, { __index = data, __metatable = false, \
+                 __len = function() return #data end }) end)()",
+                "5",
+            ),
         ] {
             assert_eq!(
                 root_text(&vm.eval_err(&format!("tools.offer({array})"))),
@@ -377,6 +395,35 @@ fn an_array_with_several_keys_outside_it_is_refused_for_the_same_one_in_every_vm
                 "state {state}"
             );
         }
+    }
+}
+
+#[test]
+fn a_sealed_global_of_a_pack_prelude_is_read_as_the_table_behind_it() {
+    // The Engine seals a table global of a Pack prelude behind a view
+    // whose `__len` is `#t` of that table. The array is the entries the
+    // table holds, counted from the table, so a gap and a weak table are
+    // refused in every VM as they are with no seal.
+    let kit = PackId::parse("kit").expect("a valid Pack id");
+    let source = "LIST = { 'gh', 'web/fetch' } \
+                  GAP = { [1] = 'web', [2] = 'web', [3] = 'web', [5] = 'web' } \
+                  WEAK = setmetatable({ 'web' }, { __mode = 'v' })";
+    for state in 0..16 {
+        let vm = lua_over(offer_set());
+        install_preludes(vm.lua(), &[Prelude::new(kit.clone(), source)])
+            .expect("the prelude installs");
+        assert_eq!(
+            root_text(&vm.eval_err("tools.offer(GAP)")),
+            "tools.offer takes an array, got a table with the key 5",
+            "state {state}"
+        );
+        assert_eq!(
+            root_text(&vm.eval_err("tools.offer(WEAK)")),
+            format!("tools.offer takes an array, got {WEAK_TABLE}"),
+            "state {state}"
+        );
+        vm.exec("tools.offer(LIST)");
+        assert_eq!(offers(&vm), ["static:gh", "static:web/fetch"]);
     }
 }
 
@@ -397,6 +444,22 @@ fn an_array_is_read_through_its_metamethods() {
         ["static:gh", "static:web/fetch"],
         "a negative length reads as no entries"
     );
+    // A view is read as the table behind it, by the entries that table
+    // holds: the `__len` of the view is not asked, and neither is a
+    // `__len` or an `__index` of the table behind it.
+    let vm = lua_over(offer_set());
+    vm.exec(
+        "local data = setmetatable({ 'web/fetch', 'gh' }, {\n\
+           __len = function() error('the __len of the data was asked') end,\n\
+           __index = function() error('the __index of the data was asked') end,\n\
+         })\n\
+         tools.offer(setmetatable({}, {\n\
+           __metatable = false,\n\
+           __index = data,\n\
+           __len = function() error('the __len of the view was asked') end,\n\
+         }))",
+    );
+    assert_eq!(offers(&vm), ["static:web/fetch", "static:gh"]);
 }
 
 #[test]

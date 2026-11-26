@@ -6,9 +6,10 @@
 //! two or more; a tool object; a Pack object; or an array mixing them.
 //! An array is the entries its `__len` gives, read through `__index`, or
 //! without a `__len` the entries the table holds from index 1 to the
-//! first it lacks. It has no gap, no nested table, and no raw key outside
-//! those entries. The rendered-list refusal comes first, and every entry
-//! is checked before any is recorded.
+//! first it lacks. A view is read as the table it stands for, which has
+//! the entries it holds. An array has no gap, no nested table, and no raw
+//! key outside those entries. The rendered-list refusal comes first, and
+//! every entry is checked before any is recorded.
 
 use std::sync::{Arc, Mutex};
 
@@ -24,9 +25,9 @@ use crate::messages::MessageList;
 use crate::meta_names::MetaNames;
 use crate::order::{FirstRefusal, listed};
 use crate::packs::{LuaPackHandle, is_adhoc, pack_object};
-use crate::proxy::key_text;
+use crate::proxy::{key_text, view_data_within};
 use crate::scope::{OFFERS_POISONED, OfferMode, OfferTarget, Offers};
-use crate::walk_budget::HELD_KEY_LIMIT;
+use crate::walk_budget::{HELD_KEY_LIMIT, ReadCost};
 use crate::weak::{ModeBudget, Spent, fallback_weakness, weakness_of};
 
 /// The refusal of an offer verb once the section's sets are frozen,
@@ -225,14 +226,21 @@ impl Offering {
 /// `__index` of `{ [4] = a }` and another refuse it for the key 5. Counted
 /// from the table itself, every run refuses it for that key.
 ///
-/// A weak table is refused, and so is a table whose metatable is weak,
-/// which has a `__len` or not as the collector leaves that metatable. A
-/// `__len` that is no function is refused: Lua would look for the
-/// `__call` of such a value in a metatable that no check here asks
-/// about. A `__len` and a function that is an `__index` are code of the
-/// author, and either can make the table weak while it runs, so
-/// [`refuse_weak`] makes the check before the first read, again after
-/// the call of the `__len`, and again after each read of an entry that
+/// A view is read as the table it stands for, as [`view_data_within`]
+/// gives it: the entries that table itself holds, with no `__len` and no
+/// `__index` asked. The `__len` of a view the Engine made is `#` of the
+/// table behind it, which is the length this function does not take, and
+/// a table global of a Pack prelude is behind such a view with whatever
+/// gap and metatable the prelude gave it.
+///
+/// A weak table is refused, and so is a table whose metatable has weak
+/// values, which has a `__len` or not as the collector leaves that
+/// metatable, and a view of either. A `__len` that is no function is
+/// refused: Lua would look for the `__call` of such a value in a
+/// metatable that no check here asks about. A `__len` and a function
+/// that is an `__index` are code of the author, and either can make the
+/// table weak while it runs, so [`refuse_weak`] makes the check again
+/// after the call of the `__len` and after each read of an entry that
 /// the table itself lacks: every read here is of a table that is not
 /// weak. Such an entry is read through the `__index`, which can be a
 /// table and lead to more of them, so that read is refused for a weak
@@ -244,21 +252,30 @@ impl Offering {
 fn array(lua: &Lua, verb: &str, table: &Table) -> mlua::Result<Vec<Value>> {
     let names = &MetaNames::default();
     let budget = &mut ModeBudget::new(lua);
-    refuse_weak(lua, names, budget, verb, table)?;
-    let has_len = match table.metatable() {
-        Some(metatable) => match metatable.raw_get::<Value>("__len")? {
-            Value::Nil => false,
-            Value::Function(_) => true,
-            other => {
-                let kind = other.type_name();
-                return Err(make_not_an_array_error(
-                    verb,
-                    &format!("a table whose __len is of type {kind}, not a function"),
-                ));
-            }
-        },
-        None => false,
-    };
+    let data = view_data_within(lua, names, table, |cost| match cost {
+        ReadCost::View => Ok(()),
+        ReadCost::Mode(bytes) => budget
+            .spend(Spent::Mode(bytes))
+            .map_err(|reason| make_not_an_array_error(verb, &reason)),
+    })?
+    .map_err(|weakness| make_not_an_array_error(verb, weakness))?;
+    // The data of a view is read raw: no code of the author runs for it.
+    let has_len = data == *table
+        && match table.metatable() {
+            Some(metatable) => match metatable.raw_get::<Value>("__len")? {
+                Value::Nil => false,
+                Value::Function(_) => true,
+                other => {
+                    let kind = other.type_name();
+                    return Err(make_not_an_array_error(
+                        verb,
+                        &format!("a table whose __len is of type {kind}, not a function"),
+                    ));
+                }
+            },
+            None => false,
+        };
+    let table = &data;
     let len = if has_len {
         let len = table.len()?;
         refuse_weak(lua, names, budget, verb, table)?;
