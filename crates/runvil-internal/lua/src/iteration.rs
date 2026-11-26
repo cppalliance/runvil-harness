@@ -50,10 +50,11 @@
 //! two such keys apart, Lua's own `next` orders them by a hash of that
 //! address, and the address differs from one run to the next. So `pairs` and
 //! `next` refuse a table that holds such a key, and `next` refuses one as
-//! the key to go on from. A walk that visited them in Lua's order would let
-//! a block act on the layout of memory; one that dropped them would lose
-//! data without a word. The table itself stays usable: `t[key]` reads and
-//! writes it, and only a walk is refused.
+//! the key to go on from, and a NaN, which no table holds and which has no
+//! place that is the same on two processors. A walk that visited them in
+//! Lua's order would let a block act on the layout of memory; one that
+//! dropped them would lose data without a word. The table itself stays
+//! usable: `t[key]` reads and writes it, and only a walk is refused.
 //!
 //! A weak table is refused for the same reason: what a walk finds in it
 //! depends on Lua's own order ([`is_weak`](crate::weak::is_weak) tells
@@ -344,9 +345,16 @@ fn walk_list(lua: &Lua, table: &Table) -> mlua::Result<(Table, usize)> {
 /// # Errors
 /// Refuses a key [`order::position`] has no place for. The table holds no
 /// such key, or the walk would have refused it, so there is no key to go on
-/// from.
+/// from. Refuses a NaN too, which no table holds: the order would place it
+/// by its sign, and the sign of the NaN an operation gives differs from one
+/// processor to the next.
 fn previous_place(previous: &Value) -> mlua::Result<WalkPlace> {
     let place = match previous {
+        Value::Number(number) if number.is_nan() => {
+            return Err(mlua::Error::runtime(
+                "'next' got NaN as the key to go on from: no table holds a NaN key",
+            ));
+        }
         Value::Number(number) => match integer_of(*number) {
             Some(integer) => WalkPlace::of(&Value::Integer(integer)),
             None => WalkPlace::of(previous),

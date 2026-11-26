@@ -376,6 +376,24 @@ fn pairs_and_next_refuse_a_table_with_a_key_only_its_address_tells_apart() {
         refusal(&vm, "next({a = 1}, type)"),
         "'next' walks boolean, number, and string keys only: got a function key to go on from"
     );
+    // No table holds a NaN, so there is no key after it. The order would
+    // place one by its sign, which is not the same on two processors.
+    for nan in ["0/0", "-(0/0)"] {
+        assert_eq!(
+            refusal(&vm, &format!("next({{a = 1, [1.5] = 2}}, {nan})")),
+            "'next' got NaN as the key to go on from: no table holds a NaN key"
+        );
+    }
+    // The table is refused before the key to go on from is.
+    assert_eq!(
+        refusal(&vm, "next(set, 0/0)"),
+        in_the_table("next", "table")
+    );
+    assert_eq!(
+        refusal(&vm, "next(setmetatable({a = 1}, {__mode = 'k'}), 0/0)"),
+        "'next' does not walk a weak table, one whose metatable sets __mode: the entries the \
+         collector leaves in it are not the same in two runs"
+    );
     assert!(vm.eval::<bool>("return set[key]"));
 }
 
