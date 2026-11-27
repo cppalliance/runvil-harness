@@ -891,44 +891,72 @@ mod tests {
         // The scans of the tables that a read looks into count as those
         // of the views do: 65 scans of one `__mode` of 1 MiB, which makes
         // no table weak, are one more than the 64 MiB of the heap allow.
-        // The read scans the `__mode` of each table on its way, the one
-        // above the metatable of each, and the one above the metatable of
-        // strings each time the way comes to a string.
+        // The read scans the `__mode` of each table on its way and the
+        // one above the metatable of each, which all 65 can share.
         let vm = TestVm::new().shims().build();
+        let behind = |metatable: &str| {
+            format!(
+                "(function() local mode = string.rep('x', 2^20) \
+                 local above = {{ __mode = mode }} \
+                 local opts = {{ task = 5 }} \
+                 for _ = 1, 65 do opts = setmetatable({{}}, {metatable}) end \
+                 return tasks.cancel(opts) end)()"
+            )
+        };
         let scans = [
-            "(function() local mode = string.rep('x', 2^20) \
-             local opts = {} \
-             for _ = 1, 65 do \
-             opts = setmetatable({}, { __index = opts, __mode = mode }) \
-             end \
-             return tasks.spawn('a', opts) end)()"
-                .to_owned(),
-            "(function() local above = { __mode = string.rep('x', 2^20) } \
-             local opts = {} \
-             for _ = 1, 65 do \
-             opts = setmetatable({}, setmetatable({ __index = opts }, above)) \
-             end \
-             return tasks.spawn('a', opts) end)()"
-                .to_owned(),
-            through_a_string(
-                "strings.__index = setmetatable({}, { __index = 'text' }) \
-                 setmetatable(strings, { __mode = string.rep('x', 2^20) })",
-                "setmetatable(strings, nil) strings.__index = kept",
-                0,
-            ),
+            behind("{ __index = opts, __mode = mode }"),
+            behind("setmetatable({ __index = opts }, { __mode = mode })"),
+            behind("setmetatable({ __index = opts }, above)"),
         ];
-        let past_the_scan = "tasks.spawn opts must not be a table with 68157440 bytes of __mode \
-                             to scan: one call scans at most 67108864 bytes";
+        let past_the_scan = "tasks.cancel expects a Task handle or task id, got a table with \
+                             68157440 bytes of __mode to scan: one call scans at most 67108864 \
+                             bytes";
         assert_refused(&vm, scans.map(|call| (call, past_the_scan.to_owned())));
         // The two scans of the table given count too, of its `__mode` and
-        // of the one above its metatable: 33 MiB each.
-        let given = "(function() local half = string.rep('x', 2^24 + 2^19) \
-                     local mode = half .. half \
-                     return tasks.cancel(setmetatable({ task = 't1' }, \
-                     setmetatable({ __mode = mode }, { __mode = mode }))) end)()";
+        // of the one above its metatable, and so does the scan above the
+        // metatable of strings: 33 MiB each.
+        vm.exec("local half = string.rep('x', 2^24 + 2^19) long = half .. half");
+        let given = "tasks.cancel(setmetatable({ task = 't1' }, \
+                     setmetatable({ __mode = long }, { __mode = long })))";
+        let strings = "(function() local strings = getmetatable('') \
+                       setmetatable(strings, { __mode = long }) \
+                       local _, failure = pcall(tasks.cancel, \
+                       setmetatable({}, { __index = 'text', __mode = long })) \
+                       setmetatable(strings, nil) \
+                       error(failure, 0) end)()";
         let past_both = "tasks.cancel expects a Task handle or task id, got a table with 69206016 \
                          bytes of __mode to scan: one call scans at most 67108864 bytes";
-        assert_refused(&vm, [(given.to_owned(), past_both.to_owned())]);
+        assert_refused(
+            &vm,
+            [given, strings].map(|call| (call.to_owned(), past_both.to_owned())),
+        );
+        // A way that comes back to a value ends there, so the scan above
+        // the metatable of strings counts once, where Lua's own read goes
+        // round until it gives up: through a table and back to the
+        // string, and from one string to the next with no table between.
+        // The table given is such a value: one that is its own `__index`
+        // is scanned once, with its 33 MiB.
+        let round = through_a_string(
+            "strings.__index = setmetatable({}, { __index = 'text' }) \
+             setmetatable(strings, { __mode = string.rep('x', 2^20) })",
+            "setmetatable(strings, nil) strings.__index = kept",
+            0,
+        );
+        let strings_alone = through_a_string(
+            "strings.__index = 'text' \
+             setmetatable(strings, { __mode = string.rep('x', 2^20) })",
+            "setmetatable(strings, nil) strings.__index = kept",
+            0,
+        );
+        let own = "(function() local own = {} \
+                   return tasks.cancel(setmetatable(own, { __index = own, __mode = long })) \
+                   end)()";
+        let gives_up = "'__index' chain too long; possible loop";
+        assert_refused(
+            &vm,
+            [round.as_str(), strings_alone.as_str(), own]
+                .map(|call| (call.to_owned(), gives_up.to_owned())),
+        );
     }
 
     #[test]

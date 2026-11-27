@@ -18,6 +18,8 @@
 //! field, which is one with weak values, and [`field_weakness`] asks the
 //! table that the read is written for too.
 
+use std::collections::HashSet;
+use std::ffi::c_void;
 use std::ops::ControlFlow;
 
 use mlua::{Lua, Table, Value};
@@ -157,8 +159,12 @@ pub(crate) fn loses_fields(
 /// field. So the way goes on there, as [`author_index`] tells: `table`
 /// can be the globals, and any table can have them as its `__index`.
 /// The guard makes a read of its own, so Lua follows it as far again.
-/// The way ends where it comes to the globals a second time: it would
-/// go round through tables that it has asked.
+///
+/// The way ends where it comes to a value a second time: from there it
+/// goes round through values that it has asked, as Lua's read does
+/// until Lua gives it up. So each value is asked once, where Lua goes
+/// round a loop [`INDEX_CHAIN`] times: a look for a field that a table
+/// lacks can take time in proportion to the table.
 ///
 /// The caller has asked [`weakness_of`] about `table` itself, and makes
 /// the read next, with no code of the author between the two. Each table
@@ -199,6 +205,26 @@ pub(crate) fn fallback_weakness(
     key: &Value,
     budget: &mut ModeBudget<'_>,
 ) -> mlua::Result<Option<String>> {
+    if !table.raw_get::<Value>(key)?.is_nil() {
+        return Ok(None);
+    }
+    absent_weakness(lua, names, table, key, budget)
+}
+
+/// What [`fallback_weakness`] gives, for a caller that has looked for the
+/// field in `table` itself and found none, with no code of the author
+/// since: the way starts at the metatable of `table`, and `table` is not
+/// asked for the field a second time.
+///
+/// # Errors
+/// Returns what [`fallback_weakness`] does.
+pub(crate) fn absent_weakness(
+    lua: &Lua,
+    names: &MetaNames,
+    table: &Table,
+    key: &Value,
+    budget: &mut ModeBudget<'_>,
+) -> mlua::Result<Option<String>> {
     let met = budget.counting(|spend| {
         let mut read = FieldRead {
             lua,
@@ -206,9 +232,9 @@ pub(crate) fn fallback_weakness(
             key,
             spend,
             left: INDEX_CHAIN,
-            guarded: false,
+            met: HashSet::from([table.to_pointer()]),
         };
-        let Some(metatable) = read.asked_after(table, table.metatable())? else {
+        let Some(metatable) = table.metatable() else {
             return Ok(None);
         };
         Ok(match read.index_of(table, &metatable)? {
@@ -386,8 +412,9 @@ struct FieldRead<'a> {
     /// the value in hand is the last: Lua looks for the field in it and
     /// asks it for no `__index`.
     left: usize,
-    /// Whether the read has gone through the guard of the globals.
-    guarded: bool,
+    /// The values the read has asked, by their addresses: the table it
+    /// is written for, and each table and string past it.
+    met: HashSet<*const c_void>,
 }
 
 impl FieldRead<'_> {
@@ -396,6 +423,9 @@ impl FieldRead<'_> {
     fn weak_behind(&mut self, mut asked: Value) -> mlua::Result<Option<&'static str>> {
         while self.left > 0 {
             self.left -= 1;
+            if !self.met.insert(asked.to_pointer()) {
+                return Ok(None);
+            }
             let lua = self.lua;
             let names = self.names;
             asked = match &asked {
@@ -472,10 +502,6 @@ impl FieldRead<'_> {
         if !index.is_function() || !is_globals(self.lua, table) {
             return Ok(ControlFlow::Continue(index));
         }
-        if self.guarded {
-            return Ok(ControlFlow::Break(None));
-        }
-        self.guarded = true;
         let scanned = |bytes| (self.spend)(Spent::Mode(bytes));
         Ok(
             match author_index(self.lua, self.names, self.key, scanned)? {

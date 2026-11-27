@@ -28,7 +28,7 @@ use crate::packs::{LuaPackHandle, is_adhoc, pack_object};
 use crate::proxy::{key_text, view_data_within};
 use crate::scope::{OFFERS_POISONED, OfferMode, OfferTarget, Offers};
 use crate::walk_budget::{HELD_KEY_LIMIT, ReadCost};
-use crate::weak::{ModeBudget, Spent, fallback_weakness, weakness_of};
+use crate::weak::{ModeBudget, Spent, absent_weakness, weakness_of};
 
 /// The refusal of an offer verb once the section's sets are frozen,
 /// after the verb's name.
@@ -244,11 +244,11 @@ impl Offering {
 /// the table itself lacks: every read here is of a table that is not
 /// weak. Such an entry is read through the `__index`, which can be a
 /// table and lead to more of them, so that read is refused for a weak
-/// table on its way, as [`fallback_weakness`] tells one. The read of
-/// each such entry follows that way anew, since the code of the author
-/// that ran for the entry before can have changed it, so the tables
-/// followed are counted against one budget for the array, which is
-/// refused past it.
+/// table on its way, as [`absent_weakness`] tells one. The read of each
+/// such entry follows that way anew, since the code of the author that
+/// ran for the entry before can have changed it, so the tables followed
+/// are counted against one budget for the array, which is refused past
+/// it.
 fn array(lua: &Lua, verb: &str, table: &Table) -> mlua::Result<Vec<Value>> {
     let names = &MetaNames::default();
     let budget = &mut ModeBudget::new(lua);
@@ -294,7 +294,7 @@ fn array(lua: &Lua, verb: &str, table: &Table) -> mlua::Result<Vec<Value>> {
         let mut entry = table.raw_get::<Value>(key)?;
         if entry.is_nil() {
             // Only an `__index` gives an entry that the table lacks.
-            let weakness = fallback_weakness(lua, names, table, &Value::Integer(key), budget)?;
+            let weakness = absent_weakness(lua, names, table, &Value::Integer(key), budget)?;
             if let Some(reason) = weakness {
                 return Err(make_not_an_array_error(verb, &reason));
             }
