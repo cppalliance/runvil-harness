@@ -3,13 +3,21 @@
 
 use std::sync::{Arc, OnceLock};
 
-use mlua::{HookTriggers, Lua, Thread, Value, VmState};
+use mlua::{Function, HookTriggers, Lua, Table, Thread, Value, VmState};
 use runvil_types::cancel::CancelHandle;
 
 use crate::error::{self, Result};
 
 /// How many instructions between hook firings.
 const HOOK_INTERVAL: u32 = 10_000;
+
+/// The registry field of the libraries that Lua has loaded:
+/// `LUA_LOADED_TABLE` in `lauxlib.h`.
+const LOADED: &str = "_LOADED";
+
+/// The field of [`LOADED`] that holds the globals: `LUA_GNAME` in
+/// `lauxlib.h`.
+const GLOBALS: &str = "_G";
 
 /// Removes code-loading, direct output, and reflection globals the base library
 /// provides. The `io`, `os`, `package`, and `debug` libraries are never
@@ -26,6 +34,9 @@ const HOOK_INTERVAL: u32 = 10_000;
 /// chunk of the error metatable ([`crate::error_value`]), which is built
 /// here, last, and not at the VM's first failure, when a block can have
 /// put a function of its own in place of a global.
+///
+/// Before that chunk, the libraries that Lua names a stock function by
+/// are copied out of the reach of a block, as [`keep_stock_names`] tells.
 pub(crate) fn harden(lua: &Lua) -> Result<()> {
     // The guard captures the raw functions removed below, and every later
     // chunk, the standard-library replacements included, must capture the
@@ -56,7 +67,25 @@ pub(crate) fn harden(lua: &Lua) -> Result<()> {
             .set(name, Value::Nil)
             .map_err(error::make_lua_error)?;
     }
+    keep_stock_names(lua).map_err(error::make_lua_error)?;
     crate::error_value::install_metatable(lua).map_err(error::make_lua_error)
+}
+
+/// Makes `function`, a function of the Engine's, the global `name`, and
+/// gives it that name where Lua looks for the name of a function that no
+/// Lua code names, as [`keep_stock_names`] tells. The Engine installs
+/// its global functions after the VM is hardened, so the copy of the
+/// globals has none of them until this writes it there. No block
+/// reaches that copy, so a traceback names the function `name` whatever
+/// a block does with the global.
+///
+/// # Errors
+/// Returns the `mlua` error of a read of the registry or of a write to
+/// the copy or to the globals.
+pub(crate) fn set_global_function(lua: &Lua, name: &str, function: &Function) -> mlua::Result<()> {
+    let copies = lua.named_registry_value::<Table>(LOADED)?;
+    copies.raw_get::<Table>(GLOBALS)?.raw_set(name, function)?;
+    lua.globals().raw_set(name, function)
 }
 
 /// A VM's shared cancellation-hook state.
@@ -104,6 +133,47 @@ impl CancelHook {
     pub(crate) fn is_canceled(&self) -> bool {
         canceled(&self.cancel)
     }
+}
+
+/// Puts a copy of each library, the globals among them, in the place of
+/// the libraries that Lua names a function by.
+///
+/// The argument error of a stock function names the function. Where the
+/// call gives it no name, as a call from C or from an Engine chunk does,
+/// Lua looks for the function in the libraries of the registry's
+/// `_LOADED` table and takes the first name that holds it
+/// (`pushglobalfuncname` in `lauxlib.c`). It walks them in the order of
+/// their hash, which differs from one VM to the next, and a block writes
+/// the libraries: after `up = string.upper` the failure would name the
+/// function `up` in one run and `string.upper` in the next. No block
+/// reaches the copies, and each holds a stock function under its stock
+/// name alone, so the walk finds that name in every run.
+///
+/// A traceback names the frame of such a call by the same walk. The
+/// copies hold what the globals and the libraries hold when the VM is
+/// hardened, and each global function that the Engine installs later,
+/// which [`set_global_function`] adds. A function that a block or a
+/// Pack prelude makes a global has no name there: a traceback gives a
+/// Lua function by the line that defines it, and a C function as `?`.
+fn keep_stock_names(lua: &Lua) -> mlua::Result<()> {
+    let libraries = lua.named_registry_value::<Table>(LOADED)?;
+    let copies = lua.create_table()?;
+    for library in libraries.pairs::<Value, Value>() {
+        let (name, library) = library?;
+        let copy = match library {
+            Value::Table(library) => {
+                let copy = lua.create_table()?;
+                for field in library.pairs::<Value, Value>() {
+                    let (key, value) = field?;
+                    copy.raw_set(key, value)?;
+                }
+                Value::Table(copy)
+            }
+            other => other,
+        };
+        copies.raw_set(name, copy)?;
+    }
+    lua.set_named_registry_value(LOADED, copies)
 }
 
 /// Returns whether `cancel` holds a set flag, the hook's poll of one

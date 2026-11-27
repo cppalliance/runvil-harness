@@ -11,6 +11,7 @@ use runvil_types::emitter::Emitter;
 use runvil_types::untrusted::GuardNonce;
 
 use crate::error::{self, QuotaResource, Result, make_lua_quota_error};
+use crate::hardening::set_global_function;
 
 /// Maximum number of Unicode scalar values accepted by `log`.
 pub(crate) const LUA_LOG_CHARACTER_LIMIT: usize = 256;
@@ -87,9 +88,7 @@ pub(crate) fn install_log(
             log_checkpoint(&emitter, &section, &log_budget, &log_byte_budget, arguments)
         })
         .map_err(error::make_lua_error)?;
-    lua.globals()
-        .raw_set("log", log)
-        .map_err(error::make_lua_error)
+    set_global_function(lua, "log", &log).map_err(error::make_lua_error)
 }
 
 fn is_log_line_break_or_control(character: char) -> bool {
@@ -104,7 +103,5 @@ pub(crate) fn install_untrusted(lua: &Lua, nonce: &GuardNonce) -> Result<()> {
     let untrusted = lua
         .create_function(move |_, s: String| Ok(nonce.wrap(&s)))
         .map_err(error::make_lua_error)?;
-    lua.globals()
-        .raw_set("untrusted", untrusted)
-        .map_err(error::make_lua_error)
+    set_global_function(lua, "untrusted", &untrusted).map_err(error::make_lua_error)
 }

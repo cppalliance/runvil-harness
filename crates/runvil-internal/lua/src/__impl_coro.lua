@@ -130,7 +130,11 @@ local function protected_xcall(...)
   end
   return xpcall_outcome(raw_xpcall(f, function(failure)
     if cancel_requested() then return failure end
-    return handler(normalize_failure(failure))
+    -- Stock Lua calls the handler from C, with no name. A handler that
+    -- is a C function would name itself in a refusal by the variable of
+    -- this chunk that it is called through, so the call is of a value
+    -- that the code has no name for.
+    return (select(1, handler))(normalize_failure(failure))
   end, select(3, ...)))
 end
 

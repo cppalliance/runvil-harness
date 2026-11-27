@@ -31,7 +31,7 @@ use runvil_model_client::model::ModelBinding;
 
 use crate::error::{self, Error, Result, TRACEBACK_HEADING, make_lua_error as map_lua};
 use crate::error_value::{install_error_value, normalized, raised_from, retained_error};
-use crate::hardening::CancelHook;
+use crate::hardening::{CancelHook, set_global_function};
 use crate::meta_names::MetaNames;
 use crate::models::{LuaModelHandle, selection_poisoned};
 use crate::program::LuaProgram;
@@ -292,13 +292,9 @@ pub(crate) fn install_shims(
     let guard: Function = shims.raw_get("guard").map_err(map_lua)?;
     lua.set_named_registry_value(GUARD_REGISTRY, guard)
         .map_err(map_lua)?;
-    for name in ["pcall", "xpcall"] {
-        let protected: Function = shims.raw_get(name).map_err(map_lua)?;
-        globals.raw_set(name, protected).map_err(map_lua)?;
-    }
-    for name in ["call", "execute"] {
+    for name in ["pcall", "xpcall", "call", "execute"] {
         let shim: Function = shims.raw_get(name).map_err(map_lua)?;
-        globals.raw_set(name, shim).map_err(map_lua)?;
+        set_global_function(lua, name, &shim).map_err(map_lua)?;
     }
     let helpers: Table = shims.raw_get("helpers").map_err(map_lua)?;
     let (tasks, spawn_from) = tasks_shim(lua, &yield_fn, &var_snapshot, &helpers)?;

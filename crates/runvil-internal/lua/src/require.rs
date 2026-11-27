@@ -28,6 +28,7 @@ use serde_json::Value as Json;
 
 use crate::error::{self, Error, Result};
 use crate::error_value::install_error_value;
+use crate::hardening::set_global_function;
 use crate::program::{LuaProgram, ran_off_marker};
 use crate::prose::ProseState;
 use crate::section::Library;
@@ -98,9 +99,7 @@ where
             ran_off_marker(),
         ))
         .map_err(error::make_lua_error)?;
-    lua.globals()
-        .raw_set("require", require)
-        .map_err(error::make_lua_error)
+    set_global_function(lua, "require", &require).map_err(error::make_lua_error)
 }
 
 /// Builds `resolve(path)`: the resolver's library for `path`, handed back

@@ -16,6 +16,7 @@ use crate::engine_globals::install_log;
 #[cfg(test)]
 use crate::error::Error;
 use crate::error::{self, Result};
+use crate::hardening::set_global_function;
 use crate::prose::ProseState;
 use crate::section::{Library, LibraryKey, SectionRead, resolve_section_target};
 use crate::sys::{SYS_LIVE_POISONED, seal_sys};
@@ -81,10 +82,8 @@ impl SectionVm {
                 call_callback(target, args, var).map_err(mlua::Error::external)
             })
             .map_err(error::make_lua_error)?;
-        globals
-            .raw_set("call", call_fn)
-            .map_err(error::make_lua_error)?;
-        self.install_jump_global(&globals)?;
+        set_global_function(&self.lua, "call", &call_fn).map_err(error::make_lua_error)?;
+        self.install_jump_global()?;
         self.install_prompt_table(&globals, read)
     }
 
@@ -108,9 +107,8 @@ impl SectionVm {
             + 'static,
         E: std::error::Error + Send + Sync + 'static,
     {
-        let globals = self.lua.globals();
-        self.install_jump_global(&globals)?;
-        self.install_prompt_table(&globals, read)
+        self.install_jump_global()?;
+        self.install_prompt_table(&self.lua.globals(), read)
     }
 
     /// Installs the coroutine yield shims (`models.infer`, `models.loop`,
@@ -185,7 +183,7 @@ impl SectionVm {
         )
     }
 
-    fn install_jump_global(&self, globals: &mlua::Table) -> Result<()> {
+    fn install_jump_global(&self) -> Result<()> {
         let jump_slot = Arc::clone(&self.jump_slot);
         let adhoc_handler_depth = Arc::clone(&self.adhoc_handler_depth);
         let library_load_depth = Arc::clone(&self.library_load_depth);
@@ -213,9 +211,7 @@ impl SectionVm {
                 Err(mlua::Error::external("jump transfer"))
             })
             .map_err(error::make_lua_error)?;
-        globals
-            .raw_set("jump", jump_fn)
-            .map_err(error::make_lua_error)
+        set_global_function(&self.lua, "jump", &jump_fn).map_err(error::make_lua_error)
     }
 
     /// Installs the `prompt` table over `read` (see

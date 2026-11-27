@@ -1390,6 +1390,156 @@ fn a_memory_error_under_a_replacement_is_caught_and_the_block_goes_on() {
     }
 }
 
+#[test]
+fn an_argument_error_names_a_stock_function_by_its_stock_name_alone() {
+    // A call from C or from an Engine chunk gives the function no name,
+    // so Lua looks for the function in its libraries, in the order of
+    // their hash, which differs from one VM to the next. The block holds
+    // three stock functions under a second name each, a global or a
+    // field of a library, and no VM names one by it.
+    let block = "up = string.upper string.again = string.rep floor = math.floor \
+                 local shown = {} \
+                 local function note(_, failure) shown[#shown + 1] = tostring(failure) end \
+                 note(pcall(up)) \
+                 note(pcall(tostring, setmetatable({}, { __tostring = up }))) \
+                 note(pcall(table.sort, { 'a', 'b' }, string.again)) \
+                 note(pcall(string.gsub, 'x', '.', floor)) \
+                 return table.concat(shown, ' | ')";
+    let named = "bad argument #1 to 'string.upper' (string expected, got no value) | \
+                 bad argument #1 to 'string.upper' (string expected, got table) | \
+                 bad argument #2 to 'string.rep' (number expected, got string) | \
+                 bad argument #1 to 'math.floor' (number expected, got string)";
+    for vm in 0..NAMING_VMS {
+        let outcome = run(block, &json!({})).expect("the block runs");
+        assert_eq!(outcome.returned.as_deref(), Some(named), "VM {vm}");
+    }
+    // The libraries that Lua looks in hold no function under two names
+    // as the Engine leaves them, its own global functions among them, so
+    // the name of each is the same in every VM.
+    let vm = TestVm::new().shims().build();
+    vm.install_require(
+        |path| {
+            Err::<Library, _>(crate::make_lua_runtime_error(format!(
+                "section `{path}` not found"
+            )))
+        },
+        |template, _, _| Ok(template.to_owned()),
+        &null_emitter(),
+        "Section",
+    )
+    .expect("require must install");
+    let libraries = vm
+        .lua()
+        .named_registry_value::<mlua::Table>("_LOADED")
+        .expect("the registry has the libraries");
+    // Each global function of the Engine is in the copy of the globals
+    // that Lua looks in, so a block that takes the global away takes no
+    // name from the function.
+    let copy = libraries
+        .raw_get::<mlua::Table>("_G")
+        .expect("the libraries have the copy of the globals");
+    let engine = [
+        "call",
+        "execute",
+        "jump",
+        "log",
+        "pcall",
+        "require",
+        "untrusted",
+        "xpcall",
+    ];
+    let copied = engine
+        .into_iter()
+        .filter(|name| {
+            let global = vm.lua().globals().raw_get::<Value>(*name);
+            let global = global.expect("the global reads");
+            let copy = copy.raw_get::<Value>(*name).expect("the copy reads");
+            global.is_function() && global == copy
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(copied, engine);
+    let mut held = std::collections::BTreeMap::<usize, Vec<String>>::new();
+    for library in libraries.pairs::<String, mlua::Table>() {
+        let (library, fields) = library.expect("a library is a table");
+        for field in fields.pairs::<Value, Value>() {
+            let (name, value) = field.expect("the field reads");
+            if value.is_function() {
+                let name = name.to_string().expect("the name is text");
+                held.entry(value.to_pointer() as usize)
+                    .or_default()
+                    .push(format!("{library}.{name}"));
+            }
+        }
+    }
+    let twice = held
+        .into_values()
+        .filter(|names| names.len() > 1)
+        .collect::<Vec<_>>();
+    assert_eq!(twice, Vec::<Vec<String>>::new());
+}
+
+#[test]
+fn a_traceback_names_a_call_that_no_lua_code_names_the_same_in_every_vm() {
+    // The sort calls its comparison function from an Engine chunk, which
+    // gives it no name. A function of Lua's library has its stock name
+    // there, and a function of the block under two globals the line that
+    // defines it. A global function of the Engine has the name of its
+    // global, a Rust function as a Lua function, also where the block
+    // holds it under another global and has taken that global away.
+    let cases: [(&str, &[&str]); 4] = [
+        (
+            "floor = math.floor table.sort({ 'a', 'b' }, floor)",
+            &["[C]: in function 'math.floor'"],
+        ),
+        (
+            "function boom() local t = nil return t.x end again = boom \
+             table.sort({ 2, 1 }, boom)",
+            &[
+                "Engine: in metamethod 'index'",
+                "test program:1: in function <test program:1>",
+            ],
+        ),
+        (
+            "leap = jump jump = nil table.sort({ 2, 1 }, leap)",
+            &["[C]: in function 'jump'"],
+        ),
+        (
+            "guarded = xpcall xpcall = nil table.sort({ 2, 1 }, guarded)",
+            &["[C]: in upvalue 'error'", "Engine: in function 'xpcall'"],
+        ),
+    ];
+    let below = [
+        "?: in field 'sort'",
+        "test program:1: in main chunk",
+        "[C]: in upvalue 'raw_xpcall'",
+    ];
+    for (block, frames) in cases {
+        for vm in 0..NAMING_VMS {
+            let failure = run(block, &json!({})).expect_err("the block fails");
+            // A frame of the Engine's chunk is at a line of that chunk,
+            // which `Engine` stands for, and one with no name is left out:
+            // it is given by a line of that chunk too.
+            let shown = failure
+                .message
+                .lines()
+                .skip_while(|line| *line != "stack traceback:")
+                .skip(1)
+                .filter_map(|line| {
+                    let frame = line.trim();
+                    match frame.split_once(": in ") {
+                        Some((at, name)) if at.contains("__impl_coro.lua") => {
+                            (!name.starts_with("function <")).then(|| format!("Engine: in {name}"))
+                        }
+                        _ => Some(frame.to_owned()),
+                    }
+                })
+                .collect::<Vec<_>>();
+            let expected = frames.iter().chain(&below).copied().collect::<Vec<_>>();
+            assert_eq!(shown, expected, "{block}, VM {vm}");
+        }
+    }
+}
+
 /// How many frame sizes `a_stack_overflow_has_no_position_of_an_engine_chunk_wherever_lua_meets_it`
 /// tries.
 const PADS: usize = 8;
@@ -1403,6 +1553,14 @@ const CONCAT_PADS: std::ops::Range<usize> = 26..36;
 /// `a_memory_error_under_a_replacement_is_caught_and_the_block_goes_on`
 /// tries.
 const MEMORY_PADS: usize = 16;
+
+/// How many VMs
+/// `an_argument_error_names_a_stock_function_by_its_stock_name_alone`
+/// and `a_traceback_names_a_call_that_no_lua_code_names_the_same_in_every_vm`
+/// run each block in. Without the copies of the libraries a VM names a
+/// function that a block holds under two names by either, about one time
+/// in two each.
+const NAMING_VMS: usize = 16;
 
 /// The cases of `the_replacements_answer_as_stock_lua_does`.
 const CASES: &[&str] = &[
@@ -1688,6 +1846,9 @@ const CASES: &[&str] = &[
     "return (select(2, pcall(math.randomseed, 'x')))",
     "return (select(2, pcall(tostring)))",
     "return (select(2, pcall(xpcall, type, 5)))",
+    // A stock function as the handler of an `xpcall` is called with no
+    // name, and names itself by its place in the library.
+    "return (select(2, xpcall(error, string.lower, {})))",
     "return (('%d'):format('x'))",
     "local value = setmetatable({}, { __tostring = function() return 'v' end }) \
      return (('%s %d'):format(value, 'x'))",
