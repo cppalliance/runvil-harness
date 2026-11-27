@@ -133,6 +133,24 @@ impl CancelHook {
     pub(crate) fn is_canceled(&self) -> bool {
         canceled(&self.cancel)
     }
+
+    /// The hook's poll, for a Rust callback of the Engine to make inside
+    /// its own work, where the hook does not run: the hook's error when
+    /// the installed cancel flag is set. [`installed`] gives a callback
+    /// the hook of its VM.
+    ///
+    /// # Errors
+    /// Returns the cancellation error of the hook.
+    pub(crate) fn poll(&self) -> mlua::Result<()> {
+        poll(&self.cancel)
+    }
+}
+
+/// The cancellation hook that [`install_cancel_hook`] installed on `lua`,
+/// or `None` for a VM with none, such as a bare test VM.
+pub(crate) fn installed(lua: &Lua) -> Option<CancelHook> {
+    lua.app_data_ref::<CancelHook>()
+        .map(|hook| CancelHook::clone(&hook))
 }
 
 /// Puts a copy of each library, the globals among them, in the place of
@@ -182,20 +200,26 @@ fn canceled(cancel: &OnceLock<CancelHandle>) -> bool {
     cancel.get().is_some_and(CancelHandle::is_canceled)
 }
 
+/// The cancellation poll of the hook and of [`CancelHook::poll`].
+fn poll(cancel: &OnceLock<CancelHandle>) -> mlua::Result<()> {
+    // Cooperative cancellation: abort a long-running Lua block promptly
+    // when the run's CancelHandle is signaled (mapped to
+    // a `Canceled` failure at the VM's failure boundary).
+    if canceled(cancel) {
+        return Err(mlua::Error::RuntimeError(
+            "lua execution canceled".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// Builds the every-Nth-instruction hook body shared by the main state and
 /// every block coroutine: the cancellation poll.
 fn cancel_poll(
     cancel: Arc<OnceLock<CancelHandle>>,
 ) -> impl Fn(&Lua, &mlua::debug::Debug<'_>) -> mlua::Result<VmState> {
     move |_lua, _debug| {
-        // Cooperative cancellation: abort a long-running Lua block promptly
-        // when the run's CancelHandle is signaled (mapped to
-        // a `Canceled` failure at the VM's failure boundary).
-        if canceled(&cancel) {
-            return Err(mlua::Error::RuntimeError(
-                "lua execution canceled".to_string(),
-            ));
-        }
+        poll(&cancel)?;
         Ok(VmState::Continue)
     }
 }
@@ -203,7 +227,9 @@ fn cancel_poll(
 /// Installs the every-Nth-instruction hook that keeps a block cancellable.
 ///
 /// The hook covers the main state only; coroutines need
-/// [`CancelHook::install_on_thread`] with the returned hook.
+/// [`CancelHook::install_on_thread`] with the returned hook. The VM keeps
+/// the hook for [`installed`], so that a Rust callback of the Engine polls
+/// the same flag.
 ///
 /// # Errors
 /// Returns a `LuaRuntime` failure if the VM rejects the hook callback.
@@ -214,5 +240,6 @@ pub(crate) fn install_cancel_hook(lua: &Lua) -> Result<CancelHook> {
         cancel_poll(Arc::clone(&hook.cancel)),
     )
     .map_err(error::make_lua_error)?;
+    lua.set_app_data(hook.clone());
     Ok(hook)
 }

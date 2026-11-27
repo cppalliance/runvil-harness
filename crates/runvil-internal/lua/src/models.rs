@@ -258,7 +258,7 @@ fn decode_max_tokens(value: &Value) -> mlua::Result<NonZeroU32> {
 
 /// Decodes the `models.use` arguments after the label: an optional options
 /// table and nothing more.
-fn parse_use_options(options: Value, rest: &MultiValue) -> mlua::Result<UseOptions> {
+fn parse_use_options(lua: &Lua, options: Value, rest: &MultiValue) -> mlua::Result<UseOptions> {
     if !rest.is_empty() {
         return Err(mlua::Error::external(format!(
             "models.use takes at most 2 arguments, got {}",
@@ -275,7 +275,7 @@ fn parse_use_options(options: Value, rest: &MultiValue) -> mlua::Result<UseOptio
             )));
         }
     };
-    refuse_weak(&table, "models.use options must not be")?;
+    refuse_weak(lua, &table, "models.use options must not be")?;
     // The entries are read one at a time and none is kept, so a table of
     // any size costs no Lua reference. Of several options to refuse, the
     // one whose key comes first in the shared order of keys is.
@@ -330,7 +330,7 @@ pub(crate) fn install_models(
     let current = Arc::clone(selection);
     let use_fn = lua
         .create_function(
-            move |_,
+            move |lua,
                   (target, options, rest): (Value, Value, MultiValue)|
                   -> mlua::Result<LuaModelHandle> {
                 let binding = match &target {
@@ -350,7 +350,7 @@ pub(crate) fn install_models(
                         )));
                     }
                 };
-                let options = parse_use_options(options, &rest)?;
+                let options = parse_use_options(lua, options, &rest)?;
                 let binding = options.apply(binding);
                 *current.lock().map_err(|_| selection_poisoned())? = Some(binding.clone());
                 Ok(LuaModelHandle::from_binding(binding))

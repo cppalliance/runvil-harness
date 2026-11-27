@@ -256,6 +256,26 @@ fn models_use_refuses_weak_options_without_selecting() {
 }
 
 #[test]
+fn a_canceled_run_ends_models_use_at_the_metatable_of_its_options() {
+    let source = "models.use('strong', setmetatable({}, {}))";
+    let vm = models_vm();
+    vm.exec(source);
+    assert_eq!(current_label(&vm).as_deref(), Some("strong"));
+
+    let handle = runvil_types::cancel::CancelHandle::new();
+    handle.cancel();
+    let vm = models_vm();
+    vm.set_cancel(handle);
+    assert_eq!(
+        (
+            root_text(&vm.eval_err(source)),
+            current_label(&vm).as_deref()
+        ),
+        ("lua execution canceled".to_owned(), Some("default"))
+    );
+}
+
+#[test]
 fn models_use_reports_the_first_bad_option_in_key_order_on_every_state() {
     // Each fresh state walks `pairs` under its own hash seed; the rejection
     // must not follow that walk. Every option in a case is bad, so the

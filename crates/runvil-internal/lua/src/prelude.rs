@@ -80,7 +80,9 @@ const VISIBLE_GLOBALS: [&str; 21] = [
 /// load, when the prelude made its environment weak, or when a global it
 /// defines collides with a reserved name, a name already bound in `_G`, or an
 /// earlier prelude's global. A global whose key is not a string is refused
-/// with the Pack and the key's type named.
+/// with the Pack and the key's type named. Under a set cancel flag the
+/// read of an environment's metatable fails with the cancellation error
+/// of the instruction hook, which names no Pack.
 pub fn install_preludes(lua: &Lua, preludes: &[Prelude]) -> Result<()> {
     let globals = lua.globals();
     let mut installed: BTreeMap<String, &PackId> = BTreeMap::new();
@@ -93,7 +95,7 @@ pub fn install_preludes(lua: &Lua, preludes: &[Prelude]) -> Result<()> {
             .set_environment(env.clone())
             .call::<()>(pack.to_string())
             .map_err(|error| make_load_failure_error(pack, &error))?;
-        let defined = defined_globals(pack, &env)?;
+        let defined = defined_globals(lua, pack, &env)?;
         for name in &defined {
             check_collision(&globals, pack, name, &installed)?;
         }
@@ -182,9 +184,11 @@ fn read_only_var(lua: &Lua, target: Table, place: Arc<Place>) -> mlua::Result<Ta
 /// Refuses an environment the prelude made weak, whose values the collector
 /// can take before the install reads them. Refuses a key that is not a
 /// UTF-8 string: of several, the one that comes first in the shared order
-/// of keys.
-fn defined_globals(pack: &PackId, env: &Table) -> Result<BTreeSet<String>> {
-    if is_weak(env).map_err(error::make_lua_error)? {
+/// of keys. Returns the cancellation error of the instruction hook, which
+/// the read of the environment's metatable fails with under a set cancel
+/// flag.
+fn defined_globals(lua: &Lua, pack: &PackId, env: &Table) -> Result<BTreeSet<String>> {
+    if is_weak(lua, env).map_err(error::make_lua_error)? {
         return Err(make_lua_runtime_error(format!(
             "Pack `{pack}`: its prelude set __mode on the metatable of its environment; the \
              environment must not be a weak table"

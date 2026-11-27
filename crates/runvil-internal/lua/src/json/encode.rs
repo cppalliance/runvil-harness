@@ -28,7 +28,7 @@ use crate::weak::{WEAK_METATABLE, WEAK_TABLE, is_weak};
 /// `json.encode(value [, options])`: `value` as one line of compact JSON.
 pub(super) fn encode(lua: &Lua, (value, options): (Value, Value)) -> mlua::Result<LuaString> {
     const FUNCTION: &str = "json.encode";
-    let debug = debug_option(&options, FUNCTION)?;
+    let debug = debug_option(lua, &options, FUNCTION)?;
     let json = to_json(lua, FUNCTION, debug, &value)?;
     let text = serde_json::to_string(&json)
         .map_err(|error| author_refusal(format!("{FUNCTION}: {error}")))?;
@@ -75,7 +75,7 @@ pub(crate) fn to_stored_json(
 /// the `json.encode` rules and followed by a newline.
 pub(super) fn encode_lines(lua: &Lua, (list, options): (Value, Value)) -> mlua::Result<LuaString> {
     const FUNCTION: &str = "json.encode_lines";
-    let debug = debug_option(&options, FUNCTION)?;
+    let debug = debug_option(lua, &options, FUNCTION)?;
     let Value::Table(list) = list else {
         return Err(author_refusal(format!(
             "{FUNCTION} expects a list, got {}",
@@ -98,7 +98,7 @@ pub(super) fn encode_lines(lua: &Lua, (list, options): (Value, Value)) -> mlua::
 /// table is refused before its keys are read: the collector takes its
 /// entries, so the first offending key left would differ from one run to
 /// the next.
-fn debug_option(options: &Value, function: &str) -> mlua::Result<bool> {
+fn debug_option(lua: &Lua, options: &Value, function: &str) -> mlua::Result<bool> {
     let table = match options {
         Value::Nil => return Ok(false),
         Value::Table(table) => table,
@@ -109,7 +109,7 @@ fn debug_option(options: &Value, function: &str) -> mlua::Result<bool> {
             )));
         }
     };
-    if is_weak(table)? {
+    if is_weak(lua, table)? {
         return Err(author_refusal(format!(
             "{function}: options must not be {WEAK_TABLE}"
         )));

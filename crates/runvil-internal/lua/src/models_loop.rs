@@ -68,9 +68,9 @@ const COMPACT_RUNNING: &str =
 /// refuses a recursive call of such a closure, which cannot happen,
 /// because the step returns before every yield and every call. Every
 /// error the loop raises is a `"raise"` action, so it is raised from the
-/// trampoline's Lua frame; only a crate bug, an exhausted Lua heap, or
-/// a failure of an `__index` of the author's on `compactors` makes
-/// either function fail.
+/// trampoline's Lua frame; only a crate bug, an exhausted Lua heap, a
+/// failure of an `__index` of the author's on `compactors`, or a set
+/// cancel flag at a read of a metatable makes either function fail.
 ///
 /// `max_tool_iterations` is the round cap, `compactors` the table that
 /// `compactors.fail` is read from at each call with no compactor, as Lua

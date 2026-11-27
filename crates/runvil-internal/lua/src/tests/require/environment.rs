@@ -325,6 +325,21 @@ fn a_weak_tasks_table_fails_the_load_of_a_library() {
 }
 
 #[test]
+fn a_canceled_run_fails_the_load_of_a_library_at_the_metatable_of_tasks() {
+    // The block is far short of the instructions between two runs of the
+    // hook: `require` polls the flag itself, before it asks the metatable
+    // of `tasks` whether the table is weak.
+    let vm = env_vm(TestVm::new(), kit(&["return 1"]));
+    let handle = runvil_types::cancel::CancelHandle::new();
+    handle.cancel();
+    vm.set_cancel(handle);
+    let outcome = vm.start_block_coro(&program(
+        "setmetatable(tasks, {})\nreturn pcall(require, '/kit')",
+    ));
+    assert_eq!(outcome.as_ref().err(), Some(&Error::canceled()));
+}
+
+#[test]
 fn a_callers_rebound_call_is_not_what_library_code_calls() {
     // A library's `call` is its own, so a section's replacement of the
     // global is not what the library's code calls.

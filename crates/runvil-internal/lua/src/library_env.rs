@@ -80,8 +80,10 @@ pub(crate) fn register_prompt(lua: &Lua, prompt_from: Function) -> mlua::Result<
 /// is refused: the collector would decide which fields the library gets.
 ///
 /// # Errors
-/// Returns the refusal of a weak `tasks`, or the Lua failure of building
-/// the table or of a registered function.
+/// Returns the refusal of a weak `tasks`, the cancellation error of the
+/// instruction hook, which the read of the metatable of `tasks` fails
+/// with under a set cancel flag, or the Lua failure of building the table
+/// or of a registered function.
 pub(crate) fn build(lua: &Lua, key: &LibraryKey) -> mlua::Result<Table> {
     let identity = key.identity();
     let env = lua.create_table()?;
@@ -94,6 +96,7 @@ pub(crate) fn build(lua: &Lua, key: &LibraryKey) -> mlua::Result<Table> {
         // fields below changes the library's table alone.
         let shared = shims.raw_get::<Table>("tasks")?;
         refuse_weak(
+            lua,
             &shared,
             "require gives a library a copy of the tasks table, which must not be",
         )?;

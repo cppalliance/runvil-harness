@@ -48,10 +48,11 @@ pub(crate) const WEAK_TABLE: &str = "a weak table, one whose metatable sets __mo
 /// differs from one VM to the next, so what the walk found would too.
 ///
 /// # Errors
-/// Returns the `mlua` error of the metatable read.
-pub(crate) fn is_weak(table: &Table) -> mlua::Result<bool> {
+/// Returns the `mlua` error of the metatable read, which is the
+/// cancellation error under a set cancel flag.
+pub(crate) fn is_weak(lua: &Lua, table: &Table) -> mlua::Result<bool> {
     match table.metatable() {
-        Some(metatable) => Ok(scan(&metatable.raw_get::<Value>("__mode")?, true).0),
+        Some(metatable) => Ok(scan(&MetaNames::default().mode(lua, &metatable)?, true).0),
         None => Ok(false),
     }
 }
@@ -383,8 +384,8 @@ pub(crate) enum Spent {
 ///
 /// # Errors
 /// Returns that refusal, or the `mlua` error of the metatable read.
-pub(crate) fn refuse_weak(table: &Table, what: &str) -> mlua::Result<()> {
-    if is_weak(table)? {
+pub(crate) fn refuse_weak(lua: &Lua, table: &Table, what: &str) -> mlua::Result<()> {
+    if is_weak(lua, table)? {
         return Err(mlua::Error::external(format!("{what} {WEAK_TABLE}")));
     }
     Ok(())

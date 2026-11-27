@@ -227,7 +227,7 @@ fn pairs(
                     // The words of every other reader, which asks the
                     // table's own `__mode` first: a mode is a string,
                     // and the collector takes no string out of a table.
-                    let words = if is_weak(table)? {
+                    let words = if is_weak(lua, table)? {
                         WEAK_TABLE
                     } else {
                         WEAK_METATABLE
