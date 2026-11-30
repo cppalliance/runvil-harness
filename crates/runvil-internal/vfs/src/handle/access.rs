@@ -89,7 +89,7 @@ impl Access {
     /// logical form.
     pub(super) fn admit(
         &self,
-        claim: impl FnOnce(&Claims, &Arc<Scope>, ExecId, &VfsPath) -> Result<(), VfsError>,
+        claim: impl FnOnce(&Claims, &Scope, ExecId, &VfsPath) -> Result<(), VfsError>,
         path: &VfsPath,
     ) -> Result<(), VfsError> {
         self.scope

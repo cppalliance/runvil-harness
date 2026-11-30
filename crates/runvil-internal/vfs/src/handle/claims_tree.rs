@@ -2,8 +2,6 @@
 //! glob, a whole subtree, and a rename's or a copy's two paths - and the
 //! tail every successful claim ends on.
 
-use std::sync::Arc;
-
 use super::claims::{ClaimKind, Claims, ClaimsTables, ConflictSearch, Epoch};
 use super::prune::prune;
 use super::region::{
@@ -22,30 +20,31 @@ impl Claims {
     /// leaves the listing unchanged, so it is not a conflict.
     pub(super) fn claim_list(
         &self,
-        scope: &Arc<Scope>,
+        scope: &Scope,
         id: ExecId,
         dir: &VfsPath,
     ) -> Result<(), VfsError> {
+        let dir_str = dir.as_str();
         let mut tables = self.tables();
         let view = &scope.view(id, dir)?;
         let mut search = ConflictSearch::new(&tables, scope, view);
         for (path, region) in &tables.paths {
-            if parent_of(path).as_ref() == Some(dir) {
+            if parent_of(path) == Some(dir_str) {
                 search.check_epoch(region.write, ClaimKind::Write);
             }
         }
         for (ancestor, region) in &tables.ancestors {
-            if parent_of(ancestor).as_ref() == Some(dir) {
+            if parent_of(ancestor) == Some(dir_str) {
                 search.check_map(&region.created, ClaimKind::Write);
             }
         }
         for (subtree, region) in &tables.subtrees {
-            if subtree_covers(subtree, dir) || parent_of(subtree).as_ref() == Some(dir) {
+            if subtree_covers(subtree, dir_str) || parent_of(subtree) == Some(dir_str) {
                 search.check_epoch(region.write, ClaimKind::Write);
             }
         }
         search.finish(dir, ClaimKind::Read)?;
-        let region = tables.children.entry(dir.clone()).or_default();
+        let region = tables.children.entry(dir.as_arc()).or_default();
         region.reads.insert(id, (scope.id, view.ordinal, view.own));
         Self::finish_claim(scope, id, &mut tables, view.own, 1);
         Ok(())
@@ -57,14 +56,15 @@ impl Claims {
     /// claim, not each match.
     pub(super) fn claim_glob(
         &self,
-        scope: &Arc<Scope>,
+        scope: &Scope,
         id: ExecId,
         pattern: &VfsPath,
     ) -> Result<(), VfsError> {
+        let pattern_str = pattern.as_str();
         let mut tables = self.tables();
         let view = &scope.view(id, pattern)?;
         let mut search = ConflictSearch::new(&tables, scope, view);
-        let tokens = compile_pattern(pattern);
+        let tokens = compile_pattern(pattern_str);
         for (path, region) in &tables.paths {
             if tokens_match_path(tokens.as_deref(), path) {
                 search.check_epoch(region.write, ClaimKind::Write);
@@ -76,12 +76,12 @@ impl Claims {
             }
         }
         for (subtree, region) in &tables.subtrees {
-            if pattern_overlaps_subtree(pattern, subtree) {
+            if pattern_overlaps_subtree(pattern_str, subtree) {
                 search.check_epoch(region.write, ClaimKind::Write);
             }
         }
         search.finish(pattern, ClaimKind::Read)?;
-        let region = tables.patterns.entry(pattern.clone()).or_default();
+        let region = tables.patterns.entry(pattern.as_arc()).or_default();
         region.reads.insert(id, (scope.id, view.ordinal, view.own));
         Self::finish_claim(scope, id, &mut tables, view.own, 1);
         Ok(())
@@ -92,7 +92,7 @@ impl Claims {
     /// [`Claims::check_subtree`] first, then the record.
     pub(super) fn claim_subtree(
         &self,
-        scope: &Arc<Scope>,
+        scope: &Scope,
         id: ExecId,
         path: &VfsPath,
     ) -> Result<(), VfsError> {
@@ -110,7 +110,7 @@ impl Claims {
     /// recorded, so a refusal of either leaves neither behind.
     pub(super) fn claim_rename(
         &self,
-        scope: &Arc<Scope>,
+        scope: &Scope,
         id: ExecId,
         from: &VfsPath,
         to: &VfsPath,
@@ -130,7 +130,7 @@ impl Claims {
     /// under one tables lock before either is recorded.
     pub(super) fn claim_copy(
         &self,
-        scope: &Arc<Scope>,
+        scope: &Scope,
         id: ExecId,
         from: &VfsPath,
         to: &VfsPath,
@@ -155,30 +155,31 @@ impl Claims {
         view: &View,
         path: &VfsPath,
     ) -> Result<(), VfsError> {
+        let path_str = path.as_str();
         let mut search = ConflictSearch::new(tables, scope, view);
         for (other, region) in &tables.subtrees {
-            if subtree_covers(path, other) || subtree_covers(other, path) {
+            if subtree_covers(path_str, other) || subtree_covers(other, path_str) {
                 search.check_epoch(region.write, ClaimKind::Write);
             }
         }
-        if let Some(parent) = parent_of(path)
-            && let Some(region) = tables.children.get(&parent)
+        if let Some(parent) = parent_of(path_str)
+            && let Some(region) = tables.children.get(parent)
         {
             search.check_map(&region.reads, ClaimKind::Read);
         }
         for (other, region) in &tables.paths {
-            if subtree_covers(path, other) {
+            if subtree_covers(path_str, other) {
                 search.check_epoch(region.write, ClaimKind::Write);
                 search.check_map(&region.reads, ClaimKind::Read);
             }
         }
         for (dir, region) in &tables.children {
-            if subtree_covers(path, dir) {
+            if subtree_covers(path_str, dir) {
                 search.check_map(&region.reads, ClaimKind::Read);
             }
         }
         for (pattern, region) in &tables.patterns {
-            if pattern_overlaps_subtree(pattern, path) {
+            if pattern_overlaps_subtree(pattern, path_str) {
                 search.check_map(&region.reads, ClaimKind::Read);
             }
         }
@@ -188,7 +189,7 @@ impl Claims {
     /// Records a checked whole-subtree claim on `path` by `view` of
     /// `scope`.
     fn record_subtree(tables: &mut ClaimsTables, scope: &Scope, view: &View, path: &VfsPath) {
-        let region = tables.subtrees.entry(path.clone()).or_default();
+        let region = tables.subtrees.entry(path.as_arc()).or_default();
         region.write = Some((
             scope.id,
             Epoch {
@@ -203,7 +204,7 @@ impl Claims {
     /// identity's clock advances past its recorded epoch, and a table
     /// that has grown past its threshold prunes.
     pub(super) fn finish_claim(
-        scope: &Arc<Scope>,
+        scope: &Scope,
         id: ExecId,
         tables: &mut ClaimsTables,
         tick: Clock,

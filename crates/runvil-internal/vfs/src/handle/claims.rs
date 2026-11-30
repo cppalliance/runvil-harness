@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
-use super::region::{may_create, parent_of, pattern_matches_path, subtree_covers};
+use super::region::{compile_pattern, may_create, parent_of, subtree_covers, tokens_match_path};
 use super::scope::{Clock, Scope, ScopeId, View};
 use crate::error::VfsError;
 use crate::path::VfsPath;
@@ -65,12 +65,13 @@ pub(super) struct RegionClaims {
 pub(super) struct ClaimsTables {
     /// Path-keyed regions, one map per kind, so the conservative scans
     /// (patterns matching paths, subtrees covering paths) walk only the
-    /// regions that can overlap them.
-    pub(super) paths: HashMap<VfsPath, RegionClaims>,
-    pub(super) children: HashMap<VfsPath, RegionClaims>,
-    pub(super) patterns: HashMap<VfsPath, RegionClaims>,
-    pub(super) subtrees: HashMap<VfsPath, RegionClaims>,
-    pub(super) ancestors: HashMap<VfsPath, RegionClaims>,
+    /// regions that can overlap them. Keyed by `Arc<str>` so `&str` lookups
+    /// work via `Borrow<str>` with zero allocation.
+    pub(super) paths: HashMap<Arc<str>, RegionClaims>,
+    pub(super) children: HashMap<Arc<str>, RegionClaims>,
+    pub(super) patterns: HashMap<Arc<str>, RegionClaims>,
+    pub(super) subtrees: HashMap<Arc<str>, RegionClaims>,
+    pub(super) ancestors: HashMap<Arc<str>, RegionClaims>,
     /// The scopes with claims in these tables, for the liveness check.
     pub(super) scopes: HashMap<ScopeId, Weak<Scope>>,
     /// The approximate claim count, for the prune trigger.
@@ -144,7 +145,7 @@ impl Claims {
     /// refused write leaves no claim behind.
     pub(super) fn claim_write(
         &self,
-        scope: &Arc<Scope>,
+        scope: &Scope,
         id: ExecId,
         path: &VfsPath,
     ) -> Result<(), VfsError> {
@@ -169,21 +170,26 @@ impl Claims {
         view: &View,
         path: &VfsPath,
     ) -> Result<(), VfsError> {
+        let path_str = path.as_str();
         let mut search = ConflictSearch::new(tables, scope, view);
-        if let Some(region) = tables.paths.get(path) {
+        if let Some(region) = tables.paths.get(path_str) {
             search.check_epoch(region.write, ClaimKind::Write);
             search.check_map(&region.reads, ClaimKind::Read);
         }
-        if let Some(region) = tables.ancestors.get(path) {
+        if let Some(region) = tables.ancestors.get(path_str) {
             search.check_map(&region.created, ClaimKind::Write);
         }
-        Self::check_observers(&mut search, path);
+        if let Some(parent) = parent_of(path_str)
+            && let Some(region) = tables.children.get(parent)
+        {
+            search.check_map(&region.reads, ClaimKind::Read);
+        }
         for (subtree, region) in &tables.subtrees {
-            if subtree_covers(subtree, path) {
+            if subtree_covers(subtree, path_str) {
                 search.check_epoch(region.write, ClaimKind::Write);
             }
         }
-        for ancestor in may_create(path) {
+        for ancestor in may_create(path_str) {
             // An ancestor it may create is checked, like the leaf,
             // against its parent's listings and the patterns that match
             // it, since creating it changes what those observe. It is
@@ -191,30 +197,28 @@ impl Claims {
             // observes the entry this write may create under it, and a
             // write or remove of the ancestor itself races with the
             // creation, while another write may create alongside.
-            Self::check_observers(&mut search, &ancestor);
-            if let Some(region) = tables.paths.get(&ancestor) {
+            if let Some(parent) = parent_of(ancestor)
+                && let Some(region) = tables.children.get(parent)
+            {
+                search.check_map(&region.reads, ClaimKind::Read);
+            }
+            if let Some(region) = tables.paths.get(ancestor) {
                 search.check_epoch(region.write, ClaimKind::Write);
                 search.check_map(&region.reads, ClaimKind::Read);
             }
         }
-        search.finish(path, ClaimKind::Write)
-    }
-
-    /// The checks of a write that creates `entry` (the path itself or an
-    /// ancestor it may create) against the accesses that observe the entry's
-    /// presence: listings of its parent and patterns that match it. Records
-    /// nothing.
-    fn check_observers(search: &mut ConflictSearch<'_>, entry: &VfsPath) {
-        if let Some(parent) = parent_of(entry)
-            && let Some(region) = search.tables.children.get(&parent)
-        {
-            search.check_map(&region.reads, ClaimKind::Read);
-        }
-        for (pattern, region) in &search.tables.patterns {
-            if pattern_matches_path(pattern, entry) {
+        // Compile each pattern once and test both `path` and every ancestor
+        // this write may create.
+        for (pattern, region) in &tables.patterns {
+            let tokens = compile_pattern(pattern);
+            let matches_any = tokens_match_path(tokens.as_deref(), path_str)
+                || may_create(path_str)
+                    .any(|ancestor| tokens_match_path(tokens.as_deref(), ancestor));
+            if matches_any {
                 search.check_map(&region.reads, ClaimKind::Read);
             }
         }
+        search.finish(path, ClaimKind::Write)
     }
 
     /// Records a checked write of `path` by `view` of `scope`: the last
@@ -227,7 +231,7 @@ impl Claims {
         view: &View,
         path: &VfsPath,
     ) {
-        let region = tables.paths.entry(path.clone()).or_default();
+        let region = tables.paths.entry(path.as_arc()).or_default();
         region.write = Some((
             scope.id,
             Epoch {
@@ -241,8 +245,12 @@ impl Claims {
             .retain(|&other, &mut (other_scope, _, other_clock)| {
                 other_scope != scope.id || other_clock > view.seen_clock(other)
             });
-        for ancestor in may_create(path) {
-            let region = tables.ancestors.entry(ancestor).or_default();
+        for ancestor in may_create(path.as_str()) {
+            let region = if let Some(region) = tables.ancestors.get_mut(ancestor) {
+                region
+            } else {
+                tables.ancestors.entry(Arc::from(ancestor)).or_default()
+            };
             region
                 .created
                 .insert(view.id, (scope.id, view.ordinal, view.own));
@@ -253,7 +261,7 @@ impl Claims {
     /// check of [`Claims::check_read`] first, then the record.
     pub(super) fn claim_read(
         &self,
-        scope: &Arc<Scope>,
+        scope: &Scope,
         id: ExecId,
         path: &VfsPath,
     ) -> Result<(), VfsError> {
@@ -275,15 +283,16 @@ impl Claims {
         view: &View,
         path: &VfsPath,
     ) -> Result<(), VfsError> {
+        let path_str = path.as_str();
         let mut search = ConflictSearch::new(tables, scope, view);
-        if let Some(region) = tables.paths.get(path) {
+        if let Some(region) = tables.paths.get(path_str) {
             search.check_epoch(region.write, ClaimKind::Write);
         }
-        if let Some(region) = tables.ancestors.get(path) {
+        if let Some(region) = tables.ancestors.get(path_str) {
             search.check_map(&region.created, ClaimKind::Write);
         }
         for (subtree, region) in &tables.subtrees {
-            if subtree_covers(subtree, path) {
+            if subtree_covers(subtree, path_str) {
                 search.check_epoch(region.write, ClaimKind::Write);
             }
         }
@@ -297,7 +306,7 @@ impl Claims {
         view: &View,
         path: &VfsPath,
     ) {
-        let region = tables.paths.entry(path.clone()).or_default();
+        let region = tables.paths.entry(path.as_arc()).or_default();
         region
             .reads
             .insert(view.id, (scope.id, view.ordinal, view.own));

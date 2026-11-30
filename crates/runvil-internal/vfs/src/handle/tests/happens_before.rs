@@ -298,7 +298,7 @@ fn a_prune_collapses_an_epoch_that_only_a_held_ended_identity_never_saw() -> Res
     let write = tables
         .paths
         .iter()
-        .find(|(path, _)| path.as_str() == "/after.txt")
+        .find(|(path, _)| path.as_ref() == "/after.txt")
         .and_then(|(_, region)| region.write)
         .expect("the owner's write is recorded");
     assert_eq!(

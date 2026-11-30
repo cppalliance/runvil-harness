@@ -31,21 +31,17 @@ pub(super) fn read_lines(
     end: Option<i64>,
     numbers: LineNumbers,
 ) -> Result<String, VfsError> {
-    let render: fn(&[&str], usize) -> String = match numbers {
-        LineNumbers::Prefixed => number_lines_from,
-        LineNumbers::Omitted => join_verbatim,
-    };
     match start {
         None if end.is_some() => Err(VfsError::InvalidRange {
             path: path.to_owned(),
             reason: "start is required when end is given",
         }),
         None if numbers == LineNumbers::Omitted => access.read_string(path),
-        None => with_read_range(access, path, 1, None, render),
+        None => with_read_range(access, path, 1, None, numbers),
         Some(start) => {
             let start = line_bound(start);
             let end = end.map(line_bound);
-            with_read_range(access, path, start, end, render)
+            with_read_range(access, path, start, end, numbers)
         }
     }
 }
@@ -66,20 +62,45 @@ fn bound_in<T: TryFrom<i64>>(bound: i64, most: T) -> T {
     T::try_from(bound.max(0)).unwrap_or(most)
 }
 
-/// Reads and resolves one line range while its owned contents remain live.
+/// Reads and resolves one line range in a single pass over `contents` without
+/// collecting every line into a `Vec<&str>`.
 fn with_read_range(
     access: &Access,
     path: &str,
     start: usize,
     end: Option<usize>,
-    render: impl FnOnce(&[&str], usize) -> String,
+    numbers: LineNumbers,
 ) -> Result<String, VfsError> {
     let contents = access.read_string(path)?;
-    let lines: Vec<&str> = contents.split_inclusive('\n').collect();
-    let Some((start, end)) = resolve_line_range(path, lines.len(), start, end)? else {
+    if start == 0 {
+        return Err(VfsError::InvalidRange {
+            path: path.to_owned(),
+            reason: "start must be at least 1",
+        });
+    }
+    let mut line_count = 0usize;
+    let mut offset = 0usize;
+    let mut start_byte = 0usize;
+    let mut end_byte = 0usize;
+    let requested_end = end.unwrap_or(usize::MAX);
+    for line in contents.split_inclusive('\n') {
+        line_count += 1;
+        if line_count == start {
+            start_byte = offset;
+        }
+        offset += line.len();
+        if line_count >= start && line_count <= requested_end {
+            end_byte = offset;
+        }
+    }
+    let Some((start, effective_end)) = resolve_line_range(path, line_count, start, end)? else {
         return Ok(String::new());
     };
-    Ok(render(&lines[start - 1..end], start))
+    let slice = &contents[start_byte..end_byte];
+    Ok(match numbers {
+        LineNumbers::Omitted => strip_line_ending(slice).to_owned(),
+        LineNumbers::Prefixed => number_lines_from(slice, start, effective_end),
+    })
 }
 
 /// Resolves 1-based inclusive bounds against `line_count` into the
@@ -113,33 +134,23 @@ fn resolve_line_range(
     Ok(Some((start, end)))
 }
 
-/// Joins raw `split_inclusive('\n')` lines verbatim, keeping internal `\r\n`
-/// endings intact and stripping only the trailing line ending on the final
-/// line.
-fn join_verbatim(lines: &[&str], _: usize) -> String {
-    let mut out = lines.concat();
-    let trimmed = strip_line_ending(&out).len();
-    out.truncate(trimmed);
-    out
-}
-
 fn strip_line_ending(line: &str) -> &str {
     line.strip_suffix("\r\n")
         .or_else(|| line.strip_suffix('\n'))
         .unwrap_or(line)
 }
 
-/// Renders `lines` numbered absolutely from `start`, each number
-/// right-aligned to the width of the largest emitted number, followed by
+/// Renders the lines in `slice` numbered absolutely from `start` through
+/// `last`, each number right-aligned to the width of `last`, followed by
 /// `"| "`; lines are joined with `"\n"` and there is no trailing newline.
-fn number_lines_from(lines: &[&str], start: usize) -> String {
-    if lines.is_empty() {
+fn number_lines_from(slice: &str, start: usize, last: usize) -> String {
+    if slice.is_empty() {
         return String::new();
     }
-    let last = start + lines.len() - 1;
-    let width = last.to_string().len();
-    let mut out = String::new();
-    for (index, line) in lines.iter().enumerate() {
+    let count = last - start + 1;
+    let width = (last.ilog10() as usize) + 1;
+    let mut out = String::with_capacity(slice.len() + count * (width + 2));
+    for (index, line) in slice.split_inclusive('\n').enumerate() {
         if index > 0 {
             out.push('\n');
         }

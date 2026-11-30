@@ -3,6 +3,7 @@
 //! before another's.
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -244,16 +245,22 @@ impl Scope {
     pub(super) fn attach(&self, id: ExecId, path: &VfsPath) -> Result<(), VfsError> {
         self.refuse_if_closed(path)?;
         let mut inner = self.lock();
-        if let Some(identity) = inner.identities.get_mut(&id) {
-            identity.refuse_if_ended(path)?;
-            identity.refs += 1;
-        } else {
-            let ordinal = inner.next_ordinal;
-            inner.next_ordinal += 1;
-            inner
-                .identities
-                .insert(id, Identity::fresh(ordinal, Arc::new(HashMap::new()), None));
-            self.live.fetch_add(1, Ordering::AcqRel);
+        let ScopeInner {
+            identities,
+            next_ordinal,
+        } = &mut *inner;
+        match identities.entry(id) {
+            Entry::Occupied(mut entry) => {
+                let identity = entry.get_mut();
+                identity.refuse_if_ended(path)?;
+                identity.refs += 1;
+            }
+            Entry::Vacant(entry) => {
+                let ordinal = *next_ordinal;
+                *next_ordinal += 1;
+                entry.insert(Identity::fresh(ordinal, Arc::new(HashMap::new()), None));
+                self.live.fetch_add(1, Ordering::AcqRel);
+            }
         }
         Ok(())
     }
@@ -350,14 +357,36 @@ impl Scope {
     /// no operation for `child` is admitted after this returns.
     pub(crate) fn end(&self, owner: Option<ExecId>, child: ExecId) {
         let mut inner = self.lock();
-        let Some(child_identity) = inner.identities.get_mut(&child) else {
+        if let Some(owner) = owner
+            && owner != child
+            && let [Some(owner_identity), Some(child_identity)] =
+                inner.identities.get_disjoint_mut([&owner, &child])
+        {
+            child_identity.ended = true;
+            let child_own = child_identity.own;
+            child_identity.own = child_own.next();
+            let child_seen = std::mem::take(&mut child_identity.seen);
+            // Drop the child's shared `Arc` before `Arc::make_mut` when both
+            // still point to the same map so `owner_identity.seen` mutates in
+            // place without cloning the entire `HashMap`.
+            let extra_seen = if Arc::ptr_eq(&owner_identity.seen, &child_seen) {
+                drop(child_seen);
+                None
+            } else {
+                Some(child_seen)
+            };
+            merge_into(
+                owner,
+                owner_identity,
+                child,
+                child_own,
+                child_identity.forked.as_deref(),
+                extra_seen.as_ref(),
+            );
             return;
-        };
-        child_identity.ended = true;
-        if let Some(owner) = owner {
-            inner.merge(owner, child);
         }
         if let Some(child_identity) = inner.identities.get_mut(&child) {
+            child_identity.ended = true;
             child_identity.seen = Arc::default();
         }
     }
@@ -404,21 +433,24 @@ impl ScopeInner {
     /// advances `child`'s own entry so later work by a live child stays
     /// unordered until joined again, and merges the snapshot into `owner`.
     fn merge(&mut self, owner: ExecId, child: ExecId) {
-        if owner == child || !self.identities.contains_key(&owner) {
+        if owner == child {
             return;
         }
-        let Some(child_identity) = self.identities.get_mut(&child) else {
+        let [Some(owner_identity), Some(child_identity)] =
+            self.identities.get_disjoint_mut([&owner, &child])
+        else {
             return;
         };
-        let child_view = View {
-            id: child,
-            ordinal: child_identity.ordinal,
-            own: child_identity.own,
-            seen: Arc::clone(&child_identity.seen),
-            forked: child_identity.forked.clone(),
-        };
-        child_identity.own = child_identity.own.next();
-        self.merge_view(owner, &child_view);
+        let child_own = child_identity.own;
+        child_identity.own = child_own.next();
+        merge_into(
+            owner,
+            owner_identity,
+            child,
+            child_own,
+            child_identity.forked.as_deref(),
+            Some(&child_identity.seen),
+        );
     }
 
     /// Merges `child_view`'s own entry, frozen fork chain, and seen map into
@@ -430,22 +462,46 @@ impl ScopeInner {
         let Some(owner_identity) = self.identities.get_mut(&owner) else {
             return;
         };
-        let owner_seen = Arc::make_mut(&mut owner_identity.seen);
-        // The child's own entry...
-        let slot = owner_seen.entry(child_view.id).or_insert(Clock::ZERO);
-        *slot = (*slot).max(child_view.own);
-        // ...its frozen fork chain - the owner's own entry in the chain
-        // is never newer than the owner's, so it is skipped - ...
-        let mut edge = child_view.forked.as_deref();
-        while let Some(record) = edge {
-            if record.parent != owner {
-                let slot = owner_seen.entry(record.parent).or_insert(Clock::ZERO);
-                *slot = (*slot).max(record.clock);
-            }
-            edge = record.prev.as_deref();
+        merge_into(
+            owner,
+            owner_identity,
+            child_view.id,
+            child_view.own,
+            child_view.forked.as_deref(),
+            Some(&child_view.seen),
+        );
+    }
+}
+
+/// Merges `child`'s own entry, frozen fork chain, and optional seen map into
+/// `owner_identity`'s seen map, skipping the seen-map walk when both point to
+/// the same `Arc`.
+fn merge_into(
+    owner: ExecId,
+    owner_identity: &mut Identity,
+    child: ExecId,
+    child_own: Clock,
+    child_forked: Option<&ForkEdge>,
+    child_seen: Option<&Arc<HashMap<ExecId, Clock>>>,
+) {
+    let same_seen = child_seen.is_some_and(|seen| Arc::ptr_eq(&owner_identity.seen, seen));
+    let owner_seen = Arc::make_mut(&mut owner_identity.seen);
+    // The child's own entry...
+    let slot = owner_seen.entry(child).or_insert(Clock::ZERO);
+    *slot = (*slot).max(child_own);
+    // ...its frozen fork chain - the owner's own entry in the chain
+    // is never newer than the owner's, so it is skipped - ...
+    let mut edge = child_forked;
+    while let Some(record) = edge {
+        if record.parent != owner {
+            let slot = owner_seen.entry(record.parent).or_insert(Clock::ZERO);
+            *slot = (*slot).max(record.clock);
         }
-        // ...and its shared seen map.
-        for (&other, &other_clock) in child_view.seen.iter() {
+        edge = record.prev.as_deref();
+    }
+    // ...and its shared seen map when distinct from the owner's own map.
+    if !same_seen && let Some(seen) = child_seen {
+        for (&other, &other_clock) in seen.iter() {
             if other == owner {
                 continue;
             }

@@ -7,7 +7,6 @@ use std::sync::Arc;
 
 use super::claims::{ClaimsTables, Epoch, PRUNE_AT, RegionClaims};
 use super::scope::{Clock, ScopeId, View};
-use crate::path::VfsPath;
 use crate::traits::ExecId;
 
 /// Prunes the tables: drops every claim of an ended or dead scope,
@@ -19,7 +18,7 @@ use crate::traits::ExecId;
 pub(super) fn prune(tables: &mut ClaimsTables) {
     prune_dead_scopes(tables);
     prune_ordered_epochs(tables);
-    let occupied = |_: &VfsPath, region: &mut RegionClaims| {
+    let occupied = |_: &Arc<str>, region: &mut RegionClaims| {
         region.write.is_some() || !region.reads.is_empty() || !region.created.is_empty()
     };
     tables.paths.retain(occupied);
@@ -120,14 +119,15 @@ fn prune_ordered_epochs(tables: &mut ClaimsTables) {
                 .all(|view| epoch.clock <= view.seen_clock(epoch.id))
         })
     };
-    let prune_region = |region: &mut RegionClaims| {
+    let mut kept: HashMap<ScopeId, Epoch> = HashMap::new();
+    let mut prune_region = |region: &mut RegionClaims| {
         if let Some((scope_id, epoch)) = &mut region.write
             && ordered_before_everyone(*scope_id, *epoch)
         {
             epoch.clock = Clock::ZERO;
         }
-        collapse_ordered(&mut region.reads, &ordered_before_everyone);
-        collapse_ordered(&mut region.created, &ordered_before_everyone);
+        collapse_ordered(&mut region.reads, &ordered_before_everyone, &mut kept);
+        collapse_ordered(&mut region.created, &ordered_before_everyone, &mut kept);
     };
     for region in tables.paths.values_mut() {
         prune_region(region);
@@ -151,8 +151,11 @@ fn prune_ordered_epochs(tables: &mut ClaimsTables) {
 fn collapse_ordered(
     epochs: &mut HashMap<ExecId, (ScopeId, u64, Clock)>,
     ordered: &impl Fn(ScopeId, Epoch) -> bool,
+    kept: &mut HashMap<ScopeId, Epoch>,
 ) {
-    let mut kept: HashMap<ScopeId, Epoch> = HashMap::new();
+    if epochs.is_empty() {
+        return;
+    }
     epochs.retain(|&id, &mut (scope_id, ordinal, clock)| {
         let epoch = Epoch { id, ordinal, clock };
         if !ordered(scope_id, epoch) {
@@ -166,7 +169,7 @@ fn collapse_ordered(
         }
         false
     });
-    for (scope_id, epoch) in kept {
+    for (scope_id, epoch) in kept.drain() {
         epochs.insert(epoch.id, (scope_id, epoch.ordinal, Clock::ZERO));
     }
 }
