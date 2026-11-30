@@ -351,7 +351,8 @@ impl EntryPack {
 /// returns RV_ERR_REFUSED, or RV_ERR_MISUSE for a `ctx` it doesn't answer
 /// or a second refusal.
 pub(crate) unsafe extern "C" fn refuse(ctx: *mut c_void, reason: RvStr) -> RvStatus {
-    session::refuse(ctx, &PACK_NEW, reason)
+    // SAFETY: the contract makes `reason` readable for its length during this call.
+    unsafe { session::refuse(ctx, &PACK_NEW, reason) }
 }
 
 /// Records one tool the instance adds, validated; returns RV_OK or
@@ -373,7 +374,8 @@ pub(crate) unsafe extern "C" fn add_tool(ctx: *mut c_void, info: *const RvToolIn
 /// RV_ERR_REFUSED, or RV_ERR_MISUSE for a `ctx` it doesn't answer or a
 /// second refusal.
 pub(crate) unsafe extern "C" fn render_refuse(ctx: *mut c_void, reason: RvStr) -> RvStatus {
-    session::refuse(ctx, &PACK_RENDER, reason)
+    // SAFETY: the contract makes `reason` readable for its length during this call.
+    unsafe { session::refuse(ctx, &PACK_RENDER, reason) }
 }
 
 /// Records one tool the render lists, validated; returns RV_OK or

@@ -211,13 +211,17 @@ pub(crate) fn answer(
 /// Records the Plugin's refusal of the open call of `family`, validated;
 /// returns RV_ERR_REFUSED, or RV_ERR_MISUSE for a `ctx` it doesn't answer
 /// or a second refusal.
-pub(crate) fn refuse(ctx: *mut c_void, family: &Family, reason: RvStr) -> RvStatus {
+///
+/// # Safety
+/// When `reason.ptr` is non-NULL and `reason.len` is nonzero, `reason.ptr`
+/// must point to `reason.len` readable bytes for the duration of this call.
+pub(crate) unsafe fn refuse(ctx: *mut c_void, family: &Family, reason: RvStr) -> RvStatus {
     answer(ctx, family, |session| {
         if session.refusal.is_some() {
             return Err("refuse was called twice");
         }
-        // SAFETY: the contract makes `reason` valid for its length during
-        // this call.
+        // SAFETY: the caller guarantees `reason.ptr` is readable for
+        // `reason.len` bytes for the duration of this call.
         session.refusal = Some(unsafe { REASON.read(reason) }?);
         Ok(RV_ERR_REFUSED)
     })

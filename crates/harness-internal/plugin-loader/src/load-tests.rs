@@ -262,4 +262,9 @@ fn a_library_without_runvil_plugin_fails_as_a_missing_entry_point() {
         error.message.starts_with("runvil_plugin is missing: "),
         "{error}"
     );
+    #[cfg(windows)]
+    assert!(
+        error.message.contains("os error 127"),
+        "expected Windows GetProcAddress OS cause via Error::with_cause: {error}"
+    );
 }

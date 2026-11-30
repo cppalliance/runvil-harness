@@ -92,7 +92,7 @@ pub fn insert_plugin_file(
         Ok(path) => report.insert_library(packs, &path, resources),
         Err(error) => {
             let failure =
-                make_load_error("open", format!("the library could not be opened: {error}"));
+                make_load_error("open", "the library could not be opened").with_cause(&error);
             report.failures.push(with_path(failure, path));
         }
     }
