@@ -4,7 +4,7 @@
 
 use gateway_client::{SecretString, fetch_models};
 use runvil::ErrorCode;
-use runvil::model::ModelCatalog;
+use runvil::model::{ModelCatalog, ThinkingMode};
 
 use super::*;
 
@@ -221,4 +221,30 @@ async fn fetch_model_catalog_keeps_an_invalid_id_out_of_the_message() {
     let message = err.to_string();
     assert!(!message.contains("smuggled"), "got {err:?}");
     assert!(!message.contains('\u{7}'), "got {err:?}");
+}
+
+#[test]
+fn catalog_from_builds_a_large_catalog_in_linear_time() {
+    use std::time::{Duration, Instant};
+
+    use gateway_client::{Model, Thinking};
+
+    let count = 25_000_usize;
+    let models: Vec<Model> = (0..count)
+        .map(|i| Model {
+            id: format!("model-{i:06}"),
+            description: "d".to_owned(),
+            context: Some(4096),
+            thinking: Some(Thinking::Never),
+            provider: None,
+        })
+        .collect();
+    let started = Instant::now();
+    let catalog = catalog_from(models).expect("distinct models build catalog");
+    let elapsed = started.elapsed();
+    assert_eq!(catalog.models().len(), count);
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "catalog_from took {elapsed:?} for {count} models (expected linear time)"
+    );
 }

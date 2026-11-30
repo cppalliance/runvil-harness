@@ -3,9 +3,9 @@
 
 use std::num::NonZeroU32;
 
-use gateway_client::{Model, Thinking, escape_controls};
+use gateway_client::{Model, escape_controls};
 use runvil::Error;
-use runvil::model::{ModelCatalog, ModelId, ModelInfo, ThinkingMode};
+use runvil::model::{ModelCatalog, ModelId, ModelInfo};
 
 use crate::convert::IntoEngine;
 use crate::fail::{make_malformed_error, with_detail};
@@ -58,18 +58,6 @@ pub(crate) fn catalog_from(models: Vec<Model>) -> Result<ModelCatalog, Error> {
             &escape_controls(&error.to_string(), MAX_CATALOG_ERROR_BODY),
         )
     })
-}
-
-impl IntoEngine for Thinking {
-    type Engine = ThinkingMode;
-
-    fn into_engine(self) -> ThinkingMode {
-        match self {
-            Thinking::Never => ThinkingMode::Never,
-            Thinking::Always => ThinkingMode::Always,
-            Thinking::Switchable => ThinkingMode::Switchable,
-        }
-    }
 }
 
 #[cfg(test)]

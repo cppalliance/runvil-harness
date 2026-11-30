@@ -10,18 +10,19 @@
 
 use gateway_client::{
     ClientTiming as WireTiming, Error as WireError, ErrorKind, Options, Outcome, Reply,
-    StreamDelta, Tool, Usage as WireUsage,
+    StreamDelta, Thinking, Tool, Usage as WireUsage,
 };
 use runvil::harness::Delta;
 use runvil::metrics::{CallMetrics, ClientTiming, Usage};
 use runvil::model::{
-    Completion, CompletionOptions, CompletionResult, RawExchange, ToolCall, ToolSchema,
+    Completion, CompletionOptions, CompletionResult, RawExchange, ThinkingMode, ToolCall,
+    ToolSchema,
 };
 use runvil::{Error, ErrorCode, ErrorFact};
 use serde_json::Value;
 
 use crate::fail::decoded;
-use crate::metrics::{parse_llama_timings, parse_section, parse_vllm_metrics};
+use crate::metrics::{bound_diagnostic, parse_llama_timings, parse_section, parse_vllm_metrics};
 
 /// A client value and the Engine value it becomes.
 pub(crate) trait IntoEngine {
@@ -90,7 +91,17 @@ impl IntoEngine for WireError {
     type Engine = Error;
 
     fn into_engine(self) -> Error {
-        let mut mapped = Error::new(self.kind.into_engine(), self.message, self.summary);
+        let (message, prose) = if self.kind == ErrorKind::MalformedResponse
+            && self.summary.contains("duplicate tool call id ")
+            && self.summary.ends_with(" within one turn")
+        {
+            let fixed = "the model backend sent a reply that could not be understood: \
+                         duplicate tool call id within one turn";
+            (fixed.to_owned(), fixed.to_owned())
+        } else {
+            (self.message, self.summary)
+        };
+        let mut mapped = Error::new(self.kind.into_engine(), message, prose);
         if let Some(reason) = self.reason {
             mapped.facts.insert(ErrorFact::Reason, Value::from(reason));
         }
@@ -221,8 +232,13 @@ impl TryIntoEngine for Reply {
         };
 
         // The model and usage diagnostics came from the client, in today's
-        // order. The llama.cpp and vLLM sections come next.
-        let mut diagnostics = self.diagnostics().to_vec();
+        // order. Bound and control-escape them before the llama.cpp and vLLM
+        // sections come next.
+        let mut diagnostics: Vec<String> = self
+            .diagnostics()
+            .iter()
+            .map(|line| bound_diagnostic(line))
+            .collect();
         let llama = parse_section(
             self.response(),
             "timings",
@@ -260,6 +276,18 @@ impl TryIntoEngine for Reply {
             self.request().clone(),
             self.response().clone(),
         )))
+    }
+}
+
+impl IntoEngine for Thinking {
+    type Engine = ThinkingMode;
+
+    fn into_engine(self) -> ThinkingMode {
+        match self {
+            Thinking::Never => ThinkingMode::Never,
+            Thinking::Always => ThinkingMode::Always,
+            Thinking::Switchable => ThinkingMode::Switchable,
+        }
     }
 }
 

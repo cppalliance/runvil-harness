@@ -101,3 +101,13 @@ fn an_empty_reply_keeps_its_finish_reason_as_an_engine_fact() {
         Some(&Value::from("stop"))
     );
 }
+
+#[test]
+fn thinking_modes_convert_exhaustively() {
+    use gateway_client::Thinking;
+    use runvil::model::ThinkingMode;
+
+    assert_eq!(Thinking::Never.into_engine(), ThinkingMode::Never);
+    assert_eq!(Thinking::Always.into_engine(), ThinkingMode::Always);
+    assert_eq!(Thinking::Switchable.into_engine(), ThinkingMode::Switchable);
+}

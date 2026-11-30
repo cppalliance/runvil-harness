@@ -250,8 +250,9 @@ impl ModelCatalog {
         models: impl IntoIterator<Item = ModelInfo>,
     ) -> std::result::Result<ModelCatalog, Error> {
         let models: Vec<ModelInfo> = models.into_iter().collect();
-        for (index, model) in models.iter().enumerate() {
-            if models[..index].iter().any(|prior| prior.id() == model.id()) {
+        let mut seen = std::collections::HashSet::with_capacity(models.len());
+        for model in &models {
+            if !seen.insert(model.id()) {
                 let identity = format!("{}/{}", model.id().server(), model.id().name());
                 return Err(make_invalid_id_error(
                     format!("duplicate model identity in catalog: {identity}"),
@@ -449,5 +450,33 @@ mod tests {
             .collect();
         let keys: Vec<ModelRole> = map.keys().copied().collect();
         assert_eq!(keys, ModelRole::ALL, "model_role keys follow the ALL order");
+    }
+
+    #[test]
+    fn large_model_catalog_constructs_and_catches_trailing_duplicate() {
+        let count = 25_000_usize;
+        let ctx = std::num::NonZeroU32::new(4096).expect("non-zero");
+        let models: Vec<ModelInfo> = (0..count)
+            .map(|i| {
+                ModelInfo::new(
+                    ModelId::gateway(format!("model-{i:06}")).expect("valid id"),
+                    "d",
+                    ctx,
+                    ThinkingMode::Never,
+                )
+            })
+            .collect();
+        let catalog = ModelCatalog::new(models.clone()).expect("distinct models build catalog");
+        assert_eq!(catalog.models().len(), count);
+
+        let mut dup = models;
+        dup.push(ModelInfo::new(
+            ModelId::gateway("model-000000").expect("valid id"),
+            "d",
+            ctx,
+            ThinkingMode::Never,
+        ));
+        let err = ModelCatalog::new(dup).expect_err("duplicate must fail");
+        assert!(err.to_string().contains("gateway/model-000000"), "{err}");
     }
 }

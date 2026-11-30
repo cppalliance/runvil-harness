@@ -212,3 +212,26 @@ async fn a_malformed_usage_section_degrades_and_leaves_the_other_sections() {
     assert!(metrics.llama.is_some(), "its sibling section survives");
     assert_eq!(completion.metadata_diagnostics().len(), 1);
 }
+
+#[tokio::test]
+async fn huge_and_control_char_usage_diagnostics_are_bounded_and_escaped() {
+    for payload in ["x".repeat(100_000), "\u{0007}".repeat(10_000)] {
+        let [text, stop] = text_and_stop();
+        let summary = json!({
+            "choices": [],
+            "usage": payload,
+        });
+        let completion = round_of(&[text, stop, summary]).await;
+        assert_eq!(completion.metadata_diagnostics().len(), 1);
+        let line = &completion.metadata_diagnostics()[0];
+        assert!(
+            line.chars().count() <= 2000,
+            "usage diagnostic too long: {} chars",
+            line.chars().count()
+        );
+        assert!(
+            !line.chars().any(char::is_control),
+            "usage diagnostic contains control chars: {line:?}"
+        );
+    }
+}
