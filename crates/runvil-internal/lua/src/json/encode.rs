@@ -162,13 +162,8 @@ fn not_data(kind: &str) -> String {
 
 /// Why a sealed view whose data cannot be read, labelled by `label`,
 /// cannot be encoded.
-fn unreadable(label: Option<&str>) -> String {
-    match label {
-        Some(label) => {
-            format!("cannot be read ({label}); copy the fields you need into a plain table")
-        }
-        None => "cannot be read; copy the fields you need into a plain table".to_owned(),
-    }
+fn unreadable(label: &str) -> String {
+    format!("cannot be read ({label}); copy the fields you need into a plain table")
 }
 
 /// Why a table nested past the depth limit cannot be encoded.
@@ -190,6 +185,7 @@ struct Encoder<'a> {
     /// Whether a float with no fractional part stays a float.
     keeps_floats: bool,
     debug: bool,
+    lua: &'a Lua,
     marker: Table,
     path: Vec<Value>,
     tables: Vec<*const c_void>,
@@ -204,6 +200,7 @@ impl<'a> Encoder<'a> {
             target: None,
             keeps_floats: false,
             debug,
+            lua,
             marker: lua.array_metatable(),
             path: Vec::new(),
             tables: Vec::new(),
@@ -245,19 +242,6 @@ impl<'a> Encoder<'a> {
             .iter()
             .fold(root, |shown, key| key_path(&shown, key));
         author_refusal(format!("{shown} {failure}"))
-    }
-
-    /// The text of an unreadable view's label, whose bytes are spent
-    /// before they are copied: in debug mode each such view of a value
-    /// gets a placeholder with the label in it, and many views can share
-    /// one long label.
-    fn label_text(&mut self, label: Option<LuaString>) -> mlua::Result<Option<String>> {
-        label
-            .map(|label| {
-                self.charge_bytes(label.as_bytes().len())?;
-                Ok(label.to_string_lossy())
-            })
-            .transpose()
     }
 
     /// `placeholder` in debug mode, or the error for `failure`.
@@ -314,17 +298,12 @@ impl<'a> Encoder<'a> {
     /// Encodes `table` at `level`, reading through a sealed view to its
     /// data table, which counts for the cycle and depth checks instead.
     fn table(&mut self, table: &Table, level: usize) -> mlua::Result<Json> {
-        let data = match self.resolve(table)? {
+        let data = match unseal(self.lua, table)? {
             Unsealed::Data(data) => data,
             Unsealed::Unreadable(label) => {
-                let label = self.label_text(label)?;
-                let placeholder = match &label {
-                    Some(label) => format!("[cannot read: {label}]"),
-                    None => "[cannot read]".to_owned(),
-                };
-                return self.fail(&unreadable(label.as_deref()), placeholder);
+                let placeholder = format!("[cannot read: {label}]");
+                return self.fail(&unreadable(&label), placeholder);
             }
-            Unsealed::Loop => return self.fail(CYCLE, "[cycle]".to_owned()),
         };
         let pointer = data.to_pointer();
         if self.tables.contains(&pointer) {
@@ -431,13 +410,9 @@ impl<'a> Encoder<'a> {
     /// The items of `json.encode_lines`'s list argument, each encoded at
     /// level 1 while the list stays on the cycle path.
     fn items(&mut self, list: &Table) -> mlua::Result<Vec<Json>> {
-        let data = match self.resolve(list)? {
+        let data = match unseal(self.lua, list)? {
             Unsealed::Data(data) => data,
-            Unsealed::Unreadable(label) => {
-                let label = self.label_text(label)?;
-                return Err(self.error(&unreadable(label.as_deref())));
-            }
-            Unsealed::Loop => return Err(self.error(CYCLE)),
+            Unsealed::Unreadable(label) => return Err(self.error(&unreadable(&label))),
         };
         // Only integer keys reach the list below, and they hold no
         // reference, so `held` has nothing to add for this table.
@@ -458,19 +433,6 @@ impl<'a> Encoder<'a> {
         let items = self.list(&data, keys, 0);
         self.tables.pop();
         items
-    }
-}
-
-impl Encoder<'_> {
-    /// Reads `table` through sealed views (see [`unseal`]). Each hop to
-    /// another view spends one value of the budget.
-    fn resolve(&mut self, table: &Table) -> mlua::Result<Unsealed> {
-        let (prefix, target, budget) = (self.prefix, self.target, &mut self.budget);
-        unseal(table, || {
-            budget
-                .charge_node()
-                .map_err(|TooLarge| too_large_for(prefix, target))
-        })
     }
 }
 

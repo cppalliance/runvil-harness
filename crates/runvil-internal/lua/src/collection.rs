@@ -44,7 +44,7 @@ pub(crate) fn collection_members(lua: &Lua, collection: &Value) -> Result<Table>
             collection.type_name()
         )));
     };
-    let table = &view_data(table).map_err(error::make_lua_error)?;
+    let table = &view_data(lua, table).map_err(error::make_lua_error)?;
     let border = listed(table).map_err(error::make_lua_error)?;
     let members = lua
         .create_table_with_capacity(border, 0)
@@ -308,10 +308,15 @@ mod tests {
     #[test]
     fn collection_members_enumerates_a_view_as_the_table_it_stands_for() {
         let lua = mlua::Lua::new();
-        let items = members_json(
-            &lua,
-            "return setmetatable({}, { __index = { 'a', 'b', extra = 'c' }, __metatable = 'view' })",
+        let data = eval(&lua, "return { 'a', 'b', extra = 'c' }");
+        let view = Value::Table(
+            crate::proxy::read_only_proxy(&lua, data, |_| "read-only".to_owned(), "view")
+                .expect("engine view builds"),
         );
+        let members = collection_members(&lua, &view).expect("the collection enumerates");
+        let items: Vec<serde_json::Value> = lua
+            .from_value(Value::Table(members))
+            .expect("members are JSON data");
         assert_eq!(
             items,
             vec![
@@ -541,9 +546,10 @@ mod tests {
             render_item_value(&lua, text).expect("a string renders"),
             "alpha"
         );
-        let view = eval(
-            &lua,
-            "return setmetatable({}, { __index = { key = 'alpha', value = 1 }, __metatable = 'view' })",
+        let view_data = eval(&lua, "return { key = 'alpha', value = 1 }");
+        let view = Value::Table(
+            crate::proxy::read_only_proxy(&lua, view_data, |_| "read-only".to_owned(), "view")
+                .expect("engine view builds"),
         );
         assert_eq!(
             render_item_value(&lua, view).expect("a view renders as its data"),

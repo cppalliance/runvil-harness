@@ -155,13 +155,10 @@ fn unreadable_sealed_views_become_cannot_read_placeholders() {
     let vm = json_vm();
     for (value, text) in [
         ("sys", r#""[cannot read: sys is sealed]""#),
+        ("{ s = sys }", r#"{"s":"[cannot read: sys is sealed]"}"#),
         (
-            "{ s = setmetatable({}, { __index = function() end, __metatable = {} }) }",
-            r#"{"s":"[cannot read]"}"#,
-        ),
-        (
-            "setmetatable({}, { __index = function() end, __metatable = false })",
-            r#""[cannot read]""#,
+            "tools.packs",
+            r#""[cannot read: tools.packs is read-only]""#,
         ),
     ] {
         assert_eq!(debug_text(&vm, value), text, "{value}");

@@ -22,7 +22,7 @@
 -- reports whether a value is a model handle.
 local yield, var_snapshot, helpers,
   collection_members, render_item,
-  get_selection, set_selection, is_model_handle = ...
+  get_selection, set_selection, is_model_handle, register_view = ...
 
 local raise, fail = helpers.raise, helpers.fail
 
@@ -45,12 +45,14 @@ local error, ipairs = error, ipairs
 local function fanout_result(item, text, ok, exhausted)
   local fields = { text = text, ok = ok, item = item, exhausted = exhausted }
   local function render() return text end
-  return setmetatable({}, {
+  local proxy = setmetatable({}, {
     __index = fields,
     __newindex = function() error("tasks.fanout results are read-only", 2) end,
     __tostring = render,
     __metatable = { __tostring = render },
   })
+  register_view(proxy, fields)
+  return proxy
 end
 
 -- The incomplete stub an exhausted arm's slot receives: one stuck arm must

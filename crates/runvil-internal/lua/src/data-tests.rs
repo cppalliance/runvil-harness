@@ -264,9 +264,23 @@ fn a_value_nested_past_the_depth_limit_is_refused_and_a_shallower_one_reads_back
     );
 }
 
+/// Installs an `engine_view(t)` helper global on `lua` that wraps `t` in a
+/// real registered Engine view via [`crate::proxy::read_only_proxy`].
+fn install_engine_view(lua: &Lua) {
+    let helper = lua
+        .create_function(|lua, index: Value| {
+            crate::proxy::read_only_proxy(lua, index, |_| "read-only".to_owned(), "view")
+        })
+        .expect("engine_view helper builds");
+    lua.globals()
+        .raw_set("engine_view", helper)
+        .expect("engine_view installs");
+}
+
 #[test]
 fn a_table_that_holds_itself_through_a_view_is_refused() {
     let lua = Lua::new();
+    install_engine_view(&lua);
     // The conversion reads a copy of the data of a view, and in the copy
     // `top` is a table it has not met.
     assert_eq!(
@@ -274,7 +288,7 @@ fn a_table_that_holds_itself_through_a_view_is_refused() {
             &lua,
             "local top = {}\n\
              local data = { top = top }\n\
-             top.view = setmetatable({}, { __metatable = false, __index = data })\n\
+             top.view = engine_view(data)\n\
              return top"
         ),
         "recursive table detected"
@@ -286,21 +300,18 @@ fn a_table_that_holds_itself_through_a_view_is_refused() {
     // that a 64 KiB heap gives it.
     let views = |value: &str| {
         format!(
-            "local function view(t)\n\
-               return setmetatable({{}}, {{ __metatable = false, __index = t }})\n\
-             end\n\
-             local data = {{}}\n\
-             data.a, data.b = view(data), view(data)\n\
+            "local data = {{}}\n\
+             data.a, data.b = engine_view(data), engine_view(data)\n\
              return {value}"
         )
     };
     lua.set_app_data(HeapCeiling(64 * 1024));
     assert_eq!(
-        refusal(&lua, &views("view(data)")),
+        refusal(&lua, &views("engine_view(data)")),
         "recursive table detected"
     );
     assert_eq!(
-        converted(&lua, &views("{ 'a', x = view(data) }")),
+        converted(&lua, &views("{ 'a', x = engine_view(data) }")),
         json!(["a"])
     );
 }
@@ -308,38 +319,32 @@ fn a_table_that_holds_itself_through_a_view_is_refused() {
 #[test]
 fn a_value_is_walked_a_second_time_only_for_a_view_whose_data_is_read() {
     // The second walk makes the copies. A value with no view needs none,
-    // and neither does one whose view only a function can read, or whose
-    // view leads back to itself: such a view is the empty table it is.
+    // and neither does one whose view only a function can read, or a plain
+    // author proxy with `__metatable` (which is not an Engine view).
     let lua = Lua::new();
+    install_engine_view(&lua);
     for (source, walks, data) in [
         ("return { 1, { a = 'b' } }", 1, json!([1, { "a": "b" }])),
+        ("return { engine_view(function() end) }", 1, json!([{}])),
         (
-            "return { setmetatable({}, { __metatable = false, __index = function() end }) }",
+            "return { setmetatable({}, { __metatable = 'fake', __index = { a = 'b' } }) }",
             1,
             json!([{}]),
         ),
         (
-            "local meta = { __metatable = false }\n\
-             local view = setmetatable({}, meta)\n\
-             meta.__index = view\n\
-             return { view }",
-            1,
-            json!([{}]),
-        ),
-        (
-            "return { setmetatable({}, { __metatable = false, __index = { a = 'b' } }) }",
+            "return { engine_view({ a = 'b' }) }",
             2,
             json!([{ "a": "b" }]),
         ),
         // A table that the walk reads after the view, beside it or inside
         // its data, leaves the view to be copied.
         (
-            "return { setmetatable({}, { __metatable = false, __index = { 'x' } }), { 'y' } }",
+            "return { engine_view({ 'x' }), { 'y' } }",
             2,
             json!([["x"], ["y"]]),
         ),
         (
-            "return setmetatable({}, { __metatable = false, __index = { inner = { 1, 2 } } })",
+            "return engine_view({ inner = { 1, 2 } })",
             2,
             json!({ "inner": [1, 2] }),
         ),
@@ -588,73 +593,17 @@ fn text_past_the_byte_budget_is_too_large_with_a_fault_and_without_in_every_vm()
 }
 
 #[test]
-fn a_shared_chain_of_views_is_too_large_by_its_views_alone() {
-    // Both walks spend one value for each view on the way to a table, once
-    // for each reference to the first of them. 1,024 references to a chain
-    // of 1,000 views are more values than the 524,288 of a 4 MiB heap,
-    // with a fault beside them or without.
-    let lua = Lua::new();
-    lua.set_app_data(HeapCeiling(4 * 1024 * 1024));
-    for fault in ["", "f = function() end"] {
-        let shared = format!(
-            "local chain = {{}}\n\
-             for _ = 1, 1000 do\n\
-               chain = setmetatable({{}}, {{ __index = chain, __metatable = false }})\n\
-             end\n\
-             local t = {{ chain }}\n\
-             for _ = 1, 10 do t = {{ t, t }} end\n\
-             return {{ t = t, {fault} }}"
-        );
-        assert_eq!(
-            refusal(&lua, &shared),
-            "the value is too large to convert",
-            "{fault}"
-        );
-    }
-    // One value for each view and no more: the 100 values of a heap of 800
-    // bytes are those of a table behind 99 views, and not of one behind
-    // 100.
-    lua.set_app_data(HeapCeiling(800));
-    let behind = |views: usize, value: &str| {
-        format!(
-            "local chain = {{}}\n\
-             for _ = 1, {views} do\n\
-               chain = setmetatable({{}}, {{ __index = chain, __metatable = false }})\n\
-             end\n\
-             return {value}"
-        )
-    };
-    assert_eq!(converted(&lua, &behind(99, "chain")), json!({}));
-    assert_eq!(
-        refusal(&lua, &behind(100, "chain")),
-        "the value is too large to convert"
-    );
-    // The same in a table that the conversion does not read, one that a
-    // list holds under a name: the list and its item are two values more.
-    assert_eq!(
-        converted(&lua, &behind(97, "{ 'a', x = chain }")),
-        json!(["a"])
-    );
-    for item in ["'a'", "function() end"] {
-        assert_eq!(
-            refusal(&lua, &behind(98, &format!("{{ {item}, x = chain }}"))),
-            "the value is too large to convert",
-            "{item}"
-        );
-    }
-}
-
-#[test]
 fn a_read_that_fails_is_returned_as_it_is_whatever_fault_the_value_has() {
     // The copy of the view's data does not fit the memory that is left,
     // which Lua reports. The value holds a function too, which has no
     // JSON form, and no walk looks for that fault after the read failed.
     let lua = Lua::new();
+    install_engine_view(&lua);
     let held = value(
         &lua,
         "local data = {}\n\
          for i = 1, 50000 do data[i] = 'x' end\n\
-         local view = setmetatable({}, { __index = data, __metatable = false })\n\
+         local view = engine_view(data)\n\
          return { fault = function() end, view = view }",
     );
     lua.set_memory_limit(lua.used_memory() + 256 * 1024)
@@ -675,11 +624,12 @@ fn a_table_to_refuse_beside_a_view_too_large_to_copy_is_refused_in_every_order()
     // left never comes before the refusal.
     for _ in 0..16 {
         let lua = Lua::new();
+        install_engine_view(&lua);
         let held = value(
             &lua,
             "local data = {}\n\
              for i = 1, 50000 do data[i] = 'x' end\n\
-             local view = setmetatable({}, { __index = data, __metatable = false })\n\
+             local view = engine_view(data)\n\
              return { fault = { [2] = 1 }, view = view }",
         );
         lua.set_memory_limit(lua.used_memory() + 256 * 1024)

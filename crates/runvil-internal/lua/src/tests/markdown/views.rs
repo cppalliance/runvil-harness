@@ -221,32 +221,3 @@ fn a_shared_list_walked_past_the_budget_is_refused() {
         ],
     );
 }
-
-#[test]
-fn a_shared_chain_of_views_walked_past_the_budget_is_refused() {
-    // `chain` is 100 views over one block, so the read of it passes 100
-    // views. A list that holds it 2,000 times has 2,000 blocks and 200,000
-    // views in the walk, more than the 131,072 values a 1 MiB heap allows.
-    // The same count of the block itself is within it.
-    let vm = TestVm::new()
-        .limits(1024 * 1024, DEFAULT_LUA_LOG_EVENTS)
-        .shims()
-        .build();
-    vm.exec(
-        "local block = { kind = 'prose', source = 'a\\n' }\n\
-         local chain = block\n\
-         for _ = 1, 100 do\n\
-           chain = setmetatable({}, { __index = chain, __metatable = 'view' })\n\
-         end\n\
-         plain, viewed = {}, {}\n\
-         for i = 1, 2000 do plain[i], viewed[i] = block, chain end",
-    );
-    assert_values(&vm, &[("#markdown.render(plain)", "5999")]);
-    assert_raises(
-        &vm,
-        &[(
-            "markdown.render(viewed)",
-            "markdown.render: blocks are too large to walk",
-        )],
-    );
-}

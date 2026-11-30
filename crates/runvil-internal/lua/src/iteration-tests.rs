@@ -117,8 +117,18 @@ fn pairs_honors_a_pairs_metamethod() {
 #[test]
 fn pairs_and_next_walk_a_sealed_view_as_the_table_it_stands_for() {
     let vm = TestVm::new().build();
-    let source = "local view = setmetatable({}, {__index = {10, 20, extra = 'x'}, __metatable = 'view'}) \
-                  local out = {} \
+    let data = vm
+        .lua()
+        .load("return {10, 20, extra = 'x'}")
+        .eval::<Value>()
+        .expect("data table builds");
+    let view = crate::proxy::read_only_proxy(vm.lua(), data, |_| "read-only".to_owned(), "view")
+        .expect("engine view builds");
+    vm.lua()
+        .globals()
+        .raw_set("view", view)
+        .expect("view global sets");
+    let source = "local out = {} \
                   for k, v in pairs(view) do out[#out+1] = k .. ':' .. v end \
                   local first = next(view) \
                   out[#out+1] = 'first ' .. first \
@@ -133,6 +143,15 @@ fn pairs_and_next_walk_a_sealed_view_as_the_table_it_stands_for() {
             json!("first 1"),
             json!("last nil"),
         ]
+    );
+    // A hand-built author proxy with `__metatable` is not duck-typed as an Engine view.
+    assert_eq!(
+        sequence(
+            &vm,
+            "local fake = setmetatable({}, {__index = {10, 20}, __metatable = 'view'}) \
+             local out = {} for k in pairs(fake) do out[#out+1] = k end return out"
+        ),
+        Vec::<serde_json::Value>::new()
     );
 }
 

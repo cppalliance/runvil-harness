@@ -274,15 +274,6 @@ fn an_array_with_several_keys_outside_it_is_refused_for_the_same_one_in_every_vm
                  { __index = { [4] = 'web', [6] = 'web' } })",
                 "5",
             ),
-            // A view is read as the table behind it, whose `#t` has no
-            // part either: the `__len` of the view is not asked.
-            (
-                "(function() \
-                 local data = { [1] = 'web', [2] = 'web', [3] = 'web', [5] = 'web' } \
-                 return setmetatable({}, { __index = data, __metatable = false, \
-                 __len = function() return #data end }) end)()",
-                "5",
-            ),
         ] {
             assert_eq!(
                 root_text(&vm.eval_err(&format!("tools.offer({array})"))),
@@ -333,21 +324,27 @@ fn an_array_is_read_through_its_metamethods() {
         ["static:gh", "static:web/fetch"],
         "a negative length reads as no entries"
     );
-    // A view is read as the table behind it, by the entries that table
-    // holds: the `__len` of the view is not asked, and neither is a
-    // `__len` or an `__index` of the table behind it.
+    // A registered Engine view (such as a Pack prelude's sealed global) is
+    // read as the table behind it, by the entries that table holds: the
+    // `__len` and `__index` of the table behind it are not asked.
     let vm = lua_over(offer_set());
-    vm.exec(
-        "local data = setmetatable({ 'web/fetch', 'gh' }, {\n\
-           __len = function() error('the __len of the data was asked') end,\n\
-           __index = function() error('the __index of the data was asked') end,\n\
-         })\n\
-         tools.offer(setmetatable({}, {\n\
-           __metatable = false,\n\
-           __index = data,\n\
-           __len = function() error('the __len of the view was asked') end,\n\
-         }))",
-    );
+    let data = vm
+        .lua()
+        .load(
+            "return setmetatable({ 'web/fetch', 'gh' }, {\n\
+               __len = function() error('the __len of the data was asked') end,\n\
+               __index = function() error('the __index of the data was asked') end,\n\
+             })",
+        )
+        .eval::<mlua::Value>()
+        .expect("data builds");
+    let view = crate::proxy::read_only_proxy(vm.lua(), data, |_| "read-only".to_owned(), "view")
+        .expect("engine view builds");
+    vm.lua()
+        .globals()
+        .raw_set("view", view)
+        .expect("view global sets");
+    vm.exec("tools.offer(view)");
     assert_eq!(offers(&vm), ["static:web/fetch", "static:gh"]);
 }
 

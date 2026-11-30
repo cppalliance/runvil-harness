@@ -10,7 +10,7 @@ use serde_json::{Value as Json, json};
 
 use super::userdata::LuaToolHandle;
 use crate::order::FirstRefusal;
-use crate::proxy::{quoted, view_data_within};
+use crate::proxy::{quoted, view_data};
 use crate::walk_budget::{TooLarge, WalkBudget};
 
 /// Resolves the tool a script's `tools.call` names to its id.
@@ -115,7 +115,7 @@ pub(super) fn adhoc_params_schema(lua: &Lua, params: &Table) -> mlua::Result<Jso
     for pair in params.pairs::<Value, Value>() {
         let (key, spec) = pair?;
         budget.charge_node().map_err(too_large)?;
-        match adhoc_param(&mut budget, &key, &spec)? {
+        match adhoc_param(lua, &mut budget, &key, &spec)? {
             Ok(param) => {
                 if let Some(properties) = &mut properties {
                     properties.insert(param.name.to_string_lossy(), param.schema());
@@ -176,6 +176,7 @@ fn too_large(_: TooLarge) -> mlua::Error {
 /// Returns the failure of a spent budget or of a read, which ends the
 /// conversion, where a refusal waits for the entries left to read.
 fn adhoc_param(
+    lua: &Lua,
     budget: &mut WalkBudget,
     key: &Value,
     spec: &Value,
@@ -193,7 +194,7 @@ fn adhoc_param(
         return Ok(Err(error));
     }
     let shown = || quoted(&name.as_bytes());
-    let (ty, description) = match declared(budget, spec)? {
+    let (ty, description) = match declared(lua, spec)? {
         Declared::Typed(ty, description) => (ty, description),
         Declared::Other => {
             return Ok(Err(mlua::Error::external(format!(
@@ -242,15 +243,12 @@ enum Declared {
 
 /// What the parameter's value `spec` declares.
 ///
-/// An array is read raw, and a sealed view as the table it stands for, so
-/// the read runs no code of the author. The parameters are read in the
-/// order of Lua's own walk, which differs from one run to the next, and a
-/// metamethod could tell that order. Each view passed is charged to
-/// `budget`.
-fn declared(budget: &mut WalkBudget, spec: &Value) -> mlua::Result<Declared> {
+/// An array is read raw, and a registered Engine view as the table it
+/// stands for, so the read runs no code of the author.
+fn declared(lua: &Lua, spec: &Value) -> mlua::Result<Declared> {
     let spec = match spec {
         Value::String(ty) => return Ok(Declared::Typed(ty.clone(), None)),
-        Value::Table(spec) => view_data_within(spec, || budget.charge_node().map_err(too_large))?,
+        Value::Table(spec) => view_data(lua, spec)?,
         _ => return Ok(Declared::Other),
     };
     Ok(

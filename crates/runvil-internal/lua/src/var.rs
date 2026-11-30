@@ -10,7 +10,7 @@ use serde_json::Value as Json;
 use crate::error::{self, Result, author_refusal, make_lua_runtime_error};
 use crate::json::{NOT_UTF8, to_stored_json};
 use crate::plain_json::json_of;
-use crate::proxy::{index_step, key_path, key_step, name_step, view_len};
+use crate::proxy::{index_step, key_path, key_step, name_step, register_view, view_len};
 
 /// The registry key holding the `var` proxy's hidden data table.
 ///
@@ -201,6 +201,7 @@ fn guarded_table(
 ) -> mlua::Result<mlua::Table> {
     let proxy = lua.create_table()?;
     guarded_data.raw_set(proxy.clone(), data.clone())?;
+    register_view(lua, &proxy, Value::Table(data.clone()))?;
     let metatable = lua.create_table()?;
     metatable.set("__index", data.clone())?;
     metatable.set("__len", view_len(lua, &data)?)?;

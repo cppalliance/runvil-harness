@@ -387,6 +387,11 @@ fn fanout_shim(
         })
         .map_err(map_lua)?;
     let (get_selection, set_selection) = selection_captures(lua, selection)?;
+    let register_view = lua
+        .create_function(|lua, (proxy, fields): (Table, Table)| {
+            crate::proxy::register_view(lua, &proxy, Value::Table(fields))
+        })
+        .map_err(map_lua)?;
     FANOUT_PROGRAM
         .as_ref()
         .map_err(Clone::clone)?
@@ -400,6 +405,7 @@ fn fanout_shim(
             get_selection,
             set_selection,
             is_model_handle,
+            register_view,
         ))
         .map_err(map_lua)
 }

@@ -79,15 +79,16 @@ fn sys_cannot_be_read_and_debug_mode_names_its_label() {
         )
     );
     assert_eq!(
-        caught(
+        encoded(&vm, "json.encode(sys, { debug = true })"),
+        r#""[cannot read: sys is sealed]""#
+    );
+    // A hand-built author proxy with `__metatable` is not duck-typed as an Engine view.
+    assert_eq!(
+        encoded(
             &vm,
             "json.encode(setmetatable({}, { __index = function() end, __metatable = {} }))"
         ),
-        lua_error("json.encode: value cannot be read; copy the fields you need into a plain table")
-    );
-    assert_eq!(
-        encoded(&vm, "json.encode(sys, { debug = true })"),
-        r#""[cannot read: sys is sealed]""#
+        "{}"
     );
 }
 
@@ -123,7 +124,7 @@ fn a_table_whose_index_is_neither_a_table_nor_a_function_encodes_its_own_entries
         ),
         (
             "json.encode(setmetatable({}, { __index = { b = 2 }, __metatable = 'view' }))",
-            r#"{"b":2}"#,
+            "{}",
         ),
     ] {
         assert_eq!(encoded(&vm, call), text, "{call}");
@@ -133,11 +134,19 @@ fn a_table_whose_index_is_neither_a_table_nor_a_function_encodes_its_own_entries
 #[test]
 fn a_view_whose_data_table_contains_the_view_reports_the_cycle() {
     let vm = json_vm();
-    vm.exec(
-        "data = {}\n\
-         view = setmetatable({}, { __index = data, __metatable = 'view' })\n\
-         data.again = view",
-    );
+    let data = vm.lua().create_table().expect("data table builds");
+    let view = crate::proxy::read_only_proxy(
+        vm.lua(),
+        Value::Table(data.clone()),
+        |_| "read-only".to_owned(),
+        "view",
+    )
+    .expect("engine view builds");
+    data.raw_set("again", view.clone()).expect("cycle sets");
+    vm.lua()
+        .globals()
+        .raw_set("view", view)
+        .expect("view global sets");
     assert_eq!(
         caught(&vm, "json.encode(view)"),
         lua_error("json.encode: value.again contains itself")

@@ -2,19 +2,53 @@
 //! the chain's arguments and each table inside it, a sealed prelude
 //! global, and a prelude's `var` view - the key
 //! formatter their refusals and field paths share, and [`unseal`], which
-//! reads a table through such views without calling into Lua.
+//! resolves registered Engine views in O(1) via a weak-keyed registry table.
 //! [`view_len`] and [`view_data`] make a view measure and walk as the
 //! table it stands for.
 //! `tools.stats` and `tools.packs` build on the walkable [`read_only_walk`].
 //! Tool and Pack objects share [`registry_object`] and [`add_frozen_guard`].
 
-use std::collections::HashSet;
 use std::fmt;
 
 use mlua::{
-    AnyUserData, Function, Lua, LuaString, MaybeSend, MetaMethod, MultiValue, Table,
-    UserDataMethods, Value,
+    AnyUserData, Function, Lua, MaybeSend, MetaMethod, MultiValue, Table, UserDataMethods, Value,
 };
+
+/// Weak-keyed registry map from every Engine view proxy to its backing
+/// target: the backing `Table` for table-backed views (`args`, `var`,
+/// sealed Pack prelude tables), or the label `String` for function-backed
+/// views (`sys`, `tools.packs`, `tools.stats`, prelude `var` views).
+const VIEW_BACKING_REGISTRY: &str = "runvil.view_backing";
+
+/// Returns (creating on first use) the weak-keyed `VIEW_BACKING_REGISTRY`
+/// table on `lua`.
+fn view_backing_registry(lua: &Lua) -> mlua::Result<Table> {
+    if let Value::Table(registry) = lua.named_registry_value::<Value>(VIEW_BACKING_REGISTRY)? {
+        return Ok(registry);
+    }
+    let registry = lua.create_table()?;
+    let weak_keys = lua.create_table()?;
+    weak_keys.raw_set("__mode", "k")?;
+    registry.set_metatable(Some(weak_keys))?;
+    lua.set_named_registry_value(VIEW_BACKING_REGISTRY, registry.clone())?;
+    Ok(registry)
+}
+
+/// Registers an Engine view `proxy` in [`VIEW_BACKING_REGISTRY`] under
+/// `backing` (`Value::Table(data)` or `Value::String(label)`). If `backing`
+/// is itself a registered Engine view, records its resolved target directly
+/// so every [`unseal`] finishes in one O(1) `raw_get`.
+pub(crate) fn register_view(lua: &Lua, proxy: &Table, backing: Value) -> mlua::Result<()> {
+    let registry = view_backing_registry(lua)?;
+    let resolved = match &backing {
+        Value::Table(target) => match registry.raw_get::<Value>(target.clone())? {
+            Value::Nil => backing,
+            existing => existing,
+        },
+        _ => backing,
+    };
+    registry.raw_set(proxy.clone(), resolved)
+}
 
 /// Renders a table key for a refusal: a string as its text, an integer as
 /// its digits, and any other key by its type name.
@@ -99,78 +133,44 @@ pub(crate) fn read_only_proxy(
         },
     )?;
     let metatable = lua.create_table()?;
-    if let Value::Table(data) = &index {
+    let backing = if let Value::Table(data) = &index {
         metatable.raw_set("__len", view_len(lua, data)?)?;
-    }
+        Value::Table(data.clone())
+    } else {
+        Value::String(lua.create_string(label)?)
+    };
     metatable.raw_set("__index", index)?;
     metatable.raw_set("__newindex", newindex)?;
     metatable.raw_set("__metatable", label)?;
     let proxy = lua.create_table()?;
     proxy.set_metatable(Some(metatable))?;
+    register_view(lua, &proxy, backing)?;
     Ok(proxy)
 }
 
-/// What a table stands for once sealed views are read through.
+/// What a table stands for once an Engine view is resolved.
 pub(crate) enum Unsealed {
-    /// The table that holds the data.
+    /// The table that holds the data (either the backing table of a
+    /// registered Engine view, or the input table itself).
     Data(Table),
-    /// A view whose data only a function can read, with the view's label
-    /// when it has one. The label is the view's own string: many views can
-    /// share one long label, so a caller that wants its text counts its
-    /// bytes before it copies them.
-    Unreadable(Option<LuaString>),
-    /// A chain of views that leads back to one of its own views.
-    Loop,
+    /// A registered Engine view whose data only a function can read,
+    /// carrying its Engine-owned label (for example `"sys is sealed"`).
+    Unreadable(String),
 }
 
-/// Reads `table` through sealed views, never calling into Lua.
-///
-/// A sealed view is a table with no entries of its own whose metatable has
-/// both `__index` and `__metatable`: a table `__index` is its data, read
-/// by these same rules, and a function `__index` cannot be read, labelled
-/// by a string `__metatable`. Any other table is its own data. `spend`
-/// runs once for each view passed so the caller can bound the work.
+/// Resolves `table` in O(1) through [`VIEW_BACKING_REGISTRY`], never calling
+/// into Lua and never duck-typing author tables.
 ///
 /// # Errors
-/// Returns the failure of `spend`, or of reading a metatable.
-pub(crate) fn unseal(
-    table: &Table,
-    mut spend: impl FnMut() -> mlua::Result<()>,
-) -> mlua::Result<Unsealed> {
-    let mut current = table.clone();
-    let mut views = HashSet::new();
-    loop {
-        let Some(metatable) = current.metatable() else {
-            return Ok(Unsealed::Data(current));
-        };
-        let label = metatable.raw_get::<Value>("__metatable")?;
-        if label.is_nil()
-            || current
-                .pairs::<Value, Value>()
-                .next()
-                .transpose()?
-                .is_some()
-        {
-            return Ok(Unsealed::Data(current));
-        }
-        match metatable.raw_get::<Value>("__index")? {
-            Value::Table(data) => {
-                spend()?;
-                views.insert(current.to_pointer());
-                if views.contains(&data.to_pointer()) {
-                    return Ok(Unsealed::Loop);
-                }
-                current = data;
-            }
-            Value::Function(_) => {
-                let label = match label {
-                    Value::String(label) => Some(label),
-                    _ => None,
-                };
-                return Ok(Unsealed::Unreadable(label));
-            }
-            _ => return Ok(Unsealed::Data(current)),
-        }
+/// Returns the `mlua` error of reading the registry table.
+pub(crate) fn unseal(lua: &Lua, table: &Table) -> mlua::Result<Unsealed> {
+    let Value::Table(registry) = lua.named_registry_value::<Value>(VIEW_BACKING_REGISTRY)? else {
+        return Ok(Unsealed::Data(table.clone()));
+    };
+    match registry.raw_get::<Value>(table.clone())? {
+        Value::Table(data) => Ok(Unsealed::Data(data)),
+        Value::String(label) => Ok(Unsealed::Unreadable(label.to_string_lossy())),
+        _ => Ok(Unsealed::Data(table.clone())),
     }
 }
 
@@ -182,30 +182,15 @@ pub(crate) fn view_len(lua: &Lua, data: &Table) -> mlua::Result<Function> {
     lua.create_function(move |_, _: MultiValue| Ok(data.raw_len()))
 }
 
-/// The table `table` stands for, for a caller that reads one table in a
-/// Rust call: the data table of a sealed view, read by [`unseal`], and
-/// `table` itself when it is no view or its data cannot be read as a
-/// table.
+/// The table `table` stands for: the backing data table of a registered
+/// Engine view, or `table` itself when it is not a table-backed Engine view.
 ///
 /// # Errors
-/// Returns the failure of reading a metatable.
-pub(crate) fn view_data(table: &Table) -> mlua::Result<Table> {
-    view_data_within(table, || Ok(()))
-}
-
-/// [`view_data`] for a caller that reads many tables in one Rust call:
-/// `spend` runs once per view passed so the caller can count views against
-/// one budget.
-///
-/// # Errors
-/// Returns the failure of `spend`, or of reading a metatable.
-pub(crate) fn view_data_within(
-    table: &Table,
-    spend: impl FnMut() -> mlua::Result<()>,
-) -> mlua::Result<Table> {
-    Ok(match unseal(table, spend)? {
+/// Returns the `mlua` error of reading the registry table.
+pub(crate) fn view_data(lua: &Lua, table: &Table) -> mlua::Result<Table> {
+    Ok(match unseal(lua, table)? {
         Unsealed::Data(data) => data,
-        Unsealed::Unreadable(_) | Unsealed::Loop => table.clone(),
+        Unsealed::Unreadable(_) => table.clone(),
     })
 }
 
@@ -229,9 +214,10 @@ pub(crate) fn read_only_walk(
     meta.raw_set("__index", index)?;
     meta.raw_set("__pairs", pairs)?;
     meta.raw_set("__newindex", newindex)?;
-    meta.raw_set("__metatable", label)?;
+    meta.raw_set("__metatable", label.as_str())?;
     let proxy = lua.create_table()?;
     proxy.set_metatable(Some(meta))?;
+    register_view(lua, &proxy, Value::String(lua.create_string(&label)?))?;
     Ok(proxy)
 }
 
@@ -266,4 +252,76 @@ pub(crate) fn add_frozen_guard<T, M: UserDataMethods<T>>(methods: &mut M, label:
             )))
         },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use mlua::{Lua, Table, Value};
+
+    use super::{Unsealed, read_only_proxy, read_only_walk, unseal, view_data};
+
+    #[test]
+    fn registered_engine_views_unseal_by_identity_while_author_proxies_do_not() {
+        let lua = Lua::new();
+        let data = lua
+            .load("return { secret = 42 }")
+            .eval::<Table>()
+            .expect("data table builds");
+        let engine_view = read_only_proxy(
+            &lua,
+            Value::Table(data.clone()),
+            |_| "read-only".to_owned(),
+            "test view",
+        )
+        .expect("engine view builds");
+        // Wrapping an existing Engine view flattens directly to the backing data.
+        let nested_view = read_only_proxy(
+            &lua,
+            Value::Table(engine_view.clone()),
+            |_| "read-only".to_owned(),
+            "nested view",
+        )
+        .expect("nested engine view builds");
+        // Function-backed views unseal as Unreadable with their Engine label.
+        let fn_index = lua.create_function(|_, _: Value| Ok(Value::Nil)).unwrap();
+        let fn_step = lua
+            .create_function(|_, _: Value| Ok((Value::Nil, Value::Nil)))
+            .unwrap();
+        let unreadable_proxy = read_only_proxy(
+            &lua,
+            Value::Function(fn_index.clone()),
+            |_| "read-only".to_owned(),
+            "sys is sealed",
+        )
+        .expect("unreadable proxy builds");
+        let unreadable_walk =
+            read_only_walk(&lua, fn_index, fn_step, "tools.packs").expect("walk proxy builds");
+        // A hand-built author proxy with `__index` and `__metatable` is NOT duck-typed.
+        let author_proxy = lua
+            .load("return setmetatable({}, { __index = { secret = 99 }, __metatable = 'fake' })")
+            .eval::<Table>()
+            .expect("author proxy builds");
+
+        assert_eq!(
+            view_data(&lua, &engine_view).unwrap().to_pointer(),
+            data.to_pointer()
+        );
+        assert_eq!(
+            view_data(&lua, &nested_view).unwrap().to_pointer(),
+            data.to_pointer()
+        );
+        assert_eq!(
+            view_data(&lua, &author_proxy).unwrap().to_pointer(),
+            author_proxy.to_pointer(),
+            "hand-built author proxy must not be duck-typed as an Engine view"
+        );
+        assert!(matches!(
+            unseal(&lua, &unreadable_proxy).unwrap(),
+            Unsealed::Unreadable(label) if label == "sys is sealed"
+        ));
+        assert!(matches!(
+            unseal(&lua, &unreadable_walk).unwrap(),
+            Unsealed::Unreadable(label) if label == "tools.packs is read-only"
+        ));
+    }
 }

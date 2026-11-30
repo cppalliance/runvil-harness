@@ -56,7 +56,7 @@ use crate::messages::viewed_size;
 use crate::order::{FirstRefusal, listed, position};
 use crate::plain_json::{json_of, key_refusal};
 use crate::protocol::JsonSize;
-use crate::proxy::{key_step, view_data_within};
+use crate::proxy::{key_step, view_data};
 use crate::walk_budget::{DEPTH_LIMIT, TooLarge, WalkBudget};
 
 /// The JSON data `value` is, the same in every run. A view inside the
@@ -203,8 +203,7 @@ impl<'lua> PlainWalk<'lua> {
             }
             _ => return Ok(None),
         };
-        let budget = &mut self.budget;
-        let data = view_data_within(table, || budget.charge_node().map_err(too_large))?;
+        let data = view_data(self.lua, table)?;
         let pointer = data.to_pointer();
         if self.path.contains(&pointer) || self.path.len() >= DEPTH_LIMIT {
             return if live { Err(refused()) } else { Ok(None) };
@@ -387,8 +386,7 @@ impl<'lua> Faults<'lua> {
             }
             _ => return Ok(None),
         };
-        let budget = &mut self.budget;
-        let data = view_data_within(table, || budget.charge_node().map_err(too_large))?;
+        let data = view_data(self.lua, table)?;
         let pointer = data.to_pointer();
         if self.tables.contains(&pointer) {
             return Ok(live.then(|| Fault::Whole(fault(RECURSIVE.to_owned()))));

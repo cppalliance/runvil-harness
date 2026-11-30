@@ -247,8 +247,8 @@ impl Offering {
 /// ran for the entry before can have changed it, so the tables followed
 /// are counted against one budget for the array, which is refused past
 /// it.
-fn array(_lua: &Lua, verb: &str, table: &Table) -> mlua::Result<Vec<Value>> {
-    let data = view_data(table)?;
+fn array(lua: &Lua, verb: &str, table: &Table) -> mlua::Result<Vec<Value>> {
+    let data = view_data(lua, table)?;
     // The data of a view is read raw: no code of the author runs for it.
     let has_len = data == *table
         && match table.metatable() {

@@ -188,7 +188,7 @@ fn adhoc_info(lua: &Lua, attrs: &Table, adhoc: &AdhocTools) -> mlua::Result<(Str
     // walk below and the raw `attr_text` reads would both see nothing and
     // `tools.adhoc(var.tool, f)` would report a missing `name` for a table
     // Lua reads fine.
-    let attrs = &view_data(attrs)?;
+    let attrs = &view_data(lua, attrs)?;
     let mut unknown = FirstRefusal::default();
     for pair in attrs.pairs::<Value, Value>() {
         let (key, _) = pair?;
@@ -285,7 +285,7 @@ fn attr_text(attrs: &Table, key: &str) -> mlua::Result<LuaString> {
 /// raw `pairs` walk in the short form would both see nothing, and a schema
 /// that came from `args` or `var` would define a tool with no parameters.
 fn parameters_schema(lua: &Lua, parameters: &Table) -> mlua::Result<Json> {
-    let parameters = view_data(parameters)?;
+    let parameters = view_data(lua, parameters)?;
     match parameters.raw_get::<Value>("type")? {
         Value::String(kind) if kind == "object" => {
             to_json(lua, PARAMETERS_NOT_JSON, false, &Value::Table(parameters))

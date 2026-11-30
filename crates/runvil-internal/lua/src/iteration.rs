@@ -83,8 +83,8 @@ pub(crate) fn install_deterministic_iteration(lua: &Lua) -> Result<()> {
         .map_err(error::make_lua_error)?;
     let globals = lua.globals();
     let next_fn = lua
-        .create_function(|_lua, (table, previous): (Table, Value)| {
-            deterministic_next(&table, &previous)
+        .create_function(|lua, (table, previous): (Table, Value)| {
+            deterministic_next(lua, &table, &previous)
         })
         .map_err(error::make_lua_error)?;
     globals
@@ -107,10 +107,10 @@ fn refused(function: &str, type_name: &str) -> mlua::Error {
     ))
 }
 
-/// The table a walk of `table` reads: the data of a sealed view, and
-/// `table` itself when it is no view.
-fn walked(table: &Table) -> mlua::Result<Table> {
-    view_data(table)
+/// The table a walk of `table` reads: the data of a registered Engine view,
+/// and `table` itself when it is no view.
+fn walked(lua: &Lua, table: &Table) -> mlua::Result<Table> {
+    view_data(lua, table)
 }
 
 /// Whether `key` is an index of the list, `1..=listed`.
@@ -135,8 +135,8 @@ fn array_key(index: usize) -> mlua::Result<Value> {
 /// comes after `key`. The key and the value returned are the table's own,
 /// and the read keeps one candidate, so a step holds a fixed number of Lua
 /// references whatever the table's size.
-fn deterministic_next(table: &Table, previous: &Value) -> mlua::Result<(Value, Value)> {
-    let data = walked(table)?;
+fn deterministic_next(lua: &Lua, table: &Table, previous: &Value) -> mlua::Result<(Value, Value)> {
+    let data = walked(lua, table)?;
     // The table is refused before the key is, so the key's refusal waits
     // for the read below, which then takes no candidate.
     let after = match previous {
@@ -221,7 +221,7 @@ fn pairs(lua: &Lua, make_iterator: &Function, value: Value) -> mlua::Result<Mult
     // cleared mid-loop reads as nil and is skipped, and no key-based lookup
     // can end the walk early. A key the loop adds is not in the snapshot, so
     // the refusal looks at the table as it was when the walk began.
-    let data = walked(&table)?;
+    let data = walked(lua, &table)?;
     let (order, count) = walk_list(lua, &data)?;
     let iterator = make_iterator.call::<Function>((data, order, count))?;
     let state = table;

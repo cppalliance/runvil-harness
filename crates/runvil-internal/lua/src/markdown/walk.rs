@@ -23,7 +23,9 @@ use crate::proxy::{Unsealed, unseal};
 use crate::walk_budget::{DEPTH_LIMIT, WalkBudget};
 
 /// One walk over a list of blocks, for one call of a `markdown` function.
-pub(super) struct Walk {
+pub(super) struct Walk<'lua> {
+    /// The VM whose registered views the walk unseals.
+    lua: &'lua Lua,
     /// The function the walk serves, which starts every failure's text.
     function: &'static str,
     /// What is left of the work the walk may do.
@@ -89,10 +91,11 @@ pub(super) fn whole(value: &Value) -> Option<i64> {
     }
 }
 
-impl Walk {
+impl<'lua> Walk<'lua> {
     /// A walk for one call of `function` on `lua`.
-    pub(super) fn new(lua: &Lua, function: &'static str) -> Self {
+    pub(super) fn new(lua: &'lua Lua, function: &'static str) -> Self {
         Self {
+            lua,
             function,
             budget: WalkBudget::for_vm(lua),
             open: Vec::new(),
@@ -142,27 +145,12 @@ impl Walk {
     /// The table `table` stands for, with any view read through, for the
     /// value `name` names.
     fn data(&mut self, table: &Table, name: &dyn Fn(&Self) -> String) -> mlua::Result<Table> {
-        let (function, budget) = (self.function, &mut self.budget);
-        let unsealed = unseal(table, || {
-            budget
-                .charge_node()
-                .map_err(|_| refusal(function, "blocks are too large to walk"))
-        })?;
-        match unsealed {
+        match unseal(self.lua, table)? {
             Unsealed::Data(data) => Ok(data),
-            Unsealed::Unreadable(Some(label)) => {
-                self.charge_bytes(label.as_bytes().len())?;
-                Err(self.refuse(format!(
-                    "{} cannot be read ({}); copy the fields you need into a plain table",
-                    name(self),
-                    label.to_string_lossy()
-                )))
-            }
-            Unsealed::Unreadable(None) => Err(self.refuse(format!(
-                "{} cannot be read; copy the fields you need into a plain table",
-                name(self)
+            Unsealed::Unreadable(label) => Err(self.refuse(format!(
+                "{} cannot be read ({label}); copy the fields you need into a plain table",
+                name(self),
             ))),
-            Unsealed::Loop => Err(self.refuse(format!("{} contains itself", name(self)))),
         }
     }
 
