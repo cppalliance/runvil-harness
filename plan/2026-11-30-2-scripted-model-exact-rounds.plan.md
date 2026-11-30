@@ -1,6 +1,6 @@
 ---
 name: Make the scripted model fail a wrong round count
-overview: "The tests of runvil-runtime answer the run's model requests from a script, and today a test passes when its run asks for more or fewer rounds than the script holds. The change makes both cases fail the test, gives the one benchmark that needs a repeating reply a named way to ask for it, and updates the 43 existing tests that fail under the stricter model. It changes test code and docs only, and it fixes cppalliance/runvil-harness issue #46."
+overview: "The tests of runvil-runtime answer the run's model requests from a script, and today a test passes when its run asks for more or fewer rounds than the script holds. The change makes both cases fail the test, gives the one benchmark that needs a repeating reply a named way to ask for it, and updates the 43 existing tests that fail under the stricter model. Two new tests, one for each check, fail when that check is removed. It changes test code and docs only, and it fixes cppalliance/runvil-harness issue #46."
 todos:
   - id: plan-copy
     content: "Commit this plan alone on branch scripted-chat-rounds, cut from upstream master"
@@ -16,7 +16,10 @@ todos:
     status: completed
   - id: pr
     content: "Push the branch to the fork and open one PR against cppalliance/runvil-harness"
-    status: pending
+    status: completed
+  - id: review-tests
+    content: "Add one test for each check, as the review of the PR asked, turn each check off in turn to confirm that only its test fails, rerun the verification, and record the results here"
+    status: completed
 ---
 
 # Make the scripted model fail a wrong round count
@@ -36,14 +39,15 @@ todos:
   - A round past the end of a script fails the test, with a message that gives the round and the length of the script.
   - A run that ends through `Driving::end`, as every run that `Scenario::run`, `Driving::finish`, or `Rig::finish` ends does, fails the test when its script has replies unused, with a message that gives how many are left.
   - The benchmark that answers every round with one reply asks for that by name.
+  - A test of each check fails when that check is removed, so CI catches the removal.
 - Non-goals:
   - Any change to production code.
   - The facade suite's driver, which makes both checks already.
-  - New test functions.
 - Success criteria:
   - With the strict model in place and the tests unchanged, the tests of `runvil-runtime` fail in the 43 tests listed in the Functional Specification and pass in the rest. Measured on 2026-11-30 at commit `79515462e`: 1,325 tests ran, 1,282 passed, and 43 failed: `join_any_joins_the_task_it_returns_and_only_that_task` and `an_arms_concurrency_limit_gates_its_fanout_and_the_whole_run`, which share one script among several runs, at the round check, and 41 at the unused-reply check. If a rebase adds tests to the crate, the commit that records the results states the new counts.
   - After the 43 tests are updated, all 1,325 pass.
   - Each script edit in the Testing Plan fails its test.
+  - With either check turned off, its new test fails and every other test of the crate passes.
   - Every verification command passes.
 - Constraints:
   - Every assertion the 43 tests make today stays, including each check of `ScriptedChat::call_count()`, the number of rounds a script has answered. The concurrency test's assertion of 30 rounds keeps its value and sums the count over the scripts its closure builds.
@@ -60,6 +64,7 @@ A test author sees two new failures, an accepted empty script, and a repeat mode
   - A run that ends through `Driving::end` with replies unused panics with `the run ended with {left} scripted replies left`, the wording of the facade suite's driver.
   - `ScriptedChat::new(vec![])` is accepted and means no round may reach the script. Today `new` panics on an empty list.
   - `ScriptedChat::repeating(reply)` answers every round with `reply`, and neither check applies to it.
+  - A test of each check expects its panic. `a_round_after_a_nonempty_script_is_spent_panics`, at the bottom of `scripted_chat.rs`, asks a script of one reply for two rounds and expects "the run asked for model round 2, and the chat script holds 1 replies". `a_run_that_ends_with_a_scripted_reply_unused_panics`, at the bottom of `scenario.rs`, runs a prompt that asks the model once, through `Scenario::run` with a script of two replies, and expects "the run ended with 1 scripted replies left". The script of the first test holds one reply because the repeat of the last reply needs a reply to repeat: over an empty script, a round panics even with the repeat restored, so that test would keep passing.
 - States and validation: None
 - Errors and recovery: None
 - Security and privacy behavior: None
@@ -110,12 +115,12 @@ The change is in the test support of `runvil-runtime`, its one benchmark, one de
   - `Driving::end` in `crates/runvil-internal/runtime/src/test_support/scenario.rs` asserts, before it builds the trace, that the run asked for every reply of the script. `Scenario::run`, `Driving::finish`, and `Rig::finish` (`crates/runvil-internal/runtime/src/test_support/rig.rs:148`) all end through it. All four are `#[track_caller]` already, so the failure gives the test's own line.
   - Only `Scenario`'s answer to a `Chat` effect (`scenario.rs:167-169`) and the benchmark (`crates/runvil-internal/runtime/benches/models_loop.rs:96`) call `complete_now`, so these two are the only places that answer rounds from a script.
 - File and public API changes:
-  - Changed: `scripted_chat.rs`, `scenario.rs`, and `test_support.rs` in `crates/runvil-internal/runtime/src/`. In `scripted_chat.rs`, the module doc, the doc of `ScriptedChat` (`scripted_chat.rs:215-219`), and the doc of `new` describe the strict script, the empty script, and `repeating`, in place of the repeat. In `test_support.rs:50`, an `#[expect(dead_code)]` attribute gives a `reason` string that lists the names the benchmark uses; `new` in that list is replaced with `repeating`.
+  - Changed: `scripted_chat.rs`, `scenario.rs`, and `test_support.rs` in `crates/runvil-internal/runtime/src/`. In `scripted_chat.rs`, the module doc, the doc of `ScriptedChat` (`scripted_chat.rs:215-219`), and the doc of `new` describe the strict script, the empty script, and `repeating`, in place of the repeat. `scripted_chat.rs` and `scenario.rs` each end in a `#[cfg(test)] mod tests` block that holds the test of the check in that file. In `test_support.rs:50`, an `#[expect(dead_code)]` attribute gives a `reason` string that lists the names the benchmark uses; `new` in that list is replaced with `repeating`.
   - Changed: `crates/runvil-internal/runtime/benches/models_loop.rs`, whose `bench_chat` builds its script with `repeating`.
   - Changed: `decisions/testing-and-debugging.md:19`, which states the new rule in place of the repeat.
   - Changed: the 19 test files under `crates/runvil-internal/runtime/src/execute/tests/` that hold the 43 tests: `adhoc_tools.rs`, `batch_turn.rs`, `chat_arm.rs`, `compaction.rs`, `compaction-rules.rs`, `happens_before.rs`, `happens_before-concurrency.rs`, `live_infer.rs`, `models_compact.rs`, `models_loop-arguments.rs`, `models_loop-author-shapes.rs`, `models_loop_compactors.rs`, `models_loop_contract.rs`, `models_loop_contract-rounds.rs`, `precheck_anchor.rs`, `scheduler/failures.rs`, `scheduler/walk/driving.rs`, `section_messages.rs`, and `tool_loop.rs`.
   - New: `plan/2026-11-30-2-scripted-model-exact-rounds.plan.md`, this plan.
-  - Public API: `ScriptedChat::repeating` is a new public function of `runvil-runtime` under its `test-support` feature, which exists so that the benchmark, a separate build target, can use the test support. Neither facade re-exports it, so the facade listings `crates/runvil-engine/public-api.txt` and `crates/runvil/public-api.txt` stay as they are.
+  - Public API: `ScriptedChat::repeating` is a new public function of `runvil-runtime` under its `test-support` feature, which exists so that the benchmark, a separate build target, can use the test support. `ScriptedChat::new` changes to `pub(crate)`, because the benchmark now calls `repeating` in its place, and the module doc of `test_support.rs` keeps `pub` for the items the benchmark names. Neither facade re-exports either function, so the facade listings `crates/runvil-engine/public-api.txt` and `crates/runvil/public-api.txt` stay as they are.
 - Data, persistence, failure, security, and privacy constraints: None
 
 </implementation-contract>
@@ -125,7 +130,16 @@ The change is in the test support of `runvil-runtime`, its one benchmark, one de
 
 Both checks fired in the measurement: each of the 43 tests failed at one of them before its update. Each script edit makes one test's script one reply longer or shorter than its run needs, and that test must then fail at the matching check.
 
-- Unit: None
+- Unit:
+  - `a_round_after_a_nonempty_script_is_spent_panics` and `a_run_that_ends_with_a_scripted_reply_unused_panics`, described in the Functional Specification.
+  - Check removals, each applied, run with `cargo nextest run --locked -p runvil-runtime --all-features`, and reverted:
+
+    | Edit | Expected failure |
+    |---|---|
+    | Answer a round past a nonempty script with its last reply, as the old code did | `a_round_after_a_nonempty_script_is_spent_panics` alone |
+    | Delete the unused-reply assertion from `Driving::end` | `a_run_that_ends_with_a_scripted_reply_unused_panics` alone |
+    | Both edits together | Those two tests alone |
+
 - Integration and end-to-end:
   - Script edits, each applied alone, run with `cargo nextest run --locked -p runvil-runtime --all-features`, and reverted:
 
@@ -147,9 +161,9 @@ Both checks fired in the measurement: each of the 43 tests failed at one of them
   - `node --test tools/docs-claims.mjs`
   - `vibelight -o <scratch folder> <file>` on each changed Rust file, at `master` and on the branch, since a run over the whole repository reads only library code and skips test files and benchmarks. Vibelight reports leads, spots in the code it flags as possibly low-quality.
 - Exit criteria:
-  - Each script edit fails its test with the failure listed beside it, and every edit is reverted afterwards.
+  - Each script edit and each check removal fails the tests listed beside it, and every edit is reverted afterwards.
   - Every command above passes. For `vibelight`, a pass means each lead it reports for a changed file on the branch has the same message, in the same function, as a lead it reports for that file at `master`, or is fixed.
-  - The workspace has as many tests on the branch as on `master`.
+  - The workspace has two more tests on the branch than on `master`.
 
 </verification-contract>
 <decision-record>
@@ -161,7 +175,7 @@ Both checks fired in the measurement: each of the 43 tests failed at one of them
   - Each run of the two shared-script tests gets a fresh strict script, which pins that run's round count, and the benchmark is the one user of the repeat mode. The issue proposed the repeat mode "for the bench and for a script that several runs share". Confidence high: measured on 2026-11-30 at `79515462e`, both tests pass under the strict model with a fresh script for each run, and the concurrency test's closure built 6 scripts, 3 for serial runs and 3 for seeded runs, whose rounds summed to 30.
   - An empty script is allowed, and it replaces the single reply that 30 tests write for a run whose script must answer no round. With an empty script, a round that reaches the script fails the test at once, where the single reply would have answered it.
   - Every `call_count()` assertion stays, including each `call_count() == 0` that an empty script now also enforces, so that the 43 tests keep every assertion they make today.
-  - Add no test function. Each script edit makes one test fail at one of the two checks, which shows both checks at work in ordinary tests.
+  - Add one test for each check, at the bottom of the file that holds the check. Each script edit made one test fail at one check, but the edits were applied by hand and reverted. With both checks turned off, all 1,325 tests of `runvil-runtime` still pass, so CI would stay green if a later change removed either check. Confidence high: on 2026-11-30, with each check turned off in turn, `cargo nextest` failed the new test of that check and passed every other test of the crate.
 - Rejected alternatives:
   - Answer a round past the script with a model failure. A test that expects the run to fail could accept that failure and pass. Revisit if a test needs to see the run's own response to a spent script.
   - Check for unused replies when the last copy of a `ScriptedChat` drops. A panic inside `drop` during another panic aborts the whole test process, and the copy a test keeps outlives the run. Revisit together with the deferred check for hand-stepped runs.
@@ -209,3 +223,17 @@ Both checks fired in the measurement: each of the 43 tests failed at one of them
   - Commits use Andrew's GitHub no-reply address, which `gh api user -q '"\(.id)+\(.login)@users.noreply.github.com"'` prints, and the branch is pushed only to the fork.
 
 </execution-plan>
+
+## After the pull request opened
+
+- **The pull request is [#86](https://github.com/cppalliance/runvil-harness/pull/86), which makes `ScriptedChat` fail a wrong round count.**
+- **Vinnie Falco's review asked for one test of each check.** He restored the repeat of the last reply for a script of at least one reply, turned off the unused-reply check by deleting its assertion in `Driving::end`, and found that all 1,325 tests of `runvil-runtime` still passed. The script edits had shown both checks at work, but they were applied by hand and reverted, so CI would stay green if a later change removed either check.
+- **The branch is rebased onto `master` at `e3c1e641c`, and the plan file is renamed `2026-11-30-2-scripted-model-exact-rounds.plan.md`.** `master` had gained 48 commits, among them `plan/2026-11-30-1-engine-review-fixes.plan.md`, so this plan takes the next free number of the date, as the first of its work items says, in its file name and in the `Plan:` line of each commit. On the rebased branch, the strict model failed two tests that `master` had added. `a_coalesced_author_assistant_message_invalidates_the_anchor` (`precheck_anchor.rs`) scripted a second reply while asserting that its run asks for one round, and it drops that reply. `timed_wait_inside_a_task_under_concurrency_one_wakes_and_cancels_slow_child` (`timeouts.rs`) scripted a reply for its one round, which it holds, and it takes an empty script. That makes 45 changed tests, 31 of them with an empty script and 10 that drop a last reply, and the change commit `74f4d537c` holds all 45.
+- **The new test of each check fails when that check is turned off.** The round test, `a_round_after_a_nonempty_script_is_spent_panics`, asks a one-reply script for two rounds. The unused-reply test, `a_run_that_ends_with_a_scripted_reply_unused_panics`, ends a one-round run whose script holds two replies. On the rebased branch the crate has 1,350 tests, the two new ones included. Measured on 2026-11-30 by turning the checks off, one edit at a time, and running `cargo nextest run --locked -p runvil-runtime --all-features`:
+  - With the repeat of the last reply restored, the round test failed and the other 1,349 passed.
+  - With the unused-reply check turned off, the unused-reply test failed and the other 1,349 passed.
+  - With both turned off, the two tests failed and the other 1,348 passed.
+  - With the code unchanged, all 1,350 passed.
+  - Before the rebase, on `79515462e`, the same edits failed the same tests out of 1,327.
+- **`ScriptedChat::new` is now `pub(crate)`.** It was `pub` because the benchmark called it. Since the change commit, the benchmark calls `repeating` instead, so only code inside the crate calls `new`, and the module doc of `test_support.rs` says that only the items the benchmark names stay `pub`. Vibelight reads one file at a time, so it saw a call of `new` only once the round test called it inside `scripted_chat.rs`, and it then reported `new` as `pub` with every call inside the crate.
+- **Every verification command of the Testing Plan passes on the rebased branch, and `cargo dylint` runs in CI.** The workspace runs 4,118 tests, the 4,116 that `cargo nextest list` counts on `master` at `e3c1e641c` and the two new ones, and all pass; nextest skips 24 others, as on `master`. Clippy, `cargo fmt --check`, `cargo doc` for the workspace and for `runvil-engine`, `cargo xtask api --check`, `cargo test -p build-xtask` (204 passed, 21 ignored), and `node --test tools/docs-claims.mjs` (3 passed) pass. `cargo-dylint` is not installed on the machine that ran the rest. With `new` made `pub(crate)`, vibelight lists the same leads for `scripted_chat.rs` and `scenario.rs` as at the record commit `e5af8cfa2`, 3 and 12. For `precheck_anchor.rs` and `timeouts.rs` it lists the same leads as at `master`, apart from the parameter clump of `precheck_anchor.rs`, which has listed `run_with_max_tokens` since the change commit.

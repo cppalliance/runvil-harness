@@ -237,7 +237,7 @@ impl ScriptedChat {
     ///
     /// An empty list means no round may reach the model.
     #[must_use]
-    pub fn new(replies: Vec<ScriptedReply>) -> ScriptedChat {
+    pub(crate) fn new(replies: Vec<ScriptedReply>) -> ScriptedChat {
         ScriptedChat {
             replies: Arc::new(replies),
             repeat: false,
@@ -341,5 +341,24 @@ impl ScriptedChat {
             );
         };
         reply.answer()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use runvil_model_client::model::CompletionOptions;
+
+    use super::{MOCK_MODEL, ScriptedChat, text};
+
+    #[test]
+    #[should_panic(
+        expected = "the run asked for model round 2, and the chat script holds 1 replies"
+    )]
+    fn a_round_after_a_nonempty_script_is_spent_panics() {
+        let chat = ScriptedChat::new(vec![text("only")]);
+        let options = CompletionOptions::new(MOCK_MODEL);
+        let first = chat.complete_now(&[], &[], &options);
+        assert!(first.is_ok(), "the script answers round 1: {first:?}");
+        let _ = chat.complete_now(&[], &[], &options);
     }
 }

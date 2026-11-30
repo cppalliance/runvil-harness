@@ -963,3 +963,21 @@ impl DebugCapture for Captures {
             });
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use runvil_prompt::test_support::one_section;
+
+    use super::Scenario;
+    use crate::test_support::scripted_chat::{ScriptedChat, text};
+
+    #[test]
+    #[should_panic(expected = "the run ended with 1 scripted replies left")]
+    fn a_run_that_ends_with_a_scripted_reply_unused_panics() {
+        let chat = ScriptedChat::new(vec![text("answer"), text("unused")]);
+        let _ = Scenario::new(one_section("return models.infer('ask')"))
+            .bound()
+            .chat(&chat)
+            .run();
+    }
+}
