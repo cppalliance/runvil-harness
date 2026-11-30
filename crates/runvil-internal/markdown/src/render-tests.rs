@@ -110,6 +110,9 @@ fn no_blank_line_is_added_where_one_already_parts_two_prose_blocks() {
         // The second block may start with it.
         ("one\n", "\ntwo\n", "one\n\ntwo\n"),
         ("one", "  \ntwo", "one\n  \ntwo"),
+        // CRLF blank lines part prose blocks without inserting an extra newline.
+        ("one\r\n\r\n", "two\r\n", "one\r\n\r\ntwo\r\n"),
+        ("one\r\n", "\r\ntwo\r\n", "one\r\n\r\ntwo\r\n"),
     ] {
         assert_eq!(render(&[words(first), words(second)]), written);
     }

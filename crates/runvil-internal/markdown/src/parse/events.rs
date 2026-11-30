@@ -78,7 +78,12 @@ pub(super) struct Item {
 /// The body is read as CommonMark with no extensions, the options the
 /// prompt parser uses.
 pub(super) fn marks(body: &str) -> Vec<Mark> {
-    let mut reader = Reader::default();
+    let mut reader = Reader {
+        body,
+        marks: Vec::new(),
+        depth: 0,
+        open: None,
+    };
     for (event, range) in Parser::new_ext(body, Options::empty()).into_offset_iter() {
         reader.read(event, range);
     }
@@ -86,8 +91,9 @@ pub(super) fn marks(body: &str) -> Vec<Mark> {
 }
 
 /// The state of one pass over the events.
-#[derive(Default)]
-struct Reader {
+struct Reader<'a> {
+    /// The normalized body being parsed.
+    body: &'a str,
     /// The marks recorded so far.
     marks: Vec<Mark>,
     /// How many constructs are open around the next event.
@@ -96,15 +102,15 @@ struct Reader {
     open: Option<Mark>,
 }
 
-impl Reader {
+impl Reader<'_> {
     /// Takes the next event and the bytes it covers.
     fn read(&mut self, event: Event<'_>, range: Range<usize>) {
         match event {
             Event::Start(tag) => {
                 if self.depth == 0 {
                     self.open = opened(&tag).map(|what| Mark { range, what });
-                } else {
-                    self.inside(self.depth == 1 && matches!(tag, Tag::Item), range);
+                } else if self.depth == 1 && matches!(tag, Tag::Item) {
+                    self.open_item(range);
                 }
                 self.depth += 1;
             }
@@ -118,37 +124,74 @@ impl Reader {
                 range,
                 what: What::Rule,
             }),
-            Event::Text(text) | Event::Code(text) => self.text(&text, range),
-            Event::SoftBreak | Event::HardBreak => self.text(" ", range),
-            _ => self.inside(false, range),
+            Event::Text(text) | Event::Code(text) => self.text(&text),
+            Event::SoftBreak | Event::HardBreak => self.text(" "),
+            _ => {}
         }
     }
 
     /// Takes a run of text inside the open construct.
-    fn text(&mut self, piece: &str, range: Range<usize>) {
+    fn text(&mut self, piece: &str) {
         match self.open.as_mut().map(|mark| &mut mark.what) {
             Some(What::Heading { title, .. }) => title.push_str(piece),
             Some(What::Fence { text, .. }) => text.push_str(piece),
-            _ => self.inside(false, range),
+            _ => {}
         }
     }
 
-    /// Takes an event inside the open construct that is not a heading's
-    /// or a fence's text. In a list, an event that `opens_item` starts
-    /// the next item, and any other event is content of the last one.
-    fn inside(&mut self, opens_item: bool, range: Range<usize>) {
+    /// Records one item of an open top-level list, deriving its content start
+    /// directly from the marker in `body` so leading backslash escapes and
+    /// link definitions are never dropped.
+    fn open_item(&mut self, range: Range<usize>) {
         let Some(What::List { items, .. }) = self.open.as_mut().map(|mark| &mut mark.what) else {
             return;
         };
-        if opens_item {
-            items.push(Item {
-                range,
-                content: None,
-            });
-        } else if let Some(item) = items.last_mut() {
-            item.content.get_or_insert(range.start);
-        }
+        let content = item_content_start(self.body, &range);
+        items.push(Item { range, content });
     }
+}
+
+/// Byte offset where the list item's content begins after its CommonMark
+/// marker, or `None` when the item holds only blank lines.
+fn item_content_start(body: &str, range: &Range<usize>) -> Option<usize> {
+    let bytes = body.get(range.clone())?.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+        i += 1;
+    }
+    if i >= bytes.len() {
+        return None;
+    }
+    if matches!(bytes[i], b'-' | b'+' | b'*') {
+        i += 1;
+    } else {
+        let digits_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == digits_start || i >= bytes.len() || !matches!(bytes[i], b'.' | b')') {
+            return None;
+        }
+        i += 1;
+    }
+    let first_eol = bytes[i..]
+        .iter()
+        .position(|&byte| byte == b'\n')
+        .map_or(bytes.len(), |off| i + off);
+    let mut j = i;
+    while j < first_eol && matches!(bytes[j], b' ' | b'\t') {
+        j += 1;
+    }
+    if j < first_eol {
+        let has_tab = bytes[i..j].contains(&b'\t');
+        let start = if !has_tab && j - i >= 5 { i + 1 } else { j };
+        return Some(range.start + start);
+    }
+    let mut k = first_eol;
+    while k < bytes.len() && matches!(bytes[k], b' ' | b'\t' | b'\n') {
+        k += 1;
+    }
+    (k < bytes.len()).then_some(range.start + k)
 }
 
 /// Returns what a mark records for the top-level construct `tag` opens,

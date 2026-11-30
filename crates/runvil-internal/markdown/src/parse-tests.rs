@@ -298,6 +298,14 @@ fn a_list_is_one_block_and_an_item_is_its_source_without_the_marker() {
         fields("10. ten\n11. eleven\n"),
         [numbered(1, &["ten", "eleven"])]
     );
+    // Leading backslash escapes and link definitions stay intact.
+    assert_eq!(
+        fields("- \\# heading\n- \\* note\n- [1]: http://example.com\n"),
+        [bullets(
+            1,
+            &["\\# heading", "\\* note", "[1]: http://example.com"]
+        )]
+    );
 }
 
 #[test]

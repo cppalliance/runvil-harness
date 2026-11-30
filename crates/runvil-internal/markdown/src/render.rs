@@ -1,6 +1,5 @@
 //! Blocks to text.
 
-use crate::parse::BLANK;
 use crate::{Block, Kind};
 
 /// Writes a list of blocks as Markdown: the source of each block in file
@@ -71,10 +70,12 @@ impl Writer {
             if !self.out.ends_with('\n') {
                 self.out.push('\n');
             }
-            let parted = is_blank(self.out.split_inclusive('\n').next_back())
-                || is_blank(source.split_inclusive('\n').next());
-            if prose && self.after_prose && !parted {
-                self.out.push('\n');
+            if prose && self.after_prose {
+                let parted = is_blank(self.out.split_inclusive('\n').next_back())
+                    || is_blank(source.split_inclusive('\n').next());
+                if !parted {
+                    self.out.push('\n');
+                }
             }
         }
         self.out.push_str(source);
@@ -90,7 +91,7 @@ impl Writer {
 
 /// Whether `line` is a blank line. No line is not one.
 fn is_blank(line: Option<&str>) -> bool {
-    line.is_some_and(|line| line.trim_matches(BLANK).is_empty())
+    line.is_some_and(|line| line.trim_matches([' ', '\t', '\r', '\n']).is_empty())
 }
 
 #[cfg(test)]
