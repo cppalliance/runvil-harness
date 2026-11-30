@@ -352,11 +352,47 @@ misuse_test!(
 
 misuse_test!(
     a_wire_name_with_a_slash_is_misuse,
-    "the tool's wire name is not ASCII letters, digits, `_`, and `-`",
+    "the tool's wire name must start with an ASCII letter and hold only ASCII letters, digits, `_`, and `-`",
     |call| add_tool_info(
         call,
         &RvToolInfo {
             wire_name: rv_str("web/fetch"),
+            ..tool_info("fetch")
+        }
+    )
+);
+
+misuse_test!(
+    a_wire_name_starting_with_a_digit_is_misuse,
+    "the tool's wire name must start with an ASCII letter and hold only ASCII letters, digits, `_`, and `-`",
+    |call| add_tool_info(
+        call,
+        &RvToolInfo {
+            wire_name: rv_str("0_fetch"),
+            ..tool_info("fetch")
+        }
+    )
+);
+
+misuse_test!(
+    a_wire_name_starting_with_an_underscore_is_misuse,
+    "the tool's wire name must start with an ASCII letter and hold only ASCII letters, digits, `_`, and `-`",
+    |call| add_tool_info(
+        call,
+        &RvToolInfo {
+            wire_name: rv_str("_fetch"),
+            ..tool_info("fetch")
+        }
+    )
+);
+
+misuse_test!(
+    a_wire_name_starting_with_a_hyphen_is_misuse,
+    "the tool's wire name must start with an ASCII letter and hold only ASCII letters, digits, `_`, and `-`",
+    |call| add_tool_info(
+        call,
+        &RvToolInfo {
+            wire_name: rv_str("-fetch"),
             ..tool_info("fetch")
         }
     )

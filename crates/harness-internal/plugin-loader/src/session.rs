@@ -81,6 +81,9 @@ pub(crate) struct AddedTool {
     pub(crate) description: String,
     /// The parsed JSON Schema, an object.
     pub(crate) parameters: Value,
+    /// The original schema JSON text when re-serializing `parameters` grows
+    /// past `RV_MAX_TOOL_TEXT`, so `RV_PACK_RENDER` can lend a fitting copy.
+    pub(crate) raw_parameters: Option<String>,
     /// Whether a call of the tool changes files of its run.
     pub(crate) changes_files: bool,
 }

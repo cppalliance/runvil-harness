@@ -4,6 +4,7 @@
 //! carry, and the senders of RV_PACK_NEW, RV_PACK_RENDER, and
 //! RV_PACK_DELETE.
 
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem;
 use std::ptr;
@@ -72,11 +73,16 @@ impl PackFactory for EntryFactory {
             id: id.clone(),
             instance,
             tools: Vec::new(),
+            raw_parameters: HashMap::new(),
         };
-        pack.tools = added
-            .into_iter()
-            .map(|tool| tool_info(id, tool))
-            .collect::<Result<_, _>>()?;
+        for mut tool in added {
+            let raw_parameters = tool.raw_parameters.take();
+            let info = tool_info(id, tool)?;
+            if let Some(raw) = raw_parameters {
+                pack.raw_parameters.insert(info.id.clone(), raw);
+            }
+            pack.tools.push(info);
+        }
         Ok(Arc::new(pack))
     }
 }
@@ -113,6 +119,9 @@ pub(crate) struct EntryPack {
     /// passes back and the loader never reads through.
     instance: *mut c_void,
     tools: Vec<ToolInfo>,
+    /// Preserved schema text for catalog tools whose re-serialized JSON
+    /// grows past `RV_MAX_TOOL_TEXT`.
+    raw_parameters: HashMap<ToolId, String>,
 }
 
 impl EntryPack {
@@ -199,13 +208,28 @@ struct Offered {
 impl Offered {
     /// The offered tool `tool`: its name without the Pack id, its wire
     /// name when it has one, its description, its parameters as compact
-    /// JSON, and the one flag the contract carries.
-    fn of(tool: &ToolInfo) -> Offered {
+    /// JSON (falling back to the original RV_PACK_NEW text when
+    /// re-serialization expands past `RV_MAX_TOOL_TEXT`), and the one flag
+    /// the contract carries.
+    fn of(tool: &ToolInfo, raw_parameters: &HashMap<ToolId, String>) -> Offered {
+        let compact = tool.parameters_schema.to_string();
+        let parameters = if compact.len() > RV_MAX_TOOL_TEXT {
+            raw_parameters
+                .get(&tool.id)
+                .filter(|raw| {
+                    serde_json::from_str::<Value>(raw).ok().as_ref()
+                        == Some(&tool.parameters_schema)
+                })
+                .cloned()
+                .unwrap_or(compact)
+        } else {
+            compact
+        };
         Offered {
             name: tool.id.name().to_owned(),
             wire_name: tool.wire_name.clone(),
             description: tool.description.clone(),
-            parameters: tool.parameters_schema.to_string(),
+            parameters,
             flags: if tool.changes_files {
                 RV_TOOL_CHANGES_FILES
             } else {
@@ -261,7 +285,10 @@ impl EntryPack {
         offered: Vec<ToolInfo>,
     ) -> Result<Vec<ToolInfo>, Error> {
         let model = model_text(cx.model);
-        let lent: Vec<Offered> = offered.iter().map(Offered::of).collect();
+        let lent: Vec<Offered> = offered
+            .iter()
+            .map(|tool| Offered::of(tool, &self.raw_parameters))
+            .collect();
         let infos: Vec<RvToolInfo> = lent.iter().map(Offered::raw).collect();
         let mut call = self.new_call(RV_PACK_RENDER);
         let (status, mut session) = session::open(Verb::PackRender, |ctx| {
@@ -397,11 +424,10 @@ unsafe fn add(
         }
         // SAFETY: as above.
         let wire_name = unsafe { WIRE_NAME.read(info.wire_name) }?;
-        if !wire_name
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
-        {
-            return Err("the tool's wire name is not ASCII letters, digits, `_`, and `-`");
+        if !wire_name.is_empty() && !is_wire_name(&wire_name) {
+            return Err(
+                "the tool's wire name must start with an ASCII letter and hold only ASCII letters, digits, `_`, and `-`",
+            );
         }
         // SAFETY: as above.
         let description = unsafe { DESCRIPTION.read(info.description) }?;
@@ -409,20 +435,32 @@ unsafe fn add(
             return Err("the tool's description is empty");
         }
         // SAFETY: as above.
-        let parameters = unsafe { PARAMETERS.read(info.parameters) }?;
-        let parameters = serde_json::from_str::<Value>(&parameters)
+        let raw = unsafe { PARAMETERS.read(info.parameters) }?;
+        let parameters = serde_json::from_str::<Value>(&raw)
             .ok()
             .filter(Value::is_object)
             .ok_or("the tool's parameter schema is not the JSON text of an object")?;
+        let raw_parameters = (parameters.to_string().len() > RV_MAX_TOOL_TEXT).then_some(raw);
         session.tools.push(AddedTool {
             name,
             wire_name: (!wire_name.is_empty()).then_some(wire_name),
             description,
             parameters,
+            raw_parameters,
             changes_files: info.flags & RV_TOOL_CHANGES_FILES != 0,
         });
         Ok(RV_OK)
     })
+}
+
+/// Whether `name` starts with an ASCII letter followed by ASCII letters,
+/// digits, `_`, and `-`, matching Engine `ToolSchema` wire names.
+fn is_wire_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    bytes.first().is_some_and(u8::is_ascii_alphabetic)
+        && bytes[1..]
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'_' || *byte == b'-')
 }
 
 /// Sends RV_PACK_NEW for the Pack `plugin` inserted under the name `pack`,
