@@ -5,11 +5,12 @@
 use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::{map_io, platform};
 use crate::error::VfsError;
+use crate::glob::{GlobToken, compile_glob, matches_tokens};
 use crate::path::VfsPath;
 use crate::stat::Stat;
 
@@ -111,27 +112,215 @@ pub(super) fn utf8_name<'a>(name: &'a OsStr, holder: &str) -> Result<&'a str, Vf
     })
 }
 
-/// Collects the virtual path of every entry under `dir`, the real
-/// directory `virtual_dir` names, files and directories alike, without
-/// descending into links: a linked directory is collected, not
-/// followed, so the walk can neither leave the mounted root nor loop.
-pub(super) fn walk(dir: &Path, virtual_dir: &str, found: &mut Vec<String>) -> Result<(), VfsError> {
-    let failed = |err: std::io::Error| map_io(virtual_dir, &err);
-    for entry in fs::read_dir(dir).map_err(failed)? {
-        let entry = entry.map_err(failed)?;
-        let file_name = entry.file_name();
-        let name = utf8_name(&file_name, virtual_dir)?;
-        let child = if virtual_dir == "/" {
-            format!("/{name}")
-        } else {
-            format!("{virtual_dir}/{name}")
-        };
-        if entry.file_type().map_err(failed)?.is_dir() {
-            walk(&entry.path(), &child, found)?;
-        }
-        found.push(child);
+/// Which entry types [`walk_glob`] keeps.
+#[derive(Clone, Copy)]
+pub(super) enum GlobFilter {
+    Any,
+    FilesOnly,
+    DirsOnly,
+}
+
+enum PatSeg {
+    DoubleStar,
+    Single(Vec<GlobToken>),
+}
+
+struct WalkFrame {
+    real_dir: PathBuf,
+    virtual_dir: String,
+    reachable: Vec<bool>,
+    ancestors: Vec<PathBuf>,
+}
+
+/// Iteratively walks `root_dir` (virtual path `virtual_root`) matching the
+/// canonical `pattern`, pruning any directory whose entries cannot match,
+/// following symlinks whose canonical target stays under `rooted_base` (if
+/// any), skipping dangling or escaping links, and breaking symlink cycles
+/// deterministically by ancestor chain.
+pub(super) fn walk_glob(
+    root_dir: &Path,
+    virtual_root: &str,
+    pattern: &str,
+    rooted_base: Option<&Path>,
+    filter: GlobFilter,
+) -> Result<Vec<String>, VfsError> {
+    let pat_segs: Vec<&str> = split_segments(pattern);
+    let base_depth = split_segments(virtual_root).len();
+    if pat_segs.len() <= base_depth {
+        return Ok(Vec::new());
     }
-    Ok(())
+    let rem: Vec<PatSeg> = pat_segs[base_depth..]
+        .iter()
+        .map(|&seg| {
+            if seg == "**" {
+                PatSeg::DoubleStar
+            } else {
+                PatSeg::Single(compile_glob(seg.as_bytes()))
+            }
+        })
+        .collect();
+    let mut init = vec![false; rem.len() + 1];
+    init[0] = true;
+    propagate_double_stars(&rem, &mut init);
+    let mut ancestors = Vec::new();
+    if let Ok(canon) = fs::canonicalize(root_dir) {
+        ancestors.push(canon);
+    }
+
+    let mut matches = Vec::new();
+    let mut stack = vec![WalkFrame {
+        real_dir: root_dir.to_path_buf(),
+        virtual_dir: virtual_root.to_owned(),
+        reachable: init,
+        ancestors,
+    }];
+
+    while let Some(frame) = stack.pop() {
+        let failed = |err: std::io::Error| map_io(&frame.virtual_dir, &err);
+        for entry in fs::read_dir(&frame.real_dir).map_err(failed)? {
+            let entry = entry.map_err(failed)?;
+            let file_name = entry.file_name();
+            let name = utf8_name(&file_name, &frame.virtual_dir)?;
+            let child_reachable = step_reachable(&rem, &frame.reachable, name.as_bytes());
+            let is_match = child_reachable[rem.len()];
+            let should_descend = child_reachable[..rem.len()].iter().any(|&b| b);
+            if !is_match && !should_descend {
+                continue;
+            }
+            let child_virtual = if frame.virtual_dir == "/" {
+                format!("/{name}")
+            } else {
+                format!("{}/{name}", frame.virtual_dir)
+            };
+            let file_type = entry.file_type().map_err(failed)?;
+            if file_type.is_symlink() {
+                visit_symlink(
+                    &entry.path(),
+                    child_virtual,
+                    is_match,
+                    should_descend,
+                    child_reachable,
+                    &frame.ancestors,
+                    rooted_base,
+                    filter,
+                    &mut matches,
+                    &mut stack,
+                );
+            } else if file_type.is_dir() {
+                if is_match && matches!(filter, GlobFilter::Any | GlobFilter::DirsOnly) {
+                    matches.push(child_virtual.clone());
+                }
+                if should_descend {
+                    let real_dir = entry.path();
+                    let mut next_ancestors = frame.ancestors.clone();
+                    if let Ok(canon) = fs::canonicalize(&real_dir) {
+                        next_ancestors.push(canon);
+                    }
+                    stack.push(WalkFrame {
+                        real_dir,
+                        virtual_dir: child_virtual,
+                        reachable: child_reachable,
+                        ancestors: next_ancestors,
+                    });
+                }
+            } else if file_type.is_file()
+                && is_match
+                && matches!(filter, GlobFilter::Any | GlobFilter::FilesOnly)
+            {
+                matches.push(child_virtual);
+            }
+        }
+    }
+    matches.sort_unstable();
+    Ok(matches)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "private helper sharing the iterative walk state cleanly"
+)]
+fn visit_symlink(
+    link_path: &Path,
+    child_virtual: String,
+    is_match: bool,
+    should_descend: bool,
+    child_reachable: Vec<bool>,
+    ancestors: &[PathBuf],
+    rooted_base: Option<&Path>,
+    filter: GlobFilter,
+    matches: &mut Vec<String>,
+    stack: &mut Vec<WalkFrame>,
+) {
+    let Ok(canonical) = fs::canonicalize(link_path) else {
+        return;
+    };
+    if let Some(root) = rooted_base
+        && !canonical.starts_with(root)
+    {
+        return;
+    }
+    let Ok(meta) = fs::metadata(&canonical) else {
+        return;
+    };
+    if meta.is_dir() {
+        if is_match && matches!(filter, GlobFilter::Any | GlobFilter::DirsOnly) {
+            matches.push(child_virtual.clone());
+        }
+        if should_descend && !ancestors.contains(&canonical) {
+            let mut next_ancestors = ancestors.to_vec();
+            next_ancestors.push(canonical.clone());
+            stack.push(WalkFrame {
+                real_dir: canonical,
+                virtual_dir: child_virtual,
+                reachable: child_reachable,
+                ancestors: next_ancestors,
+            });
+        }
+    } else if meta.is_file()
+        && is_match
+        && matches!(filter, GlobFilter::Any | GlobFilter::FilesOnly)
+    {
+        matches.push(child_virtual);
+    }
+}
+
+fn split_segments(path: &str) -> Vec<&str> {
+    let trimmed = path.trim_start_matches('/');
+    if trimmed.is_empty() {
+        Vec::new()
+    } else {
+        trimmed.split('/').collect()
+    }
+}
+
+fn propagate_double_stars(rem: &[PatSeg], state: &mut [bool]) {
+    for i in 0..rem.len() {
+        if state[i] && matches!(rem[i], PatSeg::DoubleStar) {
+            state[i + 1] = true;
+        }
+    }
+}
+
+fn step_reachable(rem: &[PatSeg], current: &[bool], name: &[u8]) -> Vec<bool> {
+    let mut next = vec![false; rem.len() + 1];
+    for i in 0..rem.len() {
+        if !current[i] {
+            continue;
+        }
+        match &rem[i] {
+            PatSeg::DoubleStar => {
+                next[i] = true;
+                next[i + 1] = true;
+            }
+            PatSeg::Single(tokens) => {
+                if matches_tokens(tokens, name) {
+                    next[i + 1] = true;
+                }
+            }
+        }
+    }
+    propagate_double_stars(rem, &mut next);
+    next
 }
 
 /// Builds metadata from only the fields the operating system tracks.

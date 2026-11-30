@@ -311,6 +311,12 @@ fn a_real_name_that_is_not_utf8_is_refused_with_its_offset() -> Result<(), VfsEr
     assert_eq!(access.list(&path("/dir")?), Err(refused()));
     assert_eq!(access.glob("/dir/*"), Err(refused()));
     assert_eq!(access.glob("/**"), Err(refused()));
+    // A pattern that cannot match inside `/dir` never enters `/dir`, so an
+    // unrelated non-UTF-8 entry in `/dir` does not break `/a.txt` or `/*.txt`.
+    fs::write(temp.path().join("a.txt"), b"ok")
+        .map_err(|err| map_io("seeding the root file", &err))?;
+    assert_eq!(access.glob("/a.txt")?, ["/a.txt".to_owned()]);
+    assert_eq!(access.glob("/*.txt")?, ["/a.txt".to_owned()]);
     let named = dir.join(non_utf8_name());
     fs::remove_file(&named).map_err(|err| map_io("removing the name", &err))?;
     fs::create_dir(&named).map_err(|err| map_io("creating the directory", &err))?;

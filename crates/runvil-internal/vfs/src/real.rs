@@ -36,12 +36,12 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use crate::error::{PathReason, VfsError};
-use crate::glob::{compile_glob, matches_tokens, validate_glob_pattern};
+use crate::glob::validate_glob_pattern;
 use crate::path::{VfsPath, canonicalize_absolute};
 use crate::stat::{Entry, Stat};
 use crate::traits::{AcquireContext, ExecId, Vfs, VfsAccess};
 
-use files::{atomic_write, create_parent, stat_of, utf8_name, walk, walk_root};
+use files::{GlobFilter, atomic_write, create_parent, stat_of, utf8_name, walk_glob, walk_root};
 use resolve::{RealRoot, contain, contain_no_follow, join_virtual};
 
 /// Maps an I/O failure to the error kind the trait surface promises.
@@ -241,6 +241,27 @@ impl RealAccess {
         }
         Ok(())
     }
+
+    fn run_glob(&self, pattern: &str, filter: GlobFilter) -> Result<Vec<String>, VfsError> {
+        if let Err(reason) = validate_glob_pattern(pattern) {
+            return Err(VfsError::InvalidPath {
+                path: pattern.to_owned(),
+                reason,
+            });
+        }
+        // The walk spells each match from the virtual walk root, so a
+        // link the root resolves through keeps the pattern's spelling.
+        let walk_from = canonicalize_absolute(walk_root(pattern))?;
+        let root = self.resolve(&walk_from)?;
+        if !root.is_dir() {
+            return Ok(Vec::new());
+        }
+        let rooted_base = match &self.root {
+            RealRoot::Rooted(base) => Some(base.as_path()),
+            RealRoot::Identity => None,
+        };
+        walk_glob(&root, walk_from.as_str(), pattern, rooted_base, filter)
+    }
 }
 
 impl VfsAccess for RealAccess {
@@ -341,28 +362,16 @@ impl VfsAccess for RealAccess {
     }
 
     fn glob(&self, pattern: &str) -> Result<Vec<String>, VfsError> {
-        if let Err(reason) = validate_glob_pattern(pattern) {
-            return Err(VfsError::InvalidPath {
-                path: pattern.to_owned(),
-                reason,
-            });
-        }
-        let tokens = compile_glob(pattern.as_bytes());
-        // The walk spells each match from the virtual walk root, so a
-        // link the root resolves through keeps the pattern's spelling.
-        let walk_from = canonicalize_absolute(walk_root(pattern))?;
-        let root = self.resolve(&walk_from)?;
-        if !root.is_dir() {
-            return Ok(Vec::new());
-        }
-        let mut found = Vec::new();
-        walk(&root, walk_from.as_str(), &mut found)?;
-        let mut matches: Vec<String> = found
-            .into_iter()
-            .filter(|virtual_path| matches_tokens(&tokens, virtual_path.as_bytes()))
-            .collect();
-        matches.sort_unstable();
-        Ok(matches)
+        self.run_glob(pattern, GlobFilter::Any)
+    }
+
+    fn glob_kind(&self, pattern: &str, dirs_only: bool) -> Result<Vec<String>, VfsError> {
+        let filter = if dirs_only {
+            GlobFilter::DirsOnly
+        } else {
+            GlobFilter::FilesOnly
+        };
+        self.run_glob(pattern, filter)
     }
 
     fn list(&self, path: &VfsPath) -> Result<Vec<Entry>, VfsError> {

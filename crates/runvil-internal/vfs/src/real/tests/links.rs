@@ -282,6 +282,44 @@ fn a_glob_through_an_in_root_directory_link_keeps_the_links_spelling() -> Result
     Ok(())
 }
 
+#[test]
+fn glob_kind_follows_in_root_links_skips_escaping_and_dangling_and_breaks_cycles()
+-> Result<(), VfsError> {
+    let outside = TempRoot::new("glob_kind_outside");
+    fs::write(outside.path().join("secret.txt"), b"nope")
+        .map_err(|err| map_io("seeding outside file", &err))?;
+    let root = TempRoot::new("glob_kind_follows_in_root_links");
+    let target = root.path().join("real");
+    fs::create_dir(&target).map_err(|err| map_io("creating target dir", &err))?;
+    fs::write(target.join("a.txt"), b"a").map_err(|err| map_io("seeding file", &err))?;
+    make_dir_link(&root.path().join("link"), &target)?;
+    make_dir_link(&target.join("cycle"), &target)?;
+    make_dir_link(&root.path().join("escape"), outside.path())?;
+    make_dangling_dir_link(&root.path().join("dangling"), &root.path().join("gone"))?;
+
+    let vfs = VfsRef::new(RealBackend::rooted(root.path())?);
+    let access = vfs.acquire(Origin::new("glob link test"))?;
+    assert_eq!(
+        access.glob("/*/")?,
+        vec!["/link".to_owned(), "/real".to_owned()],
+        "in-root directory links appear in directory globs while escaping and dangling links are omitted"
+    );
+    let all_files = access.glob("/**")?;
+    assert!(
+        all_files.contains(&"/real/a.txt".to_owned()),
+        "real file matched: {all_files:?}"
+    );
+    assert!(
+        all_files.contains(&"/link/a.txt".to_owned()),
+        "in-root linked directory descended: {all_files:?}"
+    );
+    assert!(
+        all_files.iter().all(|p| !p.contains("secret.txt")),
+        "escaping link never descended: {all_files:?}"
+    );
+    Ok(())
+}
+
 /// Refuses every read under `/secret` and allows everything else.
 struct NoSecretReads;
 
