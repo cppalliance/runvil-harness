@@ -256,3 +256,36 @@ async fn a_stop_raised_with_nothing_in_flight_changes_nothing_for_the_next_effec
         "the stop never reached the round"
     );
 }
+
+#[tokio::test]
+async fn a_cancel_during_commit_events_drops_inline_vfs_unperformed() {
+    let prompt = "---\nname: log-write\ndescription: d\nrunvil: 0\n---\n\n\
+        ## Only\n\n```lua\nlog('before')\nstore.write('note.md', 'written')\nreturn 'done'\n```\n";
+    let records = Arc::new(MemoryRecorder::new());
+    let (recorder, slot) = hooked_recorder(&records, |record, control| {
+        if record.kind == RecordKind::Event
+            && record
+                .payload
+                .get("kind")
+                .and_then(serde_json::Value::as_str)
+                == Some("lua")
+        {
+            control.cancel();
+        }
+    });
+    let harness = launch(
+        bare_host(),
+        prompt,
+        setup(recorder, ScriptedBroker::replying()),
+    );
+    slot.set(harness.control()).unwrap();
+
+    let report = harness.run().await.expect("the run is reported");
+    crate::support::assert_canceled(&report.result);
+    let recs = records.records(report.run_id);
+    assert_eq!(
+        answers_to(&recs, "Vfs"),
+        [json!("Dropped")],
+        "inline Vfs after a cancel during commit_events must be dropped unperformed: {recs:?}"
+    );
+}
