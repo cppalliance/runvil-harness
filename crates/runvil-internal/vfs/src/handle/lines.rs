@@ -33,7 +33,7 @@ pub(super) fn read_lines(
 ) -> Result<String, VfsError> {
     let render: fn(&[&str], usize) -> String = match numbers {
         LineNumbers::Prefixed => number_lines_from,
-        LineNumbers::Omitted => |lines, _| lines.join("\n"),
+        LineNumbers::Omitted => join_verbatim,
     };
     match start {
         None if end.is_some() => Err(VfsError::InvalidRange {
@@ -75,7 +75,7 @@ fn with_read_range(
     render: impl FnOnce(&[&str], usize) -> String,
 ) -> Result<String, VfsError> {
     let contents = access.read_string(path)?;
-    let lines: Vec<&str> = contents.lines().collect();
+    let lines: Vec<&str> = contents.split_inclusive('\n').collect();
     let Some((start, end)) = resolve_line_range(path, lines.len(), start, end)? else {
         return Ok(String::new());
     };
@@ -113,6 +113,22 @@ fn resolve_line_range(
     Ok(Some((start, end)))
 }
 
+/// Joins raw `split_inclusive('\n')` lines verbatim, keeping internal `\r\n`
+/// endings intact and stripping only the trailing line ending on the final
+/// line.
+fn join_verbatim(lines: &[&str], _: usize) -> String {
+    let mut out = lines.concat();
+    let trimmed = strip_line_ending(&out).len();
+    out.truncate(trimmed);
+    out
+}
+
+fn strip_line_ending(line: &str) -> &str {
+    line.strip_suffix("\r\n")
+        .or_else(|| line.strip_suffix('\n'))
+        .unwrap_or(line)
+}
+
 /// Renders `lines` numbered absolutely from `start`, each number
 /// right-aligned to the width of the largest emitted number, followed by
 /// `"| "`; lines are joined with `"\n"` and there is no trailing newline.
@@ -128,8 +144,9 @@ fn number_lines_from(lines: &[&str], start: usize) -> String {
             out.push('\n');
         }
         let number = start + index;
+        let text = strip_line_ending(line);
         // Writing to a String is infallible, so the result is discarded.
-        let _ = write!(out, "{number:>width$}| {line}");
+        let _ = write!(out, "{number:>width$}| {text}");
     }
     out
 }

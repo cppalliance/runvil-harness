@@ -322,3 +322,19 @@ fn a_store_view_reports_an_operations_error_in_the_callers_form() -> Result<(), 
     assert_eq!(text_of(&view, &read("notes.md", Some(2), None))?, "two");
     Ok(())
 }
+
+#[test]
+fn a_bounded_read_preserves_crlf_line_endings_for_str_replace() -> Result<(), VfsError> {
+    let access = access(&VfsRef::default())?;
+    access.write("/f.txt", b"a\r\nb\r\nc\r\n")?;
+    let snippet = text_of(&access, &read("/f.txt", Some(2), Some(3)))?;
+    assert_eq!(snippet, "b\r\nc", "internal CRLF is preserved verbatim");
+    access.str_replace("/f.txt", &snippet, "B\r\nC")?;
+    assert_eq!(access.read_string("/f.txt")?, "a\r\nB\r\nC\r\n");
+    assert_eq!(
+        text_of(&access, &read_numbered("/f.txt", Some(2), Some(3)))?,
+        "2| B\n3| C",
+        "numbered lines strip trailing CR cleanly"
+    );
+    Ok(())
+}

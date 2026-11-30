@@ -439,3 +439,32 @@ fn the_default_is_a_meaningful_empty_backend() -> Result<(), VfsError> {
     assert!(access.list(&path("/")?)?.is_empty());
     Ok(())
 }
+
+#[test]
+fn concurrent_str_replace_on_distinct_anchors_loses_no_edits() -> Result<(), VfsError> {
+    let mut backend = MemoryBackend::new();
+    let mut seed = backend.acquire(&context())?;
+    let initial = "slot0=0\nslot1=0\nslot2=0\nslot3=0\n";
+    seed.write(&path("/shared.txt")?, initial.as_bytes())?;
+    let sessions: Vec<_> = (0..4)
+        .map(|_| backend.acquire(&context()))
+        .collect::<Result<_, _>>()?;
+    let target = path("/shared.txt")?;
+    std::thread::scope(|scope| {
+        for (slot, mut session) in sessions.into_iter().enumerate() {
+            let target = target.clone();
+            scope.spawn(move || {
+                for step in 0..200u32 {
+                    let old = format!("slot{slot}={step}\n");
+                    let new = format!("slot{slot}={}\n", step + 1);
+                    session
+                        .str_replace(&target, &old, &new)
+                        .expect("atomic str_replace never loses a distinct-anchor edit");
+                }
+            });
+        }
+    });
+    let expected = "slot0=200\nslot1=200\nslot2=200\nslot3=200\n";
+    assert_eq!(seed.read(&target)?, expected.as_bytes());
+    Ok(())
+}

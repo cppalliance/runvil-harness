@@ -215,6 +215,42 @@ impl VfsAccess for MemoryAccess {
         Ok(())
     }
 
+    fn str_replace(&mut self, path: &VfsPath, old: &str, new: &str) -> Result<(), VfsError> {
+        if old.is_empty() {
+            return Err(VfsError::Anchor {
+                path: path.to_string(),
+                anchor: String::new(),
+                count: 0,
+            });
+        }
+        let mut tree = self.tree();
+        let key = path.as_str();
+        let Some(bytes) = tree.files.get_mut(key) else {
+            if tree.dirs.contains(key) {
+                return Err(VfsError::IsADirectory {
+                    path: path.to_string(),
+                });
+            }
+            return Err(VfsError::NotFound {
+                path: path.to_string(),
+            });
+        };
+        let text = std::str::from_utf8(bytes).map_err(|err| VfsError::NotUtf8 {
+            path: path.to_string(),
+            valid_up_to: err.valid_up_to(),
+        })?;
+        let count = text.matches(old).count();
+        if count != 1 {
+            return Err(VfsError::Anchor {
+                path: path.to_string(),
+                anchor: old.to_owned(),
+                count,
+            });
+        }
+        *bytes = text.replacen(old, new, 1).into_bytes();
+        Ok(())
+    }
+
     fn remove(&mut self, path: &VfsPath, recursive: bool) -> Result<(), VfsError> {
         let mut tree = self.tree();
         let key = path.as_str();
