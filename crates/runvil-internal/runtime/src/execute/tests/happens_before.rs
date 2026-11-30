@@ -476,5 +476,42 @@ fn every_interleaving_starts_from_an_empty_store() {
     assert_every_interleaving_reads(|| scheduler_scenario(WRITES_ONE_FILE), "absent");
 }
 
+#[test]
+fn a_tasks_write_after_tasks_reply_conflicts_even_when_delivered_late() {
+    // Worker writes first.txt, replies, immediately pops a pre-queued inbox
+    // message, and writes second.txt. Main delivers the first reply, reads
+    // first.txt (ordered), and probes second.txt (unordered in every
+    // interleaving: before the write, Worker's write conflicts with Main's
+    // exists; after the write, Main's exists conflicts with Worker's write).
+    const POST_REPLY_CONFLICT: &str = "---\nname: t\ndescription: d\nrunvil: 0\n---\n\n\
+        ## Main\n\n\
+        ```lua\n\
+        local w = tasks.spawn('../Worker')\n\
+        tasks.send(w, 'second')\n\
+        store.exists('p1')\n\
+        store.exists('p2')\n\
+        local _, ok, reply = tasks.join_any({ w })\n\
+        assert(ok and reply == 'first', tostring(reply))\n\
+        assert(store.read('first.txt') == '1')\n\
+        local _ = store.exists('second.txt')\n\
+        tasks.send(w, 'stop')\n\
+        local _, ok2, done = tasks.join_any({ w })\n\
+        assert(ok2, tostring(done))\n\
+        return done\n\
+        ```\n\n\
+        ## Worker\n\n\
+        ```lua\n\
+        store.write('first.txt', '1')\n\
+        local msg = tasks.reply('first')\n\
+        assert(msg == 'second')\n\
+        store.write('second.txt', '2')\n\
+        local stop = tasks.receive()\n\
+        assert(stop == 'stop')\n\
+        return 'done'\n\
+        ```\n";
+
+    assert_every_interleaving_conflicts(|| scheduler_scenario(POST_REPLY_CONFLICT));
+}
+
 #[path = "happens_before-concurrency.rs"]
 mod concurrency;

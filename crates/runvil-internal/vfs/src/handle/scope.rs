@@ -3,6 +3,7 @@
 //! before another's.
 
 use std::collections::HashMap;
+use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -147,6 +148,16 @@ pub(super) struct ForkEdge {
     clock: Clock,
     /// The parent's fork record: the previous generation's snapshot.
     prev: Option<Arc<ForkEdge>>,
+}
+
+/// An opaque happens-before snapshot captured at a live child's reply point,
+/// so a later delivery joins only work up to that reply.
+pub struct ClockSnapshot(Box<View>);
+
+impl fmt::Debug for ClockSnapshot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("ClockSnapshot").finish_non_exhaustive()
+    }
 }
 
 /// One identity's happens-before view at a claim check: its own entry,
@@ -310,6 +321,28 @@ impl Scope {
         self.lock().merge(owner, child);
     }
 
+    /// Captures `id`'s current clock and advances `id`'s own entry so work
+    /// after the snapshot stays unordered with any caller that joins the
+    /// snapshot later.
+    pub(crate) fn snapshot(&self, id: ExecId) -> Option<ClockSnapshot> {
+        let mut inner = self.lock();
+        let identity = inner.identities.get_mut(&id)?;
+        let view = View {
+            id,
+            ordinal: identity.ordinal,
+            own: identity.own,
+            seen: Arc::clone(&identity.seen),
+            forked: identity.forked.clone(),
+        };
+        identity.own = identity.own.next();
+        Some(ClockSnapshot(Box::new(view)))
+    }
+
+    /// Merges a captured `snapshot` into `owner`'s happens-before clock.
+    pub(crate) fn join_snapshot(&self, owner: ExecId, snapshot: &ClockSnapshot) {
+        self.lock().merge_view(owner, &snapshot.0);
+    }
+
     /// Ends `child`, the identity of one tool call: merges its clock into
     /// `owner`'s, as [`Scope::join`] does, when `owner` is `Some`, then
     /// drops its seen snapshot. Its own entry and fork record stay, since
@@ -367,10 +400,14 @@ impl Scope {
 }
 
 impl ScopeInner {
-    /// The join's merge, under the caller's lock: `child`'s own entry,
-    /// frozen fork chain, and seen map, into `owner`'s seen map.
+    /// The join's merge, under the caller's lock: snapshots `child`'s clock,
+    /// advances `child`'s own entry so later work by a live child stays
+    /// unordered until joined again, and merges the snapshot into `owner`.
     fn merge(&mut self, owner: ExecId, child: ExecId) {
-        let Some(child_identity) = self.identities.get(&child) else {
+        if owner == child || !self.identities.contains_key(&owner) {
+            return;
+        }
+        let Some(child_identity) = self.identities.get_mut(&child) else {
             return;
         };
         let child_view = View {
@@ -380,12 +417,22 @@ impl ScopeInner {
             seen: Arc::clone(&child_identity.seen),
             forked: child_identity.forked.clone(),
         };
+        child_identity.own = child_identity.own.next();
+        self.merge_view(owner, &child_view);
+    }
+
+    /// Merges `child_view`'s own entry, frozen fork chain, and seen map into
+    /// `owner`'s seen map.
+    fn merge_view(&mut self, owner: ExecId, child_view: &View) {
+        if owner == child_view.id {
+            return;
+        }
         let Some(owner_identity) = self.identities.get_mut(&owner) else {
             return;
         };
         let owner_seen = Arc::make_mut(&mut owner_identity.seen);
         // The child's own entry...
-        let slot = owner_seen.entry(child).or_insert(Clock::ZERO);
+        let slot = owner_seen.entry(child_view.id).or_insert(Clock::ZERO);
         *slot = (*slot).max(child_view.own);
         // ...its frozen fork chain - the owner's own entry in the chain
         // is never newer than the owner's, so it is skipped - ...

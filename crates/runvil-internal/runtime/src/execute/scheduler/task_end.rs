@@ -186,6 +186,21 @@ impl Scheduler {
         }
     }
 
+    /// Merges a reply-time clock snapshot into `owner`'s access, ordering
+    /// only the task's work up to `tasks.reply` before the owner's next step.
+    pub(super) fn join_task_snapshot(
+        &self,
+        owner: ChainIndex,
+        snapshot: &runvil_vfs::detail::ClockSnapshot,
+    ) {
+        let Ok(access) = self.chains[owner].access() else {
+            return;
+        };
+        if let Some(scope) = &self.scope {
+            runvil_vfs::detail::join_snapshot(scope, access.id(), snapshot);
+        }
+    }
+
     /// Joins every task `owner` owns into `access`: the chain-end join,
     /// so the chain's own final clock transitively covers everything its
     /// tasks did even when no wait delivered them.

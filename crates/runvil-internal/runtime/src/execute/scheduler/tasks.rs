@@ -35,6 +35,7 @@ use std::sync::atomic::AtomicU32;
 
 use runvil_types::ids::TaskId;
 use runvil_vfs::ExecId;
+use runvil_vfs::detail::ClockSnapshot;
 
 use crate::execute::run::EffectId;
 use crate::execute::section_context::TaskSeed;
@@ -156,6 +157,9 @@ pub(super) struct TaskEntry {
     /// an internal timer, and for a spawn whose yield found no author
     /// frame.
     pub(super) spawn_line: Option<NonZeroU32>,
+    /// The happens-before clock snapshot captured when a live task called
+    /// `tasks.reply`, so a late delivery joins only work up to that reply.
+    pub(super) reply_clock: Option<ClockSnapshot>,
 }
 
 impl TaskEntry {
@@ -239,6 +243,7 @@ impl TaskArena {
             outcome: Outcome::Unpublished,
             note: None,
             spawn_line,
+            reply_clock: None,
         };
         self.entries.insert(task, entry);
     }
@@ -334,6 +339,7 @@ impl TaskArena {
         }
         entry.state = EntryState::Ended;
         entry.outcome = Outcome::Waiting(outcome);
+        entry.reply_clock = None;
         Some(entry)
     }
 
@@ -346,7 +352,20 @@ impl TaskArena {
             return None;
         }
         entry.outcome = Outcome::Waiting(Ok(text));
+        entry.reply_clock = None;
         Some(entry)
+    }
+
+    /// Attaches the clock snapshot captured at a task's latest `tasks.reply`.
+    pub(super) fn set_reply_clock(&mut self, task: &TaskId, clock: Option<ClockSnapshot>) {
+        if let Some(entry) = self.entries.get_mut(task) {
+            entry.reply_clock = clock;
+        }
+    }
+
+    /// Takes any clock snapshot captured at the task's waiting `tasks.reply`.
+    pub(super) fn take_reply_clock(&mut self, task: &TaskId) -> Option<ClockSnapshot> {
+        self.entries.get_mut(task)?.reply_clock.take()
     }
 
     /// Moves a running task to `Idle`, idle since after every task that
@@ -419,6 +438,7 @@ impl TaskArena {
             return None;
         }
         entry.state = EntryState::Ended;
+        entry.reply_clock = None;
         Some((entry.backing, entry.target.clone()))
     }
 
@@ -467,6 +487,7 @@ impl TaskArena {
             Stop::Abandoned => EntryState::Abandoned,
         };
         entry.outcome = Outcome::Unpublished;
+        entry.reply_clock = None;
         Some((entry.backing, entry.target.clone()))
     }
 

@@ -75,6 +75,20 @@ fn a_join_orders_the_childs_work_before_the_owners_next_step() -> Result<(), Vfs
 }
 
 #[test]
+fn a_live_childs_writes_after_join_still_conflict_until_joined_again() -> Result<(), VfsError> {
+    let (owner, scope) = checked().acquire_scope(test_origin())?;
+    let live = scope.spawn(&owner, test_origin())?;
+    live.write("/first.txt", b"1")?;
+    scope.join(owner.id(), live.id());
+    assert_eq!(owner.read("/first.txt")?, b"1");
+    live.write("/second.txt", b"2")?;
+    conflicts(owner.read("/second.txt"));
+    scope.join(owner.id(), live.id());
+    assert_eq!(owner.read("/second.txt")?, b"2");
+    Ok(())
+}
+
+#[test]
 fn ending_an_identity_refuses_its_accesses_and_joins_it_into_the_owner_it_names()
 -> Result<(), VfsError> {
     let (owner, scope) = checked().acquire_scope(test_origin())?;

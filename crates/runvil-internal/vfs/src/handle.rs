@@ -77,6 +77,7 @@ use crate::traits::{AcquireContext, AllowAll, ExecId, Policy, Vfs, VfsAccess};
 
 pub(crate) use case_fold::CaseFolds;
 use claims::Claims;
+pub use scope::ClockSnapshot;
 pub(crate) use scope::Scope;
 pub use scope_handle::ScopeHandle;
 pub use store_view::Store;

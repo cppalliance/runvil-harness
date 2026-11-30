@@ -6,7 +6,7 @@ use std::sync::{Arc, Weak};
 
 #[cfg(doc)]
 use super::VfsRef;
-use super::{Access, Scope};
+use super::{Access, ClockSnapshot, Scope};
 use crate::error::VfsError;
 use crate::observe::Origin;
 use crate::traits::ExecId;
@@ -75,6 +75,16 @@ impl ScopeHandle {
     pub fn join(&self, owner: ExecId, child: ExecId) {
         if let Some(scope) = self.0.upgrade() {
             scope.join(owner, child);
+        }
+    }
+
+    pub(crate) fn snapshot(&self, id: ExecId) -> Option<ClockSnapshot> {
+        self.0.upgrade().and_then(|scope| scope.snapshot(id))
+    }
+
+    pub(crate) fn join_snapshot(&self, owner: ExecId, snapshot: &ClockSnapshot) {
+        if let Some(scope) = self.0.upgrade() {
+            scope.join_snapshot(owner, snapshot);
         }
     }
 

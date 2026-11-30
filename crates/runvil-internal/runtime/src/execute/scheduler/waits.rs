@@ -97,8 +97,13 @@ impl Scheduler {
     /// owner's next step, so its store writes - a canceled task's partial
     /// writes included - are visible from the very next operation.
     fn deliver(&mut self, task: &TaskId) -> TaskDelivery {
+        let reply_clock = self.tasks.take_reply_clock(task);
         if let Some(owner) = self.tasks.owner_of(task) {
-            self.join_task(owner, task);
+            if let Some(snapshot) = reply_clock {
+                self.join_task_snapshot(owner, &snapshot);
+            } else {
+                self.join_task(owner, task);
+            }
         }
         TaskDelivery {
             task: task.clone(),

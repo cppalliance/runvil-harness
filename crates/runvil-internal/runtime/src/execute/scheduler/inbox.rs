@@ -243,6 +243,12 @@ impl Scheduler {
                 "a replying chain's task is running",
             ));
         };
+        let reply_clock = self
+            .scope
+            .as_ref()
+            .zip(self.tasks.exec_of(&task))
+            .and_then(|(scope, exec)| runvil_vfs::detail::snapshot_scope(scope, exec));
+        self.tasks.set_reply_clock(&task, reply_clock);
         self.wake_waiter(owner, &task)?;
         if let Some(text) = self.inboxes.pop(&task) {
             return self.answer_inline(id, Ok(Answer::Reply(text)));

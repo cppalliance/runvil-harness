@@ -21,6 +21,7 @@
 //!   `cargo test -p build-xtask` enforces the product and container
 //!   boundaries.
 
+pub mod detail;
 mod error;
 mod glob;
 mod handle;
