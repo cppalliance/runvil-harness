@@ -10,6 +10,8 @@
 //! A slow member parks on a model round the rig holds while it answers the
 //! timer, then releases; a timer that must not win is held instead.
 
+use std::num::NonZeroUsize;
+
 use super::context::task;
 use super::scheduler::{asks, is_timer, scheduler_scenario};
 use super::tasks::TaskRecorder;
@@ -326,4 +328,138 @@ fn a_wait_with_an_option_it_does_not_take_is_refused_and_starts_no_timer() {
     );
     // A refused option starts no timer: the child is the run's only task.
     assert_eq!(rig.task_state_for_test(&task("0.1")), None);
+}
+
+#[test]
+fn timed_wait_inside_a_task_under_concurrency_one_wakes_and_cancels_slow_child() {
+    // Under max_concurrency = 1, Outer (`0.0`) holds the single slot, spawns
+    // Slow (`0.0.0`), and waits with `{ timeout = 0.05 }`. Outer releases its
+    // slot while parked so Slow can take it and block on `models.infer`. When
+    // the timer fires, Outer must reclaim its slot bypassing `can_admit` so it
+    // wakes immediately and cancels Slow instead of deadlocking behind Slow.
+    let gateway = ScriptedChat::new(vec![text("never used")]);
+    let md = tasks_prompt(
+        "local outer = tasks.spawn('../Outer')\n\
+         local _, ok, result = tasks.join_any({ outer })\n\
+         assert(ok, tostring(result))\n\
+         return result",
+        &[
+            (
+                "Outer",
+                "local slow = tasks.spawn('../Slow')\n\
+                 local winner = tasks.join_any({ slow }, { timeout = 0.05 })\n\
+                 assert(winner == nil, 'timer must win over blocked child')\n\
+                 tasks.cancel(slow)\n\
+                 local _, ok, err = tasks.join_any({ slow })\n\
+                 assert(not ok and err.kind == 'canceled', tostring(err))\n\
+                 return 'timed-out-and-canceled'",
+            ),
+            ("Slow", "return models.infer('slow child')"),
+        ],
+    );
+    let limits = RunLimits {
+        max_concurrency: NonZeroUsize::MIN,
+        ..RunLimits::default()
+    };
+    let mut rig = Rig::start(
+        scheduler_scenario(md)
+            .limits(limits)
+            .chat(&gateway)
+            .hold(|effect| asks("slow child")(effect) || is_timer(effect)),
+    );
+    rig.settle();
+    assert_eq!(
+        rig.scheduler_for_test().task_state_for_test(&task("0.0.0")),
+        Some(TaskState::Running),
+        "Slow holds the single admission slot while blocked on its model round"
+    );
+    rig.release(is_timer);
+    rig.settle();
+    assert_eq!(
+        rig.scheduler_for_test().task_state_for_test(&task("0.0.0")),
+        Some(TaskState::Canceled),
+        "firing the timer must wake Outer past max_concurrency = 1 so Outer cancels Slow"
+    );
+    assert_eq!(rig.finish().trace().text(), "timed-out-and-canceled");
+}
+
+#[test]
+fn dropped_timer_while_owner_is_queued_between_join_rounds_raises_canceled() {
+    // Under max_concurrency = 1:
+    // 1. Main spawns Watcher (`0.0`) and Outer (`0.1`), then parks on `ready_to_send`.
+    // 2. Watcher parks on `tasks.receive()` (releasing the single slot).
+    // 3. Outer spawns Fast (`0.1.0`) and Slow (`0.1.1`) and enters `tasks.join`
+    //    with a 30s timer (`0.1.2`), releasing the single slot.
+    // 4. Fast takes the slot and blocks on `models.infer('fast')`.
+    // 5. Main wakes from `ready_to_send`, sends to Watcher (queuing Watcher in
+    //    `resuming` ahead of Outer), and waits on Outer + Watcher.
+    // 6. Fast completes -> Outer enters `resuming` behind Watcher -> Watcher takes
+    //    the single slot and blocks on `models.infer('watcher')`, leaving Outer
+    //    `Parked::Queued` between `tasks.join` rounds with its timer still live.
+    // 7. Dropping Outer's timer must wake Outer out of `Parked::Queued` and
+    //    cause Round 2 of `tasks.join` to raise `canceled`, never `timed_out = true`.
+    let gateway = ScriptedChat::new(vec![text("go"), text("fast-done"), text("watcher-done")]);
+    let md = tasks_prompt(
+        "local watcher = tasks.spawn('../Watcher')\n\
+         local outer = tasks.spawn('../Outer')\n\
+         models.infer('ready_to_send')\n\
+         tasks.send(watcher, 'wake')\n\
+         local _, ok, err = tasks.join_any({ outer })\n\
+         local _, wok, wres = tasks.join_any({ watcher })\n\
+         assert(wok and wres == 'watcher-done', tostring(wres))\n\
+         return tostring(ok) .. ':' .. (ok and tostring(err) or err.kind)",
+        &[
+            ("Watcher", "tasks.receive()\nreturn models.infer('watcher')"),
+            (
+                "Outer",
+                "local fast = tasks.spawn('../Fast')\n\
+                 local slow = tasks.spawn('../Slow')\n\
+                 local results, timed_out = tasks.join({ fast, slow }, { timeout = 30 })\n\
+                 tasks.cancel(slow)\n\
+                 tasks.join_any({ slow })\n\
+                 return 'returned:' .. tostring(timed_out) .. ':' .. tostring(results[1].result)",
+            ),
+            ("Fast", "return models.infer('fast')"),
+            ("Slow", "return models.infer('slow')"),
+        ],
+    );
+    let limits = RunLimits {
+        max_concurrency: NonZeroUsize::MIN,
+        ..RunLimits::default()
+    };
+    let mut rig = Rig::start(
+        scheduler_scenario(md)
+            .limits(limits)
+            .chat(&gateway)
+            .hold(|effect| {
+                asks("ready_to_send")(effect)
+                    || asks("fast")(effect)
+                    || asks("watcher")(effect)
+                    || is_timer(effect)
+            }),
+    );
+    // Watcher parks on receive, Outer parks on join, Fast blocks, Main parks.
+    rig.settle();
+    // Step 1: Main sends to Watcher (Watcher enters resuming ahead of Outer).
+    rig.release(asks("ready_to_send"));
+    rig.settle();
+    // Step 2: Fast finishes -> Outer enters resuming behind Watcher -> Watcher takes the 1 slot.
+    rig.release(asks("fast"));
+    rig.settle();
+    // Step 3: Drop Outer's timer while Outer is Parked::Queued and Watcher holds the 1 slot.
+    rig.drop_held(is_timer);
+    rig.settle();
+    // Outer must already have woken past max_concurrency = 1 and ended with canceled (not waiting on Watcher).
+    assert_eq!(
+        rig.scheduler_for_test().task_state_for_test(&task("0.1")),
+        Some(TaskState::Delivered { ok: false }),
+        "dropping the timer must wake Outer out of Parked::Queued and fail Outer with canceled"
+    );
+    // Step 4: Release Watcher so Main finishes and reports Outer's outcome.
+    rig.release(asks("watcher"));
+    assert_eq!(
+        rig.finish().trace().text(),
+        "false:canceled",
+        "dropping the timer while Outer is Parked::Queued must raise canceled, not return timed_out = true"
+    );
 }

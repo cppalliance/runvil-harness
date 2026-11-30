@@ -232,10 +232,14 @@ impl Scheduler {
         if self.tasks.stop(task, Stop::Canceled).is_none() {
             return Ok(());
         }
-        if self.ctx.cancel().is_canceled() || !self.chains[owner].end_wait_for(task) {
+        if self.ctx.cancel().is_canceled() {
             return Ok(());
         }
-        self.wake_from_wait(owner, Err(Error::canceled()))
+        if self.chains[owner].end_wait_for(task) {
+            return self.wake_from_timer(owner, Err(Error::canceled()));
+        }
+        self.wake_queued_for_timer(owner);
+        Ok(())
     }
 }
 

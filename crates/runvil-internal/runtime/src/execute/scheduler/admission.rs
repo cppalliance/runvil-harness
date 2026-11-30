@@ -274,6 +274,43 @@ impl Admission {
         requeue
     }
 
+    /// Reclaims `id`'s admission slots unconditionally for a timer firing or
+    /// drop, bypassing [`can_admit`] so a timed waiter under a saturated
+    /// concurrency limit can wake, observe the timeout or cancel, and stop
+    /// its slow children.
+    pub(super) fn reclaim_for_timer(&mut self, id: ChainIndex, tree: &ChainTree<'_>) {
+        self.resuming.retain(|queued| *queued != id);
+        match tree.kind(id) {
+            ChainKind::Root => {}
+            ChainKind::Task => {
+                if !self.is_queued(id) {
+                    self.holding.insert(id);
+                }
+            }
+            ChainKind::Call { .. } => {
+                if let Some(holder) = self.gave_back.remove(&id) {
+                    self.holding.insert(holder);
+                }
+            }
+        }
+    }
+
+    /// Removes `id` from `resuming` and reclaims its slots unconditionally
+    /// when a timer fires or drops while `id` is `Parked::Queued` between
+    /// wait rounds. Returns `true` when `id` was waiting in `resuming`.
+    pub(super) fn reclaim_resuming_for_timer(
+        &mut self,
+        id: ChainIndex,
+        tree: &ChainTree<'_>,
+    ) -> bool {
+        let Some(pos) = self.resuming.iter().position(|queued| *queued == id) else {
+            return false;
+        };
+        self.resuming.remove(pos);
+        self.reclaim_for_timer(id, tree);
+        true
+    }
+
     /// Releases `id`'s slots at its chain end, so a queued sibling or a
     /// resumption can have them. A chain that holds none, or whose slots
     /// are given back while it is parked, changes nothing.
@@ -440,6 +477,38 @@ impl Scheduler {
             self.ready.push_back(id);
         }
         Ok(())
+    }
+
+    /// Delivers a timer firing or drop to `id` immediately, reclaiming its
+    /// admission slots past [`can_admit`] so a timed wait never deadlocks
+    /// behind a slow child holding the run's last slot.
+    ///
+    /// # Errors
+    /// Returns an `Internal` failure when the chain has no suspended block
+    /// to take the answer, or one that already holds an answer.
+    pub(super) fn wake_from_timer(&mut self, id: ChainIndex, answer: Result<Answer>) -> Result<()> {
+        self.chains[id].deliver(answer)?;
+        let tree = ChainTree {
+            chains: &self.chains,
+            tasks: &self.tasks,
+        };
+        self.admission.reclaim_for_timer(id, &tree);
+        self.ready.push_back(id);
+        Ok(())
+    }
+
+    /// Moves `id` out of `Parked::Queued` straight onto `ready` when its
+    /// internal timer fires or drops between `tasks.join` rounds, bypassing
+    /// [`can_admit`] so the next round sees the fired or canceled timer.
+    pub(super) fn wake_queued_for_timer(&mut self, id: ChainIndex) {
+        let tree = ChainTree {
+            chains: &self.chains,
+            tasks: &self.tasks,
+        };
+        if self.admission.reclaim_resuming_for_timer(id, &tree) {
+            self.chains[id].parked = None;
+            self.ready.push_back(id);
+        }
     }
 }
 

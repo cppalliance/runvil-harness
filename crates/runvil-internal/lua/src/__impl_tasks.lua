@@ -223,7 +223,10 @@ local function tasks_join_any(set, opts)
   if timeout ~= nil then timer = start_timer(timeout) end
   local task, task_ok, result = wait_round(ids, timer)
   if timer ~= nil then
-    if task == timer then return nil end
+    if task == timer then
+      if not task_ok then fail(result) end
+      return nil
+    end
     stop_timer(timer)
   end
   return { task = task }, task_ok, result
@@ -259,6 +262,7 @@ local function tasks_join(set, opts)
   while #remaining > 0 do
     local task, ok, result = wait_round(remaining, timer)
     if task == timer then
+      if not ok then fail(result) end
       timed_out = true
       break
     end

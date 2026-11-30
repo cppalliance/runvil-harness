@@ -325,6 +325,15 @@ impl TaskArena {
         Ok(first)
     }
 
+    /// Whether `task` is an internal effect-backed timer whose entry moved
+    /// to `Canceled` (for example, when the caller dropped the timer effect
+    /// while the owner was between `tasks.join` rounds).
+    pub(super) fn is_canceled_timer(&self, task: &TaskId) -> bool {
+        self.entries.get(task).is_some_and(|entry| {
+            matches!(entry.backing, TaskBacking::Effect(_)) && entry.state == EntryState::Canceled
+        })
+    }
+
     /// Moves a live task to `Ended`, holding `outcome`, and returns its
     /// entry. A task that isn't live, or has no entry, is left as it is and
     /// yields `None`.

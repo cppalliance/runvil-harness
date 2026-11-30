@@ -78,6 +78,6 @@ impl Scheduler {
             return Err(error::make_internal_error("a fired timer has a live entry"));
         };
         let owner = entry.owner;
-        self.wake_waiter(owner, task)
+        self.wake_waiter_for_timer(owner, task)
     }
 }

@@ -117,6 +117,16 @@ impl Rig {
         self.driving.release(which);
     }
 
+    /// Drops the first held effect `which` matches, in issue order, resuming
+    /// it with `EffectAnswer::Dropped`.
+    ///
+    /// # Panics
+    /// When no held effect matches.
+    #[track_caller]
+    pub(crate) fn drop_held(&mut self, which: impl Fn(&Effect) -> bool) {
+        self.driving.drop_held(which);
+    }
+
     /// Every event the run reported so far, for a test that steps until an
     /// event appears.
     pub(crate) fn events(&self) -> &[Event] {

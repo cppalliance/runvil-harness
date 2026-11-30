@@ -73,6 +73,9 @@ impl Scheduler {
     ) -> Result<()> {
         match self.tasks.first_deliverable(id, &tasks) {
             Ok(Some(task)) => {
+                if self.tasks.is_canceled_timer(&task) {
+                    return self.answer_inline(id, Err(crate::Error::canceled()));
+                }
                 let delivery = self.deliver(&task);
                 self.answer_inline(id, Ok(Answer::JoinAny(delivery)))
             }
@@ -120,6 +123,19 @@ impl Scheduler {
         }
         let delivery = self.deliver(task);
         self.wake_from_wait(owner, Ok(Answer::JoinAny(delivery)))
+    }
+
+    /// Wakes `task`'s owner for a fired internal timer: if parked on a set
+    /// containing `task`, delivers the timer bypassing `can_admit`; if
+    /// queued between `tasks.join` rounds (`Parked::Queued`), reclaims its
+    /// slots so its next round observes the fired timer immediately.
+    pub(super) fn wake_waiter_for_timer(&mut self, owner: ChainIndex, task: &TaskId) -> Result<()> {
+        if self.chains[owner].end_wait_for(task) {
+            let delivery = self.deliver(task);
+            return self.wake_from_timer(owner, Ok(Answer::JoinAny(delivery)));
+        }
+        self.wake_queued_for_timer(owner);
+        Ok(())
     }
 
     /// Dispatches a `ready` request: whether a task the chain owns has

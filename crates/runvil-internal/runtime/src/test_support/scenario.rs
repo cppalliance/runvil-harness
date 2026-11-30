@@ -700,6 +700,22 @@ impl Driving {
         self.run.resume(id, answer);
     }
 
+    /// Drops the first held effect `which` matches, in issue order, resuming
+    /// it with `EffectAnswer::Dropped`.
+    ///
+    /// # Panics
+    /// When no held effect matches.
+    #[track_caller]
+    pub(crate) fn drop_held(&mut self, which: impl Fn(&Effect) -> bool) {
+        let Some(at) = self.held.iter().position(|(_, effect)| which(effect)) else {
+            panic!("none of the {} held effects matches", self.held.len());
+        };
+        let (id, effect) = self.held.remove(at);
+        let answer = EffectAnswer::Dropped;
+        self.effects.push((effect.to_record(), answer.to_record()));
+        self.run.resume(id, answer);
+    }
+
     /// Every event the run reported so far, in order.
     pub(crate) fn events(&self) -> &[Event] {
         &self.events
