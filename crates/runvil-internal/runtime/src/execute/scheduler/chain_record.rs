@@ -289,6 +289,17 @@ impl Walk {
         self.top = jumper.next();
         true
     }
+
+    /// Drops any suspended parent walk frames when a chain ends.
+    pub(super) fn clear_below(&mut self) {
+        self.below.clear();
+        self.below.shrink_to_fit();
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_below_for_test(&self) -> bool {
+        !self.below.is_empty()
+    }
 }
 
 /// What the chain's `chat` rounds taught the context precheck about token
@@ -347,6 +358,11 @@ impl ChatAnchor {
         if let (Some((model, messages)), Some(reply), Some(usage)) = (sent, reply, usage) {
             self.measured = Some((model, UsageAnchor::new(messages, reply, usage)));
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_data_for_test(&self) -> bool {
+        self.in_flight.is_some() || self.measured.is_some()
     }
 }
 
@@ -645,6 +661,23 @@ impl Chain {
     /// past its slice's last section, reports the section it just left.
     pub(super) fn section_name(&self) -> &str {
         &self.entered_name
+    }
+
+    /// Releases per-chain payloads that nothing reads after the chain ends,
+    /// keeping `kind`, `task`, `call_depth`, `ctx`'s shared/prompt/reporting
+    /// handles, and `entered_name` intact for the append-only arena.
+    pub(super) fn clear_ended(&mut self) {
+        self.var = serde_json::Value::Null;
+        self.anchor = ChatAnchor::default();
+        self.seed = TaskSeed::default();
+        match self.selection.lock() {
+            Ok(mut selection) => *selection = None,
+            Err(poisoned) => *poisoned.into_inner() = None,
+        }
+        self.walk.clear_below();
+        self.parked = None;
+        self.ctx.release_store();
+        self.ctx.release_args();
     }
 }
 

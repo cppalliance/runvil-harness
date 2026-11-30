@@ -184,10 +184,10 @@ impl Scheduler {
             self.join_owned_tasks(id, access);
         }
         drop(access);
-        // The chain's hold on its store goes with it. Every chain that
-        // shared the store of an `execute` has ended by the time the
-        // executed chain does, so that store is freed here.
-        self.chains[id].ctx.release_store();
+        // The chain's hold on its store and per-chain payloads go with it.
+        // Every chain that shared the store of an `execute` has ended by the
+        // time the executed chain does, so that store is freed here.
+        self.chains[id].clear_ended();
         // A task chain that was holding admission slots releases them at
         // its end, before its owner is woken: the owner's re-acquire and
         // any queued sibling need the freed capacity.
@@ -259,11 +259,10 @@ impl Scheduler {
         }
         let access = {
             let chain = &mut self.chains[id];
-            // A chain aborted mid-wait leaves its set: no member's end may
-            // wake a dead chain.
-            chain.parked = None;
+            // A chain aborted mid-wait leaves its set and releases all
+            // per-chain payloads: no member's end may wake a dead chain.
             chain.entered = None;
-            chain.ctx.release_store();
+            chain.clear_ended();
             chain.access.take()
         };
         // A queued chain aborted before admission leaves both queues, and

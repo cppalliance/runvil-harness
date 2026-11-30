@@ -335,10 +335,9 @@ impl Scheduler {
         for chain in self.chains.iter_mut() {
             let unread = chain.take_unread_messages();
             self.inboxes.put_back(&chain.task, unread);
-            chain.parked = None;
             chain.entered = None;
             chain.access = None;
-            chain.ctx.release_store();
+            chain.clear_ended();
         }
         self.effects.orphan_all();
     }

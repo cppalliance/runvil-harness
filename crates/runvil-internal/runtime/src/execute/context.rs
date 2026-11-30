@@ -14,7 +14,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::atomic::AtomicU32;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use runvil_types::cancel::CancelHandle;
 use runvil_types::emitter::{Emitter, EventSink};
@@ -435,6 +435,13 @@ impl ChainState {
         self.store = None;
     }
 
+    /// Lets go of the chain's arguments, replacing them with a shared
+    /// empty JSON object so an ended chain in the append-only arena drops
+    /// its strong reference to large `args` payloads.
+    pub(super) fn release_args(&mut self) {
+        self.args = empty_args();
+    }
+
     /// The prompt the run holds under `name`, the name [`Prompt::file`]
     /// gives it: the run's own prompt or one it links. `None` when the
     /// run holds no prompt under that name.
@@ -612,6 +619,13 @@ impl ChainState {
             model: None,
         }
     }
+}
+
+/// One shared empty JSON object installed in place of an ended chain's
+/// `args` so dropping the chain's payload allocates nothing.
+fn empty_args() -> Arc<serde_json::Value> {
+    static EMPTY: OnceLock<Arc<serde_json::Value>> = OnceLock::new();
+    Arc::clone(EMPTY.get_or_init(|| Arc::new(serde_json::Value::Object(serde_json::Map::new()))))
 }
 
 impl fmt::Debug for ChainState {
@@ -994,6 +1008,19 @@ mod tests {
             ctx.store().is_ok(),
             "the state the child forked from keeps its own store"
         );
+    }
+
+    #[test]
+    fn release_args_drops_the_chains_strong_reference_to_its_args() {
+        let ctx = test_state(&test_prompt());
+        let mut child = ctx.with_args(json!({ "blob": "large" }));
+        let weak = Arc::downgrade(child.args());
+        child.release_args();
+        assert!(
+            weak.upgrade().is_none(),
+            "releasing args drops the only strong reference to the child's args"
+        );
+        assert_eq!(**child.args(), json!({}));
     }
 
     /// The file of the prompt `ctx`'s run holds under `name`.

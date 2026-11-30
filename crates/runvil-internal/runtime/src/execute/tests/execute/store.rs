@@ -332,6 +332,63 @@ fn an_aborted_executed_chain_lets_go_of_its_store() {
 }
 
 #[test]
+fn finished_and_aborted_chains_release_their_payloads() {
+    let main = PromptSource::new()
+        .section(
+            "Main",
+            "var.big = 'retained-var'
+             local c = call('../Called', { payload = 'call-arg' })
+             local done = tasks.fanout('../Arm', { 'alpha' })
+             local t = tasks.spawn('../Slow', { args = { payload = 'aborted-arg' }, item = 'aborted-item' })
+             store.write('park', 'x')
+             tasks.cancel(t)
+             tasks.join_any({ t })
+             return c .. ' ' .. done[1].text .. ' ' .. models.infer('wait here')",
+        )
+        .section(
+            "Called",
+            "var.extra = args.payload
+             messages:user('ping')
+             models.loop()
+             return 'pong'",
+        )
+        .section("Arm", "return item .. ':' .. tostring(sys.index)")
+        .section(
+            "Slow",
+            "var.slow = args.payload
+             messages:user('never answered')
+             return models.loop()",
+        )
+        .build();
+    let reply_with_usage = crate::test_support::scripted_chat::ScriptedReply::Text {
+        model: crate::test_support::scripted_chat::MOCK_MODEL.to_owned(),
+        content: "pong".to_owned(),
+        finish_reason: None,
+        reasoning: None,
+        metrics: Some(Box::new(
+            runvil_types::metrics::CallMetrics::new()
+                .with_usage(Some(runvil_types::metrics::Usage::new(10, 5, 15))),
+        )),
+    };
+    let gateway = ScriptedChat::new(vec![reply_with_usage, text("released")]);
+    let never = crate::execute::tests::scheduler::asks("never answered");
+    let mut rig = Rig::start(
+        Scenario::new(main)
+            .bound()
+            .chat(&gateway)
+            .hold(move |effect| waits_here(effect) || never(effect)),
+    );
+    rig.settle();
+    assert_eq!(
+        rig.scheduler_for_test().retained_chain_payloads_for_test(),
+        ["0"],
+        "only the live root chain should retain payloads after child chains finish or abort"
+    );
+    rig.release(waits_here);
+    assert_eq!(rig.finish().trace().text(), "pong alpha:1 released");
+}
+
+#[test]
 fn a_store_made_for_an_execute_names_the_executed_chain_whichever_of_its_chains_writes() {
     // The executed prompt is chain `0.0`. Its `call` chain is `0.0.0` and
     // its task `0.0.1`, and every one of their operations is on the store
