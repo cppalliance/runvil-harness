@@ -9,10 +9,9 @@ use mlua::{Lua, LuaString, Table, Value};
 use serde_json::{Value as Json, json};
 
 use super::userdata::LuaToolHandle;
-use crate::meta_names::MetaNames;
 use crate::order::FirstRefusal;
 use crate::proxy::{quoted, view_data_within};
-use crate::walk_budget::{ReadCost, TooLarge, WalkBudget};
+use crate::walk_budget::{TooLarge, WalkBudget};
 
 /// Resolves the tool a script's `tools.call` names to its id.
 ///
@@ -110,14 +109,13 @@ fn object_id(value: &Value) -> Option<String> {
 /// the two forms: of several such entries, the one whose key comes first
 /// in the shared order of keys.
 pub(super) fn adhoc_params_schema(lua: &Lua, params: &Table) -> mlua::Result<Json> {
-    let names = MetaNames::default();
     let mut budget = WalkBudget::for_vm(lua);
     let mut properties = Some(serde_json::Map::new());
     let mut refused = FirstRefusal::default();
     for pair in params.pairs::<Value, Value>() {
         let (key, spec) = pair?;
         budget.charge_node().map_err(too_large)?;
-        match adhoc_param(lua, &names, &mut budget, &key, &spec)? {
+        match adhoc_param(&mut budget, &key, &spec)? {
             Ok(param) => {
                 if let Some(properties) = &mut properties {
                     properties.insert(param.name.to_string_lossy(), param.schema());
@@ -178,8 +176,6 @@ fn too_large(_: TooLarge) -> mlua::Error {
 /// Returns the failure of a spent budget or of a read, which ends the
 /// conversion, where a refusal waits for the entries left to read.
 fn adhoc_param(
-    lua: &Lua,
-    names: &MetaNames,
     budget: &mut WalkBudget,
     key: &Value,
     spec: &Value,
@@ -197,14 +193,8 @@ fn adhoc_param(
         return Ok(Err(error));
     }
     let shown = || quoted(&name.as_bytes());
-    let (ty, description) = match declared(lua, names, budget, spec)? {
+    let (ty, description) = match declared(budget, spec)? {
         Declared::Typed(ty, description) => (ty, description),
-        Declared::Weak(weakness) => {
-            return Ok(Err(mlua::Error::external(format!(
-                "tools.adhoc: param {:?} is {weakness}",
-                shown()
-            ))));
-        }
         Declared::Other => {
             return Ok(Err(mlua::Error::external(format!(
                 "tools.adhoc: param {:?} must be a type string or a {{type, description}} array",
@@ -246,11 +236,6 @@ enum Declared {
     /// One of the two forms, a type string or an array of a type string
     /// and an optional description string: the type, and the description.
     Typed(LuaString, Option<LuaString>),
-    /// Nothing that is the same in two runs: the value is a weak table, a
-    /// view of one or through one, or a table whose metatable has weak
-    /// values.
-    /// This is what a refusal says of it.
-    Weak(&'static str),
     /// Neither form.
     Other,
 }
@@ -261,27 +246,12 @@ enum Declared {
 /// the read runs no code of the author. The parameters are read in the
 /// order of Lua's own walk, which differs from one run to the next, and a
 /// metamethod could tell that order. Each view passed is charged to
-/// `budget`, and so are the bytes of each `__mode` the read scans.
-fn declared(
-    lua: &Lua,
-    names: &MetaNames,
-    budget: &mut WalkBudget,
-    spec: &Value,
-) -> mlua::Result<Declared> {
+/// `budget`.
+fn declared(budget: &mut WalkBudget, spec: &Value) -> mlua::Result<Declared> {
     let spec = match spec {
         Value::String(ty) => return Ok(Declared::Typed(ty.clone(), None)),
-        Value::Table(spec) => view_data_within(lua, names, spec, |cost| {
-            match cost {
-                ReadCost::View => budget.charge_view(),
-                ReadCost::Mode(bytes) => budget.charge_bytes(bytes),
-            }
-            .map_err(too_large)
-        })?,
+        Value::Table(spec) => view_data_within(spec, || budget.charge_node().map_err(too_large))?,
         _ => return Ok(Declared::Other),
-    };
-    let spec = match spec {
-        Ok(spec) => spec,
-        Err(weakness) => return Ok(Declared::Weak(weakness)),
     };
     Ok(
         match (spec.raw_get::<Value>(1)?, spec.raw_get::<Value>(2)?) {

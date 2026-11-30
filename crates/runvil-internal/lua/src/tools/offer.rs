@@ -22,13 +22,11 @@ use crate::adhoc::AdhocTools;
 use crate::bindings::{RosterEntry, ToolSet, wire_name_of};
 use crate::error::{self, Result};
 use crate::messages::MessageList;
-use crate::meta_names::MetaNames;
 use crate::order::{FirstRefusal, listed};
 use crate::packs::{LuaPackHandle, is_adhoc, pack_object};
-use crate::proxy::{key_text, view_data_within};
+use crate::proxy::{key_text, view_data};
 use crate::scope::{OFFERS_POISONED, OfferMode, OfferTarget, Offers};
-use crate::walk_budget::{HELD_KEY_LIMIT, ReadCost};
-use crate::weak::{ModeBudget, Spent, absent_weakness, weakness_of};
+use crate::walk_budget::HELD_KEY_LIMIT;
 
 /// The refusal of an offer verb once the section's sets are frozen,
 /// after the verb's name.
@@ -249,16 +247,8 @@ impl Offering {
 /// ran for the entry before can have changed it, so the tables followed
 /// are counted against one budget for the array, which is refused past
 /// it.
-fn array(lua: &Lua, verb: &str, table: &Table) -> mlua::Result<Vec<Value>> {
-    let names = &MetaNames::default();
-    let budget = &mut ModeBudget::new(lua);
-    let data = view_data_within(lua, names, table, |cost| match cost {
-        ReadCost::View => Ok(()),
-        ReadCost::Mode(bytes) => budget
-            .spend(Spent::Mode(bytes))
-            .map_err(|reason| make_not_an_array_error(verb, &reason)),
-    })?
-    .map_err(|weakness| make_not_an_array_error(verb, weakness))?;
+fn array(_lua: &Lua, verb: &str, table: &Table) -> mlua::Result<Vec<Value>> {
+    let data = view_data(table)?;
     // The data of a view is read raw: no code of the author runs for it.
     let has_len = data == *table
         && match table.metatable() {
@@ -277,9 +267,7 @@ fn array(lua: &Lua, verb: &str, table: &Table) -> mlua::Result<Vec<Value>> {
         };
     let table = &data;
     let len = if has_len {
-        let len = table.len()?;
-        refuse_weak(lua, names, budget, verb, table)?;
-        len
+        table.len()?
     } else {
         i64::try_from(listed(table)?).unwrap_or(i64::MAX)
     };
@@ -293,13 +281,7 @@ fn array(lua: &Lua, verb: &str, table: &Table) -> mlua::Result<Vec<Value>> {
     for (index, key) in (1..=count).zip(1_i64..) {
         let mut entry = table.raw_get::<Value>(key)?;
         if entry.is_nil() {
-            // Only an `__index` gives an entry that the table lacks.
-            let weakness = absent_weakness(lua, names, table, &Value::Integer(key), budget)?;
-            if let Some(reason) = weakness {
-                return Err(make_not_an_array_error(verb, &reason));
-            }
             entry = table.get(key)?;
-            refuse_weak(lua, names, budget, verb, table)?;
         }
         match entry {
             Value::Nil => break,
@@ -330,36 +312,6 @@ fn array(lua: &Lua, verb: &str, table: &Table) -> mlua::Result<Vec<Value>> {
         return Err(make_wrong_type_error(verb, &Value::Nil, Some(end + 1)));
     }
     Ok(entries)
-}
-
-/// Refuses, for the offer verb `verb`, an array `table` that is weak or
-/// whose metatable has weak values, as [`weakness_of`] tells them.
-///
-/// One read of an array makes the check again after the call of a
-/// `__len` and after each read of an entry that the table itself lacks,
-/// whether a function or a table answered that read. Each check scans
-/// the `__mode` again, since code of the author that ran between two
-/// can have set another. So the bytes scanned are counted against
-/// `budget`, and an array past it is refused in the words `budget`
-/// gives.
-fn refuse_weak(
-    lua: &Lua,
-    names: &MetaNames,
-    budget: &mut ModeBudget<'_>,
-    verb: &str,
-    table: &Table,
-) -> mlua::Result<()> {
-    let Some(metatable) = table.metatable() else {
-        return Ok(());
-    };
-    let weakness = weakness_of(lua, names, &metatable, |bytes| {
-        budget
-            .spend(Spent::Mode(bytes))
-            .map_err(|reason| make_not_an_array_error(verb, &reason))
-    })?;
-    weakness.map_or(Ok(()), |weakness| {
-        Err(make_not_an_array_error(verb, weakness))
-    })
 }
 
 /// The refusal, for the offer verb `verb`, of a table that is no array

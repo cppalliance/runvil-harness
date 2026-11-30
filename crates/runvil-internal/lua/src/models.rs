@@ -23,7 +23,6 @@ use runvil_types::models::ModelRole;
 
 use crate::error::{self, Result};
 use crate::order::FirstRefusal;
-use crate::weak::refuse_weak;
 
 /// One model handle over a frozen `ModelBinding`, the inspectable value
 /// `models.use`, `models.get`, and `models.current` return: it exposes the
@@ -258,7 +257,7 @@ fn decode_max_tokens(value: &Value) -> mlua::Result<NonZeroU32> {
 
 /// Decodes the `models.use` arguments after the label: an optional options
 /// table and nothing more.
-fn parse_use_options(lua: &Lua, options: Value, rest: &MultiValue) -> mlua::Result<UseOptions> {
+fn parse_use_options(_lua: &Lua, options: Value, rest: &MultiValue) -> mlua::Result<UseOptions> {
     if !rest.is_empty() {
         return Err(mlua::Error::external(format!(
             "models.use takes at most 2 arguments, got {}",
@@ -275,7 +274,6 @@ fn parse_use_options(lua: &Lua, options: Value, rest: &MultiValue) -> mlua::Resu
             )));
         }
     };
-    refuse_weak(lua, &table, "models.use options must not be")?;
     // The entries are read one at a time and none is kept, so a table of
     // any size costs no Lua reference. Of several options to refuse, the
     // one whose key comes first in the shared order of keys is.

@@ -30,9 +30,7 @@ use crate::error::{self, Result, authored, make_lua_runtime_error};
 use crate::error_value::{ErrorKind, error_table, message_table, normalized};
 use crate::hardening::CancelHook;
 use crate::messages::MessageList;
-use crate::meta_names::MetaNames;
 use crate::protocol::ChatResult;
-use crate::weak::field_weakness;
 
 mod machine;
 
@@ -132,12 +130,7 @@ fn begin(
     }
     let compactor = rest.first().cloned().unwrap_or(Value::Nil);
     let compactor = match compactor {
-        Value::Nil => {
-            if let Some(refusal) = weak_read(lua, compactors, "compactors", "fail")? {
-                return refuse(lua, &refusal);
-            }
-            compactors.get::<Value>("fail")?
-        }
+        Value::Nil => compactors.get::<Value>("fail")?,
         function @ Value::Function(_) => function,
         other => {
             let message = format!(
@@ -152,10 +145,7 @@ fn begin(
     if running.load(Ordering::Relaxed) || list.compacting() {
         return refuse(lua, LOOP_RUNNING);
     }
-    let on_task = match on_task(lua)? {
-        Ok(on_task) => on_task,
-        Err(refusal) => return refuse(lua, &refusal),
-    };
+    let on_task = on_task(lua);
     let messages = Value::UserData(messages);
     let flagged = list.clone();
     let (mut machine, first) =
@@ -272,34 +262,12 @@ fn refuse(lua: &Lua, message: &str) -> mlua::Result<MultiValue> {
 /// decides, as [`weak_read`] words it.
 ///
 /// # Errors
-/// Returns the `mlua` error of [`weak_read`].
-fn on_task(lua: &Lua) -> mlua::Result<std::result::Result<bool, String>> {
+/// Whether the section runs inside a spawned task (`sys.taskid ~= "0"`).
+fn on_task(lua: &Lua) -> bool {
     let Ok(Value::Table(sys)) = lua.globals().raw_get::<Value>("sys") else {
-        return Ok(Ok(false));
+        return false;
     };
-    if let Some(refusal) = weak_read(lua, &sys, "sys", "taskid")? {
-        return Ok(Err(refusal));
-    }
-    Ok(Ok(sys
-        .get::<String>("taskid")
-        .is_ok_and(|task| task != "0")))
-}
-
-/// The refusal of a `models.loop` whose read of `field` in `table`, the
-/// global `name`, looks into a weak table, as [`field_weakness`] tells
-/// one, or `None` when it looks into none. A block can put a metatable on
-/// `compactors` and a table of its own in `sys`, and Lua reads a field
-/// that a table lacks through the `__index` of its metatable, so what the
-/// read finds would follow the collector.
-///
-/// # Errors
-/// Returns the `mlua` error of a read of a table or a metatable.
-fn weak_read(lua: &Lua, table: &Table, name: &str, field: &str) -> mlua::Result<Option<String>> {
-    let key = Value::String(lua.create_string(field)?);
-    let weakness = field_weakness(lua, &MetaNames::default(), table, &key)?;
-    Ok(weakness.map(|weakness| {
-        format!("models.loop reads {name}.{field}, and {name} must not be {weakness}")
-    }))
+    sys.get::<String>("taskid").is_ok_and(|task| task != "0")
 }
 
 /// Reads the values the trampoline passed as the input `phase` awaits.

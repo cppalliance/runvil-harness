@@ -112,24 +112,6 @@ fn a_table_global_is_sealed_at_its_top_level() {
 }
 
 #[test]
-fn a_canceled_run_fails_the_install_of_a_prelude_at_the_metatable_of_its_environment() {
-    // The install polls the cancel flag before it asks the metatable of
-    // the prelude's environment whether that table is weak.
-    let vm = section_vm();
-    let handle = runvil_types::cancel::CancelHandle::new();
-    handle.cancel();
-    vm.set_cancel(handle);
-    assert_eq!(
-        install_failure(&vm, &[prelude("kit", "kit = {}")]),
-        "runtime error: lua execution canceled"
-    );
-    assert_eq!(
-        vm.lua().globals().raw_get::<Value>("kit").ok(),
-        Some(Value::Nil)
-    );
-}
-
-#[test]
 fn a_sealed_global_raises_the_whole_refusal_for_a_string_integer_or_other_key() {
     let vm = section_vm();
     install_preludes(vm.lua(), &[prelude("kit", "kit = {}")]).expect("the prelude installs");
@@ -453,23 +435,6 @@ fn a_prelude_with_several_globals_to_refuse_fails_for_the_same_one_in_every_vm()
 }
 
 #[test]
-fn a_prelude_that_makes_its_environment_weak_is_refused() {
-    let vm = section_vm();
-    let message = install_failure(
-        &vm,
-        &[prelude(
-            "kit",
-            "getmetatable(_ENV).__mode = 'v'\nfunction helper() end",
-        )],
-    );
-    assert_eq!(
-        message,
-        "Pack `kit`: its prelude set __mode on the metatable of its environment; the environment \
-         must not be a weak table"
-    );
-}
-
-#[test]
 fn the_globals_of_a_prelude_are_read_without_a_reference_to_each_value() {
     // `mlua` panics when the stack that holds the Lua values Rust refers to
     // cannot grow, and a reference to each of 50,000 values needs it to.
@@ -482,7 +447,7 @@ fn the_globals_of_a_prelude_are_read_without_a_reference_to_each_value() {
     lua.set_memory_limit(lua.used_memory() + 64 * 1024)
         .expect("the limit is set");
     let pack = PackId::parse("kit").expect("a valid Pack id");
-    let defined = defined_globals(&lua, &pack, &env).expect("the names are read");
+    let defined = defined_globals(&pack, &env).expect("the names are read");
     assert_eq!(defined.len(), 50_000);
 }
 

@@ -1128,7 +1128,7 @@ fn setmetatable_refuses_finalizers_and_weak_globals_but_keeps_g_handlers() {
         "a __gc metatable must be refused: {gc}"
     );
     assert!(
-        mode.ends_with("setmetatable: weak tables (__mode) are not available for _G"),
+        mode.ends_with("setmetatable: weak tables (__mode) are not available in the sandbox"),
         "a weak _G must be refused: {mode}"
     );
     assert_eq!(*fallback, "fallback missing_name");
@@ -1898,12 +1898,6 @@ const CASES: &[&str] = &[
     // A comparison function that is a stock function refuses the items
     // in its own name, under the sort as under the stock one.
     "table.sort({ 'a', 'b' }, string.rep)",
-    // A weak table is read by its indices as any other.
-    "local list = setmetatable({ 'b', 'a' }, { __mode = 'kv' }) \
-     table.sort(list) \
-     local count = 0 \
-     for _ in ipairs(list) do count = count + 1 end \
-     return table.concat(list, ' ') .. count",
     "local list list = setmetatable({}, { \
        __len = function() return 1 end, \
        __index = function() return table.concat(list) end, \

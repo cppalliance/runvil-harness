@@ -227,7 +227,7 @@ impl From<SortKey> for WalkPlace {
 /// place of the item at `base + slot + 1`.
 ///
 /// For a walk that must hold no Lua reference to each item, of a table
-/// that [`is_weak`](crate::weak::is_weak) says is not weak. `mlua` gives
+/// The length of `table`'s list prefix. `mlua` gives
 /// every Lua value a Rust value holds a slot on one stack, and panics when
 /// that stack cannot grow, which near the VM's memory limit it cannot. So
 /// the walk writes each item to a Lua list as it meets it and keeps only

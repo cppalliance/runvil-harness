@@ -4,7 +4,7 @@
 
 use std::cell::Cell;
 
-use mlua::{Function, Lua, LuaSerdeExt, Table, Value};
+use mlua::{Function, Lua, LuaSerdeExt, Value};
 use serde_json::{Value as Json, json};
 
 use super::{WALKS_MADE, data_of};
@@ -213,83 +213,6 @@ fn a_key_that_serde_json_keeps_for_itself_is_a_name_in_every_vm() {
 }
 
 #[test]
-fn a_weak_table_is_refused_with_its_entries_and_once_the_collector_took_them() {
-    // Without its entry the table is empty and has `__index` and
-    // `__metatable`, which is the shape of a view of the `__index` table.
-    // It is refused as the weak table it is in both states, so the
-    // collector does not choose the result.
-    let lua = Lua::new();
-    let weak = value(
-        &lua,
-        "return { w = setmetatable({ transient = {} }, \
-           { __mode = 'v', __metatable = false, __index = { x = 1 } }) }",
-    );
-    let refused = |lua: &Lua| match data_of(lua, weak.clone()) {
-        Err(mlua::Error::DeserializeError(reason)) => reason,
-        other => panic!("not a refusal: {other:?}"),
-    };
-    let held = refused(&lua);
-    lua.gc_collect().expect("the collector runs");
-    lua.gc_collect().expect("the collector runs");
-    let left = lua
-        .load("local value = ... return next(value.w) ~= nil")
-        .call::<bool>(weak.clone())
-        .expect("the table reads");
-    assert_eq!(
-        (left, held.as_str(), refused(&lua).as_str()),
-        (
-            false,
-            "value.w is a weak table, one whose metatable sets __mode: the entries the \
-             collector leaves in it are not the same in two runs",
-            "value.w is a weak table, one whose metatable sets __mode: the entries the \
-             collector leaves in it are not the same in two runs"
-        )
-    );
-}
-
-#[test]
-fn a_table_whose_metatable_is_weak_is_refused_with_its_fields_and_once_the_collector_took_them() {
-    // With its `__index` the table is a view of `{ x = 1 }`, and without
-    // it the empty table it is. The field is an entry of a weak
-    // metatable, which the collector takes, so the table is refused in
-    // both states.
-    let lua = Lua::new();
-    let under = value(
-        &lua,
-        "local fields = { __metatable = false, __index = { x = 1 } } \
-         return { w = setmetatable({}, setmetatable(fields, { __mode = 'v' })) }",
-    );
-    let refused = |lua: &Lua| match data_of(lua, under.clone()) {
-        Err(mlua::Error::DeserializeError(reason)) => reason,
-        other => panic!("not a refusal: {other:?}"),
-    };
-    let held = refused(&lua);
-    lua.gc_collect().expect("the collector runs");
-    lua.gc_collect().expect("the collector runs");
-    let Value::Table(root) = &under else {
-        panic!("the value is no table: {under:?}");
-    };
-    let fields = root
-        .raw_get::<Table>("w")
-        .expect("the value holds the table")
-        .metatable()
-        .expect("the table has a metatable");
-    let left = fields
-        .raw_get::<Value>("__index")
-        .expect("the metatable reads");
-    assert_eq!(
-        (left, held.as_str(), refused(&lua).as_str()),
-        (
-            Value::Nil,
-            "value.w is a table whose metatable is a weak table: the fields the collector \
-             leaves in that metatable are not the same in two runs",
-            "value.w is a table whose metatable is a weak table: the fields the collector \
-             leaves in that metatable are not the same in two runs"
-        )
-    );
-}
-
-#[test]
 fn a_value_nested_past_the_depth_limit_is_refused_and_a_shallower_one_reads_back() {
     let lua = Lua::new();
     let nested =
@@ -450,10 +373,9 @@ fn what_a_list_holds_beside_its_items_is_left_out_and_not_checked() {
         assert_eq!(converted(&lua, source), data, "{source}");
     }
     // Beside a fault, what is left out is no fault, though its key comes
-    // first: a weak table, a value with no JSON form, text that is not
-    // UTF-8, and the list itself.
+    // first: a value with no JSON form, text that is not UTF-8, and the
+    // list itself.
     for source in [
-        "return { function() end, [true] = setmetatable({}, { __mode = 'k' }) }",
         "return { function() end, [true] = coroutine.create(print) }",
         "return { function() end, [0] = coroutine.create(print) }",
         "return { function() end, [true] = io.stdout }",
@@ -525,28 +447,6 @@ fn a_value_past_the_budget_is_too_large_whatever_else_it_holds() {
                  return { a = t, b = { [2] = 1 }, c = t, d = { [2] = 1 } }"
             ),
             "the value is too large to convert",
-            "state {state}"
-        );
-    }
-}
-
-#[test]
-fn a_weak_table_under_a_gap_spends_the_same_budget_in_every_vm() {
-    // The weak table holds more values than a 4 MiB heap gives a walk. It
-    // sits past the gap, so the conversion reads it in the VMs whose `#t`
-    // is 5 and not in those whose `#t` is 3. A walk that went into it only
-    // where the conversion does not read it would be too large in those.
-    for state in 0..STATES {
-        let lua = Lua::new();
-        lua.set_app_data(HeapCeiling(4 * 1024 * 1024));
-        assert_eq!(
-            refusal(
-                &lua,
-                "local w = setmetatable({}, { __mode = 'k' })
-                 for i = 1, 600000 do w[i] = i end
-                 return { [1] = 1, [2] = 2, [3] = 3, [5] = w }"
-            ),
-            "value is missing list item [4]",
             "state {state}"
         );
     }
@@ -684,45 +584,6 @@ fn text_past_the_byte_budget_is_too_large_with_a_fault_and_without_in_every_vm()
                 "state {state}, {item}"
             );
         }
-    }
-}
-
-#[test]
-fn a_shared_mode_scanned_past_the_byte_budget_is_too_large_in_every_vm() {
-    // Both walks scan the `__mode` of a table's metatable to tell whether
-    // the table is weak, once for each reference to the table. Five
-    // references to one table with a `__mode` of 1 MiB are 5 MiB against
-    // the 4 MiB of a 4 MiB heap, with a fault beside them or without, and
-    // three are within it. The five cost the same in a table that the
-    // conversion does not read, one that a list holds under a name.
-    let shared = |references: usize, fault: &str, value: &str| {
-        format!(
-            "local value = setmetatable({{}}, {{ __mode = string.rep('x', 1024 * 1024) }})\n\
-             local t = {{ {fault} }}\n\
-             for i = 1, {references} do t['k' .. i] = value end\n\
-             return {value}"
-        )
-    };
-    for state in 0..STATES / 2 {
-        let lua = Lua::new();
-        lua.set_app_data(HeapCeiling(4 * 1024 * 1024));
-        for (fault, value) in [
-            ("", "t"),
-            ("f = function() end", "t"),
-            ("", "{ 'a', x = t }"),
-            ("", "{ function() end, x = t }"),
-        ] {
-            assert_eq!(
-                refusal(&lua, &shared(5, fault, value)),
-                "the value is too large to convert",
-                "state {state}, {fault}, {value}"
-            );
-        }
-        assert_eq!(
-            converted(&lua, &shared(3, "", "t")),
-            json!({ "k1": {}, "k2": {}, "k3": {} }),
-            "state {state}"
-        );
     }
 }
 

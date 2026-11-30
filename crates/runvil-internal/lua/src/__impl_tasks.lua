@@ -25,7 +25,7 @@
 -- bare id string, so a handle stored in `var` survives the serde boundary
 -- unchanged, and a `join` result entry (which includes `task`) is
 -- itself a handle.
-local yield, var_snapshot, helpers, weakness = ...
+local yield, var_snapshot, helpers = ...
 
 local raise, fail, engine_type = helpers.raise, helpers.fail, helpers.engine_type
 local pairs, format = pairs, string.format
@@ -33,39 +33,16 @@ local pairs, format = pairs, string.format
 -- runs none of the author's code inside a function of this chunk.
 local ipairs, select, tostring, type = ipairs, select, tostring, type
 
--- Refuses a table that `weakness` has words for, with `what` in front of
--- them. The collector decides what a read of such a table finds, by index
--- and by key as much as by a walk, so no function here reads one. With a
--- `key`, the read is of that field alone, and it is refused for a weak
--- `value` and for a table with weak values that an `__index` leads to,
--- which Lua looks into for the field. A metamethod of the author's can
--- make a table weak, so the test comes before each read, with none of the
--- author's code between the two.
-local function refuse_weak(value, what, key)
-  local reason = weakness(value, key)
-  if reason then raise("lua", { message = what .. " " .. reason }) end
-end
-
 -- Refuses a key of `opts` that `call` does not take, so a misspelled
 -- option fails where it is written. `accepted` holds the keys the call
--- takes, and `listed` names them for the message. A weak `opts` is
--- refused first, in the name of `call`: a `__pairs` of its own would
--- keep it from the `pairs` below, which refuses one in its own name.
+-- takes, and `listed` names them for the message.
 local function check_keys(opts, call, accepted, listed)
-  refuse_weak(opts, call .. " opts must not be")
   for key in pairs(opts) do
     if not accepted[key] then
       local shown = type(key) == "string" and format("%q", key) or tostring(key)
       raise("lua", { message = call .. ": unknown key " .. shown .. "; " .. listed })
     end
   end
-end
-
--- The option `key` of the `opts` of `call`, which are refused when the
--- read of it looks into a weak table.
-local function option(opts, key, call)
-  refuse_weak(opts, call .. " opts must not be", key)
-  return opts[key]
 end
 
 local SPAWN_KEYS = { args = true, item = true, index = true }
@@ -86,9 +63,9 @@ local function spawn_from(from)
     local args, item, index
     if type(opts) == "table" then
       check_keys(opts, "tasks.spawn", SPAWN_KEYS, "accepted keys are args, item, index")
-      args = option(opts, "args", "tasks.spawn")
-      item = option(opts, "item", "tasks.spawn")
-      index = option(opts, "index", "tasks.spawn")
+      args = opts.args
+      item = opts.item
+      index = opts.index
     elseif opts ~= nil then
       raise("lua", { message = "tasks.spawn opts must be a table, got " .. engine_type(opts) })
     end
@@ -110,11 +87,9 @@ local tasks_spawn = spawn_from(nil)
 
 -- Resolves a tasks.* argument to its bare id: a Task handle (any table
 -- with a string `task` field) or the id string itself. Anything else is
--- the call's argument error, a handle included whose `task` is read from
--- a weak table.
+-- the call's argument error.
 local function task_id(value, call)
   if type(value) == "table" then
-    refuse_weak(value, call .. " expects a Task handle or task id, got", "task")
     value = value.task
   end
   if type(value) ~= "string" then
@@ -123,23 +98,16 @@ local function task_id(value, call)
   return value
 end
 
--- Resolves a wait's set argument to a non-empty sequence of bare ids. A
--- weak set is refused: the loop below writes to the heap between two
--- reads of it, and the collector can take a handle that only the set
--- holds, so the wait would be for fewer tasks in one run than in another.
+-- Resolves a wait's set argument to a non-empty sequence of bare ids.
 -- The members are those `ipairs` gives: `set[1]`, `set[2]`, and so on to
--- the first that is nil, each read as Lua reads a field. The read of a
--- member can run an `__index` of the author's, so the set is tested
--- before each read, for the index of that read.
+-- the first that is nil, each read as Lua reads a field.
 local function task_set(set, call)
   if type(set) ~= "table" then
     raise("lua", { message = call .. " expects a set of tasks, got " .. engine_type(set) })
   end
-  local weak_set = call .. " expects a set of tasks, got"
   local ids = {}
   local index = 1
   while true do
-    refuse_weak(set, weak_set, index)
     local member = set[index]
     if member == nil then break end
     ids[index] = task_id(member, call)
@@ -161,7 +129,7 @@ local function wait_timeout(opts, call)
     raise("lua", { message = call .. " opts must be a table, got " .. engine_type(opts) })
   end
   check_keys(opts, call, WAIT_KEYS, "the accepted key is timeout")
-  local timeout = option(opts, "timeout", call)
+  local timeout = opts.timeout
   if timeout ~= nil and type(timeout) ~= "number" then
     raise("lua", { message = call .. " timeout must be a number, got " .. engine_type(timeout) })
   end

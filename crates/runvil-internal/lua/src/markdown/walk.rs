@@ -19,16 +19,11 @@ use std::fmt;
 use mlua::{Lua, LuaString, Table, Value};
 
 use crate::error::author_refusal;
-use crate::meta_names::MetaNames;
 use crate::proxy::{Unsealed, unseal};
 use crate::walk_budget::{DEPTH_LIMIT, WalkBudget};
 
 /// One walk over a list of blocks, for one call of a `markdown` function.
-pub(super) struct Walk<'lua> {
-    /// The VM whose tables the walk reads.
-    lua: &'lua Lua,
-    /// The names the walk reads metatables by.
-    names: MetaNames,
+pub(super) struct Walk {
     /// The function the walk serves, which starts every failure's text.
     function: &'static str,
     /// What is left of the work the walk may do.
@@ -94,12 +89,10 @@ pub(super) fn whole(value: &Value) -> Option<i64> {
     }
 }
 
-impl<'lua> Walk<'lua> {
+impl Walk {
     /// A walk for one call of `function` on `lua`.
-    pub(super) fn new(lua: &'lua Lua, function: &'static str) -> Self {
+    pub(super) fn new(lua: &Lua, function: &'static str) -> Self {
         Self {
-            lua,
-            names: MetaNames::default(),
             function,
             budget: WalkBudget::for_vm(lua),
             open: Vec::new(),
@@ -150,9 +143,9 @@ impl<'lua> Walk<'lua> {
     /// value `name` names.
     fn data(&mut self, table: &Table, name: &dyn Fn(&Self) -> String) -> mlua::Result<Table> {
         let (function, budget) = (self.function, &mut self.budget);
-        let unsealed = unseal(self.lua, &self.names, table, |cost| {
+        let unsealed = unseal(table, || {
             budget
-                .charge_read(cost)
+                .charge_node()
                 .map_err(|_| refusal(function, "blocks are too large to walk"))
         })?;
         match unsealed {
@@ -170,7 +163,6 @@ impl<'lua> Walk<'lua> {
                 name(self)
             ))),
             Unsealed::Loop => Err(self.refuse(format!("{} contains itself", name(self)))),
-            Unsealed::Weak(weakness) => Err(self.refuse(format!("{} is {weakness}", name(self)))),
         }
     }
 

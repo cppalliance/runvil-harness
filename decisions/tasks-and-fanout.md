@@ -20,7 +20,7 @@ These operations belong to the scheduler as a whole because its parts depend on 
 
 ### `tasks.spawn` starts a chain over a section and returns a handle at once
 
-`tasks.spawn(target, opts)` queues a chain that starts at the target section, and returns before that chain runs. `opts.args` gives the chain its own arguments, a table of named fields or a string, by the rule of the second argument of `call` ([The prompt language](prompt-language.md)), and a chain spawned with that key left out reads its spawner's `args`. `opts` takes the keys `args`, `item`, and `index`, and any other key raises an error that names it, so a misspelled option fails at the call. The handle is a plain table, `{ task = id }`, and every `tasks` function that names a task takes the handle or the id string. A handle, a set of tasks, or an `opts` table that is a weak table raises an error, and so does one whose `__index` leads to a weak table for the field that the Engine reads ([The prompt language](prompt-language.md)). The functions of the `tasks` table are `spawn`, `join_any`, `join`, `ready`, `status`, `pending`, `note`, `cancel`, `concurrency`, `receive`, `send`, `reply`, and `fanout`.
+`tasks.spawn(target, opts)` queues a chain that starts at the target section, and returns before that chain runs. `opts.args` gives the chain its own arguments, a table of named fields or a string, by the rule of the second argument of `call` ([The prompt language](prompt-language.md)), and a chain spawned with that key left out reads its spawner's `args`. `opts` takes the keys `args`, `item`, and `index`, and any other key raises an error that names it, so a misspelled option fails at the call. The handle is a plain table, `{ task = id }`, and every `tasks` function that names a task takes the handle or the id string. The functions of the `tasks` table are `spawn`, `join_any`, `join`, `ready`, `status`, `pending`, `note`, `cancel`, `concurrency`, `receive`, `send`, `reply`, and `fanout`.
 
 ### The chain that spawns a task owns it
 
@@ -59,12 +59,10 @@ An index past such a gap is a keyed member, and it comes before a boolean key.
 So the arms of a collection come in the order in which `pairs` visits its keys ([The prompt language](prompt-language.md)).
 A `__pairs` metamethod of the collection changes what `pairs` visits and has no part in the fanout, which reads the table itself.
 It reads a view through to its data, so a list from `args` or from `var` is a collection like any table. A keyed member becomes a pair table that the arm reads as `item.key` and `item.value`. Any other value in place of the table raises an error that points to `prompt.section(path, 'list').items`.
-A weak table, one whose metatable has a `__mode` with `k` or `v` in it, raises an error too.
 
 A heading in place of the table is one of the refused values. `prompt.section(path, 'list').items` returns the items of a list in a section, so a heading as the argument would be a second way to do one thing, and a bare string is ambiguous against a section name. The sort of the keyed part makes every process spawn the arms in the same order.
 It is the order of `pairs`, so a block that walks a table and fans out over it meets the entries in one order.
 The list ends at the first gap because the length that Lua gives a table with a gap differs between two runs ([The prompt language](prompt-language.md)).
-Lua's collector can take a member out of a weak table while `tasks.fanout` reads it, and which members it takes follows the order of Lua's own walk, so two runs with the same inputs would spawn different arms.
 
 ### Each arm is a task that runs the worker section with `item` and `sys.index`
 

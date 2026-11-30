@@ -53,7 +53,6 @@ use serde_json::Value as Json;
 
 use crate::json::{key_type, missing_list_item, too_deep};
 use crate::messages::viewed_size;
-use crate::meta_names::MetaNames;
 use crate::order::{FirstRefusal, listed, position};
 use crate::plain_json::{json_of, key_refusal};
 use crate::protocol::JsonSize;
@@ -167,7 +166,6 @@ const NOT_UTF8: [u8; 1] = [0xff];
 /// met a view.
 struct PlainWalk<'lua> {
     lua: &'lua Lua,
-    names: MetaNames,
     marker: Table,
     budget: WalkBudget,
     path: Vec<*const c_void>,
@@ -181,7 +179,6 @@ impl<'lua> PlainWalk<'lua> {
         WALKS_MADE.with(|made| made.set(made.get() + 1));
         Self {
             lua,
-            names: MetaNames::default(),
             marker: lua.array_metatable(),
             budget: WalkBudget::for_vm(lua),
             path: Vec::new(),
@@ -207,20 +204,11 @@ impl<'lua> PlainWalk<'lua> {
             _ => return Ok(None),
         };
         let budget = &mut self.budget;
-        let data = view_data_within(self.lua, &self.names, table, |cost| {
-            budget.charge_read(cost).map_err(too_large)
-        })?;
-        // Each of these tables is left unwalked whether or not the
-        // conversion reads it, so the budget spent does not follow `live`.
-        // A weak table is one of them, and so are a view of one or through
-        // one and a table whose metatable has weak values.
-        let walked = data.ok().filter(|data| {
-            !self.path.contains(&data.to_pointer()) && self.path.len() < DEPTH_LIMIT
-        });
-        let Some(data) = walked else {
-            return if live { Err(refused()) } else { Ok(None) };
-        };
+        let data = view_data_within(table, || budget.charge_node().map_err(too_large))?;
         let pointer = data.to_pointer();
+        if self.path.contains(&pointer) || self.path.len() >= DEPTH_LIMIT {
+            return if live { Err(refused()) } else { Ok(None) };
+        }
         let is_view = pointer != table.to_pointer();
         self.path.push(pointer);
         let copy = self.entries(&data, is_view, live);
@@ -364,7 +352,6 @@ impl Fault {
 /// JSON form as they count those of a string.
 struct Faults<'lua> {
     lua: &'lua Lua,
-    names: MetaNames,
     marker: Table,
     budget: WalkBudget,
     tables: Vec<*const c_void>,
@@ -374,7 +361,6 @@ impl<'lua> Faults<'lua> {
     fn new(lua: &'lua Lua) -> Self {
         Self {
             lua,
-            names: MetaNames::default(),
             marker: lua.array_metatable(),
             budget: WalkBudget::for_vm(lua),
             tables: Vec::new(),
@@ -402,13 +388,7 @@ impl<'lua> Faults<'lua> {
             _ => return Ok(None),
         };
         let budget = &mut self.budget;
-        let data = view_data_within(self.lua, &self.names, table, |cost| {
-            budget.charge_read(cost).map_err(too_large)
-        })?;
-        let data = match data {
-            Ok(data) => data,
-            Err(weakness) => return Ok(live.then(|| Fault::here(format!("is {weakness}")))),
-        };
+        let data = view_data_within(table, || budget.charge_node().map_err(too_large))?;
         let pointer = data.to_pointer();
         if self.tables.contains(&pointer) {
             return Ok(live.then(|| Fault::Whole(fault(RECURSIVE.to_owned()))));

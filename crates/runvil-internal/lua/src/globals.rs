@@ -22,10 +22,11 @@
 //! returns the author's metatable (or its `__metatable` field), never the
 //! guard. For every other value both behave as the base functions,
 //! argument errors and `__metatable` protection included, except that
-//! `setmetatable` refuses, on every target, a metatable with a `__gc`
-//! field: finalizers are not available in the sandbox. With no debug
-//! library, `rawset`, or code loading in the sandbox, author code has no
-//! route to the guard or to a raw `args`, `prose`, or `messages` global.
+//! `setmetatable` refuses, on every target, a metatable with a `__gc` or
+//! `__mode` field: finalizers and weak tables are not available in the
+//! sandbox. With no debug library, `rawset`, or code loading in the
+//! sandbox, author code has no route to the guard or to a raw `args`,
+//! `prose`, or `messages` global.
 //!
 //! The Lua side lives in `__impl_globals.lua`; the Rust side is the slot
 //! table the chunk reads, held in the registry.
@@ -41,9 +42,7 @@ use std::sync::LazyLock;
 use mlua::{AnyUserData, Function, Lua, Table, Value};
 
 use crate::error::{self, Error, Result};
-use crate::meta_names::MetaNames;
 use crate::program::LuaProgram;
-use crate::weak::{ModeBudget, fallback_weakness, loses_fields};
 
 /// The guard chunk's name.
 const GLOBALS_CHUNK_NAME: &str = "@crates/runvil-internal/lua/src/__impl_globals.lua";
@@ -176,93 +175,6 @@ pub(crate) fn messages(lua: &Lua) -> Result<AnyUserData> {
         )),
     }
 }
-
-/// Whether `table` is the globals table, by identity.
-pub(crate) fn is_globals(lua: &Lua, table: &Table) -> bool {
-    *table == lua.globals()
-}
-
-/// What the guard does with the read of a field that `_G` lacks.
-pub(crate) enum AuthorIndex {
-    /// The read ends here: the guard answers it from its slot table, the
-    /// author gave `_G` no `__index`, or that `__index` is a function,
-    /// which the guard calls.
-    Ends,
-    /// The metatable the author gave `_G` is a table with weak values,
-    /// so its `__index` is there or not as the collector leaves it.
-    Weak,
-    /// The guard reads the field from this value, the `__index` of the
-    /// author's metatable, as Lua reads a field.
-    Reads(Value),
-}
-
-/// What the guard does with the read of the field `key` that `_G`
-/// lacks, told with no call into Lua.
-///
-/// `scanned` runs with the bytes of the `__mode` that tells whether the
-/// author's metatable loses fields, as [`loses_fields`] reports them:
-/// a `__mode` can be as long as the Lua heap allows, and one Rust call
-/// can ask this for many fields.
-///
-/// # Errors
-/// Returns the failure of `scanned`, or the `mlua` error of a read of
-/// the registry, of the slot table, or of a metatable.
-pub(crate) fn author_index(
-    lua: &Lua,
-    names: &MetaNames,
-    key: &Value,
-    scanned: impl FnMut(usize) -> mlua::Result<()>,
-) -> mlua::Result<AuthorIndex> {
-    if let Value::String(name) = key
-        && GUARDED.iter().any(|guarded| name == guarded)
-    {
-        return Ok(AuthorIndex::Ends);
-    }
-    let Value::Table(state) = lua.named_registry_value::<Value>(STATE_REGISTRY)? else {
-        return Ok(AuthorIndex::Ends);
-    };
-    let Value::Table(author) = state.raw_get::<Value>("author")? else {
-        return Ok(AuthorIndex::Ends);
-    };
-    if let Some(above) = author.metatable()
-        && loses_fields(lua, names, &above, scanned)?
-    {
-        return Ok(AuthorIndex::Weak);
-    }
-    Ok(match names.index(lua, &author)? {
-        Value::Nil | Value::Function(_) => AuthorIndex::Ends,
-        index => AuthorIndex::Reads(index),
-    })
-}
-
-/// What a refusal says of `_G`, after the words that name it, when a
-/// read of the global `name` looks into a table that it must not look
-/// into, or `None` when it meets none, as [`fallback_weakness`] tells
-/// it of the read of a field of `_G`. Past `budget`, the words are
-/// those `budget` gives.
-///
-/// The caller makes the read next, with no code of the author between
-/// the two. One that reads many globals in one Rust call counts them
-/// against one `budget`: every such read goes the same way.
-///
-/// # Errors
-/// Returns a `LuaRuntime` failure if the guard's slot table, a table, or
-/// a metatable cannot be read.
-pub(crate) fn read_weakness(
-    lua: &Lua,
-    name: &str,
-    budget: &mut ModeBudget<'_>,
-) -> Result<Option<String>> {
-    let key = lua
-        .create_string(name)
-        .map(Value::String)
-        .map_err(error::make_lua_error)?;
-    let names = MetaNames::default();
-    fallback_weakness(lua, &names, &lua.globals(), &key, budget).map_err(error::make_lua_error)
-}
-
-/// The globals the guard answers itself, from its slot table.
-const GUARDED: [&str; 3] = ["args", "prose", "messages"];
 
 /// The guard's slot table.
 fn state(lua: &Lua) -> Result<Table> {

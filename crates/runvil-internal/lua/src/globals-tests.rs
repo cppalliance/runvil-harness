@@ -13,8 +13,6 @@ use serde_json::json;
 use super::{GLOBALS_CHUNK_NAME, GLOBALS_SOURCE, RESERVED_NAMES, Reserved, reserved_name};
 use crate::test_vm::{BuiltVm, TestVm};
 use crate::tests::{assert_chunk_name_resolves, refusal_line};
-use crate::vm::DEFAULT_LUA_LOG_EVENTS;
-use crate::weak::{WEAK_METATABLE, WEAK_TABLE};
 
 /// The refusal line of an assignment to the `args` global.
 const ARGS_REFUSAL: &str = "args is read-only: assign to `var` or a section global instead";
@@ -318,140 +316,8 @@ fn prose_refuses_a_global_whose_read_looks_into_a_weak_table() {
         format!("given=1|{held}")
     );
     assert_eq!(
-        reads("setmetatable(_G, { __index = setmetatable({ given = 1 }, { __mode = 'v' }) })"),
-        format!(
-            "prose reads the unset global `given` through _G, which must not be a table whose \
-             __index leads to {WEAK_TABLE}|{held}"
-        )
-    );
-    // The check comes before the read: the `__index` of the weak table on
-    // the way, a function, does not run.
-    let unread = "ran = false \
-                  local way = { __mode = 'v', __index = function() ran = true end } \
-                  setmetatable(_G, { __index = setmetatable({}, way) })";
-    assert_eq!(
-        reads(unread),
-        format!(
-            "prose reads the unset global `given` through _G, which must not be a table whose \
-             __index leads to {WEAK_TABLE}|{held}"
-        )
-    );
-    assert!(!vm.eval::<bool>("return ran"));
-    // The author's metatable has weak values itself, so its `__index` is
-    // there or not as the collector leaves it. With weak keys alone it
-    // keeps the field, whose key is a string.
-    let under = |mode: &str| {
-        format!(
-            "local meta = {{ __index = {{ given = 1 }} }} \
-             setmetatable(_G, meta) \
-             setmetatable(meta, {{ __mode = '{mode}' }})"
-        )
-    };
-    assert_eq!(
-        reads(&under("v")),
-        format!(
-            "prose reads the unset global `given` through _G, which must not be \
-             {WEAK_METATABLE}|{held}"
-        )
-    );
-    assert_eq!(reads(&under("k")), format!("given=1|{held}"));
-    assert_eq!(
         reads("setmetatable(_G, { __index = function(_, name) return name .. '!' end })"),
         format!("given=\"given!\"|{held}")
-    );
-    // The guard reads `given` as a field of the author's `__index`, so
-    // Lua asks that table and 2000 values past it: the read looks into
-    // the last of 2001 tables.
-    assert_eq!(
-        reads(
-            "local last = setmetatable({ given = 1 }, { __mode = 'v' }) \
-             for _ = 1, 2000 do last = setmetatable({}, { __index = last }) end \
-             setmetatable(_G, { __index = last })"
-        ),
-        format!(
-            "prose reads the unset global `given` through _G, which must not be a table whose \
-             __index leads to {WEAK_TABLE}|{held}"
-        )
-    );
-    // Lua gives up the read before it looks into a table one further on,
-    // and a traceback follows its words.
-    let gave_up = reads(
-        "local last = setmetatable({ given = 1 }, { __mode = 'v' }) \
-         for _ = 1, 2001 do last = setmetatable({}, { __index = last }) end \
-         setmetatable(_G, { __index = last })",
-    );
-    assert_eq!(
-        gave_up.lines().next(),
-        Some("runtime error: '__index' chain too long; possible loop")
-    );
-}
-
-#[test]
-fn prose_refuses_globals_whose_reads_follow_more_tables_than_one_render_follows() {
-    // Each read of a global that `_G` lacks goes through the 1024 tables
-    // of the author's `__index`, the last of which holds `given`. A 4 MiB
-    // heap gives one render 524288 tables to follow: 512 reads are that
-    // many, and the next is past it.
-    let vm = TestVm::new()
-        .shims()
-        .limits(4 * 1024 * 1024, DEFAULT_LUA_LOG_EVENTS)
-        .build();
-    vm.install_lazy_prose(|state| {
-        let reads = (0..513)
-            .map(|_| match (state.globals)("given") {
-                Ok(Some(value)) => format!("given={value}"),
-                Ok(None) => "given is not set".to_owned(),
-                Err(error) => error.message,
-            })
-            .collect::<Vec<_>>();
-        let taken = reads.iter().take_while(|read| *read == "given=1").count();
-        Ok(format!("{taken} reads, then {}", reads[taken..].join("|")))
-    })
-    .expect("the prose guard installs");
-    vm.exec(
-        "local last = { given = 1 } \
-         for _ = 1, 1023 do last = setmetatable({}, { __index = last }) end \
-         setmetatable(_G, { __index = last })",
-    );
-    assert_eq!(
-        vm.eval::<String>("return prose"),
-        "512 reads, then prose reads the unset global `given` through _G, which must not be a \
-         table whose __index chain is followed through more than 524288 tables: one call \
-         follows at most 524288"
-    );
-}
-
-#[test]
-fn prose_refuses_globals_whose_reads_scan_more_of_a_mode_than_one_render_scans() {
-    // Each read of a global that `_G` lacks asks whether the metatable
-    // the author gave `_G` is a weak table, which scans a `__mode` of
-    // 1 MiB that makes no table weak. A 4 MiB heap gives one render that
-    // many bytes to scan: 4 reads are that many, and the next is past it.
-    let vm = TestVm::new()
-        .shims()
-        .limits(4 * 1024 * 1024, DEFAULT_LUA_LOG_EVENTS)
-        .build();
-    vm.install_lazy_prose(|state| {
-        let reads = (0..5)
-            .map(|_| match (state.globals)("given") {
-                Ok(Some(value)) => format!("given={value}"),
-                Ok(None) => "given is not set".to_owned(),
-                Err(error) => error.message,
-            })
-            .collect::<Vec<_>>();
-        Ok(reads.join("|"))
-    })
-    .expect("the prose guard installs");
-    vm.exec(
-        "local meta = { __index = { given = 1 } } \
-         setmetatable(_G, meta) \
-         setmetatable(meta, { __mode = string.rep('x', 2^20) })",
-    );
-    assert_eq!(
-        vm.eval::<String>("return prose"),
-        "given=1|given=1|given=1|given=1|prose reads the unset global `given` through _G, \
-         which must not be a table with 5242880 bytes of __mode to scan: one call scans at \
-         most 4194304 bytes"
     );
 }
 
@@ -515,6 +381,23 @@ fn sealed_engine_values_keep_their_metatable_protection() {
         var_refusal,
         "[string \"probe\"]:2: cannot change a protected metatable"
     );
+}
+
+#[test]
+fn setmetatable_refuses_weak_tables_on_any_table() {
+    let vm = guarded_vm();
+    let (keys_err, values_err, both_err, globals_err): (String, String, String, String) = vm.eval(
+        "local _, k_err = pcall(function() setmetatable({}, { __mode = 'k' }) end)\n\
+         local _, v_err = pcall(function() setmetatable({}, { __mode = 'v' }) end)\n\
+         local _, kv_err = pcall(function() setmetatable({}, { __mode = 'kv' }) end)\n\
+         local _, g_err = pcall(function() setmetatable(_G, { __mode = 'k' }) end)\n\
+         return tostring(k_err), tostring(v_err), tostring(kv_err), tostring(g_err)",
+    );
+    let expected = "setmetatable: weak tables (__mode) are not available in the sandbox";
+    assert_eq!(keys_err, format!("[string \"probe\"]:1: {expected}"));
+    assert_eq!(values_err, format!("[string \"probe\"]:2: {expected}"));
+    assert_eq!(both_err, format!("[string \"probe\"]:3: {expected}"));
+    assert_eq!(globals_err, format!("[string \"probe\"]:4: {expected}"));
 }
 
 #[test]

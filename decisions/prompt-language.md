@@ -451,7 +451,6 @@ Each raises an error for a table that has a table, a function, a userdata, or a 
 The error names the type of such a key, and of several types the first by name.
 `next` raises an error for such a key as the key to go on from, and for a NaN there.
 Such a table still reads and writes by key, so a set of objects works as a lookup, and a block that must walk the objects keeps them in a list as well.
-Each also raises an error for a weak table, one whose metatable has a `__mode` with `k` or `v` in it, and a weak table still reads and writes by key.
 Each reads through a view, so a walk of a `var` table or of a table inside `args` visits the entries of the data in that order, and the value it yields for a nested table is a view too. A `__pairs` metamethod still applies, on a table and on a userdata.
 
 Lua leaves the order of hash keys open, and the Lua binding sets the hash seed itself. The sort makes the order independent of that internal hash state.
@@ -459,8 +458,6 @@ The order does not use the length of the table, because the length of a table wi
 A key that is a table, a function, a userdata, or a thread has nothing to sort by except its memory address, which differs between a run and a second run with the same inputs.
 A walk in the order of the addresses would give two such runs different results, and a walk that left those keys out would lose data without an error.
 No table holds a NaN as a key, so a walk has no key after one, and the sort would place a NaN by its sign, which differs between two processors for the same division.
-Lua's collector takes an entry out of a weak table at a moment that a walk does not choose, and it keeps the entry that the walk reads at that moment.
-Which entry that is follows the order of Lua's own walk, so two such runs would find different entries.
 
 ### The length of a table with a gap in its list differs between runs
 
@@ -487,95 +484,10 @@ The Engine checks the globals that a Pack's prelude defines the same way.
 When several entries fail the check, the error is the one for the entry whose key comes first: booleans, then numbers, then strings in byte order, then any other key by the name of its type.
 `tools.offer` makes four checks in turn: it refuses the first table among the entries of its array, then a key outside the array, of several the one that comes first, then an entry that a `__len` counts and no read gives, and then the first entry that names no tool or Pack.
 The array that a `__len` counts ends at the first entry that no read gives, so a table that the array holds past that entry is a key outside the array and no entry of it.
-A `__len` that is no function raises an error: Lua would call a table through the `__call` of its metatable, and the collector can take that field from a metatable with weak values.
+A `__len` that is no function raises an error.
 
 The Engine reads such a table in the order of Lua's own walk, which differs between a run and a second run with the same inputs.
 A check that stopped at the first entry it read would give the two runs different error texts, and a block that catches the error can act on its text.
-
-### The Engine refuses a weak table wherever it reads the entries of one
-
-`json.encode`, a write to `var`, `models.use`, `tools.adhoc`, `tools.offer`, `tasks.fanout`, the other `tasks` functions, the `markdown` functions that take a list of blocks, and the conversion of a table to data raise an error for a weak table, one whose metatable has a `__mode` with `k` or `v` in it, as `pairs` and `next` do.
-The error says that the table is weak.
-With `{ debug = true }`, `json.encode` writes the placeholder `"[weak table]"` or `"[weak metatable]"` for such a table inside its value and raises no error for it, as for each value it refuses.
-`tools.adhoc` raises it for its attributes, for its parameters, and for the array of one parameter's type and description.
-The functions of `markdown` raise it for a list of blocks and for a block.
-`json.encode` raises it for its options table too.
-The `tasks` functions raise it for a set of tasks, for a Task handle, and for a table of options.
-`require` raises it for a `tasks` table that a block made weak, since it copies the fields of that table for each library.
-`models.loop` raises it for a weak table that a block put in the place of `sys`, since it reads `sys.taskid`, and, when it is called with no compactor, for a `compactors` table that a block made weak, since it then reads `compactors.fail`.
-Where the Engine reads one field of a table by its key, it raises the error for a table with weak values that the read looks into past that table, and the error says that the `__index` of the table leads to a weak table.
-Lua asks the `__index` of a table's metatable for a field that the table lacks, and the `__index` of the next table for a field that it lacks too.
-The Engine reads these fields that way: an option of a `tasks` function, the `task` of a handle, a member of a set of tasks, an entry that a `__len` counts and the array of `tools.offer` lacks, the Lua global of a placeholder, and the `compactors.fail` and the `sys.taskid` that `models.loop` reads.
-It follows the read as far as Lua does, which is 2000 values past the first table, and it stops at a table that holds the field and at an `__index` that is a function.
-Lua looks for the field in the last of those values and asks that value for no `__index`, so the Engine asks nothing of its metatable, and Lua refuses the read there.
-It stops too where it comes to a table or a string a second time: the values from there on are the ones it has asked, and Lua goes round them until it refuses the read, for the length of the way, or with `C stack overflow` where the way goes round through the globals.
-A table on the way that lacks the field hands the read to its metatable, so the Engine raises the error for such a table whose metatable has weak values, and it asks nothing of the metatable of a table that holds the field.
-A table on the way with weak keys alone is read as any other: the collector takes no entry whose key is a string or a number out of such a table, and the Engine reads a field by no other key.
-An `__index` that is a string leads to the `__index` of the metatable that all strings share, and the Engine follows that too.
-The `__index` of the globals is the Engine's guard, a function that reads a global that the globals lack, other than `args`, `prose`, and `messages`, from the `__index` of the author's metatable as Lua reads a field.
-So a read that comes to the globals, as the read of a placeholder's global does first and as a table whose `__index` is the globals does later, goes on into that `__index`: it raises the error for an author's metatable that has weak values, it stops at an `__index` there that is a function, and it follows the guard's read as far as Lua does, which is that `__index` and 2000 values past it.
-`ipairs` and the functions of `table` read a table by its indices, as `t[i]` in a block does, and they take a weak table.
-A weak table is never read as a view.
-An empty weak table that has `__index` and `__metatable` raises the error in each of these places and in `pairs` and `next`.
-A view that leads to a weak table raises it in each place that reads through a view: `json.encode` for its value, a write to `var`, `tasks.fanout`, the options of the other `tasks` functions, the `markdown` functions, the conversion of a table to data, the attributes and the parameters of `tools.adhoc` and the array of one parameter, the array of `tools.offer`, `pairs`, and `next`.
-A read by key reads through no view: a view lacks the field and hands the read to its `__index`, so a view past the table of the read is a table on the way as any other, and so is the table behind it.
-Each is one of those 2000 values, and Lua refuses the read of a field behind more for the length of the way, whatever is behind them.
-A read of the entries of a table goes through every view, and the check of the keys of a table of options is such a read.
-A table whose metatable has weak values, which is a `v` in the `__mode` of the metatable's own metatable, raises an error that says that the metatable is a weak table, in the same places, where the Engine asks the metatable what the table is or for its `__index`, unless the place raises the error of a weak table for that table, which it does first: for a table whose entries it reads and for the table that a read by key is written for, with a `k` or a `v` in the `__mode`, and for a table past that one on the way of the read, with a `v`.
-The table that a read by key is written for raises it whether it holds the field or not.
-A metatable with weak keys alone is read as any other.
-`pairs` raises that error, or the error of a weak table for a table that is weak itself, before it asks the metatable for a `__pairs`.
-A metamethod that Lua looks up for an operator is there or not as the collector leaves such a metatable, and `tostring`, `string.format`, `table.concat`, and `table.sort` read a `__tostring`, a `__name`, a `__len`, a `__lt`, and a `__call` as Lua does, and `table.concat` and `table.sort` the `__index` and the `__newindex` that they ask the metatable of a list that is no table for: `tostring` prints by the `__tostring` in one run and prints the type in the next, and `table.sort` of a string sorts in one run and is refused in the next, where the metatable of strings is such a metatable and it alone holds one of those fields.
-The same holds wherever Lua calls or prints a value of the author's for the Engine.
-`models.loop` calls what `compactors.fail` holds, which can be a table with a `__call`.
-A `tasks` function walks the keys of a table of options by its `__pairs`, calls the iterator that the `__pairs` returns, and names a key that is no string by `tostring`.
-The `..` of an error value with another value prints that value by `tostring`.
-A raised value that is a table gives a failure its text by its `__tostring`, and one that is a string by a `__tostring` that a block put in the metatable of strings.
-`setmetatable(_G, mt)` raises for a `__gc` or a `__mode` that such an `mt` holds at that moment, and the globals keep the metatable they had.
-A call that returns gives the globals the fields that the `mt` holds at that moment, except its `__index`, its `__newindex`, and its `__metatable`: a read of a global that is not set, a write of a new global, `getmetatable(_G)`, and a later `setmetatable` of `_G` each take theirs from `mt` as the collector has left it by then.
-`tools.offer` raises the error of a metatable that is a weak table too, because it asks the metatable of its array for a `__len`.
-`models.use` and the options of `json.encode` take the entries that their table itself holds, so a view is an empty table to them, whatever it leads to.
-`tools.offer` takes the entries that its array itself holds, or reads as many as a `__len` gives by index through the `__index` of the array.
-For an array that is a view it takes the entries that the table behind the view itself holds, and asks no `__len` and no `__index`.
-`tools.offer` calls the `__len` and the `__index` of its array, and it makes the checks again after the call of the `__len` and after each read of an entry that the array itself lacks, so an array that such a call makes weak raises the error.
-It makes them after such a read whether the `__index` is a function or a table, and each check reads the `__mode` of the array's metatable, so an array that is read through its `__index` raises the error for the bytes of `__mode` below once the bytes of that `__mode`, times two more than the entries that the array itself lacks, pass the limit: a `__mode` of 672 bytes for an array of 100,000 entries that holds none of them, at the default limit.
-A `tasks` function makes the check before each read of a set, a handle, or a table of options, so a table that the `__index` of a member or of an option makes weak raises it at the next read of that table in the same call.
-The Engine checks a table at the moment it reads it, so a table that was weak earlier is read as the collector left it.
-`pairs` checks its table when the loop begins, so a table that the body of the loop makes weak is read as the collector leaves it.
-For the check the Engine reads the `__mode` up to its first `k`, `v`, or zero byte, each time it meets the table, and that of a table on the way of a read by key, and of a metatable's own metatable, up to its first `v` or zero byte.
-One walk of a value, one call of `pairs`, `next`, `tasks.fanout`, or `tools.offer`, one read of a block's `prose`, one read of the attributes or of the parameters of `tools.adhoc`, and one check that a `tasks` function or `models.loop` makes of a table, may read as many bytes of `__mode` as the VM's memory limit, which is 64 MiB by default, and then to the end of the one `__mode` that passes the limit, so at most twice the limit.
-`pairs` reads the `__mode` of the metatable's own metatable once more, before it asks the metatable for a `__pairs`, so at most three times the limit.
-One call of `tools.adhoc` reads its attributes, reads its parameters, and then walks the parameters, each within that limit of its own, and a read that passes its limit ends the call, so at most four times the limit.
-One read of a block's `prose` also converts each Lua global that holds a table, once for each placeholder that names it, and each conversion has that limit of its own.
-`json.encode`, a write to `var`, a `markdown` function, and the short form of `tools.adhoc` walk a value once.
-`json.encode` reads the `__mode` of an options table once more, so at most three times the limit with one.
-The conversion of a table to data walks a value in which it comes to a view whose data it reads a second time, to make its copies, and a value that it refuses once more, to name the entry whose key comes first.
-A walk reads more than the limit only where it ends the conversion as too large, so one conversion reads at most four times the limit.
-Past the limit, the conversion of a table to data and the short form of `tools.adhoc` raise their error for a value that is too large, whatever else is wrong with the value.
-`json.encode`, a write to `var`, and the `markdown` functions stop at the first fault of their walk, so they raise their error for a value that is too large when the walk meets no other fault before the limit.
-`pairs`, `next`, `tasks.fanout`, `tools.offer`, the other `tasks` functions, a placeholder, `models.loop`, and `tools.adhoc` for its attributes and for its parameters raise an error that gives the bytes of `__mode` the call came to and the most that one call scans.
-One call of `tools.offer` reads every entry that its array lacks, and one read of a block's `prose` every Lua global of its placeholders, each through the tables that an `__index` leads to.
-Either may follow as many of those tables in all as one eighth of the VM's memory limit in bytes, which is 8,388,608 tables at the default of 64 MiB, and past that it raises an error that says that the `__index` chain of the table is followed through more than that many tables.
-The Engine follows the tables again for each entry and each global, because an `__index` that is a function can change them when it runs.
-`tools.offer` makes all its reads in one step, and a cancel ends that step at the next table on the way of a read, because the Engine reads the cancel flag at each table with a metatable ([The Engine](engine.md)).
-Without the count, one call could follow the 100,000 entries that an array may have through 2000 tables each, which is far more work than any other call does.
-Where a conversion has a limit on the bytes of strings, the bytes of `__mode` count toward the same limit.
-
-Lua's collector can take an entry out of a weak table between two reads of it, and which entries are still unread at that moment follows the order of Lua's own walk.
-So two runs with the same inputs would read different entries.
-A table is a view only while it has no entry of its own, and the collector decides whether a weak table has one.
-Read as a view, such a table would raise the error while it held an entry and give the data of its `__index` table once the collector had taken the entry.
-The fields of a metatable are the entries of a table, and the collector takes them out of one with weak values.
-`__index` and `__metatable` make a table a view, and `__len` gives an array its length, so a table under such a metatable would be a view in one run and an empty table in the next.
-Lua and the Engine read a metatable by the names of its fields, which are strings, and the collector takes no entry whose key is a string out of a table with weak keys, so weak keys alone lose no field.
-A library's `tasks` is a copy that the Engine makes of the fields of the `tasks` table, and that table alone holds some of its functions, so the collector would decide which of them the library gets from a weak one.
-`json.encode` names the first of several unknown options, and the collector decides which options a weak table still has.
-A wait reads its set one task at a time and writes to Lua's heap between two reads, so the collector could take a handle that only a weak set holds, and the wait would be for fewer tasks in one run than in another.
-A table that is not weak can take a field from one that is: options with no `item` of their own get it from the `__index` of their metatable, so the collector would decide whether the spawned chain has an item.
-A function at the end of that way is the author's code, and what it reads is the author's own read, as `t[i]` in a block is.
-A read by index is a read by key, which a weak table allows, and `table.concat` and `table.sort` do what Lua's own do: a refusal in those functions alone would leave `t[i]`, `ipairs`, and the others as they are.
-A `__mode` can be as long as the memory limit allows, and any number of tables can share one metatable.
-A call that read it once for each table would do far more work than the Lua heap holds.
 
 ### A path, and a refusal of `tools.adhoc`, quotes at most 64 bytes of a key or a name
 
@@ -588,7 +500,7 @@ An error text goes to the model, the log, and the record of the run.
 A key can be as long as the VM's memory allows, and a text that quoted it whole, once for each level of a path, could be many times that size.
 An error that quotes one key once is no longer than the key and the words around it, and a block can raise a text of that length itself with `error`.
 
-### One guard on `_G` answers reads of `args`, `prose`, and `messages`, and `setmetatable` refuses finalizers
+### One guard on `_G` answers reads of `args`, `prose`, and `messages`, and `setmetatable` refuses finalizers and weak tables
 
 The Engine puts one metatable on the globals table. It answers reads of `args`, `prose`, and `messages` and raises on an assignment to any of them. An author's `setmetatable(_G, mt)` records `mt` behind the guard, so the documented pattern of default values for globals works. Author code can overwrite every other Engine global for the rest of that VM.
 
@@ -608,7 +520,7 @@ A `var` global that author code replaced or removed raises an error at the next 
 The Engine reads the globals table itself for it, so the author's metatable does not answer for a removed `var`, and no code of the author's runs inside that read.
 It tells its own table from another by identity, so a table in the place of `var` is a replacement whatever its `__eq` returns, and that `__eq` does not run.
 
-`setmetatable` raises for a metatable with a `__gc` field. Lua runs finalizers with hooks disabled, so a finalizer that loops would continue to run after a cancel.
+`setmetatable` raises for a metatable with a `__gc` or `__mode` field on any table. Lua runs finalizers with hooks disabled, so a finalizer that loops would continue to run after a cancel; weak tables make table membership depend on GC timing and hash order, breaking deterministic replay across runs.
 
 ### `json` is a global table with `json.null` for null and `json.array` for lists
 
@@ -618,18 +530,18 @@ The table is always present because `require` loads only sections of the running
 
 ### `json.encode` raises for a value outside JSON and names its path
 
-`json.encode` raises for a function, a thread, a userdata other than `json.null`, NaN, an infinity, a table that mixes list items and named keys, a list with a gap, and a weak table. The message names the place, as in `value.items[3]`. The encoder writes keys sorted, so the same value produces the same text and the same error on every run. The option `{ debug = true }` writes a placeholder string such as `"[function]"` for each refused value.
+`json.encode` raises for a function, a thread, a userdata other than `json.null`, NaN, an infinity, a table that mixes list items and named keys, and a list with a gap. The message names the place, as in `value.items[3]`. The encoder writes keys sorted, so the same value produces the same text and the same error on every run. The option `{ debug = true }` writes a placeholder string such as `"[function]"` for each refused value.
 
 The Engine walks the value itself, because the Lua binding's own conversion silently drops keys from mixed tables and leaves the path out of its errors. The walk reads through sealed tables such as `var`, because `json.encode(var.items)` would otherwise produce `{}` silently.
 
-### A table that the Engine converts to data has no gap, is not weak, and nests at most 127 deep
+### A table that the Engine converts to data has no gap and nests at most 127 deep
 
 The Engine converts a Lua value to JSON data for the arguments of `tools.call`, the `item` of a spawn and of a fanout member, a field of a message, and a global that prose names.
 A table that holds a value at index 1, or that `json.array` marked, converts to a list of its items, and what its other keys hold is left out, whatever the key is: a name, a boolean, a table, a function, a userdata, or a number that Lua does not hold as an integer from 1 up, such as 0, -1, 2.5, or 2^63.
 Any other table converts to an object, whose keys must be strings.
 Every string key of an object that is UTF-8 is the name of a field, whatever its text, and a key of an object or a string that is not UTF-8 raises an error.
 A key of an object that is a table, a function, a userdata, or a thread raises an error that names the key's type and nothing else of the key, as in `value.rows has a table key; object keys must be strings`.
-The conversion raises an error for a list with a gap, for a weak table, for a table that holds itself, and for a value nested more than 127 tables deep.
+The conversion raises an error for a list with a gap, for a table that holds itself, and for a value nested more than 127 tables deep.
 A sealed table that only a function can read converts to an empty object, and counts as one level.
 A table that holds itself through a sealed table raises the same error as one that holds itself directly.
 The error names the place, as in `value.rows is missing list item [4]`, except for a table that holds itself, whose error is `recursive table detected` and names none.
@@ -641,7 +553,7 @@ When several entries of one table cannot convert, the error is the one for the e
 One value may hold as many values as one eighth of the VM's memory limit, which is 8,388,608 at the default, and a value past that raises `the value is too large to convert`.
 Each sealed table that the conversion reads through on the way to a table counts as one value, each time the conversion passes it.
 It may also hold as many bytes of strings as the limit, keys included, with a string counted each time it occurs, and past that it raises the same error, whatever else is wrong with it.
-The conversion does not look into a weak table, a table whose metatable has weak values, a view that leads to either, or a table nested more than 127 deep, and it counts nothing of a key that is a table or a view of a message record, so what one of those holds counts toward neither limit.
+The conversion does not look into a table nested more than 127 deep, and it counts nothing of a key that is a table or a view of a message record, so what one of those holds counts toward neither limit.
 
 The Lua binding makes the conversion, and several of its ways need a rule on top.
 It takes the length of a table as the number of its items, and the length of a list with a gap differs between two runs, so one table would become a list of three items in one run and of five in another.

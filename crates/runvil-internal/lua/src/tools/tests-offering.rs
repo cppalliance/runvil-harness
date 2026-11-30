@@ -5,9 +5,7 @@
 use runvil_types::packs::{PackId, Prelude};
 
 use crate::error::root_text;
-use crate::test_vm::{TestVm, catalog_set, lua_over, offer_set, offers, raised, scoped, tool_at};
-use crate::vm::DEFAULT_LUA_LOG_EVENTS;
-use crate::weak::{WEAK_METATABLE, WEAK_TABLE};
+use crate::test_vm::{catalog_set, lua_over, offer_set, offers, raised, scoped, tool_at};
 use crate::{RenderedTools, install_preludes};
 
 /// The adhoc tool `grab` the forms below offer as an object.
@@ -244,109 +242,6 @@ fn each_refusal_names_its_verb_and_a_refused_call_records_nothing() {
 }
 
 #[test]
-fn a_weak_array_is_refused_before_its_first_read_and_after_each_metamethod() {
-    // A `__len` and an `__index` run before the last read of the table,
-    // and either can make it weak: no entry is read after the `__len` of
-    // the second array, and one is after the `__index` of the third. A
-    // weak metatable has its `__len` or not as the collector leaves it.
-    // An `__index` that is a table gives the entries the array lacks, so
-    // the read of the last array looks into a weak table.
-    let vm = TestVm::new().tools(offer_set()).build();
-    for verb in ["tools.offer", "tools.offer_dynamic"] {
-        for (array, weakness) in [
-            (
-                "setmetatable({ 'web' }, { __mode = 'v' })",
-                WEAK_TABLE.to_owned(),
-            ),
-            (
-                "setmetatable({}, { __len = function(t) \
-                   getmetatable(t).__mode = 'v' t.p = {} return 0 end })",
-                WEAK_TABLE.to_owned(),
-            ),
-            (
-                "setmetatable({}, { __len = function() return 1 end, __index = function(t) \
-                   getmetatable(t).__mode = 'k' return 'web' end })",
-                WEAK_TABLE.to_owned(),
-            ),
-            (
-                "setmetatable({ 'web' }, setmetatable({ __len = function() return 1 end }, \
-                   { __mode = 'v' }))",
-                WEAK_METATABLE.to_owned(),
-            ),
-            (
-                "setmetatable({ 'web' }, setmetatable({}, { __mode = 'v' }))",
-                WEAK_METATABLE.to_owned(),
-            ),
-            // Either can give the metatable weak values too, which then
-            // has its `__index` or not as the collector leaves it.
-            (
-                "setmetatable({}, { __len = function(t) \
-                   setmetatable(getmetatable(t), { __mode = 'v' }) return 0 end })",
-                WEAK_METATABLE.to_owned(),
-            ),
-            (
-                "setmetatable({}, { __len = function() return 2 end, __index = function(t) \
-                   setmetatable(getmetatable(t), { __mode = 'v' }) return 'web' end })",
-                WEAK_METATABLE.to_owned(),
-            ),
-            (
-                "setmetatable({}, { __len = function() return 1 end, \
-                   __index = setmetatable({ 'web' }, { __mode = 'v' }) })",
-                format!("a table whose __index leads to {WEAK_TABLE}"),
-            ),
-            // Each entry that the array lacks is asked about by its own
-            // key: the way of the second goes on to a weak table that the
-            // way of the first ends before.
-            (
-                "setmetatable({}, { __len = function() return 2 end, \
-                   __index = setmetatable({ 'web' }, { \
-                   __index = setmetatable({ [2] = 'gh' }, { __mode = 'v' }) }) })",
-                format!("a table whose __index leads to {WEAK_TABLE}"),
-            ),
-            // The guard of the globals calls an `__index` of the author's
-            // that is a function, which makes the array weak here.
-            (
-                "(function() \
-                   local array = setmetatable({}, \
-                     { __len = function() return 1 end, __index = _G }) \
-                   setmetatable(_G, { __index = function(_, key) \
-                     if key ~= 1 then return nil end \
-                     getmetatable(array).__mode = 'k' \
-                     setmetatable(_G, nil) \
-                     return 'web' end }) \
-                   return array end)()",
-                WEAK_TABLE.to_owned(),
-            ),
-            // A view of a weak table is refused as that table, and its
-            // `__len` is not asked.
-            (
-                "setmetatable({}, { __metatable = false, __len = function() return 0 end, \
-                   __index = setmetatable({ 'web' }, { __mode = 'v' }) })",
-                WEAK_TABLE.to_owned(),
-            ),
-        ] {
-            assert_eq!(
-                root_text(&vm.eval_err(&format!("{verb}({array})"))),
-                format!("{verb} takes an array, got {weakness}"),
-                "{verb}({array})"
-            );
-        }
-    }
-    // The check of an entry comes before its read: the `__index` of the
-    // weak table on the way, a function, does not run.
-    let unread = "ran = false \
-                  local way = { __mode = 'v', __index = function() ran = true end } \
-                  tools.offer(setmetatable({}, \
-                    { __len = function() return 1 end, __index = setmetatable({}, way) }))";
-    assert_eq!(
-        root_text(&vm.eval_err(unread)),
-        format!("tools.offer takes an array, got a table whose __index leads to {WEAK_TABLE}")
-    );
-    assert!(!vm.eval::<bool>("return ran"));
-    assert_eq!(offers(&vm), Vec::<String>::new());
-}
-
-#[test]
 fn an_array_with_several_keys_outside_it_is_refused_for_the_same_one_in_every_vm() {
     // Each VM walks the table under its own hash seed. The refusal names
     // the first key in the shared order, where a number comes before a
@@ -402,12 +297,11 @@ fn an_array_with_several_keys_outside_it_is_refused_for_the_same_one_in_every_vm
 fn a_sealed_global_of_a_pack_prelude_is_read_as_the_table_behind_it() {
     // The Engine seals a table global of a Pack prelude behind a view
     // whose `__len` is `#t` of that table. The array is the entries the
-    // table holds, counted from the table, so a gap and a weak table are
-    // refused in every VM as they are with no seal.
+    // table holds, counted from the table, so a gap is refused in every VM
+    // as it is with no seal.
     let kit = PackId::parse("kit").expect("a valid Pack id");
     let source = "LIST = { 'gh', 'web/fetch' } \
-                  GAP = { [1] = 'web', [2] = 'web', [3] = 'web', [5] = 'web' } \
-                  WEAK = setmetatable({ 'web' }, { __mode = 'v' })";
+                  GAP = { [1] = 'web', [2] = 'web', [3] = 'web', [5] = 'web' }";
     for state in 0..16 {
         let vm = lua_over(offer_set());
         install_preludes(vm.lua(), &[Prelude::new(kit.clone(), source)])
@@ -415,11 +309,6 @@ fn a_sealed_global_of_a_pack_prelude_is_read_as_the_table_behind_it() {
         assert_eq!(
             root_text(&vm.eval_err("tools.offer(GAP)")),
             "tools.offer takes an array, got a table with the key 5",
-            "state {state}"
-        );
-        assert_eq!(
-            root_text(&vm.eval_err("tools.offer(WEAK)")),
-            format!("tools.offer takes an array, got {WEAK_TABLE}"),
             "state {state}"
         );
         vm.exec("tools.offer(LIST)");
@@ -460,87 +349,6 @@ fn an_array_is_read_through_its_metamethods() {
          }))",
     );
     assert_eq!(offers(&vm), ["static:web/fetch", "static:gh"]);
-}
-
-#[test]
-fn an_array_with_more_mode_than_one_call_scans_is_refused() {
-    // The read tests the array for a weak table before its first entry,
-    // after the call of its `__len`, and after each read of an entry that
-    // the array itself lacks. Each test scans the `__mode` of 1 MiB, which
-    // makes the array not weak: two entries are the 4 MiB that a 4 MiB
-    // heap gives one call, and three are past it. An array that holds its
-    // entries itself and has no `__len` is tested once.
-    let vm = TestVm::new()
-        .tools(offer_set())
-        .limits(4 * 1024 * 1024, DEFAULT_LUA_LOG_EVENTS)
-        .build();
-    vm.exec(
-        "local mode = string.rep('x', 2^20) \
-         function array(entries) \
-           return setmetatable({}, { \
-             __mode = mode, \
-             __len = function() return entries end, \
-             __index = function() return 'web' end, \
-           }) \
-         end \
-         function held(entries) \
-           local t = setmetatable({}, { __mode = mode }) \
-           for i = 1, entries do t[i] = 'gh' end \
-           return t \
-         end",
-    );
-    let mut taken = Vec::new();
-    for (verb, mode) in [
-        ("tools.offer", "static"),
-        ("tools.offer_dynamic", "dynamic"),
-    ] {
-        assert_eq!(
-            root_text(&vm.eval_err(&format!("{verb}(array(3))"))),
-            format!(
-                "{verb} takes an array, got a table with 5242880 bytes of __mode to scan: one \
-                 call scans at most 4194304 bytes"
-            )
-        );
-        for (array, target) in [("array(2)", "web"), ("held(100)", "gh")] {
-            vm.exec(&format!("{verb}({array})"));
-            taken.push(format!("{mode}:{target}"));
-            assert_eq!(offers(&vm), taken, "{verb}({array})");
-        }
-    }
-}
-
-#[test]
-fn an_array_whose_reads_follow_more_tables_than_one_call_follows_is_refused() {
-    // The read of each entry that the array lacks goes through the 1024
-    // tables behind it, the last of which holds the entries. A 4 MiB heap
-    // gives one call 524288 tables to follow: 512 entries are that many,
-    // and 513 are past it.
-    let vm = TestVm::new()
-        .tools(offer_set())
-        .limits(4 * 1024 * 1024, DEFAULT_LUA_LOG_EVENTS)
-        .build();
-    vm.exec(
-        "local last = {} \
-         for index = 1, 513 do last[index] = 'web' end \
-         for _ = 1, 1023 do last = setmetatable({}, { __index = last }) end \
-         function array(entries) \
-           return setmetatable({}, { __index = last, __len = function() return entries end }) \
-         end",
-    );
-    for (verb, mode) in [
-        ("tools.offer", "static"),
-        ("tools.offer_dynamic", "dynamic"),
-    ] {
-        assert_eq!(
-            root_text(&vm.eval_err(&format!("{verb}(array(513))"))),
-            format!(
-                "{verb} takes an array, got a table whose __index chain is followed through \
-                 more than 524288 tables: one call follows at most 524288"
-            )
-        );
-        vm.exec(&format!("{verb}(array(512))"));
-        assert_eq!(offers(&vm).last(), Some(&format!("{mode}:web")));
-    }
 }
 
 #[test]
