@@ -510,10 +510,10 @@ fn adhoc_handler_captures(lua: &Lua, depth: &Arc<AtomicU32>) -> Result<(Function
 /// block's raised value and its raise-point traceback for [`take_failure`].
 fn stash_failure_capture(lua: &Lua) -> Result<Function> {
     lua.create_function(|lua, failure: Value| {
-        // Called from the guard's message handler, so the failing
-        // frames are still on this coroutine's stack: level 1 starts
-        // the traceback at the handler, above this capture's own frame.
-        let traceback = lua.traceback(None, 1)?;
+        // Called through `raw_pcall` from the guard's message handler, so
+        // level 2 skips this capture and `raw_pcall` and starts at the
+        // handler with the failing frames still on this coroutine's stack.
+        let traceback = lua.traceback(None, 2)?;
         lua.set_named_registry_value(FAILURE_TRACEBACK_REGISTRY, traceback)?;
         lua.set_named_registry_value(FAILURE_REGISTRY, failure)
     })
