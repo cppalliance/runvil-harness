@@ -101,10 +101,7 @@ fn adhoc_tool_multiple_calls_in_one_response_all_run() {
 
 #[test]
 fn adhoc_tool_handler_error_surfaces_as_a_tool_failure() {
-    let gateway = ScriptedChat::new(vec![
-        calls(&[("call_1", "grab", "{\"value\":\"hi\"}")]),
-        text("unreachable"),
-    ]);
+    let gateway = ScriptedChat::new(vec![calls(&[("call_1", "grab", "{\"value\":\"hi\"}")])]);
     let trace = loop_scenario(grab_loop("error('handler exploded')"))
         .chat(&gateway)
         .run();
@@ -136,10 +133,7 @@ fn cancel_during_a_looping_adhoc_tool_handler_returns_promptly() {
     // The round's answer hands the model's call to the looping handler in
     // the next step. A cancel landing before that step starts ends the run
     // the same way, and a hang fails through nextest's timeout.
-    let gateway = ScriptedChat::new(vec![
-        calls(&[("call_1", "grab", "{\"value\":\"hi\"}")]),
-        text("unreachable"),
-    ]);
+    let gateway = ScriptedChat::new(vec![calls(&[("call_1", "grab", "{\"value\":\"hi\"}")])]);
     let trace = loop_scenario(grab_loop("while true do end"))
         .chat(&gateway)
         .cancel_when(|effect| matches!(effect, Effect::Chat { .. }))
@@ -172,10 +166,7 @@ fn a_loop_handler_writes_and_reads_the_store_and_the_model_gets_the_text() {
 
 #[test]
 fn a_handler_that_calls_jump_fails_the_run() {
-    let gateway = ScriptedChat::new(vec![
-        calls(&[("call_1", "grab", "{\"value\":\"hi\"}")]),
-        text("unreachable"),
-    ]);
+    let gateway = ScriptedChat::new(vec![calls(&[("call_1", "grab", "{\"value\":\"hi\"}")])]);
     let only = "tools.offer(tools.adhoc({ name = 'grab', description = 'Grab a value', parameters = { value = 'string' } }, function(args)
                   jump('../Other')
                 end))
@@ -218,10 +209,7 @@ fn a_saved_jump_reference_is_refused_in_a_handler_the_script_calls() {
 
 #[test]
 fn a_saved_jump_reference_is_refused_in_a_handler_the_model_calls() {
-    let gateway = ScriptedChat::new(vec![
-        calls(&[("call_1", "grab", "{\"value\":\"hi\"}")]),
-        text("unreachable"),
-    ]);
+    let gateway = ScriptedChat::new(vec![calls(&[("call_1", "grab", "{\"value\":\"hi\"}")])]);
     let only = format!(
         "{SAVED_JUMP_GRAB}messages:user('Use the tool.')\n\
          models.loop()\n\
@@ -287,10 +275,7 @@ fn jump_works_in_the_same_block_after_the_loop_returns() {
 
 #[test]
 fn a_handler_returning_a_table_raises_and_is_observed_as_a_failure() {
-    let gateway = ScriptedChat::new(vec![
-        calls(&[("call_1", "grab", "{\"value\":\"hi\"}")]),
-        text("unreachable"),
-    ]);
+    let gateway = ScriptedChat::new(vec![calls(&[("call_1", "grab", "{\"value\":\"hi\"}")])]);
     let trace = loop_scenario(grab_loop("return { args.value }"))
         .chat(&gateway)
         .run();

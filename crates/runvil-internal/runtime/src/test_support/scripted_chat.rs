@@ -7,8 +7,14 @@
 //! constructors beside it - `text`, `text_finish`, `calls`, and `fail` -
 //! write the script, and they stay crate-private because only the in-crate
 //! suites use them; the bench builds its one reply from the variant
-//! directly. The bench answers its rounds from the same model through the
-//! `test-support` feature.
+//! directly.
+//!
+//! A script answers as many rounds as it holds replies. A round past its
+//! end panics, and the scenario fails a run that leaves replies unused, so
+//! a test fails when its run asks the model one time more or one time
+//! fewer than it scripted. The bench answers every round of every
+//! iteration with one reply through [`ScriptedChat::repeating`], from the
+//! same model through the `test-support` feature.
 
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -214,28 +220,38 @@ impl ScriptedCall {
 
 /// A scripted model that answers rounds from its script in order.
 ///
-/// It repeats the last reply once the script is exhausted, counts the
-/// rounds, and records what each carried. Clones share the script, the
-/// count, and the record.
+/// It answers each round with the next reply, counts the rounds, and
+/// records what each carried. A round past the end of the script panics,
+/// unless the model was built with [`ScriptedChat::repeating`]. Clones
+/// share the script, the count, and the record.
 #[derive(Clone, Debug)]
 pub struct ScriptedChat {
     replies: Arc<Vec<ScriptedReply>>,
+    /// Whether every round gets the one reply, with no end to the script.
+    repeat: bool,
     requests: Arc<Mutex<Vec<ScriptedCall>>>,
 }
 
 impl ScriptedChat {
-    /// A model answering with `replies` in order.
+    /// A model answering with `replies` in order, one round each.
     ///
-    /// # Panics
-    /// Panics when `replies` is empty.
+    /// An empty list means no round may reach the model.
     #[must_use]
     pub fn new(replies: Vec<ScriptedReply>) -> ScriptedChat {
-        assert!(
-            !replies.is_empty(),
-            "a scripted chat needs at least one reply"
-        );
         ScriptedChat {
             replies: Arc::new(replies),
+            repeat: false,
+            requests: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    /// A model answering every round with `reply`, for the bench, whose
+    /// iterations each ask a round of one shared model.
+    #[must_use]
+    pub fn repeating(reply: ScriptedReply) -> ScriptedChat {
+        ScriptedChat {
+            replies: Arc::new(vec![reply]),
+            repeat: true,
             requests: Arc::new(Mutex::new(Vec::new())),
         }
     }
@@ -277,6 +293,16 @@ impl ScriptedChat {
             .cloned()
     }
 
+    /// The replies of the script that no round has asked for yet; 0 for a
+    /// repeating model, whose one reply answers every round.
+    #[must_use]
+    pub(crate) fn unused_replies(&self) -> usize {
+        if self.repeat {
+            return 0;
+        }
+        self.replies.len().saturating_sub(self.call_count())
+    }
+
     /// Answers one round at once.
     ///
     /// It records what the round carried, which counts it, and returns the
@@ -286,6 +312,10 @@ impl ScriptedChat {
     /// Returns the scripted failure, the `EmptyReply` failure for an empty
     /// text reply, and the `InvalidParts` failure for a tool call the
     /// validating constructors refuse.
+    ///
+    /// # Panics
+    /// When the round is past the end of the script, naming the round and
+    /// the length of the script.
     pub fn complete_now(
         &self,
         messages: &[Message],
@@ -302,6 +332,14 @@ impl ScriptedChat {
             });
             index
         };
-        self.replies[index.min(self.replies.len() - 1)].answer()
+        let slot = if self.repeat { 0 } else { index };
+        let Some(reply) = self.replies.get(slot) else {
+            panic!(
+                "the run asked for model round {}, and the chat script holds {} replies",
+                index + 1,
+                self.replies.len()
+            );
+        };
+        reply.answer()
     }
 }

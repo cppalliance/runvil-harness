@@ -39,13 +39,13 @@ const SEED: RunSeed = RunSeed::from_bytes([1; 32]);
 /// A scripted model whose every round gets the same terminal-text reply,
 /// so a `models.loop` bench measures exactly one round per iteration.
 fn bench_chat() -> ScriptedChat {
-    ScriptedChat::new(vec![ScriptedReply::Text {
+    ScriptedChat::repeating(ScriptedReply::Text {
         model: "bench-model".to_owned(),
         content: "bench reply".to_owned(),
         finish_reason: Some("stop".to_owned()),
         reasoning: None,
         metrics: None,
-    }])
+    })
 }
 
 /// The model catalog the bench prompts resolve against; `context` sizes the

@@ -16,7 +16,7 @@ use super::*;
 
 #[test]
 fn an_omitted_compactor_defaults_to_fail_with_typed_precheck_exhaustion() {
-    let gateway = ScriptedChat::new(vec![text("unreachable")]);
+    let gateway = ScriptedChat::new(vec![]);
     let source = one_section(
         "messages:user(string.rep('x', 100000))
          models.loop()
@@ -38,7 +38,7 @@ fn an_omitted_compactor_defaults_to_fail_with_typed_precheck_exhaustion() {
 
 #[test]
 fn models_loop_raises_context_exhaustion_at_the_call_site() {
-    let gateway = ScriptedChat::new(vec![text("unreachable")]);
+    let gateway = ScriptedChat::new(vec![]);
     let source = one_section(
         "messages:user(string.rep('x', 100000))
          local ok, err = pcall(models.loop)
@@ -80,7 +80,7 @@ fn an_explicit_compactors_fail_invocation_reports_the_provider_reason() {
 
 #[test]
 fn an_uncaught_compactors_fail_with_a_callers_reason_ends_the_run_as_context_exhausted() {
-    let gateway = ScriptedChat::new(vec![text("unreachable")]);
+    let gateway = ScriptedChat::new(vec![]);
     let source = one_section(
         "messages:user(string.rep('x', 100000))
          models.loop(function() compactors.fail('manual') end)
@@ -106,7 +106,7 @@ fn an_uncaught_compactors_fail_with_a_callers_reason_ends_the_run_as_context_exh
 
 #[test]
 fn an_uncaught_direct_compactors_fail_ends_the_run_as_context_exhausted() {
-    let gateway = ScriptedChat::new(vec![text("unreachable")]);
+    let gateway = ScriptedChat::new(vec![]);
     let source = one_section(
         "compactors.fail('manual')
          return 'unreachable'",
@@ -132,7 +132,7 @@ fn a_non_function_compactor_is_the_calls_error_in_the_engines_type_names() {
     // a float "number", anything else its Lua type name. No round runs.
     // Each value is passed to `models.loop` with and without a leading
     // handle; both shapes reach the compactor check.
-    let gateway = ScriptedChat::new(vec![text("unreachable")]);
+    let gateway = ScriptedChat::new(vec![]);
     let source = one_section(
         "messages:user('hello')
          local writer = models.get('default')
@@ -198,7 +198,7 @@ fn cancel_during_a_looping_compactor_returns_promptly() {
     // overflows the precheck and enters the looping compactor in the same
     // step. A cancel landing before that step starts ends the run the same
     // way, and a hang fails through nextest's timeout.
-    let gateway = ScriptedChat::new(vec![text("first"), text("unreachable")]);
+    let gateway = ScriptedChat::new(vec![text("first")]);
     let source = one_section(
         "messages:user('hello')
          models.loop()

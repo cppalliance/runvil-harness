@@ -14,7 +14,7 @@ use super::*;
 /// refusal is placed on the line of the `pcall`.
 #[track_caller]
 fn refusals(calls: &str) -> String {
-    let gateway = ScriptedChat::new(vec![text("unreachable")]);
+    let gateway = ScriptedChat::new(vec![]);
     let source = one_section(&format!(
         "local other = models.get('strong')
          messages:user('hello')

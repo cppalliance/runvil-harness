@@ -159,7 +159,7 @@ fn the_chat_agent_shape_cuts_a_multibyte_excerpt_on_a_character_boundary() {
 fn the_chat_agent_shape_fails_an_overflowing_first_turn() {
     // With one user turn there is nothing older to summarize, so the turn
     // fails rather than summarizing the question it is answering.
-    let gateway = ScriptedChat::new(vec![text("unreachable")]);
+    let gateway = ScriptedChat::new(vec![]);
     let source = one_section(&format!(
         "{}
          return #messages .. '|' .. #messages[1].content",
@@ -180,7 +180,7 @@ fn the_chat_agent_shape_fails_an_overflowing_first_turn() {
 
 #[test]
 fn the_chat_agent_shape_fails_an_overflowing_second_turn() {
-    let gateway = ScriptedChat::new(vec![text("a1"), text("unreachable")]);
+    let gateway = ScriptedChat::new(vec![text("a1")]);
     let source = one_section(&format!(
         "{}
          return #messages .. '|' .. messages[1].content .. '|' .. messages[2].content .. '|' .. #messages[3].content",

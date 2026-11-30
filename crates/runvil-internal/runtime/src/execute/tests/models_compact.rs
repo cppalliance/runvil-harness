@@ -93,7 +93,7 @@ fn models_compact_refuses_while_a_loop_its_handler_or_a_compactor_runs() {
 
 #[test]
 fn models_compact_applies_the_structural_rules_but_not_the_size_rules() {
-    let gateway = ScriptedChat::new(vec![text("unreachable")]);
+    let gateway = ScriptedChat::new(vec![]);
     let source = one_section(
         "messages:user(string.rep('x', 100000))
          models.compact(function() end, 'no shrink needed')
@@ -124,7 +124,7 @@ fn models_compact_applies_the_structural_rules_but_not_the_size_rules() {
 
 #[test]
 fn models_compact_checks_the_compactor_then_the_reason() {
-    let gateway = ScriptedChat::new(vec![text("unreachable")]);
+    let gateway = ScriptedChat::new(vec![]);
     let source = one_section(
         "messages:user('kept')
          local function refusal(...)

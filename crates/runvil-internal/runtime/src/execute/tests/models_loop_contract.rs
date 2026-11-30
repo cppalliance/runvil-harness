@@ -71,7 +71,7 @@ fn the_default_compactor_is_whatever_compactors_fail_holds_at_the_call() {
 fn a_light_userdata_compactor_is_named_userdata_as_lua_names_it() {
     // A JSON null in a structured tool's result is a null light userdata,
     // which Lua's `type()` calls `userdata`.
-    let gateway = ScriptedChat::new(vec![text("unreachable")]);
+    let gateway = ScriptedChat::new(vec![]);
     let source = one_section(
         "tools.offer('tools/structured')
          local null = tools.call('tools/structured', {}).none
@@ -101,7 +101,7 @@ fn the_arity_error_still_raises_when_the_author_has_rebound_error() {
     // no-op instead of raising. Had that sent a round, the run would wait
     // on nothing but the held round, and the cancel ends it canceled;
     // had it spun in the block, nextest's timeout ends the test.
-    let gateway = ScriptedChat::new(vec![text("unreachable")]);
+    let gateway = ScriptedChat::new(vec![]);
     let source = one_section(
         "error = function() end
          messages:user('hello')
@@ -129,7 +129,7 @@ fn the_arity_error_still_raises_when_the_author_has_rebound_error() {
 
 #[test]
 fn an_empty_list_raises_before_any_round() {
-    let gateway = ScriptedChat::new(vec![text("unreachable")]);
+    let gateway = ScriptedChat::new(vec![]);
     let source = one_section(
         "local ok, err = pcall(models.loop)\n\
          assert(not ok, 'an empty list raises')\n\
@@ -146,7 +146,7 @@ fn an_empty_list_raises_before_any_round() {
 #[test]
 fn an_uncaught_loop_arity_error_fails_the_run_naming_the_authors_prompt_line() {
     // The loop block opens at prompt line 10, so its second line is 11.
-    let gateway = ScriptedChat::new(vec![text("unreachable")]);
+    let gateway = ScriptedChat::new(vec![]);
     let source = one_section(
         "messages:user('hello')
          models.loop(nil, nil)

@@ -92,10 +92,11 @@ fn tool_loop_exhaustion_is_readable_at_the_call_site_after_whole_exchanges() {
 #[test]
 fn tool_loop_uses_the_default_cap_when_unspecified() {
     // A prompt declaring no budget runs the limits default under the
-    // default ceiling: exactly 24 round trips.
+    // default ceiling: exactly 24 round trips, each answered with a tool
+    // call, and a 25th round would run past the script.
     let defaults = RunLimits::default();
     assert_eq!(defaults.tool_iterations_ceiling.get(), 1000);
-    let gateway = ScriptedChat::new(never_converging_script(25));
+    let gateway = ScriptedChat::new(never_converging_script(24));
     let source = one_section(&format!("tools.offer('tools/echo')\n{LOOP_TO_TEXT}"));
     let trace = loop_scenario(source)
         .offer("echo", echo_tool())
@@ -113,8 +114,9 @@ fn tool_loop_uses_the_default_cap_when_unspecified() {
 #[test]
 fn the_ceiling_caps_a_larger_declared_cap() {
     // A prompt declaring 50 under a ceiling of 10 gives up after 10 round
-    // trips against a model that would go on for all 50.
-    let gateway = ScriptedChat::new(never_converging_script(50));
+    // trips. The model answers each with a tool call, and an 11th round
+    // would run past the script.
+    let gateway = ScriptedChat::new(never_converging_script(10));
     let source = capped(50, &format!("tools.offer('tools/echo')\n{LOOP_TO_TEXT}"));
     let trace = loop_scenario(source)
         .offer("echo", echo_tool())
@@ -438,10 +440,7 @@ fn trusted_tool_result_is_appended_verbatim_in_the_loop() {
 fn cancel_during_in_flight_tool_call_returns_promptly() {
     // The slow tool's call is held, so the run waits on it alone until the
     // cancel lands between steps.
-    let gateway = ScriptedChat::new(vec![
-        calls(&[("call_1", "echo", "{\"value\":\"hi\"}")]),
-        text("final answer"),
-    ]);
+    let gateway = ScriptedChat::new(vec![calls(&[("call_1", "echo", "{\"value\":\"hi\"}")])]);
     let source = one_section(&format!("tools.offer('test/tools/slow')\n{LOOP_TO_TEXT}"));
     let mut driving = loop_scenario(source)
         .offer("echo", slow_tool())

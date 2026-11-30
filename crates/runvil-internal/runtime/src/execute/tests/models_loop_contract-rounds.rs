@@ -255,10 +255,7 @@ fn an_adhoc_tool_canceled_mid_handler_reports_no_failed_tool_call() {
     // The cancel lands between steps once the first round is answered, so
     // the step that hands the model's call to the looping handler runs
     // with the flag already set.
-    let gateway = ScriptedChat::new(vec![
-        calls(&[("call_1", "grab", "{\"value\":\"hi\"}")]),
-        text("unreachable"),
-    ]);
+    let gateway = ScriptedChat::new(vec![calls(&[("call_1", "grab", "{\"value\":\"hi\"}")])]);
     let source = one_section(
         "tools.offer(tools.adhoc({ name = 'grab', description = 'Grab a value', parameters = { value = 'string' } }, function(args)
            while true do end

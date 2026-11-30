@@ -16,7 +16,7 @@ A scenario holds one run's setup as data. Running it steps the run and returns a
 
 ### A scripted model answers each `Chat` effect from a list of replies, in the test process
 
-The scripted model takes a list of replies: text replies, batches of tool calls, and failures. For each `Chat` effect it returns the next reply and records the round's messages, tools, and options. After the last reply the script repeats it.
+The scripted model takes a list of replies: text replies, batches of tool calls, and failures. For each `Chat` effect it returns the next reply and records the round's messages, tools, and options. A round past the last reply fails the test, and so does a run that the scenario ends with replies unused, so a test fails when its run asks the model one time more or one time fewer than it scripted. An empty list means no round may reach the model. The bench, which answers every round of every iteration with one reply, builds a repeating model, to which neither check applies.
 
 A scripted model in the test process is enough, because the Engine leaves I/O to its caller, and the code that sends a round over HTTP is outside the Engine's crates.
 

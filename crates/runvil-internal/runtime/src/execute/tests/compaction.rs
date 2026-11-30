@@ -149,7 +149,7 @@ fn a_retry_that_overflows_again_restores_the_records_and_raises_context_exhausti
 
 #[test]
 fn a_retry_that_fails_another_way_keeps_the_compacted_records() {
-    let gateway = ScriptedChat::new(vec![text("unreachable")]);
+    let gateway = ScriptedChat::new(vec![]);
     let source = one_section(
         "messages:user(string.rep('x', 100000))
          local ok, err = pcall(models.loop, compactors.clear)
@@ -165,7 +165,7 @@ fn a_retry_that_fails_another_way_keeps_the_compacted_records() {
 
 #[test]
 fn a_compactor_that_raises_after_editing_restores_the_records_and_raises_its_failure() {
-    let gateway = ScriptedChat::new(vec![text("unreachable")]);
+    let gateway = ScriptedChat::new(vec![]);
     let source = one_section(
         "messages:user(string.rep('x', 100000))
          local function shrink_then(raise)
@@ -208,7 +208,7 @@ fn a_compactor_that_calls_a_tool_gets_its_result() {
 
 #[test]
 fn a_loop_inside_a_compactor_raises_loop_running() {
-    let gateway = ScriptedChat::new(vec![text("unreachable")]);
+    let gateway = ScriptedChat::new(vec![]);
     let source = one_section(
         "messages:user(string.rep('x', 100000))
          local _, err = pcall(models.loop, function()

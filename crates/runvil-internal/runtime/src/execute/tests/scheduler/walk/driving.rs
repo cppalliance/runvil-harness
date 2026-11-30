@@ -45,7 +45,7 @@ fn nested_call_and_inference_run_end_to_end_on_a_current_thread_runtime() {
 fn cancellation_while_suspended_on_infer_cancels_the_run() {
     // The round is held, so its reply never arrives, and the cancel lands
     // once the round is issued.
-    let gateway = ScriptedChat::new(vec![text("too late")]);
+    let gateway = ScriptedChat::new(vec![]);
     let md = "---\nname: cancel\ndescription: d\nrunvil: 0\n---\n\n\
         ## Only\n\n\
         ```lua\nreturn models.infer('hang')\n```\n";

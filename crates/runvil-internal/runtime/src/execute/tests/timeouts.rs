@@ -337,7 +337,7 @@ fn timed_wait_inside_a_task_under_concurrency_one_wakes_and_cancels_slow_child()
     // slot while parked so Slow can take it and block on `models.infer`. When
     // the timer fires, Outer must reclaim its slot bypassing `can_admit` so it
     // wakes immediately and cancels Slow instead of deadlocking behind Slow.
-    let gateway = ScriptedChat::new(vec![text("never used")]);
+    let gateway = ScriptedChat::new(vec![]);
     let md = tasks_prompt(
         "local outer = tasks.spawn('../Outer')\n\
          local _, ok, result = tasks.join_any({ outer })\n\

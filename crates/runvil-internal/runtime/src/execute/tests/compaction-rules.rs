@@ -93,7 +93,7 @@ fn each_broken_rule_raises_its_error_and_restores_the_records() {
         ),
     ];
     for (rule, body, refusal) in cases {
-        let gateway = ScriptedChat::new(vec![text("unreachable")]);
+        let gateway = ScriptedChat::new(vec![]);
         let trace = loop_scenario(overflowing_with(body)).chat(&gateway).run();
         assert_eq!(
             trace.text(),

@@ -80,7 +80,7 @@ fn a_section_reads_one_list_that_starts_empty_and_lua_reaches_no_other() {
          }, '|')
          ```",
     );
-    let (out, gateway) = run(&source, vec![text("unreachable")]);
+    let (out, gateway) = run(&source, vec![]);
     assert_eq!(gateway.call_count(), 0, "no round runs");
     assert_eq!(out, "true|0|1|nil|false|true");
 }
@@ -112,7 +112,7 @@ fn a_jump_target_a_task_a_fanout_arm_and_a_called_section_each_start_empty() {
         .section("Next", "return var.seen .. '|next:' .. #messages")
         .section("Called", &named("called"))
         .section("Task", &named("task"));
-    let (out, gateway) = run(&source, vec![text("unreachable")]);
+    let (out, gateway) = run(&source, vec![]);
     assert_eq!(gateway.call_count(), 0, "no round runs");
     assert_eq!(out, "called:0:1|task:0:1|a:0:1|b:0:1|1:main|next:0");
 }
@@ -175,7 +175,7 @@ fn a_required_library_reads_and_extends_the_requiring_sections_list() {
              messages:user('lib')
              return seen",
         );
-    let (out, gateway) = run(&source, vec![text("unreachable")]);
+    let (out, gateway) = run(&source, vec![]);
     assert_eq!(gateway.call_count(), 0, "no round runs");
     assert_eq!(out, "1:main|2|lib");
 }
@@ -198,7 +198,7 @@ fn assigning_the_global_by_index_or_through_a_view_raises_its_own_refusal() {
          out[#out + 1] = #messages .. ':' .. messages[1].content
          return table.concat(out, '\\n')",
     );
-    let (out, gateway) = run(&source, vec![text("unreachable")]);
+    let (out, gateway) = run(&source, vec![]);
     assert_eq!(gateway.call_count(), 0, "no round runs");
     let lines: Vec<&str> = out.lines().collect();
     assert_eq!(lines.len(), 5, "{out}");

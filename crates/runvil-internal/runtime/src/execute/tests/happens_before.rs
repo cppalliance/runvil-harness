@@ -390,9 +390,10 @@ fn join_any_joins_the_task_it_returns_and_only_that_task() {
     // The pass half: reading the returned task's file passes, and the
     // text is exactly that arm's. Which arm the wait returns is the
     // recorded nondeterminism, so each interleaving is one of the two
-    // legal texts.
-    let gateway = ScriptedChat::new(vec![text("ra"), text("rb")]);
-    let pass = || scheduler_scenario(TRACE_5_PASS).chat(&gateway);
+    // legal texts. Each run gets a script of its own, so each seeded run
+    // of both halves must ask for both of its replies.
+    let script = || ScriptedChat::new(vec![text("ra"), text("rb")]);
+    let pass = || scheduler_scenario(TRACE_5_PASS).chat(&script());
     let legal = |result: &Result<String, Error>| {
         matches!(ok_text(result), Some("written by a" | "written by b"))
     };
@@ -409,7 +410,7 @@ fn join_any_joins_the_task_it_returns_and_only_that_task() {
 
     // The fail half: reading the file of the task the wait did NOT
     // return always ends the run as the fatal make_determinism_error violation.
-    assert_every_interleaving_conflicts(|| scheduler_scenario(TRACE_5_FAIL).chat(&gateway));
+    assert_every_interleaving_conflicts(|| scheduler_scenario(TRACE_5_FAIL).chat(&script()));
 }
 
 #[test]

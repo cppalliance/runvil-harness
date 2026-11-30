@@ -308,25 +308,26 @@ fn a_coalesced_author_assistant_message_invalidates_the_anchor() {
          local ok, err = pcall(models.loop)\n\
          if ok then return 'sent' end\n\
          return err.kind .. ':' .. err.reason";
-    let (out, gateway) = run_rounds(
-        section,
-        vec![reply_with_usage("ok", 10, 5, None), text("second")],
-    );
+    let (out, gateway) = run_rounds(section, vec![reply_with_usage("ok", 10, 5, None)]);
     assert_eq!(out, "context_exhausted:precheck");
     assert_eq!(gateway.call_count(), 1, "precheck stops before round 2");
 }
 
 /// Runs `lua` on a binding that sets `max_tokens`, over the 4096-token
-/// window.
+/// window, against `replies`.
 #[track_caller]
-fn run_with_max_tokens(lua: &str, max_tokens: u32) -> (String, ScriptedChat) {
+fn run_with_max_tokens(
+    lua: &str,
+    max_tokens: u32,
+    replies: Vec<ScriptedReply>,
+) -> (String, ScriptedChat) {
     let loop_set = loop_models();
     let capped = ModelInvocation::new().with_max_tokens(NonZeroU32::new(max_tokens));
     let mut models = ModelSet::default();
     for binding in loop_set.bindings() {
         models.push(binding.clone().with_invocation(capped.clone()));
     }
-    run_over(models, lua, vec![text("ok")])
+    run_over(models, lua, replies)
 }
 
 /// A one-round section over `size` characters of user text, returning
@@ -346,11 +347,11 @@ fn a_bindings_max_tokens_is_the_room_kept_for_the_reply() {
     // 12,000-character request estimates to 3004 tokens and fits; 12,400
     // characters estimate to 3104 and do not. The default reserve of 512
     // would admit both.
-    let (out, gateway) = run_with_max_tokens(&one_round(12_000), 1000);
+    let (out, gateway) = run_with_max_tokens(&one_round(12_000), 1000, vec![text("ok")]);
     assert_eq!(out, "sent");
     assert_eq!(gateway.call_count(), 1);
 
-    let (out, gateway) = run_with_max_tokens(&one_round(12_400), 1000);
+    let (out, gateway) = run_with_max_tokens(&one_round(12_400), 1000, vec![]);
     assert_eq!(out, "context_exhausted:precheck");
     assert_eq!(
         gateway.call_count(),
@@ -366,13 +367,13 @@ fn a_bindings_max_tokens_is_the_room_kept_for_the_reply() {
 fn a_max_tokens_above_the_window_still_admits_a_small_request() {
     // The reserve stops at half the window, 2048 tokens, so a `max_tokens`
     // of 100,000 leaves room for a request that fits beside that half.
-    let (out, gateway) = run_with_max_tokens(&one_round(400), 100_000);
+    let (out, gateway) = run_with_max_tokens(&one_round(400), 100_000, vec![text("ok")]);
     assert_eq!(out, "sent");
     assert_eq!(gateway.call_count(), 1);
 
     // The cap is the reserve, not a free pass: past half the window the
     // request is still refused (8,400 characters estimate to 2104 tokens).
-    let (out, gateway) = run_with_max_tokens(&one_round(8400), 100_000);
+    let (out, gateway) = run_with_max_tokens(&one_round(8400), 100_000, vec![]);
     assert_eq!(out, "context_exhausted:precheck");
     assert_eq!(gateway.call_count(), 0);
 }

@@ -193,7 +193,7 @@ fn nested_lua_infer_emits_a_model_turn_observation() {
 
 #[test]
 fn canceled_nested_infer_does_not_report_model_turn_failed() {
-    let gateway = ScriptedChat::new(vec![text("too late")]);
+    let gateway = ScriptedChat::new(vec![]);
     let source = PromptSource::new().preamble(
         "
         local writer = models.get('default')

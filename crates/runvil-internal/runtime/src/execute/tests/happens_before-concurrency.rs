@@ -3,6 +3,8 @@
 //! 12, an arm's `tasks.concurrency` limit gating its fanout within the
 //! caller's ceiling, and its clamping to that ceiling.
 
+use std::cell::RefCell;
+
 use super::*;
 use crate::execute::tests::scheduler::ceiling;
 
@@ -102,18 +104,24 @@ fn an_arms_concurrency_limit_gates_its_fanout_and_the_whole_run() {
         .map(|i| i.to_string())
         .collect::<Vec<_>>()
         .join("|");
-    let gateway = ScriptedChat::new((1..=10).map(|i| text(&format!("r{i}"))).collect::<Vec<_>>());
+    // Each run gets a script of its own, so each seeded run must ask for
+    // all 10 of its replies. The serial runs answer with canned replies
+    // and leave theirs unused.
+    let scripts = RefCell::new(Vec::new());
     assert_every_interleaving_reads(
         || {
+            let gateway =
+                ScriptedChat::new((1..=10).map(|i| text(&format!("r{i}"))).collect::<Vec<_>>());
+            scripts.borrow_mut().push(gateway.clone());
             scheduler_scenario(TRACE_12)
                 .limits(ceiling(8))
                 .chat(&gateway)
         },
         &expected,
     );
+    let rounds: usize = scripts.borrow().iter().map(ScriptedChat::call_count).sum();
     assert_eq!(
-        gateway.call_count(),
-        30,
+        rounds, 30,
         "every sub-task made its one round, once per seed"
     );
 }

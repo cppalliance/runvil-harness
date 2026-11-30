@@ -754,7 +754,8 @@ impl Driving {
     ///
     /// # Panics
     /// When the run waits only on held effects, which nothing releases
-    /// until the run withdraws them.
+    /// until the run withdraws them, and when the run leaves replies of its
+    /// chat script unused.
     #[track_caller]
     pub(crate) fn finish(mut self) -> Trace {
         while self.step() {}
@@ -766,7 +767,8 @@ impl Driving {
     ///
     /// # Panics
     /// When the run is not done: it waits only on held effects, which
-    /// nothing releases until the run withdraws them.
+    /// nothing releases until the run withdraws them. When the run is done
+    /// and left replies of its chat script unused, naming how many.
     #[track_caller]
     pub(crate) fn end(self) -> (Trace, Run) {
         let Some(result) = self.result else {
@@ -775,6 +777,10 @@ impl Driving {
                 self.held.len()
             );
         };
+        if let Some(Chat::Script(chat)) = &self.answers.chat {
+            let left = chat.unused_replies();
+            assert!(left == 0, "the run ended with {left} scripted replies left");
+        }
         // Dropping the answers hangs up on a canceller whose signal never
         // came, so the join below returns.
         drop(self.answers);

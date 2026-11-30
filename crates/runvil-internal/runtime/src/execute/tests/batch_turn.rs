@@ -201,7 +201,7 @@ fn a_handlers_loop_during_a_loop_raises_loop_running_as_a_lua_error() {
 
 #[test]
 fn an_overflow_compactors_loop_raises_loop_running() {
-    let gateway = ScriptedChat::new(vec![text("unreachable")]);
+    let gateway = ScriptedChat::new(vec![]);
     let source = one_section(&with_run_loop(
         "local ok, err = pcall(run_loop, string.rep('x', 100000), function()\n\
            models.loop()\n\

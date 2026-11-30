@@ -268,7 +268,7 @@ fn a_context_overflow_resumes_with_its_reason_for_the_compactor() {
          end)
          assert(not ok, 'the compactor raise ends the loop')
          return seen";
-    let gateway = ScriptedChat::new(vec![text("unreachable")]);
+    let gateway = ScriptedChat::new(vec![]);
     let source = one_section(&format!(
         "messages:user(string.rep('x', 100000))
          {compacting_loop}"

@@ -372,7 +372,7 @@ fn an_answer_for_an_unknown_request_id_fails_loudly() {
     // orphaned id (a fatal sibling's late I/O answer, covered by
     // `a_caught_fanout_failure_lets_the_caller_continue`) may be
     // discarded.
-    let gateway = ScriptedChat::new(vec![text("real-answer")]);
+    let gateway = ScriptedChat::new(vec![]);
     let md = "---\nname: t\ndescription: d\nrunvil: 0\n---\n\n\
         ## Only\n\n\
         ```lua\nreturn models.infer('ask')\n```\n";
@@ -396,7 +396,7 @@ fn aborting_an_effect_that_is_not_outstanding_records_no_orphan() {
     // An abort orphans only an effect still in flight. An id the run never
     // issued stays unknown, so an answer for it still fails loudly instead
     // of being discarded as an orphan's late answer.
-    let gateway = ScriptedChat::new(vec![text("real-answer")]);
+    let gateway = ScriptedChat::new(vec![]);
     let md = "---\nname: t\ndescription: d\nrunvil: 0\n---\n\n\
         ## Only\n\n\
         ```lua\nreturn models.infer('ask')\n```\n";
