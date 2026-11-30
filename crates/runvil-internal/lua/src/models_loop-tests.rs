@@ -107,7 +107,7 @@ fn the_entry_checks_its_arguments_in_order_with_the_shims_texts() {
         .load(
             "local begin, h, null = ...
              local function probe(...)
-               local step, tag, value = begin(...)
+               local _ <close>, step, tag, value = begin(...)
                if step then step(false, 'ended') end
                return type(step) .. '|' .. tag .. '|' .. tostring(value.op or value)
              end
@@ -165,7 +165,7 @@ fn every_started_loop_yields_the_sections_one_list() {
         .load(
             "local begin, h = ...
              local function messages_sent(...)
-               local step, _, request = begin(...)
+               local _ <close>, step, _, request = begin(...)
                step(false, 'ended')
                return request.messages
              end
@@ -202,18 +202,18 @@ fn a_running_loop_refuses_another_until_its_step_ends_or_fails() {
              local seen = {}
              local function note(label) seen[#seen + 1] = label .. '=' .. tostring(running()) end
              local function refusal(...)
-               local refused, tag, err = begin(...)
+               local _ <close>, refused, tag, err = begin(...)
                return type(refused) .. '|' .. tag .. '|' .. tostring(err)
              end
              note('idle')
-             local step = begin()
+             local _guard1, step = begin()
              note('started')
              note('loop ' .. refusal())
              note('handle ' .. refusal(h))
              note(step(false, 'ended'))
-             local _, exhausted = capped()
+             local _, _, exhausted = capped()
              note('capped ' .. exhausted)
-             local failing = begin()
+             local _guard2, failing = begin()
              note('restarted')
              note(tostring(pcall(failing, 'not a round')))
              return table.concat(seen, ',')",
@@ -243,7 +243,7 @@ fn a_step_failing_on_a_full_heap_after_an_overflow_leaves_no_flag_set() {
     let (begin, running) = begin_with_flag(&lua, 2);
     let mut judged = false;
     for headroom in (0..64 * 1024).step_by(8) {
-        let (step, _, _): (Function, Value, Value) = begin.call(()).unwrap();
+        let (_guard, step, _, _): (Value, Function, Value, Value) = begin.call(()).unwrap();
         let overflowed = ChatResult {
             outcome: ChatOutcome::Overflow(OverflowReason::Precheck),
             ..round()

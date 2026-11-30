@@ -23,7 +23,10 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use mlua::{AnyUserData, Function, Lua, LuaSerdeExt, MultiValue, Table, Value};
+use mlua::{
+    AnyUserData, Function, Lua, LuaSerdeExt, MetaMethod, MultiValue, Table, UserData,
+    UserDataMethods, Value,
+};
 use runvil_types::metrics::ToolCallEvent;
 
 use crate::error::{self, Result, authored, make_lua_runtime_error};
@@ -35,6 +38,42 @@ use crate::protocol::ChatResult;
 mod machine;
 
 use machine::{Input, Machine, Phase, Then, settle};
+
+/// To-be-closed guard returned by `loop_begin` and `compact_begin` ahead of
+/// the step closure. Clears `loop_running` and `list.compacting` when `drive`
+/// exits via return, Lua error, or C-boundary yield error (such as inside
+/// `string.gsub`), and also on Rust `Drop`.
+struct LoopGuard {
+    running: Option<Arc<AtomicBool>>,
+    list: MessageList,
+    active: AtomicBool,
+}
+
+impl LoopGuard {
+    fn clear(&self) {
+        if self.active.swap(false, Ordering::Relaxed) {
+            if let Some(running) = &self.running {
+                running.store(false, Ordering::Relaxed);
+            }
+            self.list.set_compacting(false);
+        }
+    }
+}
+
+impl Drop for LoopGuard {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+impl UserData for LoopGuard {
+    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
+        methods.add_meta_method(MetaMethod::Close, |_, this, _: MultiValue| {
+            this.clear();
+            Ok(())
+        });
+    }
+}
 
 /// `models.loop`'s refusal past its two argument shapes.
 const LOOP_ARITY: &str = "models.loop takes (compactor?) or (model, compactor?)";
@@ -148,6 +187,7 @@ fn begin(
     let on_task = on_task(lua);
     let messages = Value::UserData(messages);
     let flagged = list.clone();
+    let guard_list = list.clone();
     let (mut machine, first) =
         Machine::begin(max_rounds, list, messages, handle, compactor, on_task);
     let started = !matches!(machine.phase(), Phase::Done);
@@ -168,7 +208,15 @@ fn begin(
     let mut action = act(lua, first)?;
     action.push_front(Value::Function(step));
     if started {
+        let guard = lua.create_userdata(LoopGuard {
+            running: Some(Arc::clone(running)),
+            list: guard_list,
+            active: AtomicBool::new(true),
+        })?;
+        action.push_front(Value::UserData(guard));
         running.store(true, Ordering::Relaxed);
+    } else {
+        action.push_front(Value::Nil);
     }
     Ok(action)
 }
@@ -241,16 +289,29 @@ fn compact(
             .map_or_else(|refusal| refusal, |_| Then::Return);
         act(lua, then)
     })?;
+    let guard = lua.create_userdata(LoopGuard {
+        running: None,
+        list: list.clone(),
+        active: AtomicBool::new(true),
+    })?;
     let tag = Value::String(lua.create_string("compactor")?);
-    let action = MultiValue::from_vec(vec![Value::Function(step), tag, compactor, reason]);
+    let action = MultiValue::from_vec(vec![
+        Value::UserData(guard),
+        Value::Function(step),
+        tag,
+        compactor,
+        reason,
+    ]);
     list.set_compacting(true);
     Ok(action)
 }
 
-/// The answer of `loop_begin` or `compact_begin` to a refused call: no step
-/// closure, then the `"raise"` action with a new `LuaRuntime` failure.
+/// The answer of `loop_begin` or `compact_begin` to a refused call: no guard
+/// and no step closure, then the `"raise"` action with a new `LuaRuntime`
+/// failure.
 fn refuse(lua: &Lua, message: &str) -> mlua::Result<MultiValue> {
     let mut action = act(lua, Then::RaiseNew(make_lua_runtime_error(message)))?;
+    action.push_front(Value::Nil);
     action.push_front(Value::Nil);
     Ok(action)
 }

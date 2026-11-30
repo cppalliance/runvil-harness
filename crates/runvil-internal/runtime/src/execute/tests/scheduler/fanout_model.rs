@@ -36,6 +36,53 @@ fn the_parents_model_after_a_three_argument_fanout_is_what_it_was_before() {
 }
 
 #[test]
+fn a_c_boundary_yield_error_in_model_first_fanout_restores_parents_model() {
+    let md = sections(&[
+        (
+            "## Main",
+            "models.use('strong')\n\
+             local ok, err = pcall(function()\n\
+               string.gsub('a', 'a', function()\n\
+                 tasks.fanout(models.get('fast'), 'Arm', {'x'})\n\
+               end)\n\
+             end)\n\
+             assert(not ok, 'yielding inside string.gsub must raise a C-boundary error')\n\
+             return models.current().label",
+        ),
+        ("### Arm", "return item"),
+    ]);
+    let trace = chain_scenario(&md).limits(ceiling(4)).run();
+    assert_eq!(
+        trace.text(),
+        "strong",
+        "the <close> guard must restore the chain's model on a C-boundary yield error"
+    );
+}
+
+#[test]
+fn a_c_boundary_yield_error_in_models_loop_clears_loop_running() {
+    let gateway = ScriptedChat::new(vec![text("recovered")]);
+    let md = sections(&[(
+        "## Main",
+        "messages:user('hi')\n\
+         local ok = pcall(function()\n\
+           string.gsub('a', 'a', function()\n\
+             models.loop()\n\
+           end)\n\
+         end)\n\
+         assert(not ok, 'yielding inside string.gsub must raise a C-boundary error')\n\
+         models.loop()\n\
+         return messages[#messages].content",
+    )]);
+    let trace = chain_scenario(&md).chat(&gateway).run();
+    assert_eq!(
+        trace.text(),
+        "recovered",
+        "LoopGuard <close> must clear loop_running so a subsequent models.loop() succeeds"
+    );
+}
+
+#[test]
 fn a_spawn_failure_part_way_still_restores_the_parents_model() {
     // The chain at depth 8 asks a model-first fanout, whose spawn the depth
     // cap refuses. The shim restores the chain's model before it re-raises,

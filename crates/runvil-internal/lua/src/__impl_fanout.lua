@@ -134,18 +134,20 @@ local function fanout_impl(from, ...)
   end
 
   -- The model-first form switches the chain's current model for the spawns
-  -- and puts it back once, whichever path gets there first.
+  -- and puts it back once, whichever path gets there first, including a
+  -- C-boundary yield error caught by an outer pcall.
   local switched, saved = false, nil
-  if model ~= nil then
-    saved = get_selection()
-    set_selection(model)
-    switched = true
-  end
   local function restore()
     if switched then
       switched = false
       set_selection(saved)
     end
+  end
+  local _ <close> = setmetatable({}, { __close = restore })
+  if model ~= nil then
+    saved = get_selection()
+    set_selection(model)
+    switched = true
   end
 
   -- Every arm is spawned up front, before the first join: the waits

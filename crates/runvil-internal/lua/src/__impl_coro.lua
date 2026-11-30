@@ -275,7 +275,8 @@ end
 -- compactor, under the raw pcall and pass `ok` and the first result back;
 -- raise a value at level 0; or return nil. The raw pcall keeps a Rust
 -- callback's failure in mlua's own form for the step to judge.
-local function drive(step, action, a, b)
+local function drive(guard, step, action, a, b)
+  local _ <close> = guard
   while true do
     if action == "yield" then
       action, a, b = step(yield(a))
