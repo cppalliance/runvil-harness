@@ -149,6 +149,82 @@ fn debug_capture_none_changes_nothing() {
     assert_eq!(trace.text(), "hello from the mock");
 }
 
+#[test]
+fn debug_capture_emits_request_and_response_for_empty_reply_in_models_loop() {
+    let gateway = ScriptedChat::new(vec![text_finish("", "length")]);
+    let source = one_section(
+        "messages:user('diagnose me')
+         models.loop()
+         return 'unreachable'",
+    );
+    let trace = loop_scenario(source)
+        .params(|ctx| ctx.with_report_debug(true))
+        .chat(&gateway)
+        .run();
+    assert_eq!(trace.error().code, ErrorCode::EmptyReply);
+    let captures = trace.captures();
+    assert_eq!(
+        captures.len(),
+        2,
+        "empty reply must emit both Request and Response debug events: {captures:#?}"
+    );
+    assert_eq!(captures[0].section, "Only");
+    assert_eq!(captures[0].turn, 1);
+    match &captures[0].event {
+        DebugEvent::Request { body } => {
+            assert_eq!(body["model"], "test-model");
+            assert_eq!(body["messages"][0]["content"], "diagnose me");
+        }
+        other @ DebugEvent::Response { .. } => panic!("expected request first, got {other:?}"),
+    }
+    match &captures[1].event {
+        DebugEvent::Response {
+            body,
+            finish_reason,
+            reasoning_content,
+        } => {
+            assert_eq!(finish_reason.as_deref(), Some("length"));
+            assert_eq!(reasoning_content, &None);
+            assert_eq!(body["error"]["code"], "empty_reply");
+        }
+        other @ DebugEvent::Request { .. } => panic!("expected response second, got {other:?}"),
+    }
+}
+
+#[test]
+fn debug_capture_emits_request_and_response_for_failed_infer_round() {
+    let gateway = ScriptedChat::new(vec![fail(ErrorCode::Unavailable, 503, "overloaded")]);
+    let trace = debugged(ask_the_model()).chat(&gateway).run();
+    assert_eq!(trace.error().code, ErrorCode::Unavailable);
+    let captures = trace.captures();
+    assert_eq!(
+        captures.len(),
+        2,
+        "failed infer round must emit both Request and Response debug events: {captures:#?}"
+    );
+    assert_eq!(captures[0].section, "Only");
+    assert_eq!(captures[0].turn, 1);
+    match &captures[0].event {
+        DebugEvent::Request { body } => {
+            assert_eq!(body["model"], "claude-sonnet-4-6");
+            assert_eq!(body["messages"][0]["content"], "Ask the model.");
+        }
+        other @ DebugEvent::Response { .. } => panic!("expected request first, got {other:?}"),
+    }
+    match &captures[1].event {
+        DebugEvent::Response {
+            body,
+            finish_reason,
+            reasoning_content,
+        } => {
+            assert_eq!(finish_reason, &None);
+            assert_eq!(reasoning_content, &None);
+            assert_eq!(body["error"]["code"], "unavailable");
+        }
+        other @ DebugEvent::Request { .. } => panic!("expected response second, got {other:?}"),
+    }
+}
+
 // --- Per-VM tools.stats count tests ---
 
 #[test]

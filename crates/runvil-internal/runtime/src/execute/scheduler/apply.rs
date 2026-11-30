@@ -131,8 +131,8 @@ impl Scheduler {
                     CallSite::Script | CallSite::Model { .. } => None,
                 }
             }
-            Continuation::Infer(_)
-            | Continuation::Chat(_)
+            Continuation::Infer { .. }
+            | Continuation::Chat { .. }
             | Continuation::Render(_)
             | Continuation::Vfs(_)
             | Continuation::ToolVfs
@@ -147,12 +147,22 @@ impl Scheduler {
                 return Ok(());
             }
             (_, EffectAnswer::Dropped) => Err(Error::canceled()),
-            (Continuation::Infer(round), EffectAnswer::Chat(result)) => self
-                .with_chain(chain, |ops| ops.accept_infer(round, result))
+            (
+                Continuation::Infer {
+                    round,
+                    debug_request,
+                },
+                EffectAnswer::Chat(result),
+            ) => self
+                .with_chain(chain, |ops| ops.accept_infer(round, debug_request, result))
                 .map(Answer::Infer),
-            (Continuation::Chat(round), EffectAnswer::Chat(result)) => {
-                self.with_chain(chain, |ops| ops.accept_chat(round, result))?
-            }
+            (
+                Continuation::Chat {
+                    round,
+                    debug_request,
+                },
+                EffectAnswer::Chat(result),
+            ) => self.with_chain(chain, |ops| ops.accept_chat(round, debug_request, result))?,
             (Continuation::Render(binding), EffectAnswer::Render(rendered)) => {
                 return match self.with_chain(chain, |ops| ops.merge_render(rendered)) {
                     Ok(list) => self.dispatch_round(chain, &list, Some(binding)),
@@ -178,8 +188,8 @@ impl Scheduler {
             // Both lists name every variant, so a new one fails the build
             // here.
             (
-                Continuation::Infer(_)
-                | Continuation::Chat(_)
+                Continuation::Infer { .. }
+                | Continuation::Chat { .. }
                 | Continuation::Render(_)
                 | Continuation::ToolCall(_)
                 | Continuation::Vfs(_)
@@ -251,10 +261,17 @@ impl ChainOps<'_> {
     fn accept_infer(
         &self,
         round: RoundId,
+        debug_request: Option<Box<serde_json::Value>>,
         result: std::result::Result<Box<Completion>, runvil_types::error::Error>,
     ) -> Result<String> {
         let chain = &*self.chain;
-        accept_infer(result, round, chain.ctx.reporting(), chain.section_name())
+        accept_infer(
+            result,
+            round,
+            debug_request,
+            chain.ctx.reporting(),
+            chain.section_name(),
+        )
     }
 
     /// Applies a bound tool call's own answer through the shared dispatch

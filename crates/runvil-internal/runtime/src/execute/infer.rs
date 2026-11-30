@@ -12,6 +12,8 @@
 //! reports the round and renders its text, and the yielding chain resumes
 //! with the outcome.
 
+use std::sync::atomic::Ordering;
+
 use runvil_types::error::ErrorCode;
 use runvil_types::event::ReplyOrigin;
 use runvil_types::event_lifecycle;
@@ -80,12 +82,15 @@ fn make_malformed_reply_error(specific: &str) -> Error {
 pub(super) fn accept_infer(
     result: std::result::Result<Box<Completion>, Error>,
     round: RoundId,
+    debug_request: Option<Box<serde_json::Value>>,
     reporting: &ReportingHandles,
     section: &str,
 ) -> Result<String, Error> {
     let completion = match result {
         Ok(completion) => completion,
         Err(error) => {
+            let turn = reporting.turns.load(Ordering::Relaxed).saturating_add(1);
+            turn::report_failed_debug(&reporting.emitter, section, turn, debug_request, &error);
             reporting
                 .emitter
                 .report(section, event_lifecycle::MODEL_TURN_FAILED);
@@ -119,6 +124,7 @@ mod tests {
         let error = accept_infer(
             Ok(Box::new(completion)),
             RoundId::new(0),
+            None,
             &ReportingHandles {
                 emitter: Arc::new(null_emitter()),
                 turns: Arc::new(AtomicU32::new(0)),

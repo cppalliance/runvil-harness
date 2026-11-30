@@ -334,15 +334,24 @@ impl ChainOps<'_> {
         // A nested infer round consumes only the accumulated completion;
         // its `Infer` origin tells the caller its live deltas have no
         // consumer.
+        let messages = vec![Message::user(prompt)];
+        let debug_request =
+            crate::execute::turn::debug_request_body(chain.ctx.emitter(), &binding, &messages, &[]);
         let round = self.number_round(ReplyOrigin::Infer);
         let effect = Effect::Chat {
             binding,
-            messages: vec![Message::user(prompt)],
+            messages,
             after: None,
             tools: Vec::new(),
             round,
         };
-        self.issue(effect, Continuation::Infer(round.id));
+        self.issue(
+            effect,
+            Continuation::Infer {
+                round: round.id,
+                debug_request,
+            },
+        );
         Ok(())
     }
 

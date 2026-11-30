@@ -174,6 +174,8 @@ impl ChainOps<'_> {
             .sending(binding.id().clone(), conversation.clone());
         let round = self.number_round(ReplyOrigin::Chat);
         let after = list.commit(round.id, binding.id().name(), &conversation);
+        let debug_request =
+            crate::execute::turn::debug_request_body(&emitter, &binding, &conversation, &tools);
         let effect = Effect::Chat {
             binding,
             messages: conversation,
@@ -181,7 +183,13 @@ impl ChainOps<'_> {
             tools,
             round,
         };
-        self.issue(effect, Continuation::Chat(round.id));
+        self.issue(
+            effect,
+            Continuation::Chat {
+                round: round.id,
+                debug_request,
+            },
+        );
         Ok(Dispatched::Issued)
     }
 
@@ -238,6 +246,7 @@ impl ChainOps<'_> {
     pub(super) fn accept_chat(
         &mut self,
         round: RoundId,
+        debug_request: Option<Box<serde_json::Value>>,
         result: Result<Box<Completion>>,
     ) -> Result<Result<Answer>> {
         let chain = &*self.chain;
@@ -249,7 +258,7 @@ impl ChainOps<'_> {
         let completion = match result {
             Ok(completion) => completion,
             Err(error) => {
-                let failure = round.failed(error);
+                let failure = round.failed(error, debug_request);
                 self.chain.anchor.settle(None, None);
                 return Ok(failure.map(Answer::Chat));
             }
@@ -332,22 +341,40 @@ impl ArrivedRound {
     /// is a completed round with the reply absent - the turn advances and
     /// completes - because whether it is the model's clean exit or a
     /// failure depends on the rounds before it, which only the loop's state
-    /// machine (`models_loop`) knows; no debug capture fires because the
-    /// failed completion has no request/response bodies to record. Every
-    /// other failure is a failed turn and the call's error.
-    fn failed(&self, error: Error) -> std::result::Result<Box<ChatResult>, Error> {
+    /// machine (`models_loop`) knows. When debug capture is enabled, each
+    /// failure arm emits `Request` (from `debug_request`) and `Response`
+    /// (with the error code, message, and any `FinishReason` fact) before
+    /// its turn-boundary observation. Every other failure is a failed turn
+    /// and the call's error.
+    fn failed(
+        &self,
+        error: Error,
+        debug_request: Option<Box<serde_json::Value>>,
+    ) -> std::result::Result<Box<ChatResult>, Error> {
         match error {
             error if error.code == ErrorCode::ContextOverflow => {
+                let turn = self.reporting.turns.load(Ordering::Relaxed);
+                crate::execute::turn::report_failed_debug(
+                    &self.reporting.emitter,
+                    &self.section,
+                    turn.saturating_add(1),
+                    debug_request,
+                    &error,
+                );
                 self.reporting
                     .emitter
                     .report(&self.section, event_lifecycle::MODEL_TURN_FAILED);
-                Ok(Box::new(overflow_result(
-                    OverflowReason::Provider,
-                    self.reporting.turns.load(Ordering::Relaxed),
-                )))
+                Ok(Box::new(overflow_result(OverflowReason::Provider, turn)))
             }
             error if error.code == ErrorCode::EmptyReply => {
                 let turn = advance_turn(&self.reporting.turns);
+                crate::execute::turn::report_failed_debug(
+                    &self.reporting.emitter,
+                    &self.section,
+                    turn,
+                    debug_request,
+                    &error,
+                );
                 self.reporting
                     .emitter
                     .report(&self.section, event_lifecycle::MODEL_TURN_COMPLETED);
@@ -362,6 +389,18 @@ impl ArrivedRound {
                 }))
             }
             error => {
+                let turn = self
+                    .reporting
+                    .turns
+                    .load(Ordering::Relaxed)
+                    .saturating_add(1);
+                crate::execute::turn::report_failed_debug(
+                    &self.reporting.emitter,
+                    &self.section,
+                    turn,
+                    debug_request,
+                    &error,
+                );
                 self.reporting
                     .emitter
                     .report(&self.section, event_lifecycle::MODEL_TURN_FAILED);

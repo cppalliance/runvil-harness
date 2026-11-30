@@ -5,12 +5,69 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use runvil_types::emitter::Emitter;
+use runvil_types::error::{Error, ErrorFact};
 use runvil_types::event::{Event, ReplyOrigin};
 use runvil_types::event_lifecycle;
 use runvil_types::ids::RoundId;
 use runvil_types::metrics::CallMetrics;
+use serde_json::{Value, json};
 
-use crate::model::{Completion, CompletionResult, detail};
+use crate::model::{Completion, CompletionResult, Message, ModelBinding, ToolSchema, detail};
+
+/// Builds a JSON summary of an outbound model request when `emitter` has
+/// debug capture enabled, returning `None` otherwise so normal runs pay no
+/// serialization cost. Used only when a round fails without producing a
+/// `Completion` carrying a raw exchange.
+pub(super) fn debug_request_body(
+    emitter: &Emitter,
+    binding: &ModelBinding,
+    messages: &[Message],
+    tools: &[ToolSchema],
+) -> Option<Box<Value>> {
+    if !emitter.captures_debug() {
+        return None;
+    }
+    let body = if tools.is_empty() {
+        json!({
+            "model": binding.id().name(),
+            "messages": messages,
+        })
+    } else {
+        json!({
+            "model": binding.id().name(),
+            "messages": messages,
+            "tools": tools,
+        })
+    };
+    Some(Box::new(body))
+}
+
+/// Emits the debug `Request` and `Response` pair for a model round that
+/// returned `Err(error)` (including `EmptyReply`), when debug capture is on.
+pub(super) fn report_failed_debug(
+    emitter: &Emitter,
+    section: &str,
+    turn: u32,
+    request: Option<Box<Value>>,
+    error: &Error,
+) {
+    if !emitter.captures_debug() {
+        return;
+    }
+    let finish_reason = error
+        .facts
+        .get(&ErrorFact::FinishReason)
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let response = json!({
+        "error": {
+            "code": error.code.tag(),
+            "message": error.message,
+        }
+    });
+    emitter.request(section, turn, request.map_or(Value::Null, |boxed| *boxed));
+    emitter.response(section, turn, response, finish_reason, None);
+}
 
 /// Advances the shared turn counter, returning the 1-based index of the
 /// turn just started. The counter saturates at `u32::MAX`, so a run past

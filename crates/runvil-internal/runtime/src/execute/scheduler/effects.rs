@@ -44,14 +44,23 @@ use super::ChainIndex;
 pub(super) enum Continuation {
     /// A nested `models.infer`: the completion becomes the round's text,
     /// reported through `turn::report_model_turn` with `origin = infer`. The
-    /// round's id waits
-    /// here for the answer, whose events it stamps.
-    Infer(RoundId),
+    /// round's id waits here for the answer, whose events it stamps, beside
+    /// an optional debug request summary captured only when debug reporting
+    /// is enabled so failed rounds still emit `Event::Request`.
+    Infer {
+        round: RoundId,
+        debug_request: Option<Box<serde_json::Value>>,
+    },
     /// A `chat` round: the completion is classified against the frozen
     /// sets of the section the chain is parked in and reported as one
     /// model turn. The round's id waits here for the answer, whose events
-    /// it stamps.
-    Chat(RoundId),
+    /// it stamps, beside an optional debug request summary captured only
+    /// when debug reporting is enabled so failed and empty-reply rounds
+    /// still emit `Event::Request`.
+    Chat {
+        round: RoundId,
+        debug_request: Option<Box<serde_json::Value>>,
+    },
     /// The render a section entry's first `chat` round issued: the
     /// rendered tools are merged into the entry's frozen sets, with the
     /// offers and the list read back from the parked frame, and the round
@@ -295,8 +304,8 @@ impl EffectTable {
         self.withdrawn.push(id);
         match resume {
             Continuation::ToolCall(call) => Some((chain, call.exec())),
-            Continuation::Infer(_)
-            | Continuation::Chat(_)
+            Continuation::Infer { .. }
+            | Continuation::Chat { .. }
             | Continuation::Render(_)
             | Continuation::Vfs(_)
             | Continuation::ToolVfs
@@ -334,7 +343,7 @@ impl EffectTable {
         self.outstanding.iter().find_map(|(id, entry)| match entry {
             Outstanding::Awaited(Pending {
                 chain: awaiting,
-                resume: Continuation::Chat(_),
+                resume: Continuation::Chat { .. },
             }) if *awaiting == chain => Some(*id),
             _ => None,
         })
@@ -426,7 +435,10 @@ mod tests {
             chain,
             provenance(),
             timer(),
-            Continuation::Chat(RoundId::new(0)),
+            Continuation::Chat {
+                round: RoundId::new(0),
+                debug_request: None,
+            },
         )
     }
 
