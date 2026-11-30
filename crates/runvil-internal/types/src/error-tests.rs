@@ -430,13 +430,13 @@ fn a_parse_failures_located_message_ends_with_the_prompt_name_and_the_start_posi
     );
     assert_eq!(
         error.located_message(),
-        "duplicate section (prompt greeter, line 3, column 7)",
-        "the location names the start line and column, not the end"
+        "duplicate section (prompt greeter, agents/greeter.md, line 3, column 7)",
+        "the location names the file and start line and column, not the end"
     );
     error.facts.clear();
     assert_eq!(
         error.located_message(),
-        "duplicate section (line 3, column 7)"
+        "duplicate section (agents/greeter.md, line 3, column 7)"
     );
 }
 

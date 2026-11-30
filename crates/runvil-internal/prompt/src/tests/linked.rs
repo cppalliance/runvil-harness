@@ -87,6 +87,25 @@ fn the_frontmatter_gives_its_prompts_in_declaration_order() {
 }
 
 #[test]
+fn linked_prompt_frontmatter_error_located_message_includes_filename() {
+    let sources = Sources::new(&[
+        ("a.md", listing("a", &["broken.md"])),
+        (
+            "broken.md",
+            "---\nname: broken\ndescription: d\nrunvil: 0\nunknown_field: 1\n---\n\n## S\n\np\n"
+                .to_owned(),
+        ),
+    ]);
+    let error = Prompt::parse(&sources, "a.md").expect_err("broken linked prompt must fail");
+    assert_eq!(error.code, ErrorCode::FrontmatterInvalid);
+    let located = error.located_message();
+    assert!(
+        located.contains("broken.md"),
+        "linked-prompt parser error located_message must include filename `broken.md`, got: {located}"
+    );
+}
+
+#[test]
 fn a_chain_of_three_is_parsed_through_each_list() {
     let sources = Sources::new(&[
         ("a.md", listing("a", &["b.md"])),

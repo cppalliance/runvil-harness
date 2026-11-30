@@ -98,7 +98,7 @@ fn an_unknown_hint_is_refused_naming_the_four_hints() {
             &format!("annotations:\n  {key}: true\n"),
             &format!(
                 "annotations: unknown field `{key}`, expected one of `readOnlyHint`, \
-                 `destructiveHint`, `idempotentHint`, `openWorldHint` at line 5 column 3"
+                 `destructiveHint`, `idempotentHint`, `openWorldHint` at line 6 column 3"
             ),
             (6, 3),
         );
@@ -119,7 +119,7 @@ fn a_hint_written_twice_is_refused_even_when_its_first_value_is_null() {
             &format!(
                 "annotations:\n  readOnlyHint: {value}\n  openWorldHint: true\n  readOnlyHint: true\n"
             ),
-            "annotations: duplicate field `readOnlyHint` at line 5 column 3",
+            "annotations: duplicate field `readOnlyHint` at line 6 column 3",
             (6, 3),
         );
     }
@@ -131,13 +131,13 @@ fn a_hint_that_is_not_a_boolean_is_refused() {
     assert_refused(
         "annotations:\n  readOnlyHint: yes\n",
         "annotations.readOnlyHint: invalid type: string \"yes\", expected a boolean \
-         at line 5 column 17",
+         at line 6 column 17",
         (6, 17),
     );
     assert_refused(
         "annotations:\n  readOnlyHint: 1\n",
         "annotations.readOnlyHint: invalid type: integer `1`, expected a boolean \
-         at line 5 column 17",
+         at line 6 column 17",
         (6, 17),
     );
 }
@@ -146,7 +146,7 @@ fn a_hint_that_is_not_a_boolean_is_refused() {
 fn annotations_that_are_not_a_map_are_refused() {
     assert_refused(
         "annotations: [readOnlyHint]\n",
-        "annotations: invalid type: sequence, expected a map of behavior hints at line 4 column 14",
+        "annotations: invalid type: sequence, expected a map of behavior hints at line 5 column 14",
         (5, 14),
     );
 }

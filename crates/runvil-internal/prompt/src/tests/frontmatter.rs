@@ -23,8 +23,8 @@ fn a_name_in_the_tool_name_grammar_parses() {
 
 #[test]
 fn a_name_outside_the_tool_name_grammar_is_refused_on_its_line() {
-    // serde counts lines from the first line after the opening `---`, so
-    // its message puts `name:`, file line 2, on line 1.
+    // `name:` sits on file line 2; the YAML decode message shifts serde's
+    // relative line to match the file line.
     let too_long = format!("a{}", "b".repeat(64));
     for (written, name) in [
         ("''", ""),
@@ -43,7 +43,7 @@ fn a_name_outside_the_tool_name_grammar_is_refused_on_its_line() {
             error.message,
             format!(
                 "invalid frontmatter: name: invalid prompt name `{name}`: expected \
-                 [A-Za-z][A-Za-z0-9_-]{{0,63}} at line 1 column 7"
+                 [A-Za-z][A-Za-z0-9_-]{{0,63}} at line 2 column 7"
             ),
         );
         assert_eq!(location(&error), Some(("prompt", 2, 7, 2, 7)), "{error:?}");
@@ -101,7 +101,7 @@ fn a_title_that_is_blank_padded_or_not_one_line_is_refused_naming_it_on_its_line
         assert_eq!(
             error.message,
             format!(
-                "invalid frontmatter: title: invalid title {refusal} at line 4 column {COLUMN}"
+                "invalid frontmatter: title: invalid title {refusal} at line 5 column {COLUMN}"
             ),
         );
         assert_eq!(
@@ -130,6 +130,34 @@ fn unknown_frontmatter_field_is_rejected() {
     assert_parse_error(&src, ErrorCode::FrontmatterInvalid, "not_a_real_field");
     // A known-field-only frontmatter still parses.
     parse_ok(&prompt("", &[]));
+}
+
+#[test]
+fn frontmatter_decode_error_message_line_matches_file_line_in_at() {
+    let src = "---\nname: t\ndescription: d\nrunvil: 0\ntitle: ' padded '\n---\n\n## S\n\np\n";
+    let error = parse_err(src);
+    assert_eq!(error.code, ErrorCode::FrontmatterInvalid);
+    assert_eq!(
+        error.at.as_ref().map(|at| at.start_line.get()),
+        Some(5),
+        "title sits on file line 5"
+    );
+    assert!(
+        error.message.contains("at line 5 "),
+        "YAML decode message must report file line 5 matching `at`, got: {}",
+        error.message
+    );
+}
+
+#[test]
+fn bare_cr_line_endings_in_frontmatter_and_fences_parse_cleanly() {
+    let body_cr = "---\nname: cr\ndescription: d\nrunvil: 0\n---\n\n## Only\n\n```lua\nreturn 'ok'\n```\rtext\n";
+    let parsed = parse_ok(body_cr);
+    assert_eq!(parsed.sections.len(), 1);
+    let front_cr =
+        "---\rname: cr\rdescription: d\rrunvil: 0\r---\r\r## Only\r\r```lua\rreturn 'ok'\r```\r";
+    let parsed_front = parse_ok(front_cr);
+    assert_eq!(parsed_front.sections.len(), 1);
 }
 
 #[test]

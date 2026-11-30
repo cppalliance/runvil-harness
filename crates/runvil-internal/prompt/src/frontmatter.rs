@@ -318,8 +318,15 @@ pub(crate) struct SplitSource {
 /// Returns a `FrontmatterInvalid` failure on line 1, the opening delimiter,
 /// when the file does not open with `---` or the frontmatter is never closed.
 pub(crate) fn split_frontmatter(input: &str) -> Result<SplitSource> {
-    let input = input.strip_prefix('\u{feff}').unwrap_or(input); // drop BOM
-    let mut lines = input.lines();
+    let stripped = input.strip_prefix('\u{feff}').unwrap_or(input); // drop BOM
+    // Normalize CRLF and bare CR to LF before splitting so `lines()`,
+    // `fence.rs`, and CommonMark (`pulldown-cmark`) agree on every line break.
+    let normalized: std::borrow::Cow<'_, str> = if stripped.contains('\r') {
+        std::borrow::Cow::Owned(stripped.replace("\r\n", "\n").replace('\r', "\n"))
+    } else {
+        std::borrow::Cow::Borrowed(stripped)
+    };
+    let mut lines = normalized.lines();
     match lines.next() {
         Some(l) if l.trim() == "---" => {}
         _ => {

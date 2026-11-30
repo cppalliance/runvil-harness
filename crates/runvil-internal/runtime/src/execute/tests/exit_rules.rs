@@ -338,6 +338,34 @@ fn a_linked_prompt_with_no_version_refuses_the_run_naming_that_prompt() {
 }
 
 #[test]
+fn missing_runvil_version_and_error_code_prose_are_accurate() {
+    let trace = linking_under("runvil: 0\n", "", "runvil: 0\n").run();
+    let error = trace.error();
+    assert!(
+        error.prose.contains("runvil: 0") && !error.prose.contains("headings"),
+        "missing runvil version prose must instruct adding `runvil: 0` instead of mentioning headings: {}",
+        error.prose
+    );
+    assert!(
+        !ErrorCode::InvalidPath.prose().contains("relative path"),
+        "InvalidPath prose applies to absolute VFS paths too: {}",
+        ErrorCode::InvalidPath.prose()
+    );
+    assert!(
+        ErrorCode::InvalidRange.prose().contains("start <= end"),
+        "InvalidRange prose should mention 1-based ordering: {}",
+        ErrorCode::InvalidRange.prose()
+    );
+    assert!(
+        ErrorCode::ModelRequired
+            .prose()
+            .contains("Configure a model"),
+        "ModelRequired prose should explain configuring a model for the run: {}",
+        ErrorCode::ModelRequired.prose()
+    );
+}
+
+#[test]
 fn the_gate_reads_the_runs_own_prompt_first_and_then_each_linked_prompt_by_name() {
     let refused = |scenario: Scenario| scenario.run().error().located_message();
     assert_eq!(

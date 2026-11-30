@@ -174,7 +174,7 @@ fn a_parsed_prompts_located_message_ends_with_its_name_and_position() {
         failed(&refused),
         (
             ErrorCode::FrontmatterInvalid,
-            format!("{} (line 5, column 5)", refused.message)
+            format!("{} (prompt, line 5, column 5)", refused.message)
         ),
         "a frontmatter failure predates the prompt's name"
     );
@@ -185,7 +185,10 @@ fn a_parsed_prompts_located_message_ends_with_its_name_and_position() {
         failed(&refused),
         (
             ErrorCode::StructureInvalid,
-            format!("{} (prompt dup, line 10, column 1)", refused.message)
+            format!(
+                "{} (prompt dup, prompt, line 10, column 1)",
+                refused.message
+            )
         )
     );
 }
@@ -205,7 +208,7 @@ fn a_refused_uses_list_ends_with_its_line_and_never_names_the_pack_as_the_prompt
         (
             ErrorCode::FrontmatterInvalid,
             "invalid frontmatter: Pack id web is declared more than once under uses \
-             (line 4, column 1)"
+             (prompt, line 4, column 1)"
                 .to_owned()
         )
     );

@@ -44,7 +44,8 @@ fn a_yaml_failure_is_frontmatter_invalid_at_its_line_and_column() {
     let Err(cause) = serde_yaml_ng::from_str::<Frontmatter>(yaml) else {
         panic!("the frontmatter must not decode");
     };
-    let message = format!("invalid frontmatter: {cause}");
+    let message =
+        format!("invalid frontmatter: {cause}").replace("at line 4 column ", "at line 5 column ");
     assert_eq!(error.code, ErrorCode::FrontmatterInvalid);
     assert_eq!(error.message, message);
     assert_eq!(location(&error), Some((FILE, 5, 5, 5, 5)));

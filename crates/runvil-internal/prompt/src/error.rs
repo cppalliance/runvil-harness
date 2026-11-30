@@ -76,9 +76,19 @@ pub(crate) fn make_prompts_refusal_error(
 /// and column when it reported both, or the whole line when the column is
 /// unknown.
 pub(crate) fn make_frontmatter_decode_error(cause: &serde_yaml_ng::Error) -> Error {
+    let raw = cause.to_string();
+    let shifted_message = match cause.location().and_then(|location| {
+        location
+            .line()
+            .checked_add(1)
+            .map(|shifted| (location.line(), shifted))
+    }) {
+        Some((rel, shifted)) => shift_yaml_line(&raw, rel, shifted),
+        None => raw,
+    };
     let mut error = make_failure_error(
         ErrorCode::FrontmatterInvalid,
-        format!("invalid frontmatter: {cause}"),
+        format!("invalid frontmatter: {shifted_message}"),
     );
     error.at = cause.location().and_then(|location| {
         // The location is relative to the frontmatter block, which starts
@@ -96,6 +106,24 @@ pub(crate) fn make_frontmatter_decode_error(cause: &serde_yaml_ng::Error) -> Err
         }
     });
     error
+}
+
+/// Shifts `serde_yaml_ng`'s relative `at line {rel}` suffix to file line
+/// `{shifted}` (`rel + 1`) so the message matches `Error::at`.
+fn shift_yaml_line(message: &str, rel: usize, shifted: usize) -> String {
+    let with_col = format!(" at line {rel} column ");
+    if let Some(at) = message.rfind(&with_col) {
+        return format!(
+            "{} at line {shifted} column {}",
+            &message[..at],
+            &message[at + with_col.len()..]
+        );
+    }
+    let bare = format!(" at line {rel}");
+    if let Some(prefix) = message.strip_suffix(&bare) {
+        return format!("{prefix} at line {shifted}");
+    }
+    message.to_owned()
 }
 
 /// Builds the failure for a Lua block that did not compile, or for a

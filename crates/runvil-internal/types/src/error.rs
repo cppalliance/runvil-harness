@@ -126,6 +126,11 @@ fn location(error: &Error) -> Option<String> {
                 error
                     .at
                     .as_ref()
+                    .filter(|at| !at.file.is_empty())
+                    .map(|at| at.file.clone()),
+                error
+                    .at
+                    .as_ref()
                     .map(|at| format!("line {}", at.start_line)),
                 error
                     .at
@@ -703,8 +708,8 @@ impl ErrorCode {
                  shortened. Finish with what you have."
             }
             ErrorCode::ModelRequired => {
-                "The round has no model. Select a model before `models.infer` or `models.loop`, or \
-                 bind a default model."
+                "The round has no model. Configure a model for the run (such as a default \
+                 binding), or pass a configured model handle."
             }
             ErrorCode::ToolInvalidArguments => {
                 "The tool rejected its arguments. Check the tool's parameters and call it again with \
@@ -755,11 +760,12 @@ impl ErrorCode {
             }
             ErrorCode::NotUtf8 => "That file is not UTF-8 text, so it cannot be read as text.",
             ErrorCode::InvalidPath => {
-                "That path is not valid. Use a relative path with no `.` or `..` segments, no \
-                 backslashes, and no empty segments."
+                "That path is not valid. Use a clean path with forward slashes, no empty \
+                 segments, and no `.` or `..` segments."
             }
             ErrorCode::InvalidRange => {
-                "That line range is not valid. Use a range within the file's lines."
+                "That line range is not valid. Use 1-based start and end lines with start <= end, \
+                 and supply a start line when giving an end line."
             }
             ErrorCode::Anchor => {
                 "The text to replace was empty, missing, or found more than once. Use text that \

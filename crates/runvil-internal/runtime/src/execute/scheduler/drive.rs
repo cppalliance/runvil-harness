@@ -359,10 +359,22 @@ fn check_version(prompt: &Prompt) -> Result<()> {
             prompt.file(),
             crate::prompt::detail::key_line(prompt, "runvil"),
         ),
-        None => make_failure_error(
-            ErrorCode::StructureInvalid,
-            "not a runvil prompt: no runvil version",
-        ),
+        None => {
+            let mut error = crate::prompt::detail::with_prompt_context(
+                make_failure_error(
+                    ErrorCode::StructureInvalid,
+                    "not a runvil prompt: no runvil version",
+                ),
+                frontmatter.name(),
+                prompt.file(),
+            );
+            error.prose = format!(
+                "{}: {}. Add `runvil: 0` to the frontmatter.",
+                prompt.file(),
+                error.message,
+            );
+            return Err(error);
+        }
     };
     Err(crate::prompt::detail::with_prompt_context(
         declined,
