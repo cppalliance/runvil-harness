@@ -16,6 +16,7 @@
 //! The run-scoped inputs (bindings, models, limits, the shared tools)
 //! arrive through the [`ChainState`].
 
+use std::fmt::Write as _;
 use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex};
 
@@ -27,7 +28,7 @@ use crate::lua::{
     Library, LibraryKey, ProseState, ScriptReport, SectionVm, ToolCallCounts, Uninjected,
 };
 use crate::model::ModelBinding;
-use crate::prompt::Prompt;
+use crate::prompt::{BodyText, Prompt};
 use crate::section_pos::SectionPos;
 use crate::{Result, error, subst};
 
@@ -132,12 +133,17 @@ pub(super) struct SectionContext {
     /// The section's `sys`. The first-call install sets its `model`.
     sys: SectionSys,
     /// A spawned chain's `item` seed (a fanout arm's collection member) for
-    /// `{{ item }}` substitution; `None` on every other entry.
-    item: Option<serde_json::Value>,
+    /// `{{ item }}` substitution; `None` on every other entry. Shared across
+    /// every lazy `prose` closure installed on this frame without re-cloning.
+    item: Option<Arc<serde_json::Value>>,
     /// The per-section tool-call counts, set once a tool call, a script's
     /// or a model's, has fully installed the section's first-call state,
     /// and bumped on the driver thread.
     counts: Option<ToolCallCounts>,
+    /// Whether the section's frozen tool ids have already been seeded into
+    /// `counts`, so later tool calls in this section skip re-reading
+    /// `vm.rendered_ids()`.
+    frozen_seeded: bool,
     /// The adhoc tool calls whose handlers are running, innermost last: a
     /// handler that calls another adhoc tool opens a nested entry, and
     /// each `adhoc_tool_done` closes the innermost.
@@ -175,7 +181,7 @@ impl SectionContext {
         ctx: &ChainState,
         selection: &Arc<Mutex<Option<ModelBinding>>>,
         pos: &SectionPos,
-        section_id: &str,
+        section_id: String,
         task_id: &TaskId,
         var: &serde_json::Value,
         seed: TaskSeed,
@@ -183,17 +189,18 @@ impl SectionContext {
         let section = pos.section(ctx.prompt()).ok_or_else(|| {
             error::make_internal_error("an entered section is absent from its slice")
         })?;
+        ctx.emitter()
+            .report(section.name(), event_lifecycle::SECTION_STARTED);
+        let vm = limited_vm(ctx, section.name(), &section_id)?;
         let mut sys = ctx.section_sys(section_id, task_id, section.name());
         // A spawned chain's `sys.index` is the spawn's own value, verbatim;
         // absent otherwise, so any other entry reading `sys.index` raises
         // the sealed-sys unknown-field error.
         sys.index = seed.index;
-        ctx.emitter()
-            .report(section.name(), event_lifecycle::SECTION_STARTED);
-        let vm = limited_vm(ctx, section.name(), section_id)?;
+        let item = seed.item.map(Arc::new);
         let resolve = library_resolver(Arc::clone(ctx.prompt()));
         let load = library_loader(Arc::clone(ctx.prompt()));
-        let render = prose_renderer(ctx, seed.item.clone());
+        let render = prose_renderer(ctx, item.clone());
         // The `prompt` reads resolve from the section, or from the library
         // whose code makes the read; the suspending calls (`call`,
         // `tasks.fanout`, `models.infer`) are the yield shims the setup
@@ -208,7 +215,7 @@ impl SectionContext {
             &sys_json,
             VmSeed {
                 var: Some(var),
-                item: seed.item.as_ref(),
+                item: item.as_deref(),
             },
             selection,
             section.name(),
@@ -222,8 +229,9 @@ impl SectionContext {
             vm: Some(vm),
             completed: false,
             sys,
-            item: seed.item,
+            item,
             counts: None,
+            frozen_seeded: false,
             adhoc_calls: Vec::new(),
             reporting: ctx.reporting().clone(),
         })
@@ -267,21 +275,24 @@ impl SectionContext {
     /// Installs the scheduler's pending Markdown buffer, empty when no
     /// Markdown accumulated, as the VM's lazy `prose` template before one
     /// Lua coroutine starts, rendered through this frame's
-    /// [`prose_renderer`] with `line`, the prompt line the buffer starts
-    /// on; [`SectionVm::install_lazy_prose`] states when it renders.
+    /// [`prose_renderer`] with the buffer's starting prompt line;
+    /// [`SectionVm::install_lazy_prose`] states when it renders. Moves the
+    /// `Arc`-backed [`BodyText`] into the closure without copying the prose.
     ///
     /// # Errors
     /// Returns a `LuaRuntime` failure if the guard cannot be installed.
     pub(super) fn install_lazy_prose(
         &self,
         ctx: &ChainState,
-        template: &str,
-        line: Option<NonZeroU32>,
+        pending: Option<(BodyText, NonZeroU32)>,
     ) -> Result<()> {
-        let template = template.to_owned();
         let render = prose_renderer(ctx, self.item.clone());
-        self.vm()
-            .install_lazy_prose(move |state: ProseState<'_>| render(&template, line, state))
+        self.vm().install_lazy_prose(move |state: ProseState<'_>| {
+            let (template, line) = pending
+                .as_ref()
+                .map_or(("", None), |(text, line)| (text.as_str(), Some(*line)));
+            render(template, line, state)
+        })
     }
 
     /// The frame's effective reporting handles for the `chat` rounds the
@@ -292,6 +303,12 @@ impl SectionContext {
         &self.reporting
     }
 
+    /// Returns the installed tool-call counts directly once the section's
+    /// frozen tool ids have already been seeded, avoiding redundant VM reads.
+    pub(super) fn frozen_counts(&self) -> Option<&ToolCallCounts> {
+        self.frozen_seeded.then_some(self.counts.as_ref()).flatten()
+    }
+
     /// The frame's tool-call counts for a tool call, a script's or a
     /// model's: the section's first call runs the first-call install (the
     /// counts and the Lua `tools.stats` table, and the `sys.model`
@@ -299,26 +316,40 @@ impl SectionContext {
     /// and every call then seeds any of `ids` not seeded yet. `ids` is
     /// what Lua can see in the section's two sets, from its live offers
     /// before it freezes them and from its frozen sets after, with the
-    /// discovery tools' ids once they are rendered. The returned handle
-    /// shares the installed counts, which the caller bumps on the driver
-    /// thread.
+    /// discovery tools' ids once they are rendered.
     ///
     /// # Errors
     /// Returns the failure of the first-call install or the
     /// id seeding.
-    pub(super) fn tool_call_counts(&mut self, ids: &[ToolId]) -> Result<ToolCallCounts> {
+    pub(super) fn tool_call_counts(
+        &mut self,
+        ids: &[ToolId],
+        frozen: bool,
+    ) -> Result<&ToolCallCounts> {
         let Self {
-            vm, sys, counts, ..
+            vm,
+            sys,
+            counts,
+            frozen_seeded,
+            ..
         } = self;
         let vm = live_vm(vm.as_ref());
         let counts = match counts {
-            Some(counts) => counts,
+            Some(counts) => {
+                let mut key = String::new();
+                for id in ids {
+                    key.clear();
+                    let _ = write!(&mut key, "{id}");
+                    counts.ensure(&key)?;
+                }
+                counts
+            }
             None => counts.insert(install_first_call_state(vm, sys, ids)?),
         };
-        for id in ids {
-            counts.ensure(&id.to_string())?;
+        if frozen {
+            *frozen_seeded = true;
         }
-        Ok(counts.clone())
+        Ok(counts)
     }
 
     /// Opens an adhoc tool call whose handler the shim is about to run.
@@ -380,7 +411,7 @@ fn limited_vm(ctx: &ChainState, name: &str, entry_id: &str) -> Result<SectionVm<
     let vm = SectionVm::new_for_section(
         ctx.nonce(),
         ctx.tool_set(),
-        &ctx.model_set(),
+        ctx.model_set(),
         ctx.emitter(),
         name,
     )?;
@@ -403,7 +434,7 @@ fn limited_vm(ctx: &ChainState, name: &str, entry_id: &str) -> Result<SectionVm<
 /// the template starts on.
 fn prose_renderer(
     ctx: &ChainState,
-    item: Option<serde_json::Value>,
+    item: Option<Arc<serde_json::Value>>,
 ) -> impl Fn(&str, Option<NonZeroU32>, ProseState<'_>) -> mlua::Result<String> + Send + Sync + 'static
 {
     let args = Arc::clone(ctx.args());
@@ -411,7 +442,7 @@ fn prose_renderer(
     move |template: &str, line: Option<NonZeroU32>, state: ProseState<'_>| -> mlua::Result<String> {
         let sources = subst::Sources {
             args: &args,
-            item: item.as_ref(),
+            item: item.as_deref(),
             var: &state.var,
             sys: &state.sys,
             globals: state.globals,
@@ -443,10 +474,11 @@ fn install_first_call_state(
     let counts = vm.install_tool_call_counts(ids)?;
     let resolved_model = vm.current_model()?;
     if let Some(binding) = resolved_model.as_ref() {
-        let mut enriched = sys.clone();
-        enriched.model = Some(binding.id().name().to_owned());
-        vm.re_seal_sys(&enriched.to_json())?;
-        *sys = enriched;
+        let model_name = binding.id().name();
+        let mut enriched_json = sys.to_json();
+        enriched_json["model"] = serde_json::Value::from(model_name);
+        vm.re_seal_sys(&enriched_json)?;
+        sys.model = Some(model_name.to_owned());
     }
     Ok(counts)
 }

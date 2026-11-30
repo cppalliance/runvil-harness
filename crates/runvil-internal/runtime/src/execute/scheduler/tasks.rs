@@ -28,6 +28,7 @@
 //! tasks in spawn order two ways: the author-visible tasks, and every live
 //! task with the internal timers included.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::sync::Arc;
@@ -297,9 +298,9 @@ impl TaskArena {
             .filter(move |(_, entry)| entry.owner == owner && entry.state.is_live())
     }
 
-    /// Validates a wait set and returns its first member in set order that
-    /// a wait takes at once, or `None` when no member has a result for it
-    /// yet. Every member must be a task `caller` owns, and none may be
+    /// Validates a wait set and returns the index of its first member in set
+    /// order that a wait takes at once, or `None` when no member has a result
+    /// for it yet. Every member must be a task `caller` owns, and none may be
     /// consumed: a wait took its latest result, and it has ended or idles
     /// with no message since, so no other result will come. A member is
     /// taken at once when a result it published waits undelivered, or when
@@ -309,16 +310,16 @@ impl TaskArena {
         &self,
         caller: ChainIndex,
         tasks: &[TaskId],
-    ) -> Result<Option<TaskId>> {
+    ) -> Result<Option<usize>> {
         let mut first = None;
-        for task in tasks {
+        for (index, task) in tasks.iter().enumerate() {
             let entry = self.owned(caller, task)?;
             match (entry.state, &entry.outcome) {
                 (EntryState::Ended | EntryState::Idle { .. }, Outcome::Delivered { .. }) => {
                     return Err(error::make_task_consumed_error(task));
                 }
                 (EntryState::Canceled, _) | (_, Outcome::Waiting(_)) if first.is_none() => {
-                    first = Some(task.clone());
+                    first = Some(index);
                 }
                 _ => {}
             }
@@ -411,11 +412,11 @@ impl TaskArena {
     /// one. `task_of` names the task an owner chain runs inside, so a task
     /// owns what its `call` children spawned too. `None` while the run is
     /// within the cap.
-    pub(super) fn idle_longest_past(
+    pub(super) fn idle_longest_past<'a>(
         &self,
         cap: NonZeroUsize,
         except: &TaskId,
-        task_of: impl Fn(ChainIndex) -> TaskId,
+        task_of: impl Fn(ChainIndex) -> Cow<'a, TaskId>,
     ) -> Option<TaskId> {
         let mut idle: Vec<(u64, &TaskId)> = self
             .entries
@@ -430,7 +431,12 @@ impl TaskArena {
         }
         idle.retain(|(_, task)| *task != except);
         idle.sort_unstable_by_key(|(since, _)| *since);
-        let owning: BTreeSet<TaskId> = self.live_owners().into_iter().map(task_of).collect();
+        let owning: BTreeSet<Cow<'a, TaskId>> = self
+            .entries
+            .values()
+            .filter(|entry| entry.state.is_live())
+            .map(|entry| task_of(entry.owner))
+            .collect();
         idle.iter()
             .find(|(_, task)| !owning.contains(*task))
             .or_else(|| idle.first())
@@ -439,17 +445,17 @@ impl TaskArena {
 
     /// Closes an idle task for the idle cap: its entry moves to `Ended`
     /// with its outcome as it is, so its latest reply is its result as if
-    /// it had returned it, and its backing and target come back for the
-    /// scheduler to end. A task that isn't idle, or has no entry, is left
-    /// as it is and yields `None`.
-    pub(super) fn close(&mut self, task: &TaskId) -> Option<(TaskBacking, String)> {
+    /// it had returned it, and its backing comes back for the scheduler to
+    /// end. A task that isn't idle, or has no entry, is left as it is and
+    /// yields `None`.
+    pub(super) fn close(&mut self, task: &TaskId) -> Option<TaskBacking> {
         let entry = self.entries.get_mut(task)?;
         if !entry.is_idle() {
             return None;
         }
         entry.state = EntryState::Ended;
         entry.reply_clock = None;
-        Some((entry.backing, entry.target.clone()))
+        Some(entry.backing)
     }
 
     /// Takes a task's waiting outcome as its delivery: the outcome moves out
@@ -484,10 +490,10 @@ impl TaskArena {
     }
 
     /// Stops a live task: its entry moves to `Canceled` or `Abandoned`, a
-    /// result it published is dropped, and its backing and target come
-    /// back for the scheduler to end. A task that isn't live, or has no
-    /// entry, is left as it is and yields `None`.
-    pub(super) fn stop(&mut self, task: &TaskId, stop: Stop) -> Option<(TaskBacking, String)> {
+    /// result it published is dropped, and its backing comes back for the
+    /// scheduler to end. A task that isn't live, or has no entry, is left
+    /// as it is and yields `None`.
+    pub(super) fn stop(&mut self, task: &TaskId, stop: Stop) -> Option<TaskBacking> {
         let entry = self.entries.get_mut(task)?;
         if !entry.state.is_live() {
             return None;
@@ -498,7 +504,7 @@ impl TaskArena {
         };
         entry.outcome = Outcome::Unpublished;
         entry.reply_clock = None;
-        Some((entry.backing, entry.target.clone()))
+        Some(entry.backing)
     }
 
     /// The owners of every live task, internal timers included, each once,
@@ -624,15 +630,12 @@ impl Scheduler {
         // A spawn that passes arguments gives the chain its own `args`,
         // as a `call` that passes them does; otherwise the chain takes
         // the spawner's context whole, but for the turn counter, which
-        // `with_task` replaces below. The start event reports the chain's
-        // own `args`, as the chain reads them.
-        let (child_ctx, own_args) = match args {
-            Some(args) => {
-                let ctx = chain.ctx.with_args(args);
-                let own = serde_json::Value::clone(ctx.args());
-                (ctx, Some(own))
-            }
-            None => (chain.ctx.clone(), None),
+        // `with_task` replaces below. The start event reads `args` out of
+        // `child_ctx` at admission only when `has_own_args` is set.
+        let has_own_args = args.is_some();
+        let child_ctx = match args {
+            Some(args) => chain.ctx.with_args(args),
+            None => chain.ctx.clone(),
         };
         // A spawned chain's effective limit starts with its spawner's:
         // its tasks run within the spawner's share and every ancestor's.
@@ -701,7 +704,7 @@ impl Scheduler {
         // The task waits for admission from here, and the spawn record
         // holds what the start event reports once the task first runs.
         let record = SpawnRecord {
-            args: own_args,
+            has_own_args,
             section: spawner_section,
         };
         Ok((task, child, record))
@@ -762,11 +765,12 @@ mod tests {
     /// The task a test chain runs inside: the chain at arena index
     /// `100 + index` backs child task `index` of the root walk, as `spawn`
     /// registers it, and every other chain runs the root walk.
-    fn task_of(owner: ChainIndex) -> TaskId {
-        match owner.index().checked_sub(100) {
+    fn task_of(owner: ChainIndex) -> std::borrow::Cow<'static, TaskId> {
+        let id = match owner.index().checked_sub(100) {
             Some(index) => task(u32::try_from(index).expect("a test index fits u32")),
             None => TaskId::from(ChainId::root()),
-        }
+        };
+        std::borrow::Cow::Owned(id)
     }
 
     /// Registers child task `index` of the root walk as an internal timer
@@ -784,12 +788,14 @@ mod tests {
         let (abandoned, abandoned_backing) = spawn(&mut arena, chain(0), 1);
         assert_eq!(
             arena.stop(&canceled, Stop::Canceled),
-            Some((canceled_backing, "worker 0".to_owned()))
+            Some(canceled_backing)
         );
+        assert_eq!(arena.target_of(&canceled), Some("worker 0"));
         assert_eq!(
             arena.stop(&abandoned, Stop::Abandoned),
-            Some((abandoned_backing, "worker 1".to_owned()))
+            Some(abandoned_backing)
         );
+        assert_eq!(arena.target_of(&abandoned), Some("worker 1"));
         assert_eq!(arena.state_of(&canceled), Some(TaskState::Canceled));
         assert_eq!(arena.state_of(&abandoned), Some(TaskState::Abandoned));
     }
@@ -854,7 +860,7 @@ mod tests {
             arena
                 .first_deliverable(chain(0), std::slice::from_ref(&task))
                 .ok(),
-            Some(Some(task.clone()))
+            Some(Some(0))
         );
         assert_eq!(arena.take_delivery(&task).expect("the reply"), "draft");
         assert_eq!(arena.state_of(&task), Some(TaskState::Running));
@@ -970,7 +976,8 @@ mod tests {
         assert_eq!(arena.close(&task), None, "a running task is not idle");
         assert!(arena.reply(&task, "draft".to_owned()).is_some());
         arena.idle(&task);
-        assert_eq!(arena.close(&task), Some((backing, "worker 0".to_owned())));
+        assert_eq!(arena.close(&task), Some(backing));
+        assert_eq!(arena.target_of(&task), Some("worker 0"));
         assert_eq!(arena.state_of(&task), Some(TaskState::Done { ok: true }));
         assert!(
             arena.stop(&task, Stop::Canceled).is_none(),

@@ -22,6 +22,13 @@ pub fn make_store_failure_error(cause: &VfsError, message: String) -> Error {
 /// the structured [`VfsError`] supplies the path, rule, anchor, and count.
 #[must_use]
 pub fn store_error_message(op: &VfsOp, error: &VfsError) -> String {
+    store_error_message_for_glob(matches!(op, VfsOp::Glob { .. }), error)
+}
+
+/// The model-facing message for a failed store operation when only whether the
+/// operation was a glob (`is_glob`) is needed.
+#[must_use]
+pub fn store_error_message_for_glob(is_glob: bool, error: &VfsError) -> String {
     match error {
         VfsError::NotFound { path } => format!("file not found in store: {path}"),
         VfsError::AlreadyExists { path } => format!("file already exists in store: {path}"),
@@ -31,23 +38,13 @@ pub fn store_error_message(op: &VfsOp, error: &VfsError) -> String {
         VfsError::NotUtf8 { path, valid_up_to } => {
             format!("file in store is not UTF-8 after byte {valid_up_to}: {path}")
         }
-        VfsError::InvalidPath { path, reason } => match op {
-            VfsOp::Glob { .. } => format!("invalid glob pattern {path:?}: {reason}"),
-            VfsOp::Write { .. }
-            | VfsOp::Append { .. }
-            | VfsOp::Read { .. }
-            | VfsOp::ReadNumbered { .. }
-            | VfsOp::StrReplace { .. }
-            | VfsOp::Delete { .. }
-            | VfsOp::Exists { .. }
-            | VfsOp::Stat { .. }
-            | VfsOp::List { .. }
-            | VfsOp::ReadRange { .. }
-            | VfsOp::Mkdir { .. }
-            | VfsOp::Remove { .. }
-            | VfsOp::Rename { .. }
-            | VfsOp::Copy { .. } => format!("invalid path {path:?}: {reason}"),
-        },
+        VfsError::InvalidPath { path, reason } => {
+            if is_glob {
+                format!("invalid glob pattern {path:?}: {reason}")
+            } else {
+                format!("invalid path {path:?}: {reason}")
+            }
+        }
         VfsError::InvalidRange { path, reason } => {
             format!("invalid line range for {path}: {reason}")
         }

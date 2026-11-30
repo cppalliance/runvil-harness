@@ -24,13 +24,14 @@ use runvil_types::error::{ErrorCode, place};
 use runvil_types::event_lifecycle::{self as lifecycle, Lifecycle};
 use runvil_types::ids::{RoundId, TaskId};
 use runvil_types::tools::ToolOutput;
-use runvil_vfs::{ExecId, VfsError, VfsOp, VfsOutcome};
+use runvil_vfs::{ExecId, VfsError, VfsOutcome};
 
 use crate::execute::infer::accept_infer;
 use crate::lua::{Answer, ModelCall, ToolCallOutcome, prepare_dispatch, prepare_model_dispatch};
 use crate::model::Completion;
 use crate::{Error, Result, error};
 
+use super::effects::StoreOp;
 use super::tasks::Stop;
 use super::{
     CallSite, ChainIndex, ChainOps, Continuation, EffectAnswer, Pending, Scheduler,
@@ -39,38 +40,32 @@ use super::{
 
 /// The succeeded/failed observation pair one store operation reports;
 /// nothing for an operation that no `store` function asks for.
-fn vfs_observations(op: &VfsOp) -> Option<(Lifecycle, Lifecycle)> {
+fn vfs_observations(op: StoreOp) -> Option<(Lifecycle, Lifecycle)> {
     let pair = match op {
-        VfsOp::Write { .. } => (lifecycle::VFS_WRITE_SUCCEEDED, lifecycle::VFS_WRITE_FAILED),
-        VfsOp::Append { .. } => (
+        StoreOp::Write => (lifecycle::VFS_WRITE_SUCCEEDED, lifecycle::VFS_WRITE_FAILED),
+        StoreOp::Append => (
             lifecycle::VFS_APPEND_SUCCEEDED,
             lifecycle::VFS_APPEND_FAILED,
         ),
-        VfsOp::Read { .. } => (lifecycle::VFS_READ_SUCCEEDED, lifecycle::VFS_READ_FAILED),
-        VfsOp::ReadNumbered { .. } => (
+        StoreOp::Read => (lifecycle::VFS_READ_SUCCEEDED, lifecycle::VFS_READ_FAILED),
+        StoreOp::ReadNumbered => (
             lifecycle::VFS_READ_NUMBERED_SUCCEEDED,
             lifecycle::VFS_READ_NUMBERED_FAILED,
         ),
-        VfsOp::StrReplace { .. } => (
+        StoreOp::StrReplace => (
             lifecycle::VFS_REPLACE_SUCCEEDED,
             lifecycle::VFS_REPLACE_FAILED,
         ),
-        VfsOp::Delete { .. } => (
+        StoreOp::Delete => (
             lifecycle::VFS_DELETE_SUCCEEDED,
             lifecycle::VFS_DELETE_FAILED,
         ),
-        VfsOp::Glob { .. } => (lifecycle::VFS_GLOB_SUCCEEDED, lifecycle::VFS_GLOB_FAILED),
-        VfsOp::Exists { .. } => (
+        StoreOp::Glob => (lifecycle::VFS_GLOB_SUCCEEDED, lifecycle::VFS_GLOB_FAILED),
+        StoreOp::Exists => (
             lifecycle::VFS_EXISTS_SUCCEEDED,
             lifecycle::VFS_EXISTS_FAILED,
         ),
-        VfsOp::Stat { .. }
-        | VfsOp::List { .. }
-        | VfsOp::ReadRange { .. }
-        | VfsOp::Mkdir { .. }
-        | VfsOp::Remove { .. }
-        | VfsOp::Rename { .. }
-        | VfsOp::Copy { .. } => return None,
+        StoreOp::Other => return None,
     };
     Some(pair)
 }
@@ -83,12 +78,12 @@ fn vfs_observations(op: &VfsOp) -> Option<(Lifecycle, Lifecycle)> {
 /// failure with the model-facing message rendered for the operation and
 /// the store's code and facts, which ends the run with that code if it
 /// aborts the chunk uncaught.
-fn classify_vfs_failure(op: &VfsOp, cause: &VfsError) -> Error {
+fn classify_vfs_failure(op: StoreOp, cause: &VfsError) -> Error {
     match cause {
         VfsError::Conflict { detail, .. } => error::make_determinism_error(detail),
         // `VfsError` is `#[non_exhaustive]` across the crate seam; every
         // other failure is the call's answer.
-        cause => error::make_store_op_error(op, cause),
+        cause => error::make_store_op_kind_error(op == StoreOp::Glob, cause),
     }
 }
 
@@ -170,10 +165,10 @@ impl Scheduler {
                 };
             }
             (Continuation::ToolCall(call), EffectAnswer::ToolCall(result)) => self
-                .with_chain(chain, |ops| ops.accept_tool_call(&call, result))
+                .with_chain(chain, |ops| ops.accept_tool_call(call, result))
                 .map(Answer::ToolCallResult),
             (Continuation::Vfs(op), EffectAnswer::Vfs(result)) => {
-                match self.with_chain(chain, |ops| ops.accept_vfs(&op, result)) {
+                match self.with_chain(chain, |ops| ops.accept_vfs(op, result)) {
                     // A claims-model conflict is fatal: the suspended
                     // chains drop unarmed in the run's teardown, exactly
                     // as on the cancellation path.
@@ -181,7 +176,7 @@ impl Scheduler {
                     result => result.map(Answer::Store),
                 }
             }
-            (Continuation::Timer(task), EffectAnswer::Timer) => return self.fire_timer(&task),
+            (Continuation::Timer(task), EffectAnswer::Timer) => return self.fire_timer(task),
             // Every pair the arms above left: an answer of another kind
             // than its effect's, the whole outcome for an operation a tool
             // asked for and a receipt for one Lua asked for among them.
@@ -283,7 +278,7 @@ impl ChainOps<'_> {
     /// the chain's frame's innermost open adhoc call.
     fn accept_tool_call(
         &mut self,
-        call: &ToolCallContinuation,
+        call: ToolCallContinuation,
         result: std::result::Result<ToolOutput, runvil_types::error::Error>,
     ) -> Result<ToolCallOutcome> {
         let chain = &mut *self.chain;
@@ -293,13 +288,13 @@ impl ChainOps<'_> {
         let section = chain.section_name();
         let nonce = chain.ctx.nonce();
         let vendor = chain.ctx.tool_set().vendor_for(call.binding.id());
-        match &call.site {
+        match call.site {
             // Model-issued, alone or batched: the content always resumes,
             // plain - it is the tool record's text for the next round,
             // never classified by output kind.
             CallSite::Model { call_id, .. } | CallSite::Batch { call_id, .. } => {
                 let report = ModelCall {
-                    call_id: call_id.clone(),
+                    call_id,
                     turn: call.report.turn,
                 };
                 prepare_model_dispatch(
@@ -342,7 +337,7 @@ impl ChainOps<'_> {
     /// is located too.
     fn accept_vfs(
         &self,
-        op: &VfsOp,
+        op: StoreOp,
         result: std::result::Result<VfsOutcome, VfsError>,
     ) -> Result<VfsOutcome> {
         let chain = &*self.chain;

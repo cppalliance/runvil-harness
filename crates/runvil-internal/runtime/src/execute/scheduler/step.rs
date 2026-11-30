@@ -139,11 +139,7 @@ impl Scheduler {
                     // fresh read-only lazy `prose` template first.
                     emitter.report(&name, event_lifecycle::LUA_CHUNK_STARTED);
                     let pending = entered.pending_prose.take();
-                    let (template, line) = pending
-                        .as_ref()
-                        .map_or(("", None), |(text, line)| (text.as_str(), Some(*line)));
-                    if let Err(error) = entered.frame.install_lazy_prose(&chain.ctx, template, line)
-                    {
+                    if let Err(error) = entered.frame.install_lazy_prose(&chain.ctx, pending) {
                         emitter.report(&name, event_lifecycle::LUA_CHUNK_FAILED);
                         return Err(place(error, prompt.file(), Some(program.source_line())));
                     }

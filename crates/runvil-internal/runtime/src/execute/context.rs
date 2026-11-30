@@ -14,7 +14,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::atomic::AtomicU32;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use runvil_types::cancel::CancelHandle;
 use runvil_types::emitter::{Emitter, EventSink};
@@ -144,6 +144,43 @@ impl PromptState {
     /// The prompt's preludes are those of `run` whose Pack the prompt
     /// declares, in the prompt's declaration order, so a section installs
     /// no prelude of a Pack that only another prompt declares.
+    fn new_owned(
+        prompt: Arc<Prompt>,
+        models: &BTreeMap<ModelRole, ModelInfo>,
+        tools: ToolCatalog,
+        roster: Option<BTreeMap<PackId, RosterEntry>>,
+        mut preludes: Vec<Prelude>,
+        requirements: &mut Requirements,
+    ) -> Self {
+        let model_set = fill::fill_model_set(&prompt, None, models, requirements);
+        requirements.check_packs(&prompt, None, roster.as_ref());
+        let uses = prompt.frontmatter().uses();
+        let tool_set = ToolSet::new(
+            uses.iter().map(|entry| entry.id().clone()).collect(),
+            roster.unwrap_or_default(),
+            tools,
+        );
+        // Preserve the prompt's `uses:` declaration order while moving matching
+        // preludes out of `preludes` instead of cloning them.
+        let mut selected = Vec::new();
+        for entry in uses {
+            let mut i = 0;
+            while i < preludes.len() {
+                if preludes[i].pack() == entry.id() {
+                    selected.push(preludes.remove(i));
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        Self {
+            prompt,
+            tool_set: Arc::new(tool_set),
+            model_set: Arc::new(model_set),
+            preludes: selected.into(),
+        }
+    }
+
     fn new(
         prompt: Arc<Prompt>,
         linked: bool,
@@ -244,7 +281,7 @@ pub(crate) struct ChainState {
     /// The store this chain's `store` calls operate on: the one made with
     /// the run for the root chain, and the store of the chain it was
     /// forked from unless [`with_prompt`](Self::with_prompt) made it a new
-    /// one. `None` once [`release_store`](Self::release_store) let go of
+    /// one. `None` once [`release_ended`](Self::release_ended) let go of
     /// it at the chain's end, so a store is freed when the last chain that
     /// shared it has ended.
     store: Option<Arc<ChainStore>>,
@@ -292,22 +329,37 @@ impl ChainState {
         } = params;
         let mut requirements = Requirements::default();
         requirements.check_run(&models, &tools, packs.as_ref());
-        let sets = RunSets {
-            models: &models,
-            tools: &tools,
-            roster: packs.as_ref(),
-            preludes: &preludes,
-        };
         // The run's own prompt first, then each prompt it links in the
         // order of their names: the order the refusal notice lists their
-        // gaps in.
-        let own = Arc::new(PromptState::new(prompt, false, &sets, &mut requirements));
+        // gaps in. When no prompts are linked, move `tools`, `packs`, and
+        // `preludes` directly into the single `PromptState` without cloning.
+        let (own, prompts) = if prompt.linked().next().is_none() {
+            let own = Arc::new(PromptState::new_owned(
+                prompt,
+                &models,
+                tools,
+                packs,
+                preludes,
+                &mut requirements,
+            ));
+            let prompts = BTreeMap::from([(own.prompt.file().to_owned(), Arc::clone(&own))]);
+            (own, prompts)
+        } else {
+            let sets = RunSets {
+                models: &models,
+                tools: &tools,
+                roster: packs.as_ref(),
+                preludes: &preludes,
+            };
+            let own = Arc::new(PromptState::new(prompt, false, &sets, &mut requirements));
+            let mut prompts = BTreeMap::from([(own.prompt.file().to_owned(), Arc::clone(&own))]);
+            for linked in own.prompt.linked() {
+                let state = PromptState::new(Arc::clone(linked), true, &sets, &mut requirements);
+                prompts.insert(linked.file().to_owned(), Arc::new(state));
+            }
+            (own, prompts)
+        };
         let prompt = &own.prompt;
-        let mut prompts = BTreeMap::from([(prompt.file().to_owned(), Arc::clone(&own))]);
-        for linked in prompt.linked() {
-            let state = PromptState::new(Arc::clone(linked), true, &sets, &mut requirements);
-            prompts.insert(linked.file().to_owned(), Arc::new(state));
-        }
         let refusal = requirements.refusal(prompt);
         let events = EventSink::default();
         // The root chain - the main walk - is task `0`.
@@ -421,9 +473,7 @@ impl ChainState {
     pub(super) fn store(&self) -> crate::Result<&ChainStore> {
         self.store
             .as_deref()
-            .ok_or(crate::error::make_internal_error(
-                "a live chain holds its store",
-            ))
+            .ok_or_else(|| crate::error::make_internal_error("a live chain holds its store"))
     }
 
     /// Lets go of the chain's store and arguments at the chain's end. The
@@ -495,8 +545,8 @@ impl ChainState {
 
     /// The model set of the prompt this chain runs, shared with every
     /// section VM of that prompt.
-    pub(super) fn model_set(&self) -> Arc<ModelSet> {
-        Arc::clone(&self.prompt.model_set)
+    pub(super) fn model_set(&self) -> &Arc<ModelSet> {
+        &self.prompt.model_set
     }
 
     /// The refusal the run's first step fails with, or `None` when the
@@ -526,9 +576,13 @@ impl ChainState {
             }
             object => object,
         };
-        let mut ctx = self.clone();
-        ctx.args = Arc::new(args);
-        ctx
+        Self {
+            shared: Arc::clone(&self.shared),
+            prompt: Arc::clone(&self.prompt),
+            store: self.store.clone(),
+            reporting: self.reporting.clone(),
+            args: Arc::new(args),
+        }
     }
 
     /// The context the chain of an `execute` runs under: the prompt the
@@ -549,11 +603,13 @@ impl ChainState {
         made_for: ChainId,
     ) -> Option<Self> {
         let prompt = Arc::clone(self.shared.prompts.get(name)?);
-        let mut ctx = self.clone();
-        ctx.prompt = prompt;
-        ctx.args = Arc::new(args);
-        ctx.store = Some(ChainStore::new(made_for));
-        Some(ctx)
+        Some(Self {
+            shared: Arc::clone(&self.shared),
+            prompt,
+            store: Some(ChainStore::new(made_for)),
+            reporting: self.reporting.clone(),
+            args: Arc::new(args),
+        })
     }
 
     /// The context a spawned task chain runs under: an emitter stamping
@@ -562,12 +618,16 @@ impl ChainState {
     /// count only its own rounds.
     #[must_use]
     pub(super) fn with_task(&self, task: TaskId, turns: Arc<AtomicU32>) -> Self {
-        let mut ctx = self.clone();
-        ctx.reporting = ReportingHandles {
-            emitter: Arc::new(self.reporting.emitter.for_task(task)),
-            turns,
-        };
-        ctx
+        Self {
+            shared: Arc::clone(&self.shared),
+            prompt: Arc::clone(&self.prompt),
+            store: self.store.clone(),
+            reporting: ReportingHandles {
+                emitter: Arc::new(self.reporting.emitter.for_task(task)),
+                turns,
+            },
+            args: Arc::clone(&self.args),
+        }
     }
 
     /// The borrowed VM-setup inputs of one section entry, sourcing
@@ -601,10 +661,15 @@ impl ChainState {
     /// section entry's hierarchical id, the entering chain's task id, and
     /// the section name. A task's first entry sets `index` at its own call
     /// site.
-    pub(super) fn section_sys(&self, id: &str, task_id: &TaskId, section_name: &str) -> SectionSys {
+    pub(super) fn section_sys(
+        &self,
+        id: String,
+        task_id: &TaskId,
+        section_name: &str,
+    ) -> SectionSys {
         SectionSys {
             when: Arc::clone(&self.shared.when),
-            id: id.to_owned(),
+            id,
             taskid: task_id.clone(),
             section_name: section_name.to_owned(),
             section_count: self.prompt.section_count(),
@@ -617,8 +682,9 @@ impl ChainState {
 /// One shared empty JSON object installed in place of an ended chain's
 /// `args` so dropping the chain's payload allocates nothing.
 fn empty_args() -> Arc<serde_json::Value> {
-    static EMPTY: OnceLock<Arc<serde_json::Value>> = OnceLock::new();
-    Arc::clone(EMPTY.get_or_init(|| Arc::new(serde_json::Value::Object(serde_json::Map::new()))))
+    static EMPTY: LazyLock<Arc<serde_json::Value>> =
+        LazyLock::new(|| Arc::new(serde_json::Value::Object(serde_json::Map::new())));
+    Arc::clone(&EMPTY)
 }
 
 impl fmt::Debug for ChainState {
@@ -751,7 +817,7 @@ mod tests {
 
     /// The `sys.section_count` a section of `ctx`'s prompt reads.
     fn section_count(ctx: &ChainState) -> usize {
-        ctx.section_sys("0.0", &TaskId::from(ChainId::root()), "Only")
+        ctx.section_sys("0.0".to_owned(), &TaskId::from(ChainId::root()), "Only")
             .section_count
     }
 
@@ -1037,7 +1103,7 @@ mod tests {
             .with_prompt("prompt", json!({}), ChainId::root().child(0))
             .expect("the run holds its own prompt under its name");
         assert!(
-            Arc::ptr_eq(&ctx.model_set(), &back.model_set()),
+            Arc::ptr_eq(ctx.model_set(), back.model_set()),
             "a fork onto the run's own prompt finds the replaced set"
         );
     }

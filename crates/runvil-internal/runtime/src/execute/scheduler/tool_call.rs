@@ -96,7 +96,7 @@ fn make_unbound_tool_call_error(tool_set: &ToolSet, name: &str) -> Error {
         .iter()
         .map(|info| &info.id)
         .collect();
-    ids.sort();
+    ids.sort_unstable();
     let ids: Vec<String> = ids.into_iter().map(ToString::to_string).collect();
     error::make_unbound_tool_error(name, &ids)
 }
@@ -220,22 +220,22 @@ impl ChainOps<'_> {
         &mut self,
         outcome: AdhocToolOutcome,
     ) -> Result<()> {
-        let chain = &mut *self.chain;
-        let emitter = Arc::clone(chain.ctx.emitter());
-        let section = chain.section_name().to_owned();
-        let call = chain.frame_mut()?.pop_adhoc_call().ok_or_else(|| {
+        let call = self.chain.frame_mut()?.pop_adhoc_call().ok_or_else(|| {
             error::make_internal_error("an adhoc tool's completion closes the call that opened it")
         })?;
+        let chain = &*self.chain;
+        let emitter = chain.ctx.emitter();
+        let section = chain.section_name();
         let answer = match outcome {
             AdhocToolOutcome::Returned(text) => {
-                emitter.report(&section, event_lifecycle::TOOL_CALL_SUCCEEDED);
+                emitter.report(section, event_lifecycle::TOOL_CALL_SUCCEEDED);
                 let (text, trust) = if call.listing {
                     (chain.ctx.nonce().wrap(&text), OutputTrust::Untrusted)
                 } else {
                     (text, OutputTrust::Trusted)
                 };
                 emitter.tool_result(
-                    &section,
+                    section,
                     call.report.turn,
                     call.call_id.as_deref().unwrap_or(""),
                     &call.alias,
@@ -247,11 +247,11 @@ impl ChainOps<'_> {
                 Ok(ToolCallOutcome::Plain(text))
             }
             AdhocToolOutcome::BadReturn(failure) => {
-                emitter.report(&section, event_lifecycle::TOOL_CALL_FAILED);
+                emitter.report(section, event_lifecycle::TOOL_CALL_FAILED);
                 Err(failure)
             }
             AdhocToolOutcome::Raised => {
-                emitter.report(&section, event_lifecycle::TOOL_CALL_FAILED);
+                emitter.report(section, event_lifecycle::TOOL_CALL_FAILED);
                 Ok(ToolCallOutcome::Plain(String::new()))
             }
         };
@@ -321,11 +321,17 @@ impl ChainOps<'_> {
     /// sets, a run catalog tool's or an adhoc tool's: from its frozen sets
     /// once the section froze them, with both discovery tools' ids when
     /// they are rendered, and from its live offers of both kinds before.
-    fn section_call_counts(&mut self) -> Result<ToolCallCounts> {
+    fn section_call_counts(&mut self) -> Result<&ToolCallCounts> {
         let chain = &mut *self.chain;
+        if chain.frame()?.frozen_counts().is_some() {
+            return chain
+                .frame()?
+                .frozen_counts()
+                .ok_or_else(|| error::make_internal_error("frozen tool counts were just checked"));
+        }
         let vm = chain.frame()?.vm();
         let tool_set = chain.ctx.tool_set();
-        let ids = if let Some(frozen) = vm.rendered_ids() {
+        let (ids, frozen) = if let Some(frozen) = vm.rendered_ids() {
             let mut ids = Vec::with_capacity(frozen.len());
             for tool in frozen {
                 let seeded = DiscoveryTool::of(&tool).is_some()
@@ -335,18 +341,19 @@ impl ChainOps<'_> {
                     ids.push(tool);
                 }
             }
-            ids
+            (ids, true)
         } else {
             let (offers, adhoc) = (vm.offers(), vm.adhoc_tools());
             let static_tools = current_static_set(tool_set, offers, adhoc)?;
             let dynamic_tools = current_dynamic_set(tool_set, offers, adhoc, &static_tools)?;
-            static_tools
+            let ids = static_tools
                 .iter()
                 .chain(&dynamic_tools)
                 .map(|tool| tool.id().clone())
-                .collect()
+                .collect();
+            (ids, false)
         };
-        chain.frame_mut()?.tool_call_counts(&ids)
+        chain.frame_mut()?.tool_call_counts(&ids, frozen)
     }
 
     /// Fills `slot` of the batch the chain is parked on with a landed
@@ -435,7 +442,7 @@ impl ChainOps<'_> {
         site: CallSite,
     ) -> Result<Dispatched> {
         match self.tool_route(alias, &site)? {
-            ToolRoute::Adhoc(binding) => self.prepare_adhoc_call(&binding, args, &site),
+            ToolRoute::Adhoc(binding) => self.prepare_adhoc_call(&binding, args, site),
             ToolRoute::Discovery(binding) => self.prepare_discovery_call(&binding, args, site),
             ToolRoute::Catalog(binding) => {
                 self.prepare_catalog_call(binding, args, site)?;
@@ -452,20 +459,23 @@ impl ChainOps<'_> {
         &mut self,
         binding: &ToolBinding,
         args: serde_json::Value,
-        site: &CallSite,
+        site: CallSite,
     ) -> Result<Dispatched> {
         let report = ScriptReport {
-            turn: self.call_turn(site),
+            turn: self.call_turn(&site),
         };
-        let counts = self.section_call_counts()?;
         // The attempt counts at dispatch, before the handler runs, so a
         // handler that then fails still counts.
         let counted = binding.id().to_string();
-        counts.increment(&counted)?;
+        self.section_call_counts()?.increment(&counted)?;
+        let call_id = match site {
+            CallSite::Script => None,
+            CallSite::Model { call_id, .. } | CallSite::Batch { call_id, .. } => Some(call_id),
+        };
         self.chain.frame_mut()?.push_adhoc_call(AdhocCall {
             tool: binding.id().clone(),
             alias: binding.alias().to_owned(),
-            call_id: site.call_id().map(str::to_owned),
+            call_id,
             report,
             listing: false,
         });
@@ -496,9 +506,15 @@ impl ChainOps<'_> {
         site: CallSite,
     ) -> Result<Dispatched> {
         let tool = DiscoveryTool::of(binding.id());
-        let frozen = self.chain.frame()?.vm().messages().rendered_tools().ok_or(
-            error::make_internal_error("a model call's section holds its frozen sets"),
-        )?;
+        let frozen = self
+            .chain
+            .frame()?
+            .vm()
+            .messages()
+            .rendered_tools()
+            .ok_or_else(|| {
+                error::make_internal_error("a model call's section holds its frozen sets")
+            })?;
         let discovered = match tool {
             Some(DiscoveryTool::Search) => search(&frozen, &args)?,
             Some(DiscoveryTool::Call) => reach(&frozen, args),
@@ -561,7 +577,7 @@ impl ChainOps<'_> {
     ) -> Result<Dispatched> {
         let adhoc = self.chain.frame()?.vm().adhoc_tools().by_id(target.id())?;
         if let Some(adhoc) = adhoc {
-            return self.prepare_adhoc_call(&adhoc, args, &site);
+            return self.prepare_adhoc_call(&adhoc, args, site);
         }
         self.prepare_catalog_call(target, args, site)?;
         Ok(Dispatched::Issued)
@@ -585,11 +601,10 @@ impl ChainOps<'_> {
         let report = ScriptReport {
             turn: self.call_turn(&site),
         };
-        let counts = self.section_call_counts()?;
         // The attempt counts at dispatch - before the tool runs, so a
         // canceled dispatch still counts.
         let counted = binding.id().to_string();
-        counts.increment(&counted)?;
+        self.section_call_counts()?.increment(&counted)?;
         let prompt = self.prompt();
         let chain = &*self.chain;
         let frame = chain.frame()?;
@@ -614,7 +629,7 @@ impl ChainOps<'_> {
             .scope()?
             .spawn(
                 chain.access()?,
-                prompt_origin(&prompt, &binding.id().to_string(), chain.blocks(&prompt)),
+                prompt_origin(&prompt, &counted, chain.blocks(&prompt)),
             )
             .map_err(|cause| error::make_files_error(&cause))?;
         let effect = Effect::ToolCall {

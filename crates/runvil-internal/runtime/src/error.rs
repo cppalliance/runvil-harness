@@ -15,11 +15,8 @@
 //! [`Error::with_cause`].
 
 use std::borrow::Cow;
+use std::fmt::Write as _;
 
-#[cfg(test)]
-pub(crate) use runvil_lua::{
-    make_context_exhausted_error, make_lua_quota_error, make_tool_loop_exhausted_error,
-};
 pub(crate) use runvil_lua::{
     make_internal_error, make_lua_runtime_error, make_task_canceled_error,
     make_task_consumed_error, make_task_not_found_error, make_task_not_owned_error,
@@ -100,15 +97,17 @@ pub(crate) fn make_call_depth_exceeded_error(cap: usize) -> Error {
 /// `prompts:` key holds. The dispatch's answer, so an author `pcall`
 /// catches it.
 pub(crate) fn make_prompt_not_listed_error(name: &str, file: &str, listed: &[String]) -> Error {
-    let lists = if listed.is_empty() {
-        "no prompt".to_owned()
+    let mut message = format!("prompt `{name}` is not listed: `{file}` lists ");
+    if let Some((first, rest)) = listed.split_first() {
+        let _ = write!(&mut message, "`{first}`");
+        for item in rest {
+            let _ = write!(&mut message, ", `{item}`");
+        }
     } else {
-        let names: Vec<String> = listed.iter().map(|name| format!("`{name}`")).collect();
-        names.join(", ")
-    };
-    make_lua_runtime_error(format!(
-        "prompt `{name}` is not listed: `{file}` lists {lists} under `prompts:`"
-    ))
+        message.push_str("no prompt");
+    }
+    message.push_str(" under `prompts:`");
+    make_lua_runtime_error(message)
 }
 
 /// An `execute` of the prompt `name`, which the calling chain's prompt
@@ -174,9 +173,18 @@ pub(crate) fn make_files_error(cause: &runvil_vfs::VfsError) -> Error {
 }
 
 /// One store operation's failure: the store's code and facts, and the
-/// model-facing message rendered with the operation for its wording.
+/// model-facing message rendered with the operation's wording.
+pub(crate) fn make_store_op_kind_error(is_glob: bool, cause: &runvil_vfs::VfsError) -> Error {
+    runvil_lua::make_store_failure_error(
+        cause,
+        crate::lua::store_error_message_for_glob(is_glob, cause),
+    )
+}
+
+/// One store operation's failure, taking the full [`VfsOp`](runvil_vfs::VfsOp).
+#[cfg(test)]
 pub(crate) fn make_store_op_error(op: &runvil_vfs::VfsOp, cause: &runvil_vfs::VfsError) -> Error {
-    runvil_lua::make_store_failure_error(cause, crate::lua::store_error_message(op, cause))
+    make_store_op_kind_error(matches!(op, runvil_vfs::VfsOp::Glob { .. }), cause)
 }
 
 /// Two execution identities that claimed one store path: `detail` is the

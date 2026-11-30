@@ -22,7 +22,7 @@
 //! However a task stops being live, its inbox goes with it, so a long run
 //! keeps no message that no chain can read.
 
-use std::sync::Arc;
+use std::borrow::Cow;
 
 use runvil_types::error::{ErrorCode, place};
 use runvil_types::event::Event;
@@ -48,35 +48,44 @@ impl Scheduler {
     /// task's chain is aborted before it can end - or when the woken owner
     /// has no suspended block.
     pub(super) fn complete_task(&mut self, id: ChainIndex, outcome: Result<String>) -> Result<()> {
-        let chain = &self.chains[id];
-        let task = chain.task.clone();
-        // The terminal is the task's own last word, stamped with its task.
-        let emitter = Arc::clone(chain.ctx.emitter());
         let succeeded = outcome.is_ok();
-        let Some(entry) = self.tasks.complete(&task, outcome) else {
-            return Err(error::make_internal_error(
-                "a task chain's end implies its entry",
-            ));
+        let owner = {
+            let chain = &self.chains[id];
+            let Some(entry) = self.tasks.complete(&chain.task, outcome) else {
+                return Err(error::make_internal_error(
+                    "a task chain's end implies its entry",
+                ));
+            };
+            let owner = entry.owner;
+            // The terminal is the task's own last word, stamped with its task.
+            chain
+                .ctx
+                .emitter()
+                .emit(&entry.target, |section, provenance| {
+                    let task = chain.task.clone();
+                    if succeeded {
+                        Event::TaskSucceeded {
+                            section,
+                            provenance,
+                            task,
+                        }
+                    } else {
+                        Event::TaskFailed {
+                            section,
+                            provenance,
+                            task,
+                        }
+                    }
+                });
+            self.inboxes.discard(&chain.task);
+            owner
         };
-        let owner = entry.owner;
-        emitter.emit(&entry.target, |section, provenance| {
-            let task = task.clone();
-            if succeeded {
-                Event::TaskSucceeded {
-                    section,
-                    provenance,
-                    task,
-                }
-            } else {
-                Event::TaskFailed {
-                    section,
-                    provenance,
-                    task,
-                }
-            }
-        });
-        self.inboxes.discard(&task);
-        self.wake_waiter(owner, &task)
+        if !self.chains.end_wait_for_chain(owner, id) {
+            return Ok(());
+        }
+        let task = self.chains[id].task.clone();
+        let delivery = self.deliver(task);
+        self.wake_from_wait(owner, Ok(crate::lua::Answer::JoinAny(delivery)))
     }
 
     /// Holds the run to its idle cap once `replied` went idle: when more
@@ -93,13 +102,12 @@ impl Scheduler {
     /// name the cap as the reason, so a debug trace line does.
     pub(super) fn close_past_idle_cap(&mut self, replied: &TaskId) {
         let cap = self.ctx.limits().max_idle_tasks;
-        let Some(task) = self
-            .tasks
-            .idle_longest_past(cap, replied, |owner| self.chains[owner].task.clone())
-        else {
+        let Some(task) = self.tasks.idle_longest_past(cap, replied, |owner| {
+            Cow::Borrowed(&self.chains[owner].task)
+        }) else {
             return;
         };
-        let Some((backing, target)) = self.tasks.close(&task) else {
+        let Some(backing) = self.tasks.close(&task) else {
             return;
         };
         tracing::debug!(
@@ -122,7 +130,7 @@ impl Scheduler {
         for chain in chains.into_iter().rev() {
             self.abandon_owned_tasks(chain, AbandonReason::OwnerReturned);
         }
-        self.end_backing(backing, &target, move |section, provenance| {
+        self.end_backing(backing, &task.clone(), move |section, provenance| {
             Event::TaskSucceeded {
                 section,
                 provenance,
@@ -233,17 +241,16 @@ impl Scheduler {
         let mut leaked = Vec::new();
         for task in self.tasks.live_all(owner) {
             let idle = self.tasks.owned(owner, &task).is_ok_and(TaskEntry::is_idle);
-            let Some((backing, target)) = self.tasks.stop(&task, Stop::Abandoned) else {
+            let Some(backing) = self.tasks.stop(&task, Stop::Abandoned) else {
                 continue;
             };
-            let chain_backed = self.end_backing(backing, &target, |section, provenance| {
-                Event::TaskAbandoned {
+            let chain_backed =
+                self.end_backing(backing, &task, |section, provenance| Event::TaskAbandoned {
                     section,
                     provenance,
                     task: task.clone(),
                     reason,
-                }
-            });
+                });
             if chain_backed && !idle {
                 leaked.push(task);
             }
@@ -257,8 +264,8 @@ impl Scheduler {
     /// path a cancel, an abandonment, and the idle cap's close share: an
     /// internal timer's effect is aborted and reports nothing; a chain's
     /// inbox is dropped with any message still in it, the chain aborts with
-    /// everything it owns, then `terminal` fires under `target`. The idle
-    /// cap's close abandons the closed task's live tasks as
+    /// everything it owns, then `terminal` fires under the task's target. The
+    /// idle cap's close abandons the closed task's live tasks as
     /// `owner_returned` before it gets here, so its abort abandons none.
     /// The backing ends first, so anything it owned reports before the
     /// task's own terminal event, which is the last word on it. A task still
@@ -268,7 +275,7 @@ impl Scheduler {
     pub(super) fn end_backing(
         &mut self,
         backing: TaskBacking,
-        target: &str,
+        task: &TaskId,
         terminal: impl FnOnce(String, Provenance) -> Event,
     ) -> bool {
         let chain = match backing {
@@ -278,16 +285,13 @@ impl Scheduler {
                 return false;
             }
         };
-        // The terminal is stamped with the stopped task's own provenance:
-        // its backing chain's emitter, taken before the abort clears the
-        // chain's state. A task that was never admitted (still queued for
-        // a slot) has no start event, so it reports no terminal either.
+        // A task that was never admitted (still queued for a slot) has no
+        // start event, so it reports no terminal either.
         let admitted = !self.admission.is_queued(chain);
-        let emitter = Arc::clone(self.chains[chain].ctx.emitter());
         self.inboxes.discard(&self.chains[chain].task);
         self.abort_subtree(chain);
-        if admitted {
-            emitter.emit(target, terminal);
+        if admitted && let Some(target) = self.tasks.target_of(task) {
+            self.chains[chain].ctx.emitter().emit(target, terminal);
         }
         true
     }

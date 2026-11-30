@@ -112,70 +112,67 @@ pub(super) fn report_model_turn(
     completion: Completion,
     origin: ReplyOrigin,
 ) -> (CompletionResult, Served) {
-    let metrics = completion.metrics().cloned();
-    let model = completion.model().to_owned();
-    let thinking = completion
-        .reasoning_content()
-        .filter(|text| !text.is_empty())
-        .map(str::to_owned);
-    let finish_reason = completion.finish_reason().map(str::to_owned);
+    let detail::CompletionParts {
+        result: outcome,
+        model,
+        finish_reason,
+        reasoning_content,
+        metrics,
+        raw,
+        metadata_diagnostics,
+    } = detail::completion_into_parts(completion);
     if emitter.captures_debug() {
         // A completion no broker attached a raw exchange to still reports
         // its pair, with `null` bodies, so the caller can pair every round.
-        let (request, response) = completion
-            .raw()
-            .map_or((serde_json::Value::Null, serde_json::Value::Null), |raw| {
-                (raw.request().clone(), raw.response().clone())
-            });
+        let (request, response) = raw.map_or((Value::Null, Value::Null), |raw| {
+            detail::raw_exchange_into_parts(raw)
+        });
         emitter.request(section, turn, request);
         emitter.response(
             section,
             turn,
             response,
             finish_reason.clone(),
-            completion.reasoning_content().map(str::to_owned),
+            reasoning_content.clone(),
         );
     }
     emitter.report(section, event_lifecycle::MODEL_TURN_COMPLETED);
-    for message in completion.metadata_diagnostics() {
+    for message in metadata_diagnostics {
         emitter.emit(section, |section, provenance| {
             Event::ModelMetadataDegraded {
                 section,
                 provenance,
                 turn,
-                message: message.clone(),
+                message,
             }
         });
     }
     // The content reports a transcript is built from: the
     // thinking side channel first, then the reply, each with the round,
     // the model, and the metrics.
-    if let Some(thinking) = &thinking {
+    if let Some(thinking) = reasoning_content.as_deref().filter(|text| !text.is_empty()) {
         emitter.thinking(section, turn, round, &model, thinking);
+    }
+    if let CompletionResult::Text(text) = &outcome {
+        if finish_reason.as_deref() == Some("length") {
+            emitter.report(section, event_lifecycle::MODEL_TURN_TRUNCATED);
+        }
+        emitter.assistant_reply(
+            section,
+            turn,
+            round,
+            text,
+            finish_reason.as_deref(),
+            &model,
+            metrics.as_ref(),
+            origin,
+        );
     }
     let served = Served {
         finish_reason,
         model,
         metrics,
     };
-    let outcome = detail::completion_into_result(completion);
-    if let CompletionResult::Text(text) = &outcome {
-        if served.finish_reason.as_deref() == Some("length") {
-            emitter.report(section, event_lifecycle::MODEL_TURN_TRUNCATED);
-        }
-        let finish_reason = served.finish_reason.as_deref();
-        let metrics = served.metrics.as_ref();
-        emitter.assistant_reply(
-            section,
-            turn,
-            round,
-            text,
-            finish_reason,
-            &served.model,
-            metrics,
-            origin,
-        );
-    }
     (outcome, served)
 }
 

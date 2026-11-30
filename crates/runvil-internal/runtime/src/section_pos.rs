@@ -29,6 +29,11 @@ impl SlicePath {
         Self(path)
     }
 
+    /// Builds a slice path directly from its top-down ancestor indices.
+    pub(crate) fn from_indices(indices: Vec<usize>) -> Self {
+        Self(indices)
+    }
+
     /// Each ancestor's index, from the top level down.
     pub(crate) fn indices(&self) -> &[usize] {
         &self.0
@@ -91,6 +96,7 @@ impl SectionPos {
     }
 
     /// The next sibling.
+    #[cfg(test)]
     pub(crate) fn next(&self) -> SectionPos {
         SectionPos {
             slice: self.slice.clone(),

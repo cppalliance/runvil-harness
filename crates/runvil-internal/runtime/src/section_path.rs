@@ -18,6 +18,8 @@
 //! section is a miss, and its error says where the lookup looked and lists
 //! the sections available at that level when any exist.
 
+use std::fmt::Write as _;
+
 use runvil_markdown::{Steps, escape_title, split};
 
 use crate::prompt::{Prompt, Section, detail};
@@ -289,20 +291,14 @@ fn make_not_found_error(
             format!("{searched} has no {wanted} `{title}`")
         }
     };
-    let available = available_sections(prompt, searched, wanted);
-    let message = if available.is_empty() {
-        format!("section `{}` not found: {looked}", given.trim())
-    } else {
-        let names = available
-            .into_iter()
-            .map(|name| format!("`{name}`"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        format!(
-            "section `{}` not found: {looked}; available: {names}",
-            given.trim()
-        )
-    };
+    let mut message = format!("section `{}` not found: {looked}", given.trim());
+    let mut available = available_sections(prompt, searched, wanted);
+    if let Some(first) = available.next() {
+        let _ = write!(&mut message, "; available: `{first}`");
+        for name in available {
+            let _ = write!(&mut message, ", `{name}`");
+        }
+    }
     error::make_lua_runtime_error(message)
 }
 
@@ -313,7 +309,7 @@ fn available_sections<'a>(
     prompt: &'a Prompt,
     searched: Option<&SectionPos>,
     wanted: Wanted,
-) -> Vec<&'a str> {
+) -> impl Iterator<Item = &'a str> {
     let (slice, skip): (&[Section], Option<SectionIndex>) = match searched {
         None => (detail::sections(prompt), None),
         Some(pos) => match wanted {
@@ -324,11 +320,10 @@ fn available_sections<'a>(
     slice
         .iter()
         .enumerate()
-        .filter(|(index, section)| {
+        .filter(move |(index, section)| {
             Some(SectionIndex::new(*index)) != skip && !section.name().is_empty()
         })
         .map(|(_, section)| section.name())
-        .collect()
 }
 
 #[cfg(test)]

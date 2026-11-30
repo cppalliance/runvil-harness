@@ -72,11 +72,12 @@ impl Scheduler {
         tasks: NonEmpty<TaskId>,
     ) -> Result<()> {
         match self.tasks.first_deliverable(id, &tasks) {
-            Ok(Some(task)) => {
+            Ok(Some(index)) => {
+                let task = tasks.into_vec().swap_remove(index);
                 if self.tasks.is_canceled_timer(&task) {
                     return self.answer_inline(id, Err(crate::Error::canceled()));
                 }
-                let delivery = self.deliver(&task);
+                let delivery = self.deliver(task);
                 self.answer_inline(id, Ok(Answer::JoinAny(delivery)))
             }
             Ok(None) => {
@@ -99,19 +100,17 @@ impl Scheduler {
     /// The delivery is the join: everything the task did happens before the
     /// owner's next step, so its store writes - a canceled task's partial
     /// writes included - are visible from the very next operation.
-    pub(super) fn deliver(&mut self, task: &TaskId) -> TaskDelivery {
-        let reply_clock = self.tasks.take_reply_clock(task);
-        if let Some(owner) = self.tasks.owner_of(task) {
+    pub(super) fn deliver(&mut self, task: TaskId) -> TaskDelivery {
+        let reply_clock = self.tasks.take_reply_clock(&task);
+        if let Some(owner) = self.tasks.owner_of(&task) {
             if let Some(snapshot) = reply_clock {
                 self.join_task_snapshot(owner, &snapshot);
             } else {
-                self.join_task(owner, task);
+                self.join_task(owner, &task);
             }
         }
-        TaskDelivery {
-            task: task.clone(),
-            outcome: self.tasks.take_delivery(task),
-        }
+        let outcome = self.tasks.take_delivery(&task);
+        TaskDelivery { task, outcome }
     }
 
     /// Wakes `task`'s owner if it is parked on a set containing `task`:
@@ -121,7 +120,7 @@ impl Scheduler {
         if !self.chains[owner].end_wait_for(task) {
             return Ok(());
         }
-        let delivery = self.deliver(task);
+        let delivery = self.deliver(task.clone());
         self.wake_from_wait(owner, Ok(Answer::JoinAny(delivery)))
     }
 
@@ -242,13 +241,11 @@ impl Scheduler {
     /// state is left as it is.
     fn cancel_task(&mut self, caller: ChainIndex, task: &TaskId) -> Result<()> {
         self.tasks.owned(caller, task)?;
-        if let Some((backing, target)) = self.tasks.stop(task, Stop::Canceled) {
-            self.end_backing(backing, &target, |section, provenance| {
-                Event::TaskCanceled {
-                    section,
-                    provenance,
-                    task: task.clone(),
-                }
+        if let Some(backing) = self.tasks.stop(task, Stop::Canceled) {
+            self.end_backing(backing, task, |section, provenance| Event::TaskCanceled {
+                section,
+                provenance,
+                task: task.clone(),
             });
         }
         Ok(())

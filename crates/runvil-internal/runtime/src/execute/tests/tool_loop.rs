@@ -49,7 +49,7 @@ fn tool_loop_gives_up_after_exactly_the_configured_cap() {
     let error = trace.error();
     assert_eq!(
         error,
-        &placed(crate::error::make_tool_loop_exhausted_error(), 13)
+        &placed(runvil_lua::make_tool_loop_exhausted_error(), 13)
     );
     assert_eq!(
         gateway.call_count(),
@@ -105,7 +105,7 @@ fn tool_loop_uses_the_default_cap_when_unspecified() {
     let error = trace.error();
     assert_eq!(
         error,
-        &placed(crate::error::make_tool_loop_exhausted_error(), 12)
+        &placed(runvil_lua::make_tool_loop_exhausted_error(), 12)
     );
     assert_eq!(gateway.call_count(), 24);
 }
@@ -126,7 +126,7 @@ fn the_ceiling_caps_a_larger_declared_cap() {
         .run();
     assert_eq!(
         trace.error(),
-        &placed(crate::error::make_tool_loop_exhausted_error(), 13)
+        &placed(runvil_lua::make_tool_loop_exhausted_error(), 13)
     );
     assert_eq!(gateway.call_count(), 10);
 }
@@ -251,7 +251,7 @@ fn repeated_calls_to_a_failing_tool_exit_at_the_iteration_cap() {
     let error = trace.error();
     assert_eq!(
         error,
-        &placed(crate::error::make_tool_loop_exhausted_error(), 13)
+        &placed(runvil_lua::make_tool_loop_exhausted_error(), 13)
     );
     assert_eq!(
         gateway.call_count(),

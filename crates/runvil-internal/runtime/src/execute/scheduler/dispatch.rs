@@ -379,14 +379,15 @@ impl ChainOps<'_> {
                 line,
             )
         })?);
+        let kind = super::effects::StoreOp::from_op(&op);
         let effect = Effect::Vfs {
             asker: VfsAsker::Lua {
                 store: held.made_for.clone(),
             },
             access: view,
-            op: op.clone(),
+            op,
         };
-        self.issue(effect, Continuation::Vfs(op));
+        self.issue(effect, Continuation::Vfs(kind));
         Ok(())
     }
 }

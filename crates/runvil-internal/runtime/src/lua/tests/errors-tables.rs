@@ -72,7 +72,7 @@ fn an_engine_failure_answered_through_the_envelope_is_the_table_its_code_names()
     );
     assert_eq!(
         caught_engine_failure(
-            crate::error::make_context_exhausted_error("precheck"),
+            runvil_lua::make_context_exhausted_error("precheck"),
             &["code", "reason"]
         ),
         format!(

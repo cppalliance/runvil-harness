@@ -20,9 +20,9 @@
 //! applies each admission it plans - the chain's parked state, the ready
 //! queue, the start event, and the messages reported after it.
 
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::num::NonZeroUsize;
-use std::sync::Arc;
 
 use runvil_types::event::Event;
 
@@ -41,9 +41,10 @@ use super::{ChainIndex, Scheduler};
 /// the slot.
 #[derive(Debug)]
 pub(super) struct SpawnRecord {
-    /// The chain's own `args`, when `opts.args` gave them, reported in
-    /// the start event.
-    pub(super) args: Option<serde_json::Value>,
+    /// Whether `opts.args` gave the chain its own `args`, so the start event
+    /// reports the chain's `args` at admission without duplicating the JSON
+    /// payload while queued.
+    pub(super) has_own_args: bool,
     /// The spawner's section at spawn, reported as the start event's
     /// section: a task admitted after its spawner moved on still reports
     /// where it was spawned, not where the spawner is now.
@@ -169,18 +170,18 @@ impl Admission {
     /// pass leaves admission as it found it: both queues, the holders, and
     /// the given-back slots.
     fn plan(&mut self, tree: &ChainTree<'_>) -> Result<Vec<Admit>> {
-        let mut admitted = Vec::new();
         if self.resuming.is_empty() && self.spawned.is_empty() {
-            return Ok(admitted);
+            return Ok(Vec::new());
         }
-        let mut holding = self.holding.clone();
-        let mut gave_back = self.gave_back.clone();
-        let mut used = slots_in_use(&holding, tree);
-        let mut resuming = VecDeque::new();
+        // Phase 1: plan and validate without mutating `self`, so a failure
+        // leaves admission untouched without cloning `holding` or `gave_back`.
+        let mut used = slots_in_use(&self.holding, tree);
+        let mut resumed: Vec<(ChainIndex, ChainIndex)> = Vec::new();
+        let mut kept_resuming: VecDeque<ChainIndex> = VecDeque::new();
         for &id in &self.resuming {
-            let holder = slot_holder(&gave_back, id);
+            let holder = slot_holder(&self.gave_back, id);
             if !can_admit(&used, tree, holder) {
-                resuming.push_back(id);
+                kept_resuming.push_back(id);
                 continue;
             }
             if !matches!(tree.kind(holder), ChainKind::Task) || self.is_queued(holder) {
@@ -188,44 +189,55 @@ impl Admission {
                     "a resumed chain's slots belong to an admitted task",
                 ));
             }
-            holding.insert(holder);
-            gave_back.remove(&id);
             count_slot(&mut used, tree, holder);
+            resumed.push((id, holder));
+        }
+        let mut started_order: Vec<usize> = Vec::new();
+        if !self.spawned.is_empty() {
+            let mut ranked: Vec<(Reverse<usize>, usize)> = self
+                .spawned
+                .iter()
+                .enumerate()
+                .map(|(queue_index, (id, _))| (Reverse(tree.ancestors(*id).count()), queue_index))
+                .collect();
+            ranked.sort_unstable();
+            for (_, queue_index) in ranked {
+                let id = self.spawned[queue_index].0;
+                if !can_admit(&used, tree, id) {
+                    continue;
+                }
+                if !matches!(tree.kind(id), ChainKind::Task) {
+                    return Err(error::make_internal_error("a queued chain backs a task"));
+                }
+                count_slot(&mut used, tree, id);
+                started_order.push(queue_index);
+            }
+        }
+        if resumed.is_empty() && started_order.is_empty() {
+            return Ok(Vec::new());
+        }
+        // Phase 2: commit atomically (infallible).
+        let mut admitted = Vec::with_capacity(resumed.len() + started_order.len());
+        for (id, holder) in resumed {
+            self.holding.insert(holder);
+            self.gave_back.remove(&id);
             admitted.push(Admit::Resumed(id));
         }
-        let mut order: Vec<usize> = (0..self.spawned.len()).collect();
-        order.sort_by_key(|&queue_index| {
-            let id = self.spawned[queue_index].0;
-            (std::cmp::Reverse(tree.ancestors(id).count()), queue_index)
-        });
-        let mut started_order = Vec::new();
-        for queue_index in order {
-            let id = self.spawned[queue_index].0;
-            if !can_admit(&used, tree, id) {
-                continue;
+        self.resuming = kept_resuming;
+        if !started_order.is_empty() {
+            let mut remaining: Vec<Option<(ChainIndex, SpawnRecord)>> =
+                std::mem::take(&mut self.spawned)
+                    .into_iter()
+                    .map(Some)
+                    .collect();
+            for queue_index in started_order {
+                if let Some((id, record)) = remaining[queue_index].take() {
+                    self.holding.insert(id);
+                    admitted.push(Admit::Started(id, record));
+                }
             }
-            if !matches!(tree.kind(id), ChainKind::Task) {
-                return Err(error::make_internal_error("a queued chain backs a task"));
-            }
-            holding.insert(id);
-            count_slot(&mut used, tree, id);
-            started_order.push(queue_index);
+            self.spawned = remaining.into_iter().flatten().collect();
         }
-        let mut remaining: Vec<Option<(ChainIndex, SpawnRecord)>> =
-            std::mem::take(&mut self.spawned)
-                .into_iter()
-                .map(Some)
-                .collect();
-        for queue_index in started_order {
-            if let Some((id, record)) = remaining[queue_index].take() {
-                admitted.push(Admit::Started(id, record));
-            }
-        }
-        let spawned: VecDeque<_> = remaining.into_iter().flatten().collect();
-        self.resuming = resuming;
-        self.spawned = spawned;
-        self.holding = holding;
-        self.gave_back = gave_back;
         Ok(admitted)
     }
 
@@ -280,19 +292,7 @@ impl Admission {
     /// its slow children.
     pub(super) fn reclaim_for_timer(&mut self, id: ChainIndex, tree: &ChainTree<'_>) {
         self.resuming.retain(|queued| *queued != id);
-        match tree.kind(id) {
-            ChainKind::Root => {}
-            ChainKind::Task => {
-                if !self.is_queued(id) {
-                    self.holding.insert(id);
-                }
-            }
-            ChainKind::Call { .. } => {
-                if let Some(holder) = self.gave_back.remove(&id) {
-                    self.holding.insert(holder);
-                }
-            }
-        }
+        self.reclaim_slots_for_timer(id, tree);
     }
 
     /// Removes `id` from `resuming` and reclaims its slots unconditionally
@@ -307,8 +307,26 @@ impl Admission {
             return false;
         };
         self.resuming.remove(pos);
-        self.reclaim_for_timer(id, tree);
+        self.reclaim_slots_for_timer(id, tree);
         true
+    }
+
+    /// Restores `id`'s slot holding (or its call-chain ancestor's) without
+    /// touching `resuming`.
+    fn reclaim_slots_for_timer(&mut self, id: ChainIndex, tree: &ChainTree<'_>) {
+        match tree.kind(id) {
+            ChainKind::Root => {}
+            ChainKind::Task => {
+                if !self.is_queued(id) {
+                    self.holding.insert(id);
+                }
+            }
+            ChainKind::Call { .. } => {
+                if let Some(holder) = self.gave_back.remove(&id) {
+                    self.holding.insert(holder);
+                }
+            }
+        }
     }
 
     /// Releases `id`'s slots at its chain end, so a queued sibling or a
@@ -397,7 +415,7 @@ impl Scheduler {
                     self.chains[id].parked = None;
                     self.ready.push_back(id);
                 }
-                Admit::Started(id, record) => self.admit_chain(id, record)?,
+                Admit::Started(id, record) => self.admit_chain(id, &record)?,
             }
         }
         Ok(())
@@ -414,10 +432,13 @@ impl Scheduler {
     /// # Errors
     /// Returns an `Internal` failure when its task has no entry: a spawn
     /// registers the entry before it queues the chain.
-    fn admit_chain(&mut self, id: ChainIndex, record: SpawnRecord) -> Result<()> {
+    fn admit_chain(&mut self, id: ChainIndex, record: &SpawnRecord) -> Result<()> {
         let chain = &mut self.chains[id];
         chain.parked = None;
         let task = chain.task.clone();
+        let args = record
+            .has_own_args
+            .then(|| serde_json::Value::clone(chain.ctx.args()));
         let item = chain.seed.item.clone();
         let index = chain.seed.index;
         let var = (*chain.var).clone();
@@ -426,20 +447,22 @@ impl Scheduler {
             return Err(error::make_internal_error("a task chain has an entry"));
         };
         let target = target.to_owned();
-        let emitter = Arc::clone(self.chains[owner].ctx.emitter());
         // The start event fires at admission, on its owner's sequence:
         // the task first runs now, and the payload's seeds are enough to
         // start the same chain again under the same id.
-        emitter.emit(&record.section, |section, provenance| Event::TaskStarted {
-            section,
-            provenance,
-            task,
-            target,
-            args: record.args,
-            item,
-            index,
-            var,
-        });
+        self.chains[owner]
+            .ctx
+            .emitter()
+            .emit(&record.section, |section, provenance| Event::TaskStarted {
+                section,
+                provenance,
+                task,
+                target,
+                args,
+                item,
+                index,
+                var,
+            });
         let chain = &self.chains[id];
         for text in self.inboxes.queued(&chain.task) {
             chain

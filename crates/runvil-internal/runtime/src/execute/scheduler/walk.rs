@@ -111,7 +111,6 @@ impl ChainOps<'_> {
             return Ok(false);
         };
         let section_id = chain.next_entry_id()?;
-        let task = chain.task.clone();
         // A spawned chain's first entry consumes its `item` and `sys.index`
         // seeds; every later entry, and every other chain's, has none.
         let seed = std::mem::take(&mut chain.seed);
@@ -119,8 +118,8 @@ impl ChainOps<'_> {
             &chain.ctx,
             &chain.selection,
             chain.walk.current(),
-            &section_id,
-            &task,
+            section_id,
+            &chain.task,
             &chain.var,
             seed,
         )?;
@@ -229,7 +228,11 @@ impl ChainOps<'_> {
         path: &str,
         from: Option<&LibraryKey>,
     ) -> Result<JumpTarget> {
-        let prompt = self.prompt();
-        resolve_jump_target(path, &prompt, self.chain.walk.current(), from)
+        resolve_jump_target(
+            path,
+            self.chain.ctx.prompt(),
+            self.chain.walk.current(),
+            from,
+        )
     }
 }

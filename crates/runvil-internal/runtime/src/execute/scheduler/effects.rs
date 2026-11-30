@@ -38,6 +38,45 @@ use crate::model::ModelBinding;
 
 use super::ChainIndex;
 
+/// Which store operation a chain yielded, stored in [`Continuation::Vfs`]
+/// without cloning the operation's paths or byte buffers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum StoreOp {
+    Write,
+    Append,
+    Read,
+    ReadNumbered,
+    StrReplace,
+    Delete,
+    Glob,
+    Exists,
+    Other,
+}
+
+impl StoreOp {
+    /// Classifies `op` by variant alone so the continuation never clones its
+    /// payload.
+    pub(super) fn from_op(op: &VfsOp) -> Self {
+        match op {
+            VfsOp::Write { .. } => Self::Write,
+            VfsOp::Append { .. } => Self::Append,
+            VfsOp::Read { .. } => Self::Read,
+            VfsOp::ReadNumbered { .. } => Self::ReadNumbered,
+            VfsOp::StrReplace { .. } => Self::StrReplace,
+            VfsOp::Delete { .. } => Self::Delete,
+            VfsOp::Glob { .. } => Self::Glob,
+            VfsOp::Exists { .. } => Self::Exists,
+            VfsOp::Stat { .. }
+            | VfsOp::List { .. }
+            | VfsOp::ReadRange { .. }
+            | VfsOp::Mkdir { .. }
+            | VfsOp::Remove { .. }
+            | VfsOp::Rename { .. }
+            | VfsOp::Copy { .. } => Self::Other,
+        }
+    }
+}
+
 /// The driver-side half of one issued leaf effect: how its answer resumes
 /// the chain awaiting it.
 #[derive(Debug)]
@@ -74,11 +113,11 @@ pub(super) enum Continuation {
     /// succeeded/failed event, the trust rule, and the `ToolResult`).
     ToolCall(ToolCallContinuation),
     /// A [`Vfs`](Effect::Vfs) effect the chain's Lua asked for: the
-    /// operation the chain yielded, from which the answer's
+    /// operation kind the chain yielded, from which the answer's
     /// succeeded/failed observation, its failure's model-facing message,
     /// and its determinism classification render under the
     /// call surface the author used.
-    Vfs(VfsOp),
+    Vfs(StoreOp),
     /// A [`Vfs`](Effect::Vfs) effect an open tool call asked for: its
     /// answer resumes no chain and reports nothing, because the caller
     /// hands the outcome to the tool, whose call the chain still awaits.

@@ -102,17 +102,17 @@ impl ChainOps<'_> {
             return Err(error::make_lua_runtime_error("messages must not be empty"));
         }
         let chain = &*self.chain;
-        let section = chain.section_name().to_owned();
+        let section = chain.section_name();
         let frame = chain.frame()?;
         let vm = frame.vm();
         let binding = if let Some(binding) = binding {
             binding
         } else {
             let current = vm.current_model()?;
-            current.ok_or_else(|| error::make_model_required_error(&section))?
+            current.ok_or_else(|| error::make_model_required_error(section))?
         };
-        let handles = frame.reporting_handles().clone();
-        let emitter = handles.emitter;
+        let handles = frame.reporting_handles();
+        let emitter = handles.emitter.as_ref();
         // The section entry's first round freezes its sets, and every offer
         // raises after that, so each later round sends the same tools.
         let rendered = if let Some(rendered) = list.rendered_tools() {
@@ -130,13 +130,7 @@ impl ChainOps<'_> {
                 self.issue(effect, Continuation::Render(binding));
                 return Ok(Dispatched::Issued);
             }
-            let frozen = freeze_tool_sets(
-                &offers,
-                offered,
-                tool_set.catalog(),
-                emitter.as_ref(),
-                &section,
-            )?;
+            let frozen = freeze_tool_sets(&offers, offered, tool_set.catalog(), emitter, section)?;
             list.attach_rendered_tools(frozen)
         };
         let tools = rendered
@@ -149,13 +143,12 @@ impl ChainOps<'_> {
         let conversation = match project_messages(&messages) {
             Ok(conversation) => conversation,
             Err(failure) => {
-                emitter.report(&section, event_lifecycle::MODEL_TURN_FAILED);
+                emitter.report(section, event_lifecycle::MODEL_TURN_FAILED);
                 return Err(failure);
             }
         };
         let context = binding.context();
         let reserve = output_reserve(context, binding.invocation().max_tokens);
-        let chain = &mut *self.chain;
         // The pre-dispatch precheck: a request that leaves the reply no
         // room never leaves. The refusal is the round's answer - the
         // overflow flag - and is observed as a failed turn, exactly as the
@@ -164,18 +157,18 @@ impl ChainOps<'_> {
         // and goes to the same model.
         let anchor = chain.anchor.measured(binding.id());
         if let Err(reason) = precheck(&conversation, context, reserve, anchor) {
-            emitter.report(&section, event_lifecycle::MODEL_TURN_FAILED);
+            emitter.report(section, event_lifecycle::MODEL_TURN_FAILED);
             return Ok(Dispatched::Answered(Answer::Chat(Box::new(
                 overflow_result(reason, handles.turns.load(Ordering::Relaxed)),
             ))));
         }
-        chain
+        let debug_request =
+            crate::execute::turn::debug_request_body(emitter, &binding, &conversation, &tools);
+        self.chain
             .anchor
             .sending(binding.id().clone(), conversation.clone());
         let round = self.number_round(ReplyOrigin::Chat);
         let after = list.commit(round.id, binding.id().name(), &conversation);
-        let debug_request =
-            crate::execute::turn::debug_request_body(&emitter, &binding, &conversation, &tools);
         let effect = Effect::Chat {
             binding,
             messages: conversation,
@@ -252,8 +245,8 @@ impl ChainOps<'_> {
         let chain = &*self.chain;
         let round = ArrivedRound {
             id: round,
-            section: chain.section_name().to_owned(),
-            reporting: chain.frame()?.reporting_handles().clone(),
+            section: chain.section_name(),
+            reporting: chain.frame()?.reporting_handles(),
         };
         let completion = match result {
             Ok(completion) => completion,
@@ -266,9 +259,16 @@ impl ChainOps<'_> {
         // A round trip that produced a reply is a turn, whether the reply
         // is text or a batch of tool calls.
         let turn = advance_turn(&round.reporting.turns);
-        let (outcome, served) = round.served(*completion, turn);
+        let (
+            outcome,
+            Served {
+                finish_reason,
+                model,
+                metrics,
+            },
+        ) = round.served(*completion, turn);
         let result = match outcome {
-            CompletionResult::Text(text) => Ok(ArrivedRound::text_reply(&served, text, turn)),
+            CompletionResult::Text(text) => Ok(ArrivedRound::text_reply(finish_reason, text, turn)),
             CompletionResult::ToolCalls(calls) => {
                 // The sets are frozen before the round is issued; their
                 // absence is a scheduler fault, never an author-visible
@@ -283,7 +283,7 @@ impl ChainOps<'_> {
                     frozen: &frozen,
                     tool_set: chain.ctx.tool_set(),
                 };
-                round.tool_calls(&served, turn, &calls, &scope)
+                round.tool_calls(&model, finish_reason, turn, &calls, &scope)
             }
             // `CompletionResult` is `#[non_exhaustive]` across the crate
             // boundary: an outcome this build does not recognize can be
@@ -292,10 +292,7 @@ impl ChainOps<'_> {
                 "unrecognized completion outcome",
             )),
         };
-        let usage = served
-            .metrics
-            .as_ref()
-            .and_then(|metrics| metrics.usage.as_ref());
+        let usage = metrics.as_ref().and_then(|metrics| metrics.usage.as_ref());
         let reply = result
             .as_ref()
             .ok()
@@ -329,13 +326,13 @@ impl Scope<'_> {
 /// One arrived round's reporting context: the round's id, the chain's
 /// section label, and its task's reporting handles.
 #[derive(Debug)]
-struct ArrivedRound {
+struct ArrivedRound<'a> {
     id: RoundId,
-    section: String,
-    reporting: ReportingHandles,
+    section: &'a str,
+    reporting: &'a ReportingHandles,
 }
 
-impl ArrivedRound {
+impl ArrivedRound<'_> {
     /// Classifies a round that produced no completion. A `ContextOverflow`
     /// failure is the overflow answer under a failed turn. An `EmptyReply`
     /// is a completed round with the reply absent - the turn advances and
@@ -348,47 +345,47 @@ impl ArrivedRound {
     /// and the call's error.
     fn failed(
         &self,
-        error: Error,
+        mut error: Error,
         debug_request: Option<Box<serde_json::Value>>,
     ) -> std::result::Result<Box<ChatResult>, Error> {
-        match error {
-            error if error.code == ErrorCode::ContextOverflow => {
+        match error.code {
+            ErrorCode::ContextOverflow => {
                 let turn = self.reporting.turns.load(Ordering::Relaxed);
                 crate::execute::turn::report_failed_debug(
                     &self.reporting.emitter,
-                    &self.section,
+                    self.section,
                     turn.saturating_add(1),
                     debug_request,
                     &error,
                 );
                 self.reporting
                     .emitter
-                    .report(&self.section, event_lifecycle::MODEL_TURN_FAILED);
+                    .report(self.section, event_lifecycle::MODEL_TURN_FAILED);
                 Ok(Box::new(overflow_result(OverflowReason::Provider, turn)))
             }
-            error if error.code == ErrorCode::EmptyReply => {
+            ErrorCode::EmptyReply => {
                 let turn = advance_turn(&self.reporting.turns);
                 crate::execute::turn::report_failed_debug(
                     &self.reporting.emitter,
-                    &self.section,
+                    self.section,
                     turn,
                     debug_request,
                     &error,
                 );
                 self.reporting
                     .emitter
-                    .report(&self.section, event_lifecycle::MODEL_TURN_COMPLETED);
+                    .report(self.section, event_lifecycle::MODEL_TURN_COMPLETED);
+                let finish_reason = match error.facts.remove(&ErrorFact::FinishReason) {
+                    Some(serde_json::Value::String(reason)) => Some(reason),
+                    _ => None,
+                };
                 Ok(Box::new(ChatResult {
-                    outcome: ChatOutcome::Empty(Some(error.prose.clone())),
-                    finish_reason: error
-                        .facts
-                        .get(&ErrorFact::FinishReason)
-                        .and_then(serde_json::Value::as_str)
-                        .map(str::to_owned),
+                    outcome: ChatOutcome::Empty(Some(error.prose)),
+                    finish_reason,
                     turn,
                 }))
             }
-            error => {
+            _ => {
                 let turn = self
                     .reporting
                     .turns
@@ -396,14 +393,14 @@ impl ArrivedRound {
                     .saturating_add(1);
                 crate::execute::turn::report_failed_debug(
                     &self.reporting.emitter,
-                    &self.section,
+                    self.section,
                     turn,
                     debug_request,
                     &error,
                 );
                 self.reporting
                     .emitter
-                    .report(&self.section, event_lifecycle::MODEL_TURN_FAILED);
+                    .report(self.section, event_lifecycle::MODEL_TURN_FAILED);
                 Err(error)
             }
         }
@@ -415,7 +412,7 @@ impl ArrivedRound {
     fn served(&self, completion: Completion, turn: u32) -> (CompletionResult, Served) {
         report_model_turn(
             &self.reporting.emitter,
-            &self.section,
+            self.section,
             turn,
             self.id,
             completion,
@@ -426,10 +423,10 @@ impl ArrivedRound {
     /// Builds a text reply's answer. Its `assistant_reply` content report,
     /// with the truncation observation on a `length` finish, fired from
     /// [`report_model_turn`].
-    fn text_reply(served: &Served, text: String, turn: u32) -> ChatResult {
+    fn text_reply(finish_reason: Option<String>, text: String, turn: u32) -> ChatResult {
         ChatResult {
             outcome: ChatOutcome::Reply(text),
-            finish_reason: served.finish_reason.clone(),
+            finish_reason,
             turn,
         }
     }
@@ -443,7 +440,8 @@ impl ArrivedRound {
     /// Set name with text.
     fn tool_calls(
         &self,
-        served: &Served,
+        model: &str,
+        finish_reason: Option<String>,
         turn: u32,
         calls: &[ToolCall],
         scope: &Scope<'_>,
@@ -461,20 +459,16 @@ impl ArrivedRound {
                     .with_vendor(vendor.map(str::to_owned))
             })
             .collect();
-        self.reporting.emitter.assistant_tool_calls(
-            &self.section,
-            turn,
-            self.id,
-            &served.model,
-            &events,
-        );
+        self.reporting
+            .emitter
+            .assistant_tool_calls(self.section, turn, self.id, model, &events);
         if let Some(rogue) = calls
             .iter()
             .find(|call| scope.frozen.binding(call.name()).is_none())
         {
             self.reporting
                 .emitter
-                .report(&self.section, event_lifecycle::TOOL_CALL_FAILED);
+                .report(self.section, event_lifecycle::TOOL_CALL_FAILED);
             let static_aliases: Vec<String> = scope
                 .frozen
                 .static_set
@@ -490,7 +484,7 @@ impl ArrivedRound {
         }
         Ok(ChatResult {
             outcome: ChatOutcome::ToolCalls(events),
-            finish_reason: served.finish_reason.clone(),
+            finish_reason,
             turn,
         })
     }

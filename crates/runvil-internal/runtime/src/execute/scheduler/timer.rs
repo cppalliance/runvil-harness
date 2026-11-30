@@ -73,12 +73,12 @@ impl Scheduler {
     /// canceled or abandoned timer's effect is aborted and its late firing
     /// discarded before it reaches here - or when the woken owner has no
     /// suspended block.
-    pub(super) fn fire_timer(&mut self, task: &TaskId) -> Result<()> {
-        let Some(entry) = self.tasks.complete(task, Ok(String::new())) else {
+    pub(super) fn fire_timer(&mut self, task: TaskId) -> Result<()> {
+        let Some(entry) = self.tasks.complete(&task, Ok(String::new())) else {
             return Err(error::make_internal_error("a fired timer has a live entry"));
         };
         let owner = entry.owner;
-        if self.chains[owner].end_wait_for(task) {
+        if self.chains[owner].end_wait_for(&task) {
             let delivery = self.deliver(task);
             return super::admission::wake_from_timer(self, owner, Ok(Answer::JoinAny(delivery)));
         }

@@ -30,6 +30,7 @@
 //! replacement that itself contains `{{ ... }}` is emitted verbatim and never
 //! triggers a second round of substitution.
 
+use std::fmt::Write as _;
 use std::num::NonZeroU32;
 
 use runvil_types::error::{Error, ErrorCode, ErrorFact, place};
@@ -262,8 +263,12 @@ fn resolve(path: &str, offset: usize, sources: &Sources<'_>) -> SubstResult<Stri
             ));
         }
         _ => {
-            let segments: Vec<&str> = path.split('.').collect();
-            let value = bare_global(&segments, path, offset, sources.globals)?;
+            let value = if keys.is_none() {
+                bare_global(&[namespace], path, offset, sources.globals)?
+            } else {
+                let segments: Vec<&str> = path.split('.').collect();
+                bare_global(&segments, path, offset, sources.globals)?
+            };
             return render(&value, path, offset);
         }
     };
@@ -301,10 +306,10 @@ fn resolve(path: &str, offset: usize, sources: &Sources<'_>) -> SubstResult<Stri
 /// so a hostile or malformed placeholder cannot forge multiline log records,
 /// leak an oversized span, or smuggle control characters through `Display`.
 fn path_preview(path: &str) -> String {
-    use std::fmt::Write as _;
     const MAX_PREVIEW_CHARS: usize = 80;
     let mut out = String::with_capacity(path.len().min(MAX_PREVIEW_CHARS));
-    for ch in path.chars().take(MAX_PREVIEW_CHARS) {
+    let mut chars = path.chars();
+    for ch in chars.by_ref().take(MAX_PREVIEW_CHARS) {
         match ch {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
@@ -315,7 +320,7 @@ fn path_preview(path: &str) -> String {
             c => out.push(c),
         }
     }
-    if path.chars().count() > MAX_PREVIEW_CHARS {
+    if chars.next().is_some() {
         out.push_str("...");
     }
     out

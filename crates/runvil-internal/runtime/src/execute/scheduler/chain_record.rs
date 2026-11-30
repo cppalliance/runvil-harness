@@ -6,7 +6,7 @@
 use std::fmt;
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::ops::{Index, IndexMut};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use mlua::Thread;
 use runvil_types::ids::{ChainId, TaskId};
@@ -267,7 +267,7 @@ impl Walk {
 
     /// Falls through to the next sibling.
     pub(super) fn advance(&mut self) {
-        self.top = self.top.next();
+        self.top.index = self.top.index.next();
     }
 
     /// Moves to `target`: a descent suspends the current position below the
@@ -283,10 +283,11 @@ impl Walk {
     /// jumper. Returns `false` at the root level, leaving the position
     /// unchanged.
     pub(super) fn pop(&mut self) -> bool {
-        let Some(jumper) = self.below.pop() else {
+        let Some(mut jumper) = self.below.pop() else {
             return false;
         };
-        self.top = jumper.next();
+        jumper.index = jumper.index.next();
+        self.top = jumper;
         true
     }
 
@@ -683,8 +684,9 @@ impl Chain {
 /// One shared JSON null installed in place of an ended chain's `var` so
 /// clearing an ended chain allocates nothing.
 fn null_var() -> Arc<serde_json::Value> {
-    static NULL: OnceLock<Arc<serde_json::Value>> = OnceLock::new();
-    Arc::clone(NULL.get_or_init(|| Arc::new(serde_json::Value::Null)))
+    static NULL: LazyLock<Arc<serde_json::Value>> =
+        LazyLock::new(|| Arc::new(serde_json::Value::Null));
+    Arc::clone(&NULL)
 }
 
 #[cfg(test)]
@@ -840,6 +842,24 @@ impl ChainArena {
             .map(|(id, _)| id)
     }
 
+    /// Ends `owner`'s task wait if it contains `child`'s task, without
+    /// cloning `child`'s [`TaskId`] when `owner` is not waiting on it.
+    pub(in crate::execute::scheduler) fn end_wait_for_chain(
+        &mut self,
+        owner: ChainIndex,
+        child: ChainIndex,
+    ) -> bool {
+        if owner == child {
+            return false;
+        }
+        let Ok([owner_chain, child_chain]) =
+            self.chains.get_disjoint_mut([owner.index(), child.index()])
+        else {
+            return false;
+        };
+        owner_chain.end_wait_for(&child_chain.task)
+    }
+
     /// The tasks with a chain waiting in `tasks.receive()` or `tasks.reply`
     /// for a message that has not arrived, in id order.
     pub(in crate::execute::scheduler) fn inbox_waiters(&self) -> Vec<TaskId> {
@@ -848,7 +868,7 @@ impl ChainArena {
             .filter(|(_, chain)| chain.waits_on_inbox())
             .map(|(_, chain)| chain.task.clone())
             .collect();
-        tasks.sort();
+        tasks.sort_unstable();
         tasks.dedup();
         tasks
     }

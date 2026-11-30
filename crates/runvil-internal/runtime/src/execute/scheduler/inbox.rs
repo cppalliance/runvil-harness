@@ -39,6 +39,7 @@
 //! never resumed with included: the teardown puts those back first.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::LazyLock;
 
 use runvil_types::event::Event;
 use runvil_types::ids::{ChainId, TaskId};
@@ -54,8 +55,9 @@ use super::{ChainIndex, Scheduler};
 
 /// The main chain's task, `0`, which the root walk and its
 /// `call` children share.
-pub(super) fn main_task() -> TaskId {
-    TaskId::from(ChainId::root())
+pub(super) fn main_task() -> &'static TaskId {
+    static MAIN: LazyLock<TaskId> = LazyLock::new(|| TaskId::from(ChainId::root()));
+    &MAIN
 }
 
 /// Every inbox of the run, and the main chain's messages `Run::deliver`
@@ -116,7 +118,7 @@ impl Inboxes {
     /// Takes the main chain's unread messages, oldest first, for `Done`:
     /// what is left in its inbox.
     pub(super) fn take_unread(&mut self) -> Vec<String> {
-        self.take_all(&main_task())
+        self.take_all(main_task())
     }
 }
 
@@ -131,7 +133,7 @@ impl Scheduler {
     pub(crate) fn deliver_message(&mut self, text: String) -> Vec<Event> {
         let section = self
             .chains
-            .leaf_of(&main_task())
+            .leaf_of(main_task())
             .map_or_else(
                 || self.ctx.prompt().frontmatter().name(),
                 |leaf| self.chains[leaf].section_name(),
@@ -157,10 +159,13 @@ impl Scheduler {
     /// Returns the first failed wake's `Internal` failure, once every
     /// message is applied.
     pub(super) fn apply_deliveries(&mut self) -> Result<()> {
+        if self.inboxes.delivered.is_empty() {
+            return Ok(());
+        }
         let main = main_task();
         let mut applied = Ok(());
         for text in std::mem::take(&mut self.inboxes.delivered) {
-            let delivered = self.deliver_to(&main, text);
+            let delivered = self.deliver_to(main, text);
             applied = applied.and(delivered);
         }
         applied
@@ -229,8 +234,7 @@ impl Scheduler {
     /// Returns an `Internal` failure when the chain's task has no running
     /// entry, or when the woken owner has no suspended block.
     pub(super) fn dispatch_reply(&mut self, id: ChainIndex, text: String) -> Result<()> {
-        let task = self.chains[id].task.clone();
-        if task == main_task() {
+        if &self.chains[id].task == main_task() {
             return self.answer_inline(
                 id,
                 Err(error::make_lua_runtime_error(
@@ -238,7 +242,14 @@ impl Scheduler {
                 )),
             );
         }
-        let Some(owner) = self.tasks.reply(&task, text).map(|entry| entry.owner) else {
+        let task = self.chains[id].task.clone();
+        let Some((owner, exec)) = self.tasks.reply(&task, text).map(|entry| {
+            let exec = match entry.backing {
+                TaskBacking::Chain { exec, .. } => Some(exec),
+                TaskBacking::Effect(_) => None,
+            };
+            (entry.owner, exec)
+        }) else {
             return Err(error::make_internal_error(
                 "a replying chain's task is running",
             ));
@@ -246,7 +257,7 @@ impl Scheduler {
         let reply_clock = self
             .scope
             .as_ref()
-            .zip(self.tasks.exec_of(&task))
+            .zip(exec)
             .and_then(|(scope, exec)| runvil_vfs::detail::snapshot_scope(scope, exec));
         self.tasks.set_reply_clock(&task, reply_clock);
         self.wake_waiter(owner, &task)?;
@@ -312,16 +323,15 @@ impl Scheduler {
             return self.answer_inline(id, Ok(Answer::Send(true)));
         }
         let reader = self.chains.leaf_of(task).unwrap_or(chain);
-        let section = self.chains[reader].section_name().to_owned();
         let reported = text.clone();
-        self.chains[chain]
-            .ctx
-            .emitter()
-            .emit(&section, |section, provenance| Event::InboxMessage {
+        self.chains[chain].ctx.emitter().emit(
+            self.chains[reader].section_name(),
+            |section, provenance| Event::InboxMessage {
                 section,
                 provenance,
                 text: reported,
-            });
+            },
+        );
         self.deliver_to(task, text)?;
         self.answer_inline(id, Ok(Answer::Send(true)))
     }

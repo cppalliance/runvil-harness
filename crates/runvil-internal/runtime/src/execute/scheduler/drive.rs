@@ -87,7 +87,7 @@ impl Scheduler {
         // chain is admissible here. Those conditions are the whole guard;
         // the admission queue needs no other, because a chain that can be
         // admitted is a queued chain the drain already offered.
-        let waiting_for_input = self.chains.inbox_reader(&main_task()).is_some();
+        let waiting_for_input = self.chains.inbox_reader(main_task()).is_some();
         if matches!(self.phase, Phase::Running)
             && self.ready.is_empty()
             && !self.effects.has_awaited()

@@ -28,7 +28,9 @@ pub(crate) use runvil_lua::{
 };
 
 // The model-facing message a store failure carries.
+#[cfg(test)]
 pub(crate) use runvil_lua::store_error_message;
+pub(crate) use runvil_lua::store_error_message_for_glob;
 
 #[cfg(test)]
 mod tests;

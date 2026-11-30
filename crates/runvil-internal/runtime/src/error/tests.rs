@@ -4,7 +4,10 @@
 
 use std::num::NonZeroU32;
 
-use runvil_lua::{ErrorField, ErrorKind, QuotaResource, error_fields, error_kind};
+use runvil_lua::{
+    ErrorField, ErrorKind, QuotaResource, error_fields, error_kind, make_context_exhausted_error,
+    make_lua_quota_error, make_tool_loop_exhausted_error,
+};
 use runvil_types::error::{ErrorCode, ErrorFact, SourceLoc};
 use runvil_types::ids::TaskId;
 use serde_json::Value;

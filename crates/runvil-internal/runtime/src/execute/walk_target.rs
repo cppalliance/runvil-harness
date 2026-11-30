@@ -14,8 +14,10 @@
 //! `jump` included: the library stands in for the running section, whatever
 //! section that is.
 //! `require` takes only a path from the
-//! top, and [`resolve_library`] turns the section it names into a
-//! [`Library`] keyed by the section's position.
+//! top, and [`resolve_library_key`] and [`load_library`] turn the section it
+//! names into a [`Library`] keyed by the section's position.
+
+use std::fmt::Write as _;
 
 use crate::lua::{Library, LibraryBlock, LibraryKey, SectionRead, SectionText};
 use crate::prompt::{Block, Prompt, Section};
@@ -105,15 +107,12 @@ pub(super) fn resolve_jump_target(
 /// The key naming the section at `pos`: every index along its path, then
 /// its own, dot-joined, so each position has its own.
 fn library_key(pos: &SectionPos) -> LibraryKey {
-    let indices: Vec<String> = pos
-        .slice
-        .indices()
-        .iter()
-        .copied()
-        .chain([pos.index.get()])
-        .map(|index| index.to_string())
-        .collect();
-    LibraryKey::new(indices.join("."))
+    let mut key = String::new();
+    for ancestor in pos.slice.indices() {
+        let _ = write!(&mut key, "{ancestor}.");
+    }
+    let _ = write!(&mut key, "{}", pos.index.get());
+    LibraryKey::new(key)
 }
 
 /// The position of the library section `key` names: where a relative path
@@ -134,13 +133,8 @@ pub(super) fn library_position(key: &LibraryKey) -> Result<SectionPos> {
     let index = indices
         .pop()
         .ok_or_else(|| error::make_internal_error("a library key names no section position"))?;
-    let slice = indices
-        .into_iter()
-        .fold(SlicePath::root(), |path, ancestor| {
-            path.child(SectionIndex::new(ancestor))
-        });
     Ok(SectionPos {
-        slice,
+        slice: SlicePath::from_indices(indices),
         index: SectionIndex::new(index),
     })
 }
@@ -179,7 +173,7 @@ pub(super) fn load_library(prompt: &Prompt, key: &LibraryKey) -> Result<Library>
 /// start with `/`, or names no section, and an `Internal` failure for a
 /// block kind the Engine cannot run.
 #[cfg(test)]
-pub(super) fn resolve_library(prompt: &Prompt, path: &str) -> Result<Library> {
+fn resolve_library(prompt: &Prompt, path: &str) -> Result<Library> {
     let (key, _) = resolve_library_key(prompt, path)?;
     load_library(prompt, &key)
 }
