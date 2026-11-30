@@ -52,12 +52,25 @@ fn task_status_table(lua: &Lua, status: TaskStatus) -> mlua::Result<mlua::Table>
     Ok(table)
 }
 
-/// Renders task ids as a 1-based sequence of their path strings.
-fn task_id_sequence(lua: &Lua, tasks: &[runvil_types::ids::TaskId]) -> mlua::Result<mlua::Table> {
+/// Renders `items` as a 1-based sequence marked with Lua's array metatable
+/// so `json.encode` serializes even an empty sequence as `[]`.
+fn marked_sequence<T: mlua::IntoLua>(
+    lua: &Lua,
+    items: impl IntoIterator<Item = T>,
+) -> mlua::Result<Table> {
+    let sequence = lua.create_sequence_from(items)?;
+    sequence.set_metatable(Some(lua.array_metatable()))?;
+    Ok(sequence)
+}
+
+/// Renders task ids as a 1-based sequence of their path strings, marked as a
+/// JSON array.
+fn task_id_sequence(lua: &Lua, tasks: &[runvil_types::ids::TaskId]) -> mlua::Result<Table> {
     let sequence = lua.create_table_with_capacity(tasks.len(), 0)?;
     for (position, task) in tasks.iter().enumerate() {
         sequence.raw_set(position + 1, task.to_string())?;
     }
+    sequence.set_metatable(Some(lua.array_metatable()))?;
     Ok(sequence)
 }
 
@@ -68,7 +81,7 @@ fn task_id_sequence(lua: &Lua, tasks: &[runvil_types::ids::TaskId]) -> mlua::Res
 fn store_value(lua: &Lua, outcome: VfsOutcome) -> mlua::Result<Value> {
     Ok(match outcome {
         VfsOutcome::Text(text) => Value::String(lua.create_string(&text)?),
-        VfsOutcome::Paths(paths) => Value::Table(lua.create_sequence_from(paths)?),
+        VfsOutcome::Paths(paths) => Value::Table(marked_sequence(lua, paths)?),
         VfsOutcome::Bool(exists) => Value::Boolean(exists),
         VfsOutcome::Unit | VfsOutcome::Stat(_) | VfsOutcome::Entries(_) | VfsOutcome::Bytes(_) => {
             Value::Nil
@@ -152,7 +165,7 @@ pub(crate) fn render_envelope(
         }
         Answer::Ready(ready) => vec![Value::Boolean(ready)],
         Answer::Send(queued) => vec![Value::Boolean(queued)],
-        Answer::Arrivals(texts) => vec![Value::Table(lua.create_sequence_from(texts)?)],
+        Answer::Arrivals(texts) => vec![Value::Table(marked_sequence(lua, texts)?)],
         Answer::Status(status) => vec![Value::Table(task_status_table(lua, *status)?)],
         Answer::Pending(tasks) => vec![Value::Table(task_id_sequence(lua, &tasks)?)],
         // The effective limit resumes as a plain number, so the shim
@@ -179,7 +192,7 @@ pub(crate) fn render_envelope(
             lua.to_value(&args)?,
         ],
         Answer::ToolCallsResult(texts) => {
-            vec![Value::Table(lua.create_sequence_from(texts)?)]
+            vec![Value::Table(marked_sequence(lua, texts)?)]
         }
         // Opaque to Lua: only the loop's step reads it, by taking it
         // back out whole.

@@ -471,3 +471,105 @@ fn from_dispatch_classifies_by_the_declared_output_kind() {
         other => panic!("expected the typed tool error, got {other:?}"),
     }
 }
+
+#[test]
+fn empty_engine_built_lists_encode_as_json_arrays() {
+    use crate::test_vm::{TestVm, block};
+    use crate::{CoroStep, LuaBlockResult, Request, YieldParse};
+    use runvil_types::ids::{ChainId, TaskId};
+    use runvil_vfs::VfsOutcome;
+
+    let vm = TestVm::new().shims().build();
+    let program = block(
+        "local globbed = store.glob('*.none')\n\
+         local pending = tasks.pending()\n\
+         local status = tasks.status('0.0')\n\
+         assert(json.encode(globbed) == '[]', 'empty store.glob encoded as ' .. json.encode(globbed))\n\
+         assert(json.encode(pending) == '[]', 'empty tasks.pending encoded as ' .. json.encode(pending))\n\
+         assert(json.encode(status.tasks) == '[]', 'empty status.tasks encoded as ' .. json.encode(status.tasks))\n\
+         return 'ok'",
+    );
+    let mut step = vm.start_block_coro(&program).expect("block starts");
+    loop {
+        let (thread, values) = match step {
+            CoroStep::Done(LuaBlockResult::Returned(Some(text))) => {
+                assert_eq!(text, "ok");
+                break;
+            }
+            CoroStep::Done(other) => panic!("unexpected block result: {other:?}"),
+            CoroStep::Yielded(thread, values) => (thread, values),
+        };
+        let answer = match vm.request_from_yield(&values) {
+            YieldParse::Request(Request::Store { .. }) => {
+                Ok(Answer::Store(VfsOutcome::Paths(vec![])))
+            }
+            YieldParse::Request(Request::Pending) => Ok(Answer::Pending(vec![])),
+            YieldParse::Request(Request::Status { .. }) => {
+                Ok(Answer::Status(Box::new(TaskStatus {
+                    target: "Worker".to_owned(),
+                    state: TaskPhase::Done { ok: true },
+                    turns: 0,
+                    tasks: vec![],
+                    depth: 1,
+                    note: None,
+                })))
+            }
+            other => panic!("unexpected yield: {other:?}"),
+        };
+        step = vm
+            .resume_block_coro_answer(&program, &thread, answer)
+            .expect("block resumes");
+    }
+
+    // Also verify empty Arrivals and ToolCallsResult carry the array metatable.
+    let lua = vm.lua();
+    let marker = lua.array_metatable();
+    for answer in [
+        Answer::Arrivals(vec![]),
+        Answer::ToolCallsResult(vec![]),
+        Answer::Pending(vec![]),
+        Answer::Store(VfsOutcome::Paths(vec![])),
+    ] {
+        let (envelope, _) = answer_envelope(lua, Ok(answer)).expect("envelope renders");
+        let (ok, result) = echo_through_lua(lua, envelope);
+        assert!(ok);
+        let Value::Table(table) = result else {
+            panic!("expected table");
+        };
+        assert_eq!(table.metatable(), Some(marker.clone()));
+    }
+
+    // Also verify timed-out tasks.join returning an empty result encodes as [].
+    let join_program = block(
+        "local results, timed_out = tasks.join({ '0.0' }, { timeout = 1 })\n\
+         assert(timed_out == true)\n\
+         assert(json.encode(results) == '[]', 'empty tasks.join encoded as ' .. json.encode(results))\n\
+         return 'ok'",
+    );
+    let timer_id = TaskId::from(ChainId::root().child(99));
+    let mut step = vm
+        .start_block_coro(&join_program)
+        .expect("join block starts");
+    loop {
+        let (thread, values) = match step {
+            CoroStep::Done(LuaBlockResult::Returned(Some(text))) => {
+                assert_eq!(text, "ok");
+                break;
+            }
+            CoroStep::Done(other) => panic!("unexpected join result: {other:?}"),
+            CoroStep::Yielded(thread, values) => (thread, values),
+        };
+        let answer = match vm.request_from_yield(&values) {
+            YieldParse::Request(Request::Timer { .. }) => Ok(Answer::Timer(timer_id.clone())),
+            YieldParse::Request(Request::JoinAny { .. }) => Ok(Answer::JoinAny(TaskDelivery {
+                task: timer_id.clone(),
+                outcome: Ok(String::new()),
+            })),
+            other => panic!("unexpected join yield: {other:?}"),
+        };
+        step = vm
+            .resume_block_coro_answer(&join_program, &thread, answer)
+            .expect("join block resumes");
+    }
+    vm.teardown();
+}

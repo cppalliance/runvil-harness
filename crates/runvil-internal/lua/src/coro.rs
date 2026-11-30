@@ -26,7 +26,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
-use mlua::{Function, Lua, StdLib, Table, Value};
+use mlua::{Function, Lua, LuaSerdeExt, StdLib, Table, Value};
 use runvil_model_client::model::ModelBinding;
 
 use crate::error::{self, Error, Result, TRACEBACK_HEADING, make_lua_error as map_lua};
@@ -338,19 +338,32 @@ fn recording_yield(lua: &Lua, raw_yield: Function) -> Result<Function> {
 }
 
 /// Runs the `tasks` chunk over the shim chunk's `yield` and `var_snapshot`
-/// captures and failure `helpers`, and returns the `tasks` table and the
-/// function that makes a library's `tasks.spawn`.
+/// captures, failure `helpers`, and an empty marked-array constructor, and
+/// returns the `tasks` table and the function that makes a library's
+/// `tasks.spawn`.
 fn tasks_shim(
     lua: &Lua,
     yield_fn: &Function,
     var_snapshot: &Function,
     helpers: &Table,
 ) -> Result<(Table, Function)> {
+    let new_array = lua
+        .create_function(|lua, ()| {
+            let table = lua.create_table()?;
+            table.set_metatable(Some(lua.array_metatable()))?;
+            Ok(table)
+        })
+        .map_err(map_lua)?;
     TASKS_PROGRAM
         .as_ref()
         .map_err(Clone::clone)?
         .load(lua)?
-        .call((yield_fn.clone(), var_snapshot.clone(), helpers.clone()))
+        .call((
+            yield_fn.clone(),
+            var_snapshot.clone(),
+            helpers.clone(),
+            new_array,
+        ))
         .map_err(map_lua)
 }
 

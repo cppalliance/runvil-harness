@@ -11,21 +11,15 @@
 -- shared trio - `raise(kind, fields)` builds and raises the structured
 -- error table, `fail(result)` raises an envelope's failure value, and
 -- `engine_type(value)` names a value's type as Lua's `type()` does, with
--- an integer named "integer". `weakness(table)` gives the words a refusal
--- says of a table that a read must not look into, or nil: a weak table, a
--- view that leads to one, or a table whose metatable has weak values.
--- `weakness(table, key)` gives them for every table that the read of
--- `table[key]` looks into: Lua asks the `__index` of the metatable for a
--- field that the table lacks, and so on from the table that gives. Past
--- `table` the read is of one field, which only a table with weak values
--- loses.
+-- an integer named "integer". `new_array()` builds an empty table marked
+-- with Lua's array metatable so `json.encode` serializes it as `[]`.
 --
 -- A Task handle is a plain methodless table `{ task = id }`: every
 -- operation here is a namespace function that accepts the handle or the
 -- bare id string, so a handle stored in `var` survives the serde boundary
 -- unchanged, and a `join` result entry (which includes `task`) is
 -- itself a handle.
-local yield, var_snapshot, helpers = ...
+local yield, var_snapshot, helpers, new_array = ...
 
 local raise, fail, engine_type = helpers.raise, helpers.fail, helpers.engine_type
 local pairs, format = pairs, string.format
@@ -226,7 +220,7 @@ local function tasks_join(set, opts)
   end
   local timer
   if timeout ~= nil then timer = start_timer(timeout) end
-  local results, timed_out = {}, false
+  local results, timed_out = new_array(), false
   while #remaining > 0 do
     local task, ok, result = wait_round(remaining, timer)
     if task == timer then
@@ -276,7 +270,7 @@ local function tasks_pending(...)
   end
   local ok, result = yield({ op = "pending" })
   if not ok then fail(result) end
-  local handles = {}
+  local handles = new_array()
   for index, id in ipairs(result) do
     handles[index] = { task = id }
   end
