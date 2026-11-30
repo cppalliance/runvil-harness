@@ -381,3 +381,23 @@ fn lua_writes_a_chunk_name_whole_up_to_the_length_the_name_check_allows() {
         ("...", cut.as_str())
     );
 }
+
+#[test]
+fn map_chunk_line_to_absolute_does_not_hijack_tag_from_function_def_marker() {
+    let owner = (
+        "line 10",
+        "section `Only` prologue",
+        NonZeroU32::new(10).unwrap(),
+    );
+    let msg = "[C]: in function <[string \"line 10\"]:1>\n\t[string \"line 10\"]:5: in main chunk";
+    let (mapped, line) = map_chunk_line_to_absolute(msg, &[owner]);
+    assert_eq!(
+        line,
+        NonZeroU32::new(14),
+        "function-definition marker without trailing colon must not hijack `at`: {mapped}"
+    );
+    assert!(
+        mapped.starts_with("section `Only` prologue:14: "),
+        "leading tag must name the call-site line 14, got: {mapped}"
+    );
+}

@@ -7,7 +7,7 @@ use runvil_types::error::{ErrorCode, place};
 
 use super::{JUMP_SLOT_POISONED, Jump, SectionVm};
 use crate::coro::{StashedFailure, block_guard, take_failure};
-use crate::error::{self, Error, Result, prompt_file, set_call_line};
+use crate::error::{self, Error, Result, authored_at, failure_text, prompt_file, set_call_line};
 use crate::error_value::{ErrorKind, error_kind};
 use crate::program::{LuaProgram, ran_off_marker};
 use crate::protocol::{Answer, Request, Retained, YieldParse, render_envelope};
@@ -79,6 +79,17 @@ impl SectionVm {
         error::catch_lua_panic(|| {
             self.clear_jump()?;
             set_call_line(&self.lua, None);
+            {
+                let mut started = self.block_programs.lock().map_err(|_| {
+                    error::make_internal_error("started section block programs were poisoned")
+                })?;
+                if !started
+                    .iter()
+                    .any(|existing| existing.source_line() == program.source_line())
+                {
+                    started.push(program.clone());
+                }
+            }
             let function = program.load(&self.lua)?;
             let guard = block_guard(&self.lua)?;
             let thread = self
@@ -87,7 +98,7 @@ impl SectionVm {
                 .map_err(error::make_lua_error)?;
             self.cancel_hook.install_on_thread(&thread)?;
             let result = thread.resume::<MultiValue>((function, ran_off_marker()));
-            match self.step_block_coro(thread, result)? {
+            match self.step_block_coro(program, thread, result)? {
                 Ok(step) => Ok(step),
                 Err(error) => Err(self.block_failure(program, &error)?),
             }
@@ -107,7 +118,7 @@ impl SectionVm {
     ) -> Result<CoroStep> {
         error::catch_lua_panic(|| {
             let result = thread.resume::<MultiValue>(args);
-            match self.step_block_coro(thread.clone(), result)? {
+            match self.step_block_coro(program, thread.clone(), result)? {
                 Ok(step) => Ok(step),
                 Err(error) => Err(self.block_failure(program, &error)?),
             }
@@ -155,7 +166,7 @@ impl SectionVm {
             let (envelope, retained) =
                 render_envelope(&self.lua, answer).map_err(error::make_lua_error)?;
             let result = thread.resume::<MultiValue>(envelope);
-            match self.step_block_coro(thread.clone(), result)? {
+            match self.step_block_coro(program, thread.clone(), result)? {
                 Ok(step) => Ok(step),
                 Err(error) => Err(self.answered_block_failure(program, &error, retained)),
             }
@@ -170,6 +181,7 @@ impl SectionVm {
     /// for the caller to classify.
     fn step_block_coro(
         &self,
+        program: &LuaProgram,
         thread: Thread,
         result: mlua::Result<MultiValue>,
     ) -> Result<std::result::Result<CoroStep, mlua::Error>> {
@@ -184,7 +196,18 @@ impl SectionVm {
                     return Ok(Ok(CoroStep::Done(LuaBlockResult::Jump(path, line))));
                 }
                 match result {
-                    Ok(returned) => Ok(Ok(CoroStep::Done(block_result(returned)?))),
+                    Ok(returned) => match block_result(returned) {
+                        Ok(done) => Ok(Ok(CoroStep::Done(done))),
+                        Err(error) => {
+                            let what = failure_text(&error.message).to_owned();
+                            Err(authored_at(
+                                error,
+                                &prompt_file(&self.lua),
+                                Some(program.source_line()),
+                                &what,
+                            ))
+                        }
+                    },
                     Err(error) => Ok(Err(error)),
                 }
             }
@@ -250,9 +273,16 @@ impl SectionVm {
         if self.cancel_hook.is_canceled() {
             return Error::canceled();
         }
+        let mut others = match self.block_programs.lock() {
+            Ok(blocks) => blocks.clone(),
+            Err(_) => {
+                return error::make_internal_error("started section block programs were poisoned");
+            }
+        };
         match self.library_programs.lock() {
             Ok(libraries) => {
-                program.map_runtime_error_among(error, &libraries, &prompt_file(&self.lua))
+                others.extend(libraries.iter().cloned());
+                program.map_runtime_error_among(error, &others, &prompt_file(&self.lua))
             }
             Err(_) => error::make_internal_error("require's loaded library programs were poisoned"),
         }

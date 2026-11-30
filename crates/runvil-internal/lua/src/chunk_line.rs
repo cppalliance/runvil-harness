@@ -160,12 +160,15 @@ pub(crate) fn map_chunk_line_to_absolute(
         let digit_end = after
             .find(|c: char| !c.is_ascii_digit())
             .unwrap_or(after.len());
+        let has_trailing_colon = digit_end > 0 && after[digit_end..].starts_with(':');
         let absolute = after[..digit_end]
             .parse()
             .ok()
             .and_then(|chunk_line| absolute_line(*source_line, chunk_line));
         if let Some(absolute) = absolute {
-            tag.get_or_insert((location, absolute));
+            if has_trailing_colon {
+                tag.get_or_insert((location, absolute));
+            }
             result.push_str(location);
             result.push(':');
             result.push_str(&absolute.to_string());

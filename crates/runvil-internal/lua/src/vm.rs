@@ -112,6 +112,10 @@ pub struct SectionVm<S = Injected> {
     /// failure maps through them as well as through the started block, so
     /// library code reports its own location and prompt line.
     library_programs: Arc<Mutex<Vec<LuaProgram>>>,
+    /// The section blocks started on this VM so a failure raised inside a
+    /// helper defined in an earlier block of the same section still maps to
+    /// that earlier block's location and prompt line.
+    block_programs: Mutex<Vec<LuaProgram>>,
     /// The adhoc tools `tools.adhoc` defined.
     adhoc_tools: AdhocTools,
     /// The VM's cancellation hook, shared with every block coroutine's hook
@@ -174,6 +178,7 @@ impl SectionVm<Uninjected> {
             loop_running: Arc::new(AtomicBool::new(false)),
             library_load_depth: Arc::new(AtomicU32::new(0)),
             library_programs: Arc::new(Mutex::new(Vec::new())),
+            block_programs: Mutex::new(Vec::new()),
             adhoc_tools: AdhocTools::default(),
             cancel_hook: CancelHook::default(),
             messages: MessageList::default(),

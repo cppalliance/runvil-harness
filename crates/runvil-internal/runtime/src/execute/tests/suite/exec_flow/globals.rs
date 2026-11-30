@@ -460,3 +460,92 @@ fn dotted_bare_global_walks_tables_without_converting_siblings_or_indexing_strin
         "indexing a string global must return missing_key, not index string metatable: {str_err:?}"
     );
 }
+
+#[test]
+fn returning_a_table_from_a_block_places_the_error_on_that_block_not_the_caller() {
+    let top_md = "\
+---
+name: top-bad-return
+description: test
+runvil: 0
+---
+
+## Only
+
+```lua
+return {}
+```
+";
+    let top_trace = Scenario::new(top_md).run();
+    let top_err = top_trace.error();
+    assert_eq!(top_err.code, ErrorCode::LuaRuntime);
+    assert_eq!(
+        top_err.at.as_ref().map(|loc| loc.start_line.get()),
+        Some(10),
+        "top-level `return {{}}` must be placed on the block's first line (10), got: {top_err:?}"
+    );
+
+    let child_md = "\
+---
+name: child-bad-return
+description: test
+runvil: 0
+---
+
+## Main
+
+```lua
+return call('../Child')
+```
+
+## Child
+
+```lua
+return {}
+```
+";
+    let child_trace = Scenario::new(child_md).run();
+    let child_err = child_trace.error();
+    assert_eq!(child_err.code, ErrorCode::LuaRuntime);
+    assert_eq!(
+        child_err.at.as_ref().map(|loc| loc.start_line.get()),
+        Some(16),
+        "child `return {{}}` must stay placed on the child block (line 16), not caller line 10: {child_err:?}"
+    );
+}
+
+#[test]
+fn raising_inside_an_earlier_block_helper_maps_to_the_earlier_blocks_prompt_line() {
+    let md = "\
+---
+name: earlier-block-helper
+description: test
+runvil: 0
+---
+
+## Only
+
+```lua
+function boom()
+  error('from block 1')
+end
+```
+
+```lua
+boom()
+```
+";
+    let trace = Scenario::new(md).run();
+    let err = trace.error();
+    assert_eq!(err.code, ErrorCode::LuaRuntime);
+    assert!(
+        !err.message.contains("[string \"line "),
+        "earlier-block helper raise must not leak raw `[string \"line ...\"]`: {}",
+        err.message
+    );
+    assert_eq!(
+        err.at.as_ref().map(|loc| loc.start_line.get()),
+        Some(11),
+        "helper defined in block 1 must map `at` to block 1's error line (11): {err:?}"
+    );
+}
