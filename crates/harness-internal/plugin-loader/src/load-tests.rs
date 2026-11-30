@@ -8,7 +8,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::load::{is_regular_file, list_plugin_files, plugin_files};
+use crate::load::{ListedEntry, is_regular_file, list_plugin_files, plugin_files};
 
 /// Tells apart the directories one process makes; nextest runs each test
 /// in its own process, so the process id tells those apart.
@@ -64,12 +64,14 @@ fn library_name(stem: &str) -> String {
     format!("{stem}.{DLL_EXTENSION}")
 }
 
-/// The file names of `paths`, in order.
-fn file_names(paths: &[PathBuf]) -> Vec<String> {
-    paths
+/// The file names of `entries`, in order.
+fn file_names(entries: &[ListedEntry]) -> Vec<String> {
+    entries
         .iter()
-        .map(|path| {
-            path.file_name()
+        .map(|entry| {
+            entry
+                .path()
+                .file_name()
                 .expect("a listed path has a file name")
                 .to_string_lossy()
                 .into_owned()
@@ -140,15 +142,42 @@ fn plugin_files_makes_the_paths_of_a_relative_directory_absolute() {
     let expected = std::path::absolute(dir.path().join(library_name("plugin")))
         .expect("the working directory is known");
     assert!(expected.is_absolute());
-    assert_eq!(files, [expected]);
+    let paths: Vec<PathBuf> = files
+        .into_iter()
+        .map(|entry| match entry {
+            ListedEntry::File(path) => path,
+            ListedEntry::Failed { path, cause } => {
+                panic!("unexpected failure on {path:?}: {cause}")
+            }
+        })
+        .collect();
+    assert_eq!(paths, [expected]);
 }
 
 #[test]
 fn plugin_files_returns_the_error_for_a_directory_it_cannot_read() {
+    use runvil_plugin::{ErrorCode, ErrorFact};
+
     let dir = Scratch::new("plugin_files_returns_the_read_error");
-    let error =
-        plugin_files(&dir.path().join("missing")).expect_err("a missing directory is an I/O error");
-    assert_eq!(error.kind(), io::ErrorKind::NotFound);
+    let missing = dir.path().join("missing");
+    let error = plugin_files(&missing)
+        .err()
+        .expect("a missing directory returns a PluginLoadFailed directory error");
+    assert_eq!(error.code, ErrorCode::PluginLoadFailed);
+    assert_eq!(
+        error
+            .facts
+            .get(&ErrorFact::Reason)
+            .and_then(serde_json::Value::as_str),
+        Some("directory")
+    );
+    assert_eq!(
+        error
+            .facts
+            .get(&ErrorFact::Path)
+            .and_then(serde_json::Value::as_str),
+        Some(missing.display().to_string().as_str())
+    );
 }
 
 /// A `metadata` argument for `list_plugin_files` that fails with a
@@ -178,14 +207,22 @@ fn plugin_files_does_not_read_the_metadata_of_an_entry_without_the_library_exten
 }
 
 #[test]
-fn plugin_files_returns_the_metadata_error_of_an_entry_with_the_library_extension() {
-    let dir = Scratch::new("plugin_files_returns_the_metadata_error");
+fn plugin_files_records_per_entry_metadata_error_without_stopping_siblings() {
+    let dir = Scratch::new("plugin_files_records_per_entry_metadata_error");
     touch(dir.path(), &library_name("plugin"));
     touch(dir.path(), &library_name("locked"));
     let metadata = metadata_failing_for(library_name("locked"));
-    let error = list_plugin_files(dir.path(), metadata)
-        .expect_err("a library candidate whose metadata fails is an error");
-    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    let entries = list_plugin_files(dir.path(), metadata)
+        .expect("a single entry metadata failure must not abort the directory listing");
+    assert_eq!(
+        file_names(&entries),
+        [library_name("locked"), library_name("plugin")]
+    );
+    assert!(matches!(
+        &entries[0],
+        ListedEntry::Failed { cause, .. } if cause.kind() == io::ErrorKind::PermissionDenied
+    ));
+    assert!(matches!(&entries[1], ListedEntry::File(_)));
 }
 
 #[test]

@@ -16,19 +16,36 @@ use crate::session::Session;
 #[path = "load-tests.rs"]
 mod tests;
 
+/// One library-extension entry found in a Plugin directory.
+pub(crate) enum ListedEntry {
+    /// A regular file (or symlink to one) ready to open.
+    File(PathBuf),
+    /// An entry whose metadata could not be read; recorded as a per-file
+    /// open failure without stopping sibling libraries.
+    Failed { path: PathBuf, cause: io::Error },
+}
+
+#[cfg(test)]
+impl ListedEntry {
+    fn path(&self) -> &Path {
+        match self {
+            ListedEntry::File(path) | ListedEntry::Failed { path, .. } => path,
+        }
+    }
+}
+
 /// The top-level regular files in `directory` whose extension is
 /// `std::env::consts::DLL_EXTENSION`, sorted by file name, each made
 /// absolute with `std::path::absolute`. Other files and subdirectories are
 /// ignored, and the extension is compared exactly. A symbolic link to a
 /// regular file counts as that file, and a link that leads nowhere is
-/// ignored.
+/// ignored. An entry whose metadata fails with another error is returned as
+/// [`ListedEntry::Failed`] so sibling libraries still load.
 ///
 /// # Errors
-/// Returns the I/O error when `directory`, or the metadata of an entry in
-/// it with the platform's library extension, cannot be read. Other entries
-/// are never examined beyond their names. An entry that is missing when its
-/// metadata is read is not an error.
-pub(crate) fn plugin_files(directory: &Path) -> io::Result<Vec<PathBuf>> {
+/// Returns a universal `PluginLoadFailed` error (`Reason = "directory"`,
+/// `Path = directory`) when `directory` itself cannot be resolved or read.
+pub(crate) fn plugin_files(directory: &Path) -> Result<Vec<ListedEntry>, Error> {
     // A closure, because `std::fs::metadata` as a function item is generic
     // over its argument and is not `Fn(&Path)` for every lifetime.
     list_plugin_files(directory, |path| std::fs::metadata(path))
@@ -41,22 +58,36 @@ pub(crate) fn plugin_files(directory: &Path) -> io::Result<Vec<PathBuf>> {
 fn list_plugin_files(
     directory: &Path,
     metadata: impl Fn(&Path) -> io::Result<std::fs::Metadata>,
-) -> io::Result<Vec<PathBuf>> {
-    let directory = std::path::absolute(directory)?;
-    let mut names = Vec::new();
-    for entry in std::fs::read_dir(&directory)? {
-        let entry = entry?;
+) -> Result<Vec<ListedEntry>, Error> {
+    let dir_err = |cause: io::Error| {
+        let mut error = make_load_error("directory", "the Plugin directory could not be read")
+            .with_cause(&cause);
+        error
+            .facts
+            .insert(ErrorFact::Path, directory.display().to_string().into());
+        error
+    };
+    let abs_dir = std::path::absolute(directory).map_err(dir_err)?;
+    let mut entries = Vec::new();
+    for entry in std::fs::read_dir(&abs_dir).map_err(dir_err)? {
+        let entry = entry.map_err(dir_err)?;
         let path = entry.path();
         if path.extension() != Some(OsStr::new(DLL_EXTENSION)) {
             continue;
         }
         // `metadata` follows a link.
-        if is_regular_file(metadata(&path))? {
-            names.push(entry.file_name());
-        }
+        let listed = match is_regular_file(metadata(&path)) {
+            Ok(true) => ListedEntry::File(abs_dir.join(entry.file_name())),
+            Ok(false) => continue,
+            Err(cause) => ListedEntry::Failed {
+                path: abs_dir.join(entry.file_name()),
+                cause,
+            },
+        };
+        entries.push((entry.file_name(), listed));
     }
-    names.sort();
-    Ok(names.into_iter().map(|name| directory.join(name)).collect())
+    entries.sort_by(|(a, _), (b, _)| a.cmp(b));
+    Ok(entries.into_iter().map(|(_, entry)| entry).collect())
 }
 
 /// Whether `metadata`, read for an entry the directory listing returned,

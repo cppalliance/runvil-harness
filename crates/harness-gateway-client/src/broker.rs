@@ -11,7 +11,7 @@
 
 use std::fmt;
 
-use gateway_client::{GatewayChat, GatewayEndpoint, SecretString, StreamDelta, Tool, fetch_models};
+use gateway_client::{GatewayChat, StreamDelta, Tool, fetch_models};
 use runvil::effect::Round;
 use runvil::harness::{InferenceBroker, PieceSink};
 use runvil::model::{
@@ -20,6 +20,7 @@ use runvil::model::{
 use runvil::{BoxFuture, Error};
 
 use crate::catalog::catalog_from;
+use crate::config::{GatewayEndpoint, SecretString};
 use crate::convert::{IntoEngine, IntoWire, TryIntoEngine, TryIntoWire};
 
 /// A model broker that sends the Harness's model rounds to the Runvil
@@ -65,7 +66,7 @@ impl GatewayBroker {
     /// path. Model rounds and model-list requests both go to it.
     #[must_use]
     pub fn new(endpoint: GatewayEndpoint, key: SecretString) -> GatewayBroker {
-        let client = GatewayChat::new(endpoint.clone(), key.clone());
+        let client = GatewayChat::new(endpoint.clone().into_inner(), key.clone().into_inner());
         GatewayBroker {
             client,
             endpoint,
@@ -111,7 +112,7 @@ impl InferenceBroker for GatewayBroker {
         let api_root = self.endpoint.url().to_owned();
         let key = self.key.clone();
         Box::pin(async move {
-            let models = fetch_models(&api_root, &key)
+            let models = fetch_models(&api_root, key.inner())
                 .await
                 .map_err(IntoEngine::into_engine)?;
             catalog_from(models)

@@ -7,7 +7,7 @@ use std::cell::Cell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use gateway_client::{GatewayEndpoint, SecretString};
+use crate::config::{GatewayEndpoint, SecretString};
 use runvil::harness::HostResources;
 use runvil::{ErrorCode, ErrorFact};
 use serde_json::{Value, json};
