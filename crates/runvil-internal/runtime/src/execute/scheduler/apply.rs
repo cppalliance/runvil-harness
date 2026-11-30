@@ -246,9 +246,9 @@ impl Scheduler {
             return Ok(());
         }
         if self.chains[owner].end_wait_for(task) {
-            return self.wake_from_timer(owner, Err(Error::canceled()));
+            return super::admission::wake_from_timer(self, owner, Err(Error::canceled()));
         }
-        self.wake_queued_for_timer(owner);
+        super::admission::wake_queued_for_timer(self, owner);
         Ok(())
     }
 }

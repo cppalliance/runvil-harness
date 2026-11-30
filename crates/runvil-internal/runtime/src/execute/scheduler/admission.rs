@@ -478,37 +478,41 @@ impl Scheduler {
         }
         Ok(())
     }
+}
 
-    /// Delivers a timer firing or drop to `id` immediately, reclaiming its
-    /// admission slots past [`can_admit`] so a timed wait never deadlocks
-    /// behind a slow child holding the run's last slot.
-    ///
-    /// # Errors
-    /// Returns an `Internal` failure when the chain has no suspended block
-    /// to take the answer, or one that already holds an answer.
-    pub(super) fn wake_from_timer(&mut self, id: ChainIndex, answer: Result<Answer>) -> Result<()> {
-        self.chains[id].deliver(answer)?;
-        let tree = ChainTree {
-            chains: &self.chains,
-            tasks: &self.tasks,
-        };
-        self.admission.reclaim_for_timer(id, &tree);
-        self.ready.push_back(id);
-        Ok(())
-    }
+/// Delivers a timer firing or drop to `id` immediately, reclaiming its
+/// admission slots past [`can_admit`] so a timed wait never deadlocks
+/// behind a slow child holding the run's last slot.
+///
+/// # Errors
+/// Returns an `Internal` failure when the chain has no suspended block
+/// to take the answer, or one that already holds an answer.
+pub(super) fn wake_from_timer(
+    scheduler: &mut Scheduler,
+    id: ChainIndex,
+    answer: Result<Answer>,
+) -> Result<()> {
+    scheduler.chains[id].deliver(answer)?;
+    let tree = ChainTree {
+        chains: &scheduler.chains,
+        tasks: &scheduler.tasks,
+    };
+    scheduler.admission.reclaim_for_timer(id, &tree);
+    scheduler.ready.push_back(id);
+    Ok(())
+}
 
-    /// Moves `id` out of `Parked::Queued` straight onto `ready` when its
-    /// internal timer fires or drops between `tasks.join` rounds, bypassing
-    /// [`can_admit`] so the next round sees the fired or canceled timer.
-    pub(super) fn wake_queued_for_timer(&mut self, id: ChainIndex) {
-        let tree = ChainTree {
-            chains: &self.chains,
-            tasks: &self.tasks,
-        };
-        if self.admission.reclaim_resuming_for_timer(id, &tree) {
-            self.chains[id].parked = None;
-            self.ready.push_back(id);
-        }
+/// Moves `id` out of `Parked::Queued` straight onto `ready` when its
+/// internal timer fires or drops between `tasks.join` rounds, bypassing
+/// [`can_admit`] so the next round sees the fired or canceled timer.
+pub(super) fn wake_queued_for_timer(scheduler: &mut Scheduler, id: ChainIndex) {
+    let tree = ChainTree {
+        chains: &scheduler.chains,
+        tasks: &scheduler.tasks,
+    };
+    if scheduler.admission.reclaim_resuming_for_timer(id, &tree) {
+        scheduler.chains[id].parked = None;
+        scheduler.ready.push_back(id);
     }
 }
 

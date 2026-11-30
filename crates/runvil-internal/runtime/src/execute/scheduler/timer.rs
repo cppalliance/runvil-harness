@@ -78,6 +78,11 @@ impl Scheduler {
             return Err(error::make_internal_error("a fired timer has a live entry"));
         };
         let owner = entry.owner;
-        self.wake_waiter_for_timer(owner, task)
+        if self.chains[owner].end_wait_for(task) {
+            let delivery = self.deliver(task);
+            return super::admission::wake_from_timer(self, owner, Ok(Answer::JoinAny(delivery)));
+        }
+        super::admission::wake_queued_for_timer(self, owner);
+        Ok(())
     }
 }

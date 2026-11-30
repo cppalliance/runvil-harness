@@ -138,30 +138,6 @@ impl Scheduler {
             .collect()
     }
 
-    /// The lineage of each chain that still holds per-chain payloads (`var`,
-    /// non-empty `args`, model `selection`, chat `anchor`, `seed`, suspended
-    /// walk stack, or `parked`), in start order.
-    pub(crate) fn retained_chain_payloads_for_test(&self) -> Vec<String> {
-        self.chains
-            .iter()
-            .filter(|(_, chain)| {
-                !chain.var.is_null()
-                    || !chain
-                        .ctx
-                        .args()
-                        .as_object()
-                        .is_some_and(serde_json::Map::is_empty)
-                    || chain.selection.lock().is_ok_and(|s| s.is_some())
-                    || chain.anchor.has_data_for_test()
-                    || chain.seed.item.is_some()
-                    || chain.seed.index.is_some()
-                    || chain.walk.has_below_for_test()
-                    || chain.parked.is_some()
-            })
-            .map(|(_, chain)| chain.lineage.to_string())
-            .collect()
-    }
-
     /// Starts a chain over the top-level slice at `index`, as a `call` or
     /// a spawn starts its chain at its target, and returns the section
     /// name the chain reports before its first entry.
@@ -227,6 +203,31 @@ impl Scheduler {
         self.end_scope();
         self.dispatch(id, Request::Store { op })
     }
+}
+
+/// The lineage of each chain in `scheduler` that still holds per-chain
+/// payloads (`var`, non-empty `args`, model `selection`, chat `anchor`,
+/// `seed`, suspended walk stack, or `parked`), in start order.
+pub(crate) fn retained_chain_payloads_for_test(scheduler: &Scheduler) -> Vec<String> {
+    scheduler
+        .chains
+        .iter()
+        .filter(|(_, chain)| {
+            !chain.var.is_null()
+                || !chain
+                    .ctx
+                    .args()
+                    .as_object()
+                    .is_some_and(serde_json::Map::is_empty)
+                || chain.selection.lock().is_ok_and(|s| s.is_some())
+                || chain.anchor.has_data_for_test()
+                || chain.seed.item.is_some()
+                || chain.seed.index.is_some()
+                || chain.walk.has_below_for_test()
+                || chain.parked.is_some()
+        })
+        .map(|(_, chain)| chain.lineage.to_string())
+        .collect()
 }
 
 /// Starts a root chain over the top-level slice at `index` under a fresh

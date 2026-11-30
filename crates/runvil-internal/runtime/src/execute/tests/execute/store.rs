@@ -380,7 +380,9 @@ fn finished_and_aborted_chains_release_their_payloads() {
     );
     rig.settle();
     assert_eq!(
-        rig.scheduler_for_test().retained_chain_payloads_for_test(),
+        crate::execute::scheduler::test_hooks::retained_chain_payloads_for_test(
+            rig.scheduler_for_test()
+        ),
         ["0"],
         "only the live root chain should retain payloads after child chains finish or abort"
     );

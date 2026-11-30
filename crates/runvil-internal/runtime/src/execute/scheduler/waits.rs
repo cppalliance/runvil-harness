@@ -99,7 +99,7 @@ impl Scheduler {
     /// The delivery is the join: everything the task did happens before the
     /// owner's next step, so its store writes - a canceled task's partial
     /// writes included - are visible from the very next operation.
-    fn deliver(&mut self, task: &TaskId) -> TaskDelivery {
+    pub(super) fn deliver(&mut self, task: &TaskId) -> TaskDelivery {
         let reply_clock = self.tasks.take_reply_clock(task);
         if let Some(owner) = self.tasks.owner_of(task) {
             if let Some(snapshot) = reply_clock {
@@ -123,19 +123,6 @@ impl Scheduler {
         }
         let delivery = self.deliver(task);
         self.wake_from_wait(owner, Ok(Answer::JoinAny(delivery)))
-    }
-
-    /// Wakes `task`'s owner for a fired internal timer: if parked on a set
-    /// containing `task`, delivers the timer bypassing `can_admit`; if
-    /// queued between `tasks.join` rounds (`Parked::Queued`), reclaims its
-    /// slots so its next round observes the fired timer immediately.
-    pub(super) fn wake_waiter_for_timer(&mut self, owner: ChainIndex, task: &TaskId) -> Result<()> {
-        if self.chains[owner].end_wait_for(task) {
-            let delivery = self.deliver(task);
-            return self.wake_from_timer(owner, Ok(Answer::JoinAny(delivery)));
-        }
-        self.wake_queued_for_timer(owner);
-        Ok(())
     }
 
     /// Dispatches a `ready` request: whether a task the chain owns has

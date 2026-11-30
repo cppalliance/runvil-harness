@@ -426,19 +426,12 @@ impl ChainState {
             ))
     }
 
-    /// Lets go of the chain's store, at the chain's end. The store itself
-    /// goes once every chain that shared it has let go: the run's own
-    /// with the run, which keeps the root chain's state, and one an
-    /// `execute` made when the executed prompt's chain ends, since every
-    /// chain it started has ended by then.
-    pub(super) fn release_store(&mut self) {
+    /// Lets go of the chain's store and arguments at the chain's end. The
+    /// store itself goes once every chain that shared it has let go, and
+    /// `args` resets to a shared empty JSON object so an ended chain in the
+    /// append-only arena drops its strong reference to large `args` payloads.
+    pub(super) fn release_ended(&mut self) {
         self.store = None;
-    }
-
-    /// Lets go of the chain's arguments, replacing them with a shared
-    /// empty JSON object so an ended chain in the append-only arena drops
-    /// its strong reference to large `args` payloads.
-    pub(super) fn release_args(&mut self) {
         self.args = empty_args();
     }
 
@@ -993,7 +986,7 @@ mod tests {
         let mut sharer = child.with_args(json!({ "n": 1 }));
         let store = Arc::downgrade(child.store.as_ref().expect("the fork made a store"));
 
-        sharer.release_store();
+        sharer.release_ended();
         assert!(
             sharer.store().is_err(),
             "a state that let go holds no store"
@@ -1002,7 +995,7 @@ mod tests {
             store.upgrade().is_some(),
             "the state the store was made for still holds it"
         );
-        child.release_store();
+        child.release_ended();
         assert!(store.upgrade().is_none(), "the last holder let go");
         assert!(
             ctx.store().is_ok(),
@@ -1011,11 +1004,11 @@ mod tests {
     }
 
     #[test]
-    fn release_args_drops_the_chains_strong_reference_to_its_args() {
+    fn release_ended_drops_the_chains_strong_reference_to_its_args() {
         let ctx = test_state(&test_prompt());
         let mut child = ctx.with_args(json!({ "blob": "large" }));
         let weak = Arc::downgrade(child.args());
-        child.release_args();
+        child.release_ended();
         assert!(
             weak.upgrade().is_none(),
             "releasing args drops the only strong reference to the child's args"

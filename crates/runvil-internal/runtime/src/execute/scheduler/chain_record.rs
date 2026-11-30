@@ -676,8 +676,7 @@ impl Chain {
         }
         self.walk.clear_below();
         self.parked = None;
-        self.ctx.release_store();
-        self.ctx.release_args();
+        self.ctx.release_ended();
     }
 }
 
