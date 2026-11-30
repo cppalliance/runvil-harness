@@ -251,13 +251,18 @@ fn declared(lua: &Lua, spec: &Value) -> mlua::Result<Declared> {
         Value::Table(spec) => view_data(lua, spec)?,
         _ => return Ok(Declared::Other),
     };
-    Ok(
-        match (spec.raw_get::<Value>(1)?, spec.raw_get::<Value>(2)?) {
-            (Value::String(ty), Value::Nil) => Declared::Typed(ty, None),
-            (Value::String(ty), Value::String(description)) => {
-                Declared::Typed(ty, Some(description))
-            }
-            _ => Declared::Other,
-        },
-    )
+    let mut ty: Option<LuaString> = None;
+    let mut description: Option<LuaString> = None;
+    for pair in spec.pairs::<Value, Value>() {
+        let (key, value) = pair?;
+        match (key, value) {
+            (Value::Integer(1), Value::String(value)) => ty = Some(value),
+            (Value::Integer(2), Value::String(value)) => description = Some(value),
+            _ => return Ok(Declared::Other),
+        }
+    }
+    Ok(match ty {
+        Some(ty) => Declared::Typed(ty, description),
+        None => Declared::Other,
+    })
 }

@@ -280,6 +280,29 @@ fn adhoc_params_schema_rejects_an_unsupported_type_under_the_adhoc_prefix() {
 }
 
 #[test]
+fn adhoc_params_schema_rejects_extra_keys_or_indices_in_parameter_arrays() {
+    let lua = Lua::new();
+    for bad in [
+        "{ query = { 'string', description = 'search terms' } }",
+        "{ limit = { 'integer', 'max items', 10 } }",
+        "{ flag = { 'boolean', extra = true } }",
+    ] {
+        let params = lua
+            .load(format!("return {bad}"))
+            .eval::<mlua::Table>()
+            .expect("params table evaluates");
+        let error = adhoc_params_schema(&lua, &params)
+            .expect_err("extra keys or indices in parameter spec must be rejected");
+        assert!(
+            error
+                .to_string()
+                .contains("must be a type string or a {type, description} array"),
+            "unexpected error for {bad}: {error}"
+        );
+    }
+}
+
+#[test]
 fn the_tools_namespace_exposes_its_verbs_without_call() {
     // `call` is absent here on purpose: it suspends, so the coroutine shim
     // chunk installs it - this table exposes exactly the non-suspending
