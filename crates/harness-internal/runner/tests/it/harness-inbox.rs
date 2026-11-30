@@ -1024,3 +1024,174 @@ async fn a_stop_during_sibling_answer_after_render_lands_drops_the_chat() {
         "stop raised while recording sibling answer after Render landed must drop Chat unstarted"
     );
 }
+
+/// A Pack whose `hold` tool yields once cooperatively and then parks on
+/// `gate`.
+struct YieldingHoldPack {
+    id: runvil_plugin::PackId,
+    gate: Arc<Notify>,
+}
+
+impl runvil_plugin::Pack for YieldingHoldPack {
+    fn tools(&self) -> Vec<runvil_plugin::ToolInfo> {
+        let tool_id = runvil_plugin::ToolId::parse(&format!("{}/hold", self.id)).unwrap();
+        vec![runvil_plugin::ToolInfo::new(
+            tool_id,
+            "hold",
+            json!({"type": "object"}),
+        )]
+    }
+
+    fn call<'a>(
+        &'a self,
+        _cx: runvil_plugin::ToolContext<'a>,
+        _args: serde_json::Value,
+    ) -> runvil_engine::BoxFuture<'a, Result<runvil_plugin::ToolOutput, runvil_engine::Error>> {
+        let gate = Arc::clone(&self.gate);
+        Box::pin(async move {
+            let mut yielded = false;
+            std::future::poll_fn(|cx| {
+                if !yielded {
+                    yielded = true;
+                    cx.waker().wake_by_ref();
+                    return std::task::Poll::Pending;
+                }
+                std::task::Poll::Ready(())
+            })
+            .await;
+            gate.notified().await;
+            Ok(runvil_plugin::ToolOutput::trusted("held"))
+        })
+    }
+}
+
+fn yielding_hold_host(tool_gate: &Arc<Notify>) -> Arc<harness_runner::Host> {
+    let tg = Arc::clone(tool_gate);
+    harness_runner::Host::builder(harness_runner::FindTextPrompt::new("unused", ""))
+        .with_rust_plugin(move |packs| {
+            packs.insert(
+                runvil_plugin::PackInfo::new("tests/yield"),
+                move |id: &runvil_plugin::PackId| {
+                    Ok(Arc::new(YieldingHoldPack {
+                        id: id.clone(),
+                        gate: Arc::clone(&tg),
+                    }) as Arc<dyn runvil_plugin::Pack>)
+                },
+            )
+        })
+        .build()
+}
+
+fn yielding_landed_broker(
+    round_gate: &Arc<Notify>,
+    child_round_gate: &Arc<Notify>,
+    main_started: &Arc<AtomicUsize>,
+) -> ScriptedBroker {
+    let (rg_b, crg_b, ms_b) = (
+        Arc::clone(round_gate),
+        Arc::clone(child_round_gate),
+        Arc::clone(main_started),
+    );
+    ScriptedBroker::new(move |_round, messages| {
+        let last = messages
+            .last()
+            .map(|message| message.content().to_owned())
+            .unwrap_or_default();
+        if last == "tools" {
+            let crg = Arc::clone(&crg_b);
+            return Box::pin(async move {
+                crg.notified().await;
+                let calls = (1..=3)
+                    .map(|i| {
+                        runvil_engine::model::ToolCall::from_parts(
+                            format!("c{i}"),
+                            "yield_hold",
+                            json!({}),
+                        )
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                runvil_engine::model::Completion::from_result(
+                    runvil_engine::model::CompletionResult::ToolCalls(calls),
+                    crate::scripted::MODEL,
+                )
+                .map(Box::new)
+            });
+        }
+        if last == "hi" {
+            let rg = Arc::clone(&rg_b);
+            let ms = Arc::clone(&ms_b);
+            return Box::pin(async move {
+                ms.fetch_add(1, Ordering::SeqCst);
+                rg.notified().await;
+                reply("first")
+            });
+        }
+        Box::pin(async move { reply(format!("re: {last}")) })
+    })
+}
+
+#[tokio::test]
+async fn a_send_behind_two_yielding_effects_does_not_drop_a_ready_chat_completion() {
+    let prompt = "---\nname: yielding-landed\ndescription: d\nrunvil: 0\n\
+        uses:\n  - tests/yield\n---\n\n\
+        ## Main\n\n```lua\n\
+        local child = tasks.spawn('../Child')\n\
+        messages:user('hi')\n\
+        models.loop()\n\
+        tasks.cancel(child)\n\
+        return messages[#messages].content\n```\n\n\
+        ## Child\n\n```lua\n\
+        tools.offer('yield/hold')\n\
+        messages:user('tools')\n\
+        models.loop()\n\
+        return 'child'\n```\n";
+
+    let tool_gate = Arc::new(Notify::new());
+    let round_gate = Arc::new(Notify::new());
+    let child_round_gate = Arc::new(Notify::new());
+    let main_started = Arc::new(AtomicUsize::new(0));
+    let host = yielding_hold_host(&tool_gate);
+    let broker = yielding_landed_broker(&round_gate, &child_round_gate, &main_started);
+
+    let records = Arc::new(MemoryRecorder::new());
+    let tool_effects = Arc::new(AtomicUsize::new(0));
+    let rg_hook = Arc::clone(&round_gate);
+    let (recorder, slot) = hooked_recorder(&records, move |record, control| {
+        if record.kind == RecordKind::Effect
+            && record.payload.get("ToolCall").is_some()
+            && tool_effects.fetch_add(1, Ordering::SeqCst) == 2
+        {
+            rg_hook.notify_one();
+            assert!(control.send("more".to_owned()));
+        }
+    });
+    let harness = launch(host, prompt, setup(recorder, broker));
+    slot.set(harness.control()).unwrap();
+
+    let report = run_beside(harness, |_control| async move {
+        until("main round is in flight", || {
+            main_started.load(Ordering::SeqCst) == 1
+        })
+        .await;
+        child_round_gate.notify_one();
+    })
+    .await
+    .expect("the run is reported");
+    tool_gate.notify_waiters();
+
+    let main_chats: Vec<serde_json::Value> = records
+        .records(report.run_id)
+        .into_iter()
+        .filter(|record| record.kind == RecordKind::Answer && record.task_id == "0")
+        .map(|record| record.payload)
+        .collect();
+    assert_eq!(
+        main_chats.len(),
+        2,
+        "the landed main round, then one more: {main_chats:?}"
+    );
+    assert_eq!(
+        main_chats[0]["Chat"]["Ok"]["reply"], "first",
+        "ready Chat completion behind two yielding futures must land, not be Dropped: {main_chats:?}"
+    );
+}
