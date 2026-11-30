@@ -234,3 +234,83 @@ async fn same_origin_307_redirects_are_refused_without_following() {
     drop(pack);
     server.abort();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn duplicate_install_rejects_without_spawning_servers_or_logging_warnings() {
+    use std::fmt;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use runvil_plugin::{ErrorCode, PackId, PackRegistry};
+
+    struct CountWarnings(Arc<AtomicUsize>);
+    impl tracing::Subscriber for CountWarnings {
+        fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            if *event.metadata().level() == tracing::Level::WARN {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        fn enter(&self, _span: &tracing::span::Id) {}
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
+    #[derive(Debug)]
+    struct StubPack;
+    impl runvil_plugin::Pack for StubPack {
+        fn tools(&self) -> Vec<runvil_plugin::ToolInfo> {
+            Vec::new()
+        }
+        fn call<'a>(
+            &'a self,
+            _cx: runvil_plugin::ToolContext<'a>,
+            _args: Value,
+        ) -> runvil_plugin::BoxFuture<'a, Result<runvil_plugin::ToolOutput, runvil_plugin::Error>>
+        {
+            Box::pin(async { Ok(runvil_plugin::ToolOutput::trusted("")) })
+        }
+    }
+    let _ = std::marker::PhantomData::<fn(&dyn fmt::Debug)>;
+
+    for existing_fqn in ["runvil/mcp", "acme/mcp"] {
+        let fixture = Fixture::start().await;
+        let mut packs = PackRegistry::new();
+        packs
+            .insert(
+                runvil_plugin::PackInfo::new(existing_fqn),
+                |_id: &PackId| Ok(Arc::new(StubPack) as Arc<dyn runvil_plugin::Pack>),
+            )
+            .expect("initial pack registers");
+
+        let warnings = Arc::new(AtomicUsize::new(0));
+        let handle = tokio::runtime::Handle::current();
+        let config = json!({
+            "local": { "command": "npx" },
+            "live": remote(&fixture, &json!({})),
+        });
+        let err = tracing::subscriber::with_default(CountWarnings(Arc::clone(&warnings)), || {
+            plugin_mcp::install(&mut packs, config, handle)
+        })
+        .expect_err("duplicate or colliding mcp pack id must be refused");
+
+        assert_eq!(err.code, ErrorCode::InvalidValue, "{existing_fqn}: {err}");
+        assert_eq!(
+            warnings.load(Ordering::SeqCst),
+            0,
+            "{existing_fqn}: refused install must not log entry warnings"
+        );
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let seen = fixture.shared.recorded.lock().expect("lock").seen.len();
+        assert_eq!(
+            seen, 0,
+            "{existing_fqn}: refused install must not spawn server connection tasks"
+        );
+    }
+}

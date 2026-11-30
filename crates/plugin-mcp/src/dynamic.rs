@@ -73,9 +73,9 @@ pub(crate) struct Mcp {
     runtime: Handle,
 }
 
-/// Marks `text` by who called: the section's own script receives it
-/// trusted, and every other caller, a model round included, untrusted,
-/// because the text comes from the servers.
+/// Marks `call_dynamic_tool` output by who called: the section's own script
+/// receives it trusted, and every other caller, a model round included,
+/// untrusted, because the text comes from the servers.
 fn marked(caller: ToolCaller, text: String) -> ToolOutput {
     match caller {
         ToolCaller::Script => ToolOutput::trusted(text),
@@ -308,7 +308,7 @@ impl Pack for Mcp {
             let tool = cx.tool();
             let caller = cx.origin().caller;
             if *tool == self.get.id {
-                self.list(args).map(|text| marked(caller, text))
+                self.list(args).map(ToolOutput::untrusted)
             } else if *tool == self.call.id {
                 self.call_tool(args).await.map(|text| marked(caller, text))
             } else {

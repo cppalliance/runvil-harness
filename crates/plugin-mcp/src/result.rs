@@ -57,7 +57,7 @@ pub(crate) fn output(response: Result<ServerResult, ServiceError>) -> Result<Str
 pub(crate) fn render(result: &CallToolResult) -> Result<String, Error> {
     let text = text_of(result);
     if result.is_error == Some(true) {
-        let message = if text.is_empty() {
+        let message = if text.trim().is_empty() {
             "the MCP tool reported an error and gave no text".to_owned()
         } else {
             text

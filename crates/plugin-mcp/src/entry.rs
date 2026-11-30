@@ -107,11 +107,18 @@ fn parse_remote(entry: &Map<String, Value>, vars: &Vars<'_>) -> Result<RemoteEnt
             "`url` must start with http:// or https://",
         ));
     }
+    if reqwest::Url::parse(&url).is_err() {
+        return Err(make_refuse_error("`url` is not a valid URL"));
+    }
     let mut headers = HashMap::new();
     if let Some(value) = entry.get("headers") {
         for (key, raw) in string_map(value, "headers")? {
             let (name, value) = header(key, raw, vars)?;
-            headers.insert(name, value);
+            if headers.insert(name, value).is_some() {
+                return Err(make_refuse_error(format!(
+                    "header `{key}` is set more than once"
+                )));
+            }
         }
     }
     Ok(RemoteEntry { url, headers })
@@ -184,6 +191,13 @@ pub(crate) fn expand(text: &str, vars: &Vars<'_>) -> Result<String, String> {
         };
         let inner = &after[..end];
         if let Some(name) = inner.strip_prefix("env:") {
+            let valid = !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_');
+            if !valid {
+                return Err("uses a malformed ${env:...} variable name".to_owned());
+            }
             let value = (vars.env)(name)
                 .ok_or_else(|| format!("uses ${{env:{name}}}, and {name} is not set"))?;
             out.push_str(&value);
