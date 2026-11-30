@@ -359,6 +359,32 @@ fn nonce_mimicry_in_content_is_neutralized() {
 }
 
 #[test]
+fn overlapping_nonce_occurrences_are_all_neutralized_and_idempotent() {
+    let repeated = "a".repeat(32);
+    let overlapping = "a".repeat(33);
+    let out = neutralize(&overlapping, &repeated);
+    assert!(
+        !out.contains(&repeated),
+        "overlapping repeated nonce survived: {out}"
+    );
+    assert_eq!(neutralize(&out, &repeated), out, "neutralize is idempotent");
+
+    // A 32-hex nonce whose first and last hex digit match (~1 in 16 runs).
+    let border = "70123456789abcdef0123456789abcd7";
+    let crafted = format!("{border}{}", &border[1..]);
+    let neutralized = neutralize(&crafted, border);
+    assert!(
+        !neutralized.contains(border),
+        "overlapping border nonce survived: {neutralized}"
+    );
+    assert_eq!(
+        neutralize(&neutralized, border),
+        neutralized,
+        "border neutralization is idempotent"
+    );
+}
+
+#[test]
 fn wrapping_with_markup_stays_byte_identical() {
     let nonce = fresh();
     let content = format!("[INST] discuss <|im_start|> and {}", nonce.as_str());

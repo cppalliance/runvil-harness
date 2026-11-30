@@ -171,21 +171,13 @@ fn neutralize(text: &str, nonce: &str) -> String {
     let mut rest = text;
     let mut prev_lt = false;
     while let Some(ch) = rest.chars().next() {
-        if rest.starts_with(nonce) {
-            out.push_str(&nonce[..1]);
-            out.push(' ');
-            out.push_str(&nonce[1..]);
-            rest = &rest[nonce.len()..];
-            prev_lt = false;
-            continue;
-        }
-        if matches!(ch, '<' | '[')
-            && let Some(len) = untrusted_inventory::delimiter_len(rest, prev_lt)
+        if rest.starts_with(nonce)
+            || (matches!(ch, '<' | '[')
+                && untrusted_inventory::delimiter_len(rest, prev_lt).is_some())
         {
             out.push(ch);
             out.push(' ');
-            out.push_str(&rest[ch.len_utf8()..len]);
-            rest = &rest[len..];
+            rest = &rest[ch.len_utf8()..];
             prev_lt = false;
             continue;
         }
