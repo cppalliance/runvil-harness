@@ -399,3 +399,66 @@ fn a_second_refusal_of_a_render_is_a_misuse_and_the_first_stays_the_reason() {
         "the refusal is checked before the misuse, as RV_PACK_NEW checks them"
     );
 }
+
+pack_fake!(
+    render_leading_digit_wire,
+    {},
+    new: |call| two_tools!(call),
+    step: |_call| RV_ERR_UNSUPPORTED,
+    render: |call| render_add_tool_info(
+        call,
+        &RvToolInfo {
+            wire_name: rv_str("0_fetch"),
+            ..tool_info("plain")
+        }
+    )
+);
+
+pack_fake!(
+    near_limit_scientific_schema,
+    {},
+    new: |call| {
+        set_pack_run(call, instance(PACK_TAG));
+        let schema = format!(
+            r#"{{"a":1e15,"p":"{}"}}"#,
+            "x".repeat(runvil_plugin_sys::RV_MAX_TOOL_TEXT - 17)
+        );
+        assert_eq!(schema.len(), runvil_plugin_sys::RV_MAX_TOOL_TEXT);
+        add_tool_info(
+            call,
+            &RvToolInfo {
+                parameters: rv_str(&schema),
+                ..tool_info("big")
+            },
+        )
+    },
+    step: |_call| RV_ERR_UNSUPPORTED,
+    render: |call| {
+        for tool in &offered_tools(call) {
+            list_as_offered(call, tool);
+        }
+        RV_OK
+    }
+);
+
+#[test]
+fn a_render_wire_name_starting_with_a_digit_is_misuse() {
+    let pack = made(render_leading_digit_wire::entry);
+    let error = render(&pack, &model(), offered(&pack))
+        .expect_err("a render wire name starting with a digit is misuse");
+    assert_eq!(
+        error.message,
+        render_misuse!(
+            "the tool's wire name must start with an ASCII letter and hold only ASCII letters, digits, `_`, and `-`"
+        )
+    );
+}
+
+#[test]
+fn a_near_limit_scientific_notation_schema_round_trips_through_render() {
+    let pack = made(near_limit_scientific_schema::entry);
+    let tools = offered(&pack);
+    let shown = render(&pack, &model(), tools.clone())
+        .expect("a valid RV_PACK_NEW schema must fit when echoed back in RV_PACK_RENDER");
+    assert_eq!(shown, tools);
+}
