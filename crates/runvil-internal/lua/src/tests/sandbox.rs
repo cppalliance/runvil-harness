@@ -5,7 +5,7 @@
 use mlua::{HookTriggers, VmState};
 
 use super::*;
-use crate::error::author_prose;
+use crate::error::{author_prose, root_text};
 use crate::test_vm::for_each_vm_seed;
 
 #[test]
@@ -1011,6 +1011,69 @@ fn untrusted_global_escapes_wraps_under_the_run_nonce_and_rejects_non_strings() 
 
     let error = run("return untrusted({})", &json!({})).expect_err("a table is not a string");
     assert_eq!(error.code, ErrorCode::LuaRuntime);
+}
+
+#[test]
+fn a_string_argument_that_is_not_utf8_is_refused_in_the_words_of_the_engine() {
+    let vm = TestVm::new().shims().build();
+    for (call, expected) in [
+        (
+            "tools.get('a\\xff')",
+            "tools.get id must be a valid UTF-8 string",
+        ),
+        (
+            "tools.packs.get('a\\xff')",
+            "tools.packs.get name must be a valid UTF-8 string",
+        ),
+        (
+            "jump('a\\xff')",
+            "section target must be a valid UTF-8 string",
+        ),
+        (
+            "prompt.section_or('a\\xff', 'd')",
+            "section target must be a valid UTF-8 string",
+        ),
+        (
+            "untrusted('a\\xff')",
+            "untrusted text must be a valid UTF-8 string",
+        ),
+        (
+            "models.get('a\\xff')",
+            "models.get label must be a valid UTF-8 string",
+        ),
+    ] {
+        assert_eq!(
+            root_text(&vm.eval_err(&format!("return {call}"))),
+            expected,
+            "{call}"
+        );
+    }
+}
+
+#[test]
+fn an_argument_that_is_no_string_fails_in_the_words_of_mlua_and_a_number_is_read_as_text() {
+    let vm = TestVm::new().shims().build();
+    for (call, expected) in [
+        (
+            "untrusted({})",
+            "bad argument #1: error converting Lua table to String (expected string or number)",
+        ),
+        (
+            "models.get({})",
+            "bad argument #1: error converting Lua table to String (expected string or number)",
+        ),
+        (
+            "models.get(5)",
+            "models.get label \"5\" is not a model role: expected default, strong, small, fast or \
+             creative",
+        ),
+    ] {
+        assert_eq!(
+            root_text(&vm.eval_err(&format!("return {call}"))),
+            expected,
+            "{call}"
+        );
+    }
 }
 
 #[test]

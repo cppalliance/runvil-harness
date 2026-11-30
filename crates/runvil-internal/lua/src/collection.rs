@@ -34,7 +34,9 @@ use crate::proxy::view_data;
 /// Returns a `LuaRuntime` failure when the value is not a table (the message says
 /// how to read the items of a list in a section), when a member is a
 /// function, userdata, or thread (the error names the member's index),
-/// or when a hash key is not a string, number, or boolean. Of several
+/// when the table is weak, or when a hash key is not a string, number, or
+/// boolean, is a number that is not finite, or is a string that is not
+/// UTF-8. Of several
 /// members to refuse in the list, the failure is that of the first, and
 /// among the keyed members that of the one whose key comes first.
 pub(crate) fn collection_members(lua: &Lua, collection: &Value) -> Result<Table> {
@@ -106,7 +108,7 @@ fn keyed_member(key: &Value, member: &Value) -> Result<WalkPlace> {
         KeyError::NotFinite => {
             make_lua_runtime_error("fanout collection key is not a finite number".to_owned())
         }
-        KeyError::NotUtf8(source) => error::make_lua_error(source),
+        KeyError::NotUtf8 => make_lua_runtime_error(error::not_utf8("fanout collection key")),
         KeyError::Unsortable(type_name) => make_lua_runtime_error(format!(
             "fanout collection key must be a string, number, or boolean, got {type_name}"
         )),
@@ -374,6 +376,10 @@ mod tests {
             (
                 "return { [{}] = 1, [type] = 1 }",
                 "fanout collection key must be a string, number, or boolean, got function",
+            ),
+            (
+                "return { ['a\\xff'] = 1, b = type }",
+                "fanout collection key must be a valid UTF-8 string",
             ),
         ] {
             for state in 0..16 {

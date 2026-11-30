@@ -217,13 +217,24 @@ fn a_refusal_quotes_the_start_of_a_long_text_and_its_length() {
                  \"boolean\""
             ),
         ),
-        // The name of a parameter that is not UTF-8 is refused as `mlua`
-        // reads it, and no refusal quotes it.
+        // The name and the description of a parameter that are not UTF-8
+        // are refused in the words of the other refusals, with the name
+        // cut as they cut it.
         (
             "tools.adhoc({ name = 'x', description = 'y', \
-               parameters = { ['a\\xff'] = 'string' } }, function() end)",
-            "error converting Lua string to &str (invalid utf-8 sequence of 1 bytes from index 1)"
-                .to_owned(),
+               parameters = { [string.rep('a', 100) .. '\\xff'] = 'string' } }, function() end)",
+            format!(
+                "tools.adhoc: param \"{start}... (101 bytes)\" has a name that is not valid UTF-8"
+            ),
+        ),
+        (
+            "tools.adhoc({ name = 'x', description = 'y', \
+               parameters = { [string.rep('a', 100)] = { 'string', 'a\\xff' } } }, \
+               function() end)",
+            format!(
+                "tools.adhoc: param \"{start}... (100 bytes)\" has a description that is not \
+                 valid UTF-8"
+            ),
         ),
     ] {
         vm.assert_raises(&[(call, &expected)]);
