@@ -171,6 +171,12 @@ impl MessageList {
     /// Returns the [`make_late_system_error`] refusal naming a late system record's
     /// position.
     pub(crate) fn push(&self, record: MessageRecord) -> Result<()> {
+        self.push_shared(Arc::new(record))
+    }
+
+    /// Appends an already-shared record, refusing a system record after any
+    /// non-system record.
+    pub(crate) fn push_shared(&self, record: Arc<MessageRecord>) -> Result<()> {
         let mut state = self.state();
         if record.role == RecordRole::System
             && state
@@ -180,7 +186,7 @@ impl MessageList {
         {
             return Err(make_late_system_error(state.records.len() + 1));
         }
-        state.records.push(Arc::new(record));
+        state.records.push(record);
         Ok(())
     }
 
@@ -193,14 +199,16 @@ impl MessageList {
         if !in_bounds(first, last, len) {
             return Err(make_out_of_bounds_error(first, last, len));
         }
-        let edited: Vec<Arc<MessageRecord>> = state.records[..first - 1]
-            .iter()
-            .cloned()
-            .chain(records.into_iter().map(Arc::new))
-            .chain(state.records[last..].iter().cloned())
-            .collect();
-        check_leading_system(&edited)?;
-        state.records = edited;
+        check_leading_system_roles(
+            state.records[..first - 1]
+                .iter()
+                .map(|record| &record.role)
+                .chain(records.iter().map(|record| &record.role))
+                .chain(state.records[last..].iter().map(|record| &record.role)),
+        )?;
+        state
+            .records
+            .splice(first - 1..last, records.into_iter().map(Arc::new));
         Ok(())
     }
 
@@ -296,10 +304,10 @@ impl Snapshot {
             .collect()
     }
 
-    /// Adds `records` after the snapshot's own, so putting it back keeps
-    /// them too.
-    pub(crate) fn extend(&mut self, records: impl IntoIterator<Item = MessageRecord>) {
-        self.0.extend(records.into_iter().map(Arc::new));
+    /// Adds already-shared `records` after the snapshot's own, so putting it
+    /// back keeps them without cloning each [`MessageRecord`].
+    pub(crate) fn extend_shared(&mut self, records: impl IntoIterator<Item = Arc<MessageRecord>>) {
+        self.0.extend(records);
     }
 }
 
@@ -345,20 +353,20 @@ fn make_out_of_bounds_error(
     ))
 }
 
-/// Refuses records whose system records do not all lead them, naming the
-/// first late one.
-fn check_leading_system(records: &[Arc<MessageRecord>]) -> Result<()> {
-    let lead = records
-        .iter()
-        .take_while(|record| record.role == RecordRole::System)
-        .count();
-    match records[lead..]
-        .iter()
-        .position(|record| record.role == RecordRole::System)
-    {
-        Some(offset) => Err(make_late_system_error(lead + offset + 1)),
-        None => Ok(()),
+/// Refuses a role sequence whose system records do not all lead it, naming the
+/// 1-based position of the first late one.
+fn check_leading_system_roles<'a>(roles: impl IntoIterator<Item = &'a RecordRole>) -> Result<()> {
+    let mut seen_non_system = false;
+    for (index, role) in roles.into_iter().enumerate() {
+        if *role == RecordRole::System {
+            if seen_non_system {
+                return Err(make_late_system_error(index + 1));
+            }
+        } else {
+            seen_non_system = true;
+        }
     }
+    Ok(())
 }
 
 /// The list a method was called on.

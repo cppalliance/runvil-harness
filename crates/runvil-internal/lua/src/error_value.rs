@@ -30,7 +30,6 @@ use std::num::NonZeroU32;
 use std::str::FromStr;
 
 use mlua::{AnyUserData, Function, Lua, Table, Value};
-
 use runvil_types::error::{Error, ErrorCode, ErrorFact, coordinates};
 use runvil_types::ids::TaskId;
 use serde_json::Value as Json;
@@ -638,7 +637,7 @@ fn retained(lua: &Lua) -> mlua::Result<Table> {
 fn finish_table(lua: &Lua, kind: ErrorKind, code: ErrorCode, fields: Table) -> mlua::Result<Table> {
     fields.raw_set("kind", kind.tag())?;
     fields.raw_set("code", code.tag())?;
-    if matches!(fields.raw_get::<Value>("message")?, Value::Nil) {
+    if fields.raw_get::<Value>("message")?.is_nil() {
         fields.raw_set("message", kind.tag())?;
     }
     fields.set_metatable(Some(metatable(lua)?))?;
@@ -665,7 +664,7 @@ pub(crate) fn error_table(lua: &Lua, error: &Error) -> mlua::Result<Table> {
         table.raw_set(name, value)?;
     }
     let table = finish_table(lua, error_kind(error), error.code, table)?;
-    retained(lua)?.raw_set(table.clone(), lua.create_any_userdata(error.clone())?)?;
+    retained(lua)?.raw_set(&table, lua.create_any_userdata(error.clone())?)?;
     Ok(table)
 }
 
@@ -689,7 +688,7 @@ pub(crate) fn retained_error(lua: &Lua, value: &Value) -> mlua::Result<Option<Er
     let Value::Table(table) = value else {
         return Ok(None);
     };
-    match retained(lua)?.raw_get::<Option<AnyUserData>>(table.clone())? {
+    match retained(lua)?.raw_get::<Option<AnyUserData>>(table)? {
         Some(error) => Ok(Some(error.borrow::<Error>()?.clone())),
         None => Ok(None),
     }
@@ -760,7 +759,7 @@ pub(crate) fn install_error_value(lua: &Lua) -> mlua::Result<Function> {
 /// prompt's Lua caused gets its author prose.
 fn classified(lua: &Lua, error: &mlua::Error) -> Error {
     let (failure, what) = match error.downcast_ref::<Error>() {
-        Some(typed) => (typed.clone(), typed.message.clone()),
+        Some(typed) => (typed.clone(), None),
         None => match root_cause(error) {
             root @ (mlua::Error::RuntimeError(_)
             | mlua::Error::SyntaxError { .. }
@@ -770,16 +769,22 @@ fn classified(lua: &Lua, error: &mlua::Error) -> Error {
             | mlua::Error::UserDataTypeMismatch
             | mlua::Error::SerializeError(_)
             | mlua::Error::DeserializeError(_)
-            | mlua::Error::ExternalError(_)) => {
-                (make_lua_runtime_error(lua_text(root)), root_text(error))
-            }
+            | mlua::Error::ExternalError(_)) => (
+                make_lua_runtime_error(lua_text(root)),
+                Some(root_text(error)),
+            ),
             root => return make_internal_error(root.to_string()),
         },
     };
     let line = traceback_line(error)
         .or_else(|| author_line(lua))
         .or_else(|| call_line(lua));
-    authored_at(failure, &prompt_file(lua), line, failure_text(&what))
+    authored_at(
+        failure,
+        &prompt_file(lua),
+        line,
+        what.as_deref().map(failure_text),
+    )
 }
 
 /// The prompt line of the innermost author frame in the traceback mlua

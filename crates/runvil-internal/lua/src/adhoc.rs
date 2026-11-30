@@ -74,6 +74,20 @@ impl AdhocTools {
             .cloned())
     }
 
+    /// Calls `visit` with each registered adhoc tool's id without cloning full
+    /// bindings or schemas.
+    ///
+    /// # Errors
+    /// Returns an `Internal` failure if the entries lock was poisoned, or the
+    /// first error returned by `visit`.
+    pub(crate) fn for_each_id(&self, mut visit: impl FnMut(&ToolId) -> Result<()>) -> Result<()> {
+        let entries = self.entries()?;
+        for binding in entries.iter() {
+            visit(binding.id())?;
+        }
+        Ok(())
+    }
+
     /// Returns every adhoc tool's binding, in id order.
     ///
     /// # Errors

@@ -80,22 +80,19 @@ pub(super) fn encode_lines(lua: &Lua, (list, options): (Value, Value)) -> mlua::
             list.type_name()
         )));
     };
-    let mut text = String::new();
+    let mut bytes = Vec::new();
     for item in Encoder::new(lua, FUNCTION, debug).items(&list)? {
-        let line = serde_json::to_string(&item)
+        serde_json::to_writer(&mut bytes, &item)
             .map_err(|error| author_refusal(format!("{FUNCTION}: {error}")))?;
-        text.push_str(&line);
-        text.push('\n');
+        bytes.push(b'\n');
     }
-    lua.create_string(text)
+    lua.create_string(&bytes)
 }
 
-/// Reads the options argument, nil or a table whose only key is `debug`, a
-/// boolean, and returns whether debug mode is on. Keys are checked in
 /// Reads the optional second argument of `json.encode` / `json.encode_lines`
-/// (unsealing any Engine view such as `var.opts` or `args.opts`). Keys are
-/// checked in deterministic visiting order, so the first offending key is the
-/// one reported.
+/// (nil, or a table whose only key is `debug`, a boolean, unsealing any Engine
+/// view such as `var.opts` or `args.opts`). Keys are checked in deterministic
+/// visiting order, so the first offending key is the one reported.
 fn debug_option(lua: &Lua, options: &Value, function: &str) -> mlua::Result<bool> {
     let table = match options {
         Value::Nil => return Ok(false),
@@ -354,7 +351,7 @@ impl<'a> Encoder<'a> {
     fn list(&mut self, data: &Table, keys: Vec<Value>, level: usize) -> mlua::Result<Vec<Json>> {
         let mut items = Vec::with_capacity(keys.len());
         for key in keys {
-            let value: Value = data.raw_get(key.clone())?;
+            let value: Value = data.raw_get(&key)?;
             self.path.push(key);
             let item = self.value(&value, level + 1);
             self.path.pop();
@@ -383,7 +380,7 @@ impl<'a> Encoder<'a> {
         }
         let mut object = Map::new();
         for (name, key) in names.into_iter().zip(keys) {
-            let value: Value = data.raw_get(key.clone())?;
+            let value: Value = data.raw_get(&key)?;
             self.path.push(key);
             let encoded = self.value(&value, level + 1);
             self.path.pop();

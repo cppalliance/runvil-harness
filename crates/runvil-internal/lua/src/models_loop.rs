@@ -145,28 +145,23 @@ pub(crate) fn loop_begin(
 /// builds the compactor's action.
 fn begin(
     lua: &Lua,
-    args: MultiValue,
+    mut args: MultiValue,
     max_rounds: usize,
     compactors: &Table,
     running: &Arc<AtomicBool>,
     hook: &CancelHook,
 ) -> mlua::Result<MultiValue> {
-    let args: Vec<Value> = args.into_iter().collect();
     // A leading model handle selects the handle's frozen binding; anything
     // else is the compactor of the section-model shape.
-    let handle = match args.split_first() {
-        Some((first, _)) if crate::models::is_handle(first) => Some(first.clone()),
-        _ => None,
-    };
-    let rest = if handle.is_some() {
-        &args[1..]
+    let handle = if args.front().is_some_and(crate::models::is_handle) {
+        args.pop_front()
     } else {
-        &args[..]
+        None
     };
-    if rest.len() > 1 {
+    if args.len() > 1 {
         return refuse(lua, LOOP_ARITY);
     }
-    let compactor = rest.first().cloned().unwrap_or(Value::Nil);
+    let compactor = args.pop_front().unwrap_or(Value::Nil);
     let compactor = match compactor {
         Value::Nil => compactors.get::<Value>("fail")?,
         function @ Value::Function(_) => function,
@@ -249,17 +244,15 @@ pub(crate) fn compact_begin(
 /// fail, and the step clears it before it builds its action.
 fn compact(
     lua: &Lua,
-    args: MultiValue,
+    mut args: MultiValue,
     running: &AtomicBool,
     hook: &CancelHook,
 ) -> mlua::Result<MultiValue> {
-    let args: Vec<Value> = args.into_iter().collect();
     if args.len() > 2 {
         return refuse(lua, COMPACT_ARITY);
     }
-    let mut args = args.into_iter();
-    let compactor = args.next().unwrap_or(Value::Nil);
-    let reason = args.next().unwrap_or(Value::Nil);
+    let compactor = args.pop_front().unwrap_or(Value::Nil);
+    let reason = args.pop_front().unwrap_or(Value::Nil);
     for (name, value, wanted) in [
         ("compactor", &compactor, "function"),
         ("reason", &reason, "string"),
@@ -315,14 +308,8 @@ fn refuse(lua: &Lua, message: &str) -> mlua::Result<MultiValue> {
     Ok(action)
 }
 
-/// Whether the loop runs inside a task rather than on the main chain: the
-/// section's `sys.taskid` is not `0`, the main chain's task, which its
-/// `call` children share. A VM with no `sys` runs as the main chain. The
-/// inner `Err` is the refusal of a `sys` whose `taskid` the collector
-/// decides, as [`weak_read`] words it.
-///
-/// # Errors
 /// Whether the section runs inside a spawned task (`sys.taskid ~= "0"`).
+/// A VM with no `sys` runs as the main chain.
 fn on_task(lua: &Lua) -> bool {
     let Ok(Value::Table(sys)) = lua.globals().raw_get::<Value>("sys") else {
         return false;
@@ -408,7 +395,7 @@ fn act(lua: &Lua, then: Then<Value>) -> mlua::Result<MultiValue> {
         }
         Then::ToolCalls { calls, turn } => {
             let entries = lua.create_table_with_capacity(calls.len(), 0)?;
-            for (position, call) in calls.iter().enumerate() {
+            for (position, call) in calls.into_iter().enumerate() {
                 let entry = lua.create_table()?;
                 for (name, value) in call_fields(lua, call)? {
                     entry.raw_set(name, value)?;
@@ -422,7 +409,7 @@ fn act(lua: &Lua, then: Then<Value>) -> mlua::Result<MultiValue> {
             ("yield", vec![request(lua, "tool_calls", fields)?])
         }
         Then::ToolCall { call, turn } => {
-            let [alias, args, call_id] = call_fields(lua, &call)?;
+            let [alias, args, call_id] = call_fields(lua, *call)?;
             let fields = [
                 alias,
                 args,
@@ -464,13 +451,14 @@ pub(crate) struct ModelToolArgs(pub(crate) serde_json::Value);
 impl UserData for ModelToolArgs {}
 
 /// A requested call's `alias`, `args`, and `call_id` fields, as both the
-/// `tool_calls` entries and the `tool_call` request carry them.
-fn call_fields(lua: &Lua, call: &ToolCallEvent) -> mlua::Result<[(&'static str, Value); 3]> {
+/// `tool_calls` entries and the `tool_call` request carry them. Takes `call`
+/// by value so `call.arguments` moves into [`ModelToolArgs`] without cloning.
+fn call_fields(lua: &Lua, call: ToolCallEvent) -> mlua::Result<[(&'static str, Value); 3]> {
     Ok([
         ("alias", Value::String(lua.create_string(&call.name)?)),
         (
             "args",
-            Value::UserData(lua.create_userdata(ModelToolArgs(call.arguments.clone()))?),
+            Value::UserData(lua.create_userdata(ModelToolArgs(call.arguments))?),
         ),
         ("call_id", Value::String(lua.create_string(&call.id)?)),
     ])

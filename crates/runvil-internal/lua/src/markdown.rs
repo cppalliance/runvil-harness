@@ -184,12 +184,15 @@ fn section(
         Err(number) => return miss(&walk, path.no_match(&given, number)),
         Ok(found) => found,
     };
-    let [section] = found.as_slice() else {
-        let lines: Vec<Option<i64>> = found.iter().map(|section| section.line).collect();
-        return Err(walk.refuse(Path::ambiguous(&given, &lines)));
+    let section = match <[_; 1]>::try_from(found) {
+        Ok([section]) => section,
+        Err(found) => {
+            let lines: Vec<Option<i64>> = found.iter().map(|section| section.line).collect();
+            return Err(walk.refuse(Path::ambiguous(&given, &lines)));
+        }
     };
     let Some(selection) = selection else {
-        return Ok(Value::Table(section.found.clone()));
+        return Ok(Value::Table(section.found));
     };
     let members = lookup::members(&mut walk, &section.blocks, &selection.selector)?;
     let lines: Vec<Option<i64>> = members.iter().map(|block| block.line).collect();

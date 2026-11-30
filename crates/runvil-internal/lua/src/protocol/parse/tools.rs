@@ -3,12 +3,11 @@
 
 use mlua::{Lua, MultiValue, Value};
 
+use super::{FieldFailure, call_error, shim_optional_string, shim_optional_u32};
 use crate::data::data_of;
 use crate::protocol::{AdhocToolOutcome, ModelCall, Request, ToolCallRecord};
 use crate::section::scalar_return;
 use crate::tools::{model_tool_name, tool_id};
-
-use super::{FieldFailure, call_error, shim_optional_string, shim_optional_u32};
 
 /// The fields of one parsed `tool_call` table: a `tools.call` request's,
 /// or one entry of the loop's `tool_calls` batch.
@@ -26,12 +25,13 @@ pub(super) fn parse_tool_call(
     lua: &Lua,
     table: &mlua::Table,
 ) -> std::result::Result<Request, FieldFailure> {
+    let call_id = shim_optional_string(table, "call_id")?;
     let ToolCallFields {
         alias,
         args,
         call_id,
         turn,
-    } = read_tool_call(lua, table)?;
+    } = read_tool_call(lua, table, call_id)?;
     let model = match (call_id, turn) {
         (Some(call_id), Some(turn)) => Some(ModelCall { call_id, turn }),
         (None, None) => None,
@@ -41,8 +41,8 @@ pub(super) fn parse_tool_call(
 }
 
 /// Reads a `tool_call` table: the `alias` naming the tool and the
-/// author-supplied `args`, plus the shim-produced optional `call_id` and
-/// `turn`.
+/// author-supplied `args`, plus the caller-read `call_id` and shim-produced
+/// optional `turn`.
 ///
 /// A script call, with no `call_id`, names its tool by id or tool object,
 /// decoded through the one id-or-tool polymorphism; a model-issued call
@@ -57,8 +57,8 @@ pub(super) fn parse_tool_call(
 fn read_tool_call(
     lua: &Lua,
     table: &mlua::Table,
+    call_id: Option<String>,
 ) -> std::result::Result<ToolCallFields, FieldFailure> {
-    let call_id = shim_optional_string(table, "call_id")?;
     let decode = if call_id.is_some() {
         model_tool_name
     } else {
@@ -125,15 +125,15 @@ pub(super) fn parse_tool_calls(
             let Ok(Value::Table(entry)) = entries.raw_get::<Value>(index) else {
                 return Err(FieldFailure::Malformed);
             };
-            if shim_optional_string(&entry, "call_id")?.is_none() {
+            let Some(call_id) = shim_optional_string(&entry, "call_id")? else {
                 return Err(FieldFailure::Malformed);
-            }
+            };
             let ToolCallFields {
                 alias,
                 args,
                 call_id: Some(id),
                 ..
-            } = read_tool_call(lua, &entry)?
+            } = read_tool_call(lua, &entry, Some(call_id))?
             else {
                 return Err(FieldFailure::Malformed);
             };

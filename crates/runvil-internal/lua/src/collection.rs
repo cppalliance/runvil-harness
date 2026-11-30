@@ -15,6 +15,8 @@
 //! comes before every key that is no integer from 1 up. A collection that
 //! is a sealed view enumerates as the table it stands for.
 
+use std::fmt;
+
 use mlua::{Lua, Table, Value};
 
 use crate::data::data_of;
@@ -32,8 +34,7 @@ use crate::proxy::view_data;
 /// Returns a `LuaRuntime` failure when the value is not a table (the message says
 /// how to read the items of a list in a section), when a member is a
 /// function, userdata, or thread (the error names the member's index),
-/// when the table is weak, or when a hash key is not a string, number, or
-/// boolean. Of several
+/// or when a hash key is not a string, number, or boolean. Of several
 /// members to refuse in the list, the failure is that of the first, and
 /// among the keyed members that of the one whose key comes first.
 pub(crate) fn collection_members(lua: &Lua, collection: &Value) -> Result<Table> {
@@ -53,7 +54,7 @@ pub(crate) fn collection_members(lua: &Lua, collection: &Value) -> Result<Table>
         let member = table
             .raw_get::<Value>(index)
             .map_err(error::make_lua_error)?;
-        check_member(&member, &index.to_string())?;
+        check_member(&member, index)?;
         members
             .raw_set(index, member)
             .map_err(error::make_lua_error)?;
@@ -119,7 +120,7 @@ fn keyed_member(key: &Value, member: &Value) -> Result<WalkPlace> {
 /// Functions, userdata, and threads cannot serialize, so they are rejected at
 /// the call boundary with an error naming the member's index rather than the
 /// spawn's own type error.
-fn check_member(member: &Value, index: &str) -> Result<()> {
+fn check_member(member: &Value, index: impl fmt::Display) -> Result<()> {
     match member {
         Value::Function(_) | Value::UserData(_) | Value::Thread(_) => {
             Err(make_lua_runtime_error(format!(

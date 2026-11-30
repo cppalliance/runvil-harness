@@ -272,9 +272,9 @@ pub(crate) fn install_shims(
     let shims: Table = program
         .load(lua)?
         .call((
-            yield_fn.clone(),
-            var_snapshot.clone(),
-            models.clone(),
+            &yield_fn,
+            &var_snapshot,
+            &models,
             tools,
             error_value,
             stash_failure,
@@ -282,7 +282,7 @@ pub(crate) fn install_shims(
             enter_adhoc_handler,
             leave_adhoc_handler,
             cancel_requested,
-            is_model_handle.clone(),
+            &is_model_handle,
             loop_begin,
             compact_begin,
             mistyped,
@@ -362,12 +362,7 @@ fn tasks_shim(
         .as_ref()
         .map_err(Clone::clone)?
         .load(lua)?
-        .call((
-            yield_fn.clone(),
-            var_snapshot.clone(),
-            helpers.clone(),
-            new_array,
-        ))
+        .call((yield_fn, var_snapshot, helpers, new_array))
         .map_err(map_lua)
 }
 

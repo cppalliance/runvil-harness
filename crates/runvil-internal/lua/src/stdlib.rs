@@ -365,7 +365,7 @@ fn length_refusal(events: &Events, list: &Value) -> mlua::Result<Option<Vec<u8>>
     if handler == Value::Nil || list.is_string() {
         return Ok(None);
     }
-    call_refusal(events, &handler)
+    call_refusal(events, handler)
 }
 
 /// The text Lua refuses `left < right` with for a `__lt` it cannot call,
@@ -385,7 +385,7 @@ fn order_refusal(events: &Events, left: &Value, right: &Value) -> mlua::Result<O
     if handler == Value::Nil {
         return Ok(None);
     }
-    call_refusal(events, &handler)
+    call_refusal(events, handler)
 }
 
 /// The name stock Lua gives the type of an argument it refuses, `None`
@@ -422,8 +422,7 @@ fn type_refusal(
 ///
 /// # Errors
 /// Returns the `mlua` error of a metatable read that fails.
-fn call_refusal(events: &Events, callee: &Value) -> mlua::Result<Option<Vec<u8>>> {
-    let mut callee = callee.clone();
+fn call_refusal(events: &Events, mut callee: Value) -> mlua::Result<Option<Vec<u8>>> {
     for _ in 0..=CALL_CHAIN {
         if callee.is_function() {
             return Ok(None);
@@ -460,7 +459,10 @@ fn metamethod(events: &Events, value: &Value, event: &LuaString) -> mlua::Result
         // reads the metatable of a userdata by a Rust string alone, which
         // it pushes under a protected call.
         Value::UserData(userdata) => match userdata.metatable() {
-            Ok(metatable) => metatable.get(event.to_string_lossy()),
+            Ok(metatable) => match event.to_str() {
+                Ok(name) => metatable.get(&*name),
+                Err(_) => metatable.get(event.to_string_lossy()),
+            },
             Err(_) => Ok(Value::Nil),
         },
         Value::String(_) => match &events.strings {

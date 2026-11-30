@@ -7,8 +7,7 @@
 //! list as items 1, 2, and so on up to the first nil, refuses a list on
 //! its own path and one nested too deep, and counts every block it visits
 //! against a budget, since a table shared by many parents is visited once
-//! for each. It refuses a weak list and a weak block, whose entries the
-//! collector can take before the walk reads them.
+//! for each.
 //!
 //! A failure names the function the walk serves and the place it stopped,
 //! such as `blocks[2].blocks[1]`.
@@ -144,7 +143,7 @@ impl<'lua> Walk<'lua> {
 
     /// The table `table` stands for, with any view read through, for the
     /// value `name` names.
-    fn data(&mut self, table: &Table, name: &dyn Fn(&Self) -> String) -> mlua::Result<Table> {
+    fn data(&self, table: &Table, name: &dyn Fn(&Self) -> String) -> mlua::Result<Table> {
         match unseal(self.lua, table)? {
             Unsealed::Data(data) => Ok(data),
             Unsealed::Unreadable(label) => Err(self.refuse(format!(

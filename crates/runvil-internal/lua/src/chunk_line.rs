@@ -1,6 +1,7 @@
 //! Chunk names and chunk-line mapping: the `line N` name a prompt block
 //! compiles under, and the rewrite of chunk-relative lines to prompt lines.
 
+use std::fmt::Write as _;
 use std::num::NonZeroU32;
 
 /// The text Lua writes in front of a string chunk's name where it gives a
@@ -169,9 +170,7 @@ pub(crate) fn map_chunk_line_to_absolute(
             if has_trailing_colon {
                 tag.get_or_insert((location, absolute));
             }
-            result.push_str(location);
-            result.push(':');
-            result.push_str(&absolute.to_string());
+            let _ = write!(&mut result, "{location}:{absolute}");
             rest = &after[digit_end..];
         } else {
             result.push_str(marker);

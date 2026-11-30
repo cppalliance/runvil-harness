@@ -156,13 +156,12 @@ pub(crate) fn sort_key(key: &Value) -> Result<(SortKey, String), KeyError> {
 /// userdata, or a thread. Only its memory address tells two such keys
 /// apart, and no order made from an address is the same in two runs.
 pub(crate) fn position(key: &Value) -> Result<SortKey, &'static str> {
-    match (sort_key(key), key) {
-        (Ok((position, _)), _) => Ok(position),
-        (Err(KeyError::NotUtf8(_)), Value::String(text)) => {
-            Ok(SortKey::Text(text.as_bytes().to_vec()))
-        }
-        (Err(KeyError::NotFinite), Value::Number(number)) => Ok(SortKey::Float(*number)),
-        (Err(_), other) => Err(other.type_name()),
+    match key {
+        Value::Boolean(flag) => Ok(SortKey::Bool(*flag)),
+        Value::Integer(integer) => Ok(SortKey::Integer(*integer)),
+        Value::Number(number) => Ok(SortKey::Float(*number)),
+        Value::String(text) => Ok(SortKey::Text(text.as_bytes().to_vec())),
+        other => Err(other.type_name()),
     }
 }
 
@@ -226,8 +225,7 @@ impl From<SortKey> for WalkPlace {
 /// `base` in the order `compare` gives their places: `places[slot]` is the
 /// place of the item at `base + slot + 1`.
 ///
-/// For a walk that must hold no Lua reference to each item, of a table
-/// The length of `table`'s list prefix. `mlua` gives
+/// For a walk that must hold no Lua reference to each item: `mlua` gives
 /// every Lua value a Rust value holds a slot on one stack, and panics when
 /// that stack cannot grow, which near the VM's memory limit it cannot. So
 /// the walk writes each item to a Lua list as it meets it and keeps only

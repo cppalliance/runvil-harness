@@ -21,6 +21,7 @@
 //! over the `compactors` global installed here.
 
 use std::borrow::Cow;
+use std::io;
 use std::num::NonZeroU32;
 
 use mlua::{Function, Lua, Table};
@@ -266,6 +267,21 @@ pub(crate) fn estimate_tokens(messages: &[Message]) -> u64 {
     chars / CHARS_PER_TOKEN + MESSAGE_OVERHEAD_TOKENS * messages.len() as u64
 }
 
+/// Counting sink for estimating serialized JSON byte length without allocating
+/// an intermediate `String`.
+struct ByteCounter(u64);
+
+impl io::Write for ByteCounter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0 += buf.len() as u64;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 /// One message's estimated character weight: its text (a plain string, or
 /// the text parts of a multimodal array) plus its serialized tool calls.
 fn message_chars(message: &Message) -> u64 {
@@ -278,8 +294,12 @@ fn message_chars(message: &Message) -> u64 {
             .sum(),
         _ => 0,
     };
-    let calls: u64 = message_raw_tool_calls(message).map_or(0, |calls| {
-        calls.iter().map(|call| call.to_string().len() as u64).sum()
+    let calls = message_raw_tool_calls(message).map_or(0, |calls| {
+        let mut counter = ByteCounter(0);
+        for call in calls {
+            let _ = serde_json::to_writer(&mut counter, call);
+        }
+        counter.0
     });
     content + calls
 }

@@ -18,10 +18,6 @@
 //!   shared order of keys. A key that is a table, a function, a userdata,
 //!   or a thread has no place in that order, so [`Faults`] words its
 //!   refusal by the key's type alone.
-//! - It reads a weak table, whose entries the collector can take between
-//!   two reads. Such a table is refused, and so is a table whose metatable
-//!   has weak values, which is a view or not as the collector leaves that
-//!   metatable.
 //!
 //! It also has no limit on how deep a value nests, and overflows the
 //! stack on a value nested some thousands of tables deep. A value nested
@@ -141,8 +137,8 @@ thread_local! {
     static WALKS_MADE: Cell<usize> = const { Cell::new(0) };
 }
 
-/// What both walks say of a value past the budget, by its values, by the
-/// bytes of its text, or by the bytes of `__mode` read for it.
+/// What both walks say of a value past the budget, by its values or by the
+/// bytes of its text.
 const TOO_LARGE_TO_CONVERT: &str = "the value is too large to convert";
 
 /// What [`plain`] says of a table it refuses, until [`Faults`] finds the
@@ -331,9 +327,8 @@ impl Fault {
 /// [`PlainWalk`] is past this one's, and a value is past this one's in
 /// every order of Lua's own walk or in none. What it visits does
 /// not follow `live` either, which differs from one run to the next under
-/// a table with a gap: a table past the depth limit, a table on the path,
-/// a weak table, and a table whose metatable has weak values are left
-/// unwalked, read or not.
+/// a table with a gap: a table past the depth limit and a table on the path
+/// are left unwalked, read or not.
 ///
 /// It reads every string the conversion reads, each time the string
 /// occurs, where the conversion stops at its first fault. It counts the

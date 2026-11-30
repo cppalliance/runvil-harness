@@ -151,6 +151,12 @@ impl LibraryKey {
     pub fn identity(&self) -> &str {
         &self.0
     }
+
+    /// Consumes the key and returns its owned identity string.
+    #[must_use]
+    pub(crate) fn into_identity(self) -> String {
+        self.0
+    }
 }
 
 /// What `require` loads from one library section.

@@ -74,7 +74,7 @@ impl Stats {
 
     /// Every count, summed.
     fn total(&self) -> Result<u64> {
-        Ok(self.counts.snapshot()?.values().sum())
+        self.counts.total()
     }
 
     /// The keys `view` holds, with their counts, from one snapshot.
@@ -194,7 +194,10 @@ fn stats_proxy(lua: &Lua, stats: &Stats) -> mlua::Result<Table> {
     let reader = members.clone();
     let index = lua.create_function(move |_, (_, key): (Value, Value)| {
         let member = match &key {
-            Value::String(name) => reader.get(&name.to_string_lossy())?,
+            Value::String(name) => match name.to_str() {
+                Ok(name) => reader.get(&name)?,
+                Err(_) => None,
+            },
             _ => None,
         };
         member.ok_or_else(|| {
@@ -207,13 +210,13 @@ fn stats_proxy(lua: &Lua, stats: &Stats) -> mlua::Result<Table> {
     let step = lua.create_function(move |lua, (_, key): (Value, Value)| {
         let next = match &key {
             Value::Nil => 0,
-            Value::String(name) => {
-                let name = name.to_string_lossy();
-                STATS_KEYS
+            Value::String(name) => match name.to_str() {
+                Ok(name) => STATS_KEYS
                     .iter()
-                    .position(|held| *held == name)
-                    .map_or(STATS_KEYS.len(), |at| at + 1)
-            }
+                    .position(|held| *held == &*name)
+                    .map_or(STATS_KEYS.len(), |at| at + 1),
+                Err(_) => STATS_KEYS.len(),
+            },
             _ => STATS_KEYS.len(),
         };
         match STATS_KEYS.get(next) {
@@ -234,7 +237,10 @@ fn view_proxy(lua: &Lua, stats: &Stats, view: View) -> mlua::Result<Table> {
     let index = lua.create_function(move |_, (_, key): (Value, Value)| {
         let held = reader.view(view).map_err(mlua::Error::external)?;
         let count = match &key {
-            Value::String(name) => held.get(name.to_string_lossy().as_str()).copied(),
+            Value::String(name) => match name.to_str() {
+                Ok(name) => held.get(&*name).copied(),
+                Err(_) => None,
+            },
             _ => None,
         };
         match count {
@@ -252,10 +258,16 @@ fn view_proxy(lua: &Lua, stats: &Stats, view: View) -> mlua::Result<Table> {
         let next = match &key {
             Value::Nil => held.into_iter().next(),
             Value::String(name) => {
-                let after = name.to_string_lossy();
-                held.range::<str, _>((Bound::Excluded(after.as_str()), Bound::Unbounded))
-                    .next()
-                    .map(|(id, count)| (id.clone(), *count))
+                if let Ok(after) = name.to_str() {
+                    held.range::<str, _>((Bound::Excluded(&*after), Bound::Unbounded))
+                        .next()
+                        .map(|(id, count)| (id.clone(), *count))
+                } else {
+                    let after = name.to_string_lossy();
+                    held.range::<str, _>((Bound::Excluded(after.as_str()), Bound::Unbounded))
+                        .next()
+                        .map(|(id, count)| (id.clone(), *count))
+                }
             }
             _ => None,
         };

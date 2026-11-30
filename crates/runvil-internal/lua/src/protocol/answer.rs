@@ -51,14 +51,23 @@ impl ToolCallOutcome {
     pub fn from_dispatch(kind: ToolOutputKind, alias: &str, text: String) -> Result<Self> {
         match kind {
             ToolOutputKind::Plain => Ok(ToolCallOutcome::Plain(text)),
-            ToolOutputKind::Structured => match json_of_text(text.as_bytes()) {
-                Ok(json) => Ok(ToolCallOutcome::Structured(json)),
-                Err(error) => {
-                    let text = format!("structured tool {alias:?} returned invalid JSON: {error}");
-                    Err(tool(Error::new(ErrorCode::ToolOther, text.clone(), text)))
-                }
-            },
+            ToolOutputKind::Structured => {
+                Self::parse_structured(alias, &text).map(ToolCallOutcome::Structured)
+            }
         }
+    }
+
+    /// Parses a structured tool's output text as JSON without taking ownership
+    /// of the text buffer.
+    ///
+    /// # Errors
+    /// Returns a `ToolOther` tool failure naming the parse failure when `text`
+    /// is not valid JSON.
+    pub(crate) fn parse_structured(alias: &str, text: &str) -> Result<serde_json::Value> {
+        json_of_text(text.as_bytes()).map_err(|error| {
+            let detail = format!("structured tool {alias:?} returned invalid JSON: {error}");
+            tool(Error::new(ErrorCode::ToolOther, detail.clone(), detail))
+        })
     }
 }
 

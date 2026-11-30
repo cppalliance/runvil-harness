@@ -74,12 +74,9 @@ const VISIBLE_GLOBALS: [&str; 21] = [
 ///
 /// # Errors
 /// Returns a `LuaRuntime` failure naming the Pack when a prelude fails to
-/// load, when the prelude made its environment weak, or when a global it
-/// defines collides with a reserved name, a name already bound in `_G`, or an
-/// earlier prelude's global. A global whose key is not a string is refused
-/// with the Pack and the key's type named. Under a set cancel flag the
-/// read of an environment's metatable fails with the cancellation error
-/// of the instruction hook, which names no Pack.
+/// load or when a global it defines collides with a reserved name, a name
+/// already bound in `_G`, or an earlier prelude's global. A global whose key
+/// is not a string is refused with the Pack and the key's type named.
 pub fn install_preludes(lua: &Lua, preludes: &[Prelude]) -> Result<()> {
     error::catch_lua_panic(|| install_preludes_inner(lua, preludes))
 }

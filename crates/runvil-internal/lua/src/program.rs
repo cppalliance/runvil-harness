@@ -198,7 +198,7 @@ impl LuaProgram {
                         make_lua_compile_error(location, source_line.get(), &error.to_string()),
                         file,
                         Some(line),
-                        failure_text(&diagnostic),
+                        Some(failure_text(&diagnostic)),
                     )
                 })
             })?;
@@ -321,7 +321,7 @@ impl LuaProgram {
     pub(crate) fn map_runtime_error_among(
         &self,
         error: &mlua::Error,
-        loaded: &[Self],
+        loaded: &[&[Self]],
         file: &str,
     ) -> Error {
         let typed = error.downcast_ref::<Error>();
@@ -333,7 +333,7 @@ impl LuaProgram {
         }
         let raw = lua_text(error);
         let owners: Vec<(&str, &str, NonZeroU32)> = std::iter::once(self)
-            .chain(loaded)
+            .chain(loaded.iter().flat_map(|group| group.iter()))
             .map(|program| {
                 (
                     program.inner.chunk_name.as_str(),
@@ -350,10 +350,10 @@ impl LuaProgram {
             )
         });
         let (failure, what) = match kept {
-            Some(kept) => (kept.clone(), kept.message.clone()),
-            None => (make_lua_runtime_error(mapped), root_text(error)),
+            Some(kept) => (kept.clone(), None),
+            None => (make_lua_runtime_error(mapped), Some(root_text(error))),
         };
-        authored_at(failure, file, line, failure_text(&what))
+        authored_at(failure, file, line, what.as_deref().map(failure_text))
     }
 
     /// Display location recorded at compile time (parser location string),

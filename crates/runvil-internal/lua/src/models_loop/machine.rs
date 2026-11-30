@@ -28,6 +28,8 @@
 //! the loop returns its reply and a late message stays queued for the
 //! chain's next read.
 
+use std::sync::Arc;
+
 use runvil_model_client::model::{make_completion_error, make_empty_reply_error};
 use runvil_types::error::{ErrorCode, ErrorFact};
 use runvil_types::metrics::ToolCallEvent;
@@ -225,11 +227,12 @@ impl<V: Clone> Machine<V> {
                 Err(failure) => Then::Raise(failure),
             },
             (Phase::Chatting(mut compacted), Input::Arrived(texts)) => {
-                let records = self.arrivals(texts);
+                let records: Vec<Arc<MessageRecord>> =
+                    self.arrivals(texts).into_iter().map(Arc::new).collect();
                 if let Some(snapshot) = compacted.as_mut() {
-                    snapshot.extend(records.iter().cloned());
+                    snapshot.extend_shared(records.iter().cloned());
                 }
-                self.push(records, |machine| machine.chat(compacted))
+                self.push_shared(records, |machine| machine.chat(compacted))
             }
             (Phase::Checking, Input::Arrived(texts)) if texts.is_empty() => Then::Return,
             (Phase::Checking, Input::Arrived(texts)) => {
@@ -439,6 +442,22 @@ impl<V: Clone> Machine<V> {
     ) -> Then<V> {
         for record in records {
             if let Err(refused) = self.list.push(record) {
+                self.phase = Phase::Done;
+                return Then::RaiseNew(error::make_internal_error(refused.message));
+            }
+        }
+        next(self)
+    }
+
+    /// Pushes already-shared `records` onto the list without cloning each
+    /// [`MessageRecord`], then runs `next`.
+    fn push_shared(
+        &mut self,
+        records: Vec<Arc<MessageRecord>>,
+        next: impl FnOnce(&mut Self) -> Then<V>,
+    ) -> Then<V> {
+        for record in records {
+            if let Err(refused) = self.list.push_shared(record) {
                 self.phase = Phase::Done;
                 return Then::RaiseNew(error::make_internal_error(refused.message));
             }

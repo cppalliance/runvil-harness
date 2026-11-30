@@ -35,7 +35,7 @@ fn view_backing_registry(lua: &Lua) -> mlua::Result<Table> {
     let weak_keys = lua.create_table()?;
     weak_keys.raw_set("__mode", "k")?;
     registry.set_metatable(Some(weak_keys))?;
-    lua.set_named_registry_value(VIEW_BACKING_REGISTRY, registry.clone())?;
+    lua.set_named_registry_value(VIEW_BACKING_REGISTRY, &registry)?;
     Ok(registry)
 }
 
@@ -46,13 +46,13 @@ fn view_backing_registry(lua: &Lua) -> mlua::Result<Table> {
 pub(crate) fn register_view(lua: &Lua, proxy: &Table, backing: Value) -> mlua::Result<()> {
     let registry = view_backing_registry(lua)?;
     let resolved = match &backing {
-        Value::Table(target) => match registry.raw_get::<Value>(target.clone())? {
+        Value::Table(target) => match registry.raw_get::<Value>(target)? {
             Value::Nil => backing,
             existing => existing,
         },
         _ => backing,
     };
-    registry.raw_set(proxy.clone(), resolved)
+    registry.raw_set(proxy, resolved)
 }
 
 /// Renders a table key for a refusal: a string as its text, an integer as
@@ -172,7 +172,7 @@ pub(crate) fn unseal(lua: &Lua, table: &Table) -> mlua::Result<Unsealed> {
     let Value::Table(registry) = lua.named_registry_value::<Value>(VIEW_BACKING_REGISTRY)? else {
         return Ok(Unsealed::Data(table.clone()));
     };
-    match registry.raw_get::<Value>(table.clone())? {
+    match registry.raw_get::<Value>(table)? {
         Value::Table(data) => Ok(Unsealed::Data(data)),
         Value::String(label) => Ok(Unsealed::Unreadable(label.to_string_lossy())),
         _ => Ok(Unsealed::Data(table.clone())),
@@ -195,7 +195,7 @@ pub(crate) fn view_len(lua: &Lua) -> mlua::Result<Function> {
         let backing = view_data(lua, proxy)?;
         Ok(backing.raw_len())
     })?;
-    lua.set_named_registry_value(VIEW_LEN_REGISTRY, len.clone())?;
+    lua.set_named_registry_value(VIEW_LEN_REGISTRY, &len)?;
     Ok(len)
 }
 

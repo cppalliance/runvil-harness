@@ -59,6 +59,14 @@ impl ToolCallCounts {
         Ok(())
     }
 
+    /// Returns the sum of all recorded tool-call counts without cloning the map.
+    ///
+    /// # Errors
+    /// Returns an `Internal` failure if the mutex is poisoned.
+    pub(crate) fn total(&self) -> Result<u64> {
+        Ok(self.lock()?.values().sum())
+    }
+
     /// Returns every seeded id with its count, read under one lock.
     ///
     /// # Errors

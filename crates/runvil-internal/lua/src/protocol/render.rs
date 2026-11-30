@@ -5,11 +5,10 @@ use mlua::{Lua, LuaSerdeExt, MultiValue, Table, Value};
 use runvil_types::error::Error;
 use runvil_vfs::VfsOutcome;
 
+use super::answer::{Answer, TaskDelivery, TaskPhase, TaskStatus, ToolCallOutcome};
 use crate::error::authored;
 use crate::error_value::error_table;
 use crate::tools::adhoc_handler;
-
-use super::answer::{Answer, TaskDelivery, TaskPhase, TaskStatus, ToolCallOutcome};
 
 /// An answer's typed error and the error table rendered from it.
 /// [`SectionVm::resume_block_coro_answer`](crate::SectionVm::resume_block_coro_answer)
@@ -145,62 +144,83 @@ pub(crate) fn render_envelope(
         }
     };
     let mut retained = None;
-    let values = match answer {
+    let envelope = match answer {
         Answer::Infer(text)
         | Answer::Call(Some(text))
         | Answer::Receive(text)
         | Answer::Reply(text)
         | Answer::ToolCallResult(ToolCallOutcome::Plain(text)) => {
-            vec![Value::String(lua.create_string(&text)?)]
+            vec![
+                Value::Boolean(true),
+                Value::String(lua.create_string(&text)?),
+            ]
         }
         // The task id resumes as its path text; the shim builds the
         // `{ task = id }` table around it, so no Engine handle crosses.
         Answer::Spawn(task) | Answer::Timer(task) => {
-            vec![Value::String(lua.create_string(task.to_string())?)]
+            vec![
+                Value::Boolean(true),
+                Value::String(lua.create_string(task.to_string())?),
+            ]
         }
         Answer::JoinAny(delivery) => {
             let (values, member_error) = delivery_values(lua, delivery)?;
             retained = member_error;
-            values
+            let mut envelope = Vec::with_capacity(values.len() + 1);
+            envelope.push(Value::Boolean(true));
+            envelope.extend(values);
+            envelope
         }
-        Answer::Ready(ready) => vec![Value::Boolean(ready)],
-        Answer::Send(queued) => vec![Value::Boolean(queued)],
-        Answer::Arrivals(texts) => vec![Value::Table(marked_sequence(lua, texts)?)],
-        Answer::Status(status) => vec![Value::Table(task_status_table(lua, *status)?)],
-        Answer::Pending(tasks) => vec![Value::Table(task_id_sequence(lua, &tasks)?)],
+        Answer::Ready(ready) => vec![Value::Boolean(true), Value::Boolean(ready)],
+        Answer::Send(queued) => vec![Value::Boolean(true), Value::Boolean(queued)],
+        Answer::Arrivals(texts) | Answer::ToolCallsResult(texts) => {
+            vec![
+                Value::Boolean(true),
+                Value::Table(marked_sequence(lua, texts)?),
+            ]
+        }
+        Answer::Status(status) => vec![
+            Value::Boolean(true),
+            Value::Table(task_status_table(lua, *status)?),
+        ],
+        Answer::Pending(tasks) => vec![
+            Value::Boolean(true),
+            Value::Table(task_id_sequence(lua, &tasks)?),
+        ],
         // The effective limit resumes as a plain number, so the shim
         // returns it as the call's value.
-        Answer::Concurrency(limit) => {
-            vec![Value::Integer(i64::try_from(limit).unwrap_or(i64::MAX))]
-        }
+        Answer::Concurrency(limit) => vec![
+            Value::Boolean(true),
+            Value::Integer(i64::try_from(limit).unwrap_or(i64::MAX)),
+        ],
         // A chain that ended with no text has nothing for its `call` to
         // return, so the call's value is nil and never the empty string,
         // which a chain can return on purpose.
-        Answer::Call(None) | Answer::Note | Answer::Cancel => vec![Value::Nil],
+        Answer::Call(None) | Answer::Note | Answer::Cancel => {
+            vec![Value::Boolean(true), Value::Nil]
+        }
         // The parsed JSON output resumes through `lua.to_value`, the same
         // conversion `json.decode` uses, so a structured result and a
         // decoded text have the same shape.
         Answer::ToolCallResult(ToolCallOutcome::Structured(json)) => {
-            vec![lua.to_value(&json)?]
+            vec![Value::Boolean(true), lua.to_value(&json)?]
         }
         // The result slot stays nil: the handler and its arguments ride
         // after it, so the shim tells an adhoc answer from a bound
         // result by the handler's presence.
         Answer::ToolCallResult(ToolCallOutcome::Adhoc { alias, args }) => vec![
+            Value::Boolean(true),
             Value::Nil,
             Value::Function(adhoc_handler(lua, &alias)?),
             lua.to_value(&args)?,
         ],
-        Answer::ToolCallsResult(texts) => {
-            vec![Value::Table(marked_sequence(lua, texts)?)]
-        }
         // Opaque to Lua: only the loop's step reads it, by taking it
         // back out whole.
-        Answer::Chat(result) => vec![Value::UserData(lua.create_userdata(*result)?)],
-        Answer::Store(outcome) => vec![store_value(lua, outcome)?],
+        Answer::Chat(result) => vec![
+            Value::Boolean(true),
+            Value::UserData(lua.create_userdata(*result)?),
+        ],
+        Answer::Store(outcome) => vec![Value::Boolean(true), store_value(lua, outcome)?],
     };
-    let mut envelope = Vec::with_capacity(values.len() + 1);
-    envelope.push(Value::Boolean(true));
-    envelope.extend(values);
     Ok((MultiValue::from_vec(envelope), retained))
 }

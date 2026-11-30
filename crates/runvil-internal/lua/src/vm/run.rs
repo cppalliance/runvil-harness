@@ -7,7 +7,7 @@ use runvil_types::error::{ErrorCode, place};
 
 use super::{JUMP_SLOT_POISONED, Jump, SectionVm};
 use crate::coro::{StashedFailure, block_guard, take_failure};
-use crate::error::{self, Error, Result, authored_at, failure_text, prompt_file, set_call_line};
+use crate::error::{self, Error, Result, authored_at, prompt_file, set_call_line};
 use crate::program::{LuaProgram, ran_off_marker};
 use crate::protocol::{Answer, Request, Retained, YieldParse, render_envelope};
 use crate::section::{LuaBlockResult, block_result};
@@ -197,15 +197,12 @@ impl SectionVm {
                 match result {
                     Ok(returned) => match block_result(returned) {
                         Ok(done) => Ok(Ok(CoroStep::Done(done))),
-                        Err(error) => {
-                            let what = failure_text(&error.message).to_owned();
-                            Err(authored_at(
-                                error,
-                                &prompt_file(&self.lua),
-                                Some(program.source_line()),
-                                &what,
-                            ))
-                        }
+                        Err(error) => Err(authored_at(
+                            error,
+                            &prompt_file(&self.lua),
+                            Some(program.source_line()),
+                            None,
+                        )),
                     },
                     Err(error) => Ok(Err(error)),
                 }
@@ -272,19 +269,13 @@ impl SectionVm {
         if self.cancel_hook.is_canceled() {
             return Error::canceled();
         }
-        let mut others = match self.block_programs.lock() {
-            Ok(blocks) => blocks.clone(),
-            Err(_) => {
-                return error::make_internal_error("started section block programs were poisoned");
-            }
+        let Ok(blocks) = self.block_programs.lock() else {
+            return error::make_internal_error("started section block programs were poisoned");
         };
-        match self.library_programs.lock() {
-            Ok(libraries) => {
-                others.extend(libraries.iter().cloned());
-                program.map_runtime_error_among(error, &others, &prompt_file(&self.lua))
-            }
-            Err(_) => error::make_internal_error("require's loaded library programs were poisoned"),
-        }
+        let Ok(libraries) = self.library_programs.lock() else {
+            return error::make_internal_error("require's loaded library programs were poisoned");
+        };
+        program.map_runtime_error_among(error, &[&blocks, &libraries], &prompt_file(&self.lua))
     }
 }
 

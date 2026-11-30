@@ -64,17 +64,6 @@ pub(super) fn install_offer(
         .create_function(move |lua, args: Variadic<Value>| {
             refuse_after_render(&verb, &offering.list)?;
             let targets = offering.targets(lua, &verb, args)?;
-            let mut offers = offering
-                .offers
-                .lock()
-                .map_err(|_| mlua::Error::external(error::make_internal_error(OFFERS_POISONED)))?;
-            for target in &targets {
-                match target {
-                    OfferTarget::Tool(id) => offers.add_tool(id.clone(), mode),
-                    OfferTarget::Pack(pack) => offers.add_pack(pack.clone(), mode),
-                }
-            }
-            drop(offers);
             if let Some(counts) = lua.app_data_ref::<ToolCallCounts>() {
                 for target in &targets {
                     match target {
@@ -84,13 +73,10 @@ pub(super) fn install_offer(
                                 .map_err(mlua::Error::external)?;
                         }
                         OfferTarget::Pack(pack) if is_adhoc(pack) => {
-                            for binding in
-                                offering.adhoc.bindings().map_err(mlua::Error::external)?
-                            {
-                                counts
-                                    .ensure(&binding.id().to_string())
-                                    .map_err(mlua::Error::external)?;
-                            }
+                            offering
+                                .adhoc
+                                .for_each_id(|id| counts.ensure(&id.to_string()))
+                                .map_err(mlua::Error::external)?;
                         }
                         OfferTarget::Pack(pack) => {
                             for info in offering.set.catalog().tools() {
@@ -102,6 +88,16 @@ pub(super) fn install_offer(
                             }
                         }
                     }
+                }
+            }
+            let mut offers = offering
+                .offers
+                .lock()
+                .map_err(|_| mlua::Error::external(error::make_internal_error(OFFERS_POISONED)))?;
+            for target in targets {
+                match target {
+                    OfferTarget::Tool(id) => offers.add_tool(id, mode),
+                    OfferTarget::Pack(pack) => offers.add_pack(pack, mode),
                 }
             }
             Ok(())
@@ -158,12 +154,26 @@ impl Offering {
         index: Option<usize>,
     ) -> mlua::Result<OfferTarget> {
         match entry {
-            Value::String(text) => self.named(lua, verb, &text.to_string_lossy()),
+            Value::String(text) => match text.to_str() {
+                Ok(name) => self.named(lua, verb, &name),
+                Err(_) => self.named(lua, verb, &text.to_string_lossy()),
+            },
             Value::UserData(object) => {
                 if let Ok(tool) = object.borrow::<LuaToolHandle>() {
                     let id = tool.id();
                     if is_adhoc(&id.pack()) {
-                        return self.named(lua, verb, &id.to_string());
+                        if self
+                            .adhoc
+                            .by_id(id)
+                            .map_err(mlua::Error::external)?
+                            .is_some()
+                        {
+                            return Ok(OfferTarget::Tool(id.clone()));
+                        }
+                        return Err(mlua::Error::external(format!(
+                            "{verb}: {:?} is not a tool in this run",
+                            id.to_string()
+                        )));
                     }
                     return Ok(OfferTarget::Tool(id.clone()));
                 }
@@ -254,29 +264,18 @@ impl Offering {
 /// `__index` of `{ [4] = a }` and another refuse it for the key 5. Counted
 /// from the table itself, every run refuses it for that key.
 ///
-/// A view is read as the table it stands for, as [`view_data_within`]
-/// gives it: the entries that table itself holds, with no `__len` and no
-/// `__index` asked. The `__len` of a view the Engine made is `#` of the
-/// table behind it, which is the length this function does not take, and
-/// a table global of a Pack prelude is behind such a view with whatever
-/// gap and metatable the prelude gave it.
+/// A view is read as the table it stands for, as [`view_data`] gives it:
+/// the entries that table itself holds, with no `__len` and no `__index`
+/// asked. The `__len` of a view the Engine made is `#` of the table behind
+/// it, which is the length this function does not take, and a table global
+/// of a Pack prelude is behind such a view with whatever gap and metatable
+/// the prelude gave it.
 ///
-/// A weak table is refused, and so is a table whose metatable has weak
-/// values, which has a `__len` or not as the collector leaves that
-/// metatable, and a view of either. A `__len` that is no function is
-/// refused: Lua would look for the `__call` of such a value in a
-/// metatable that no check here asks about. A `__len` and a function
-/// that is an `__index` are code of the author, and either can make the
-/// table weak while it runs, so [`refuse_weak`] makes the check again
-/// after the call of the `__len` and after each read of an entry that
-/// the table itself lacks: every read here is of a table that is not
-/// weak. Such an entry is read through the `__index`, which can be a
-/// table and lead to more of them, so that read is refused for a weak
-/// table on its way, as [`absent_weakness`] tells one. The read of each
-/// such entry follows that way anew, since the code of the author that
-/// ran for the entry before can have changed it, so the tables followed
-/// are counted against one budget for the array, which is refused past
-/// it.
+/// A `__len` that is not a function is refused: Lua would look for the
+/// `__call` of such a value in a metatable that no check here asks about.
+/// An entry absent from the table itself is read through `__index`, which
+/// can be a table and lead to more tables, so the tables followed are
+/// counted against one budget for the array, which is refused past it.
 fn array(lua: &Lua, verb: &str, table: &Table) -> mlua::Result<Vec<Value>> {
     let data = view_data(lua, table)?;
     // The data of a view is read raw: no code of the author runs for it.

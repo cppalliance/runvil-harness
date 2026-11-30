@@ -13,11 +13,9 @@
 //! added to this table afterward, because yield cannot cross the Rust
 //! callback boundary.
 use std::num::NonZeroU32;
-use std::sync::Arc;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
-use mlua::{Lua, MultiValue, Table, UserData, UserDataFields, Value};
-
+use mlua::{BorrowedStr, Lua, MultiValue, Table, UserData, UserDataFields, Value};
 use runvil_model_client::model::{ModelBinding, ModelSet, Temperature};
 use runvil_types::models::ModelRole;
 
@@ -75,8 +73,8 @@ impl LuaModelHandle {
 
     /// Returns the model's provider id, when the catalog names one.
     #[must_use]
-    fn provider(&self) -> Option<String> {
-        self.binding.provider().map(str::to_owned)
+    fn provider(&self) -> Option<&str> {
+        self.binding.provider()
     }
 
     /// Returns the frozen thinking switch, when the role set one.
@@ -106,12 +104,16 @@ impl LuaModelHandle {
 
 impl UserData for LuaModelHandle {
     fn add_fields<F: UserDataFields<Self>>(fields: &mut F) {
-        fields.add_field_method_get("name", |_, this| Ok(this.name().to_owned()));
-        fields.add_field_method_get("label", |_, this| Ok(this.name().to_owned()));
-        fields.add_field_method_get("model_id", |_, this| Ok(this.model_id().to_owned()));
-        fields.add_field_method_get("description", |_, this| Ok(this.description().to_owned()));
+        fields.add_field_method_get("name", |lua, this| lua.create_string(this.name()));
+        fields.add_field_method_get("label", |lua, this| lua.create_string(this.name()));
+        fields.add_field_method_get("model_id", |lua, this| lua.create_string(this.model_id()));
+        fields.add_field_method_get("description", |lua, this| {
+            lua.create_string(this.description())
+        });
         fields.add_field_method_get("context", |_, this| Ok(this.context()));
-        fields.add_field_method_get("provider", |_, this| Ok(this.provider()));
+        fields.add_field_method_get("provider", |lua, this| {
+            this.provider().map(|p| lua.create_string(p)).transpose()
+        });
         fields.add_field_method_get("thinking", |_, this| Ok(this.thinking()));
         fields.add_field_method_get("temperature", |_, this| Ok(this.temperature()));
         fields.add_field_method_get("max_tokens", |_, this| Ok(this.max_tokens()));
@@ -305,14 +307,21 @@ fn set_option(parsed: &mut UseOptions, key: &Value, value: &Value) -> mlua::Resu
             key.type_name()
         )));
     };
-    match key.to_string_lossy().as_str() {
-        "temperature" => parsed.temperature = Some(decode_temperature(value)?),
-        "max_tokens" => parsed.max_tokens = Some(decode_max_tokens(value)?),
-        other => {
-            return Err(mlua::Error::external(format!(
-                "models.use option {other:?} is unknown: expected temperature or max_tokens"
-            )));
+    if let Ok(name) = key.to_str() {
+        match &*name {
+            "temperature" => parsed.temperature = Some(decode_temperature(value)?),
+            "max_tokens" => parsed.max_tokens = Some(decode_max_tokens(value)?),
+            other => {
+                return Err(mlua::Error::external(format!(
+                    "models.use option {other:?} is unknown: expected temperature or max_tokens"
+                )));
+            }
         }
+    } else {
+        let other = key.to_string_lossy();
+        return Err(mlua::Error::external(format!(
+            "models.use option {other:?} is unknown: expected temperature or max_tokens"
+        )));
     }
     Ok(())
 }
@@ -344,9 +353,12 @@ pub(crate) fn install_models(
                   -> mlua::Result<LuaModelHandle> {
                 let binding = match &target {
                     Value::String(text) => {
-                        let label = text.to_string_lossy();
-                        let role =
-                            find_role(&label).ok_or_else(|| not_a_role("models.use", &label))?;
+                        let role = if let Ok(label) = text.to_str() {
+                            find_role(&label).ok_or_else(|| not_a_role("models.use", &label))?
+                        } else {
+                            let label = text.to_string_lossy();
+                            return Err(not_a_role("models.use", &label));
+                        };
                         role_binding(&frozen, role)?
                     }
                     Value::UserData(userdata) if userdata.is::<LuaModelHandle>() => {
@@ -365,13 +377,8 @@ pub(crate) fn install_models(
                 let mut live = sys_live.lock().map_err(|_| {
                     mlua::Error::external(error::make_internal_error(crate::sys::SYS_LIVE_POISONED))
                 })?;
-                if let Some(map) = live.as_object_mut()
-                    && map.contains_key("model")
-                {
-                    map.insert(
-                        "model".to_owned(),
-                        serde_json::Value::String(binding.id().name().to_owned()),
-                    );
+                if let Some(slot) = live.as_object_mut().and_then(|map| map.get_mut("model")) {
+                    *slot = serde_json::Value::String(binding.id().name().to_owned());
                 }
                 Ok(LuaModelHandle::from_binding(binding))
             },
@@ -381,10 +388,12 @@ pub(crate) fn install_models(
 
     let frozen = Arc::clone(set);
     let get_fn = lua
-        .create_function(move |_, label: String| -> mlua::Result<LuaModelHandle> {
-            let role = find_role(&label).ok_or_else(|| not_a_role("models.get", &label))?;
-            Ok(LuaModelHandle::from_binding(role_binding(&frozen, role)?))
-        })
+        .create_function(
+            move |_, label: BorrowedStr| -> mlua::Result<LuaModelHandle> {
+                let role = find_role(&label).ok_or_else(|| not_a_role("models.get", &label))?;
+                Ok(LuaModelHandle::from_binding(role_binding(&frozen, role)?))
+            },
+        )
         .map_err(error::make_lua_error)?;
     models.set("get", get_fn).map_err(error::make_lua_error)?;
 

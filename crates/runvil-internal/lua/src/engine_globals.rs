@@ -44,7 +44,7 @@ pub(crate) fn install_log(lua: &Lua, emitter: &Emitter, section: &str) -> Result
 pub(crate) fn install_untrusted(lua: &Lua, nonce: &GuardNonce) -> Result<()> {
     let nonce = nonce.clone();
     let untrusted = lua
-        .create_function(move |_, s: String| Ok(nonce.wrap(&s)))
+        .create_function(move |_, s: mlua::BorrowedStr| Ok(nonce.wrap(&s)))
         .map_err(error::make_lua_error)?;
     set_global_function(lua, "untrusted", &untrusted).map_err(error::make_lua_error)
 }

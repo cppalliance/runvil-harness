@@ -137,14 +137,14 @@ where
                 ));
             }
             let mut current: Value = lua.globals().get(root).map_err(error::make_lua_error)?;
-            if matches!(current, Value::Nil) {
+            if current.is_nil() {
                 return Ok(GlobalLookup::MissingGlobal);
             }
             for (hop_index, &key) in tail.iter().enumerate() {
                 match current {
                     Value::Table(table) => {
                         current = table.get::<Value>(key).map_err(error::make_lua_error)?;
-                        if matches!(current, Value::Nil) {
+                        if current.is_nil() {
                             return Ok(GlobalLookup::MissingKey);
                         }
                     }
@@ -179,10 +179,10 @@ where
             sys,
             globals: &globals_lookup,
         })?;
+        let lua_string = lua.create_string(&rendered)?;
         let mut guard = memo.lock().map_err(|_| memo_poisoned())?;
-        *guard = Some(rendered.clone());
-        drop(guard);
-        lua.create_string(&rendered)
+        *guard = Some(rendered);
+        Ok(lua_string)
     })
     .map_err(error::make_lua_error)
 }

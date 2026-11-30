@@ -21,7 +21,7 @@
 use std::sync::{Arc, Mutex};
 
 use mlua::{Function, Lua, LuaString, MultiValue, Table, Value};
-use runvil_model_client::detail::tool_schema_new;
+use runvil_model_client::detail::validate_tool_schema;
 use runvil_types::names::is_alias;
 use runvil_types::tools::{ToolId, ToolInfo};
 use serde_json::{Value as Json, json};
@@ -282,7 +282,7 @@ fn adhoc_info(lua: &Lua, attrs: &Table, adhoc: &AdhocTools) -> mlua::Result<(Str
             )));
         }
     };
-    tool_schema_new(name.clone(), description.clone(), parameters.clone())
+    validate_tool_schema(&name, &parameters)
         .map_err(|error| mlua::Error::external(format!("tools.adhoc: {error}")))?;
     Ok((name, ToolInfo::new(id, description, parameters)))
 }

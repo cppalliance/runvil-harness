@@ -126,7 +126,7 @@ where
             }
         };
         let (key, library_path) = resolver(path).map_err(mlua::Error::external)?;
-        Ok((key.identity().to_owned(), library_path))
+        Ok((key.into_identity(), library_path))
     })
     .map_err(error::make_lua_error)
 }

@@ -427,10 +427,17 @@ pub(crate) fn author_prose(what: &str, code: ErrorCode) -> String {
 
 /// Places `error` on `line` of `file` as [`place`] does. When the prompt's
 /// Lua caused the failure and its prose is still its code's default, the
-/// prose becomes the author prose for `what`.
-pub(crate) fn authored_at(error: Error, file: &str, line: Option<NonZeroU32>, what: &str) -> Error {
+/// prose becomes the author prose for `what` (or for
+/// `failure_text(&error.message)` when `what` is `None`).
+pub(crate) fn authored_at(
+    error: Error,
+    file: &str,
+    line: Option<NonZeroU32>,
+    what: Option<&str>,
+) -> Error {
     let mut error = place(error, file, line);
     if is_authored(error.code) && error.prose == error.code.prose() {
+        let what = what.unwrap_or_else(|| failure_text(&error.message));
         error.prose = author_prose(what, error.code);
     }
     error
@@ -442,8 +449,7 @@ pub(crate) fn authored_at(error: Error, file: &str, line: Option<NonZeroU32>, wh
 /// prompt's Lua caused it.
 pub(crate) fn authored(lua: &Lua, error: Error) -> Error {
     let line = author_line(lua).or_else(|| call_line(lua));
-    let what = failure_text(&error.message).to_owned();
-    authored_at(error, &prompt_file(lua), line, &what)
+    authored_at(error, &prompt_file(lua), line, None)
 }
 
 /// The heading Lua puts on its own line between a failure's text and its

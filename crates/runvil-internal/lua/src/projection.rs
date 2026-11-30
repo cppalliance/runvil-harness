@@ -31,14 +31,15 @@
 //! dogfoods the gateway's ingress contract. The projection is recomputed per
 //! dispatch and is the same for every model.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 
-use runvil_model_client::client::Message;
+use runvil_model_client::client::{Message, Role};
 use runvil_model_client::detail::message_from_validated_parts;
 use serde_json::Value;
 
 use crate::error::{Result, make_lua_runtime_error};
-use crate::protocol::{ContentPart, MessageContent, MessageRecord, NonEmpty, RecordRole};
+use crate::protocol::{ContentPart, MessageContent, MessageRecord, RecordRole};
 
 /// Validates and projects one author-built message list into the wire
 /// messages for one model dispatch.
@@ -156,11 +157,11 @@ fn leading_system_len(messages: &[MessageRecord]) -> usize {
 /// shape, and the source array is never mutated.
 fn project(messages: &[MessageRecord]) -> Vec<Message> {
     let system_len = leading_system_len(messages);
-    let mut projected: Vec<MessageRecord> = Vec::with_capacity(messages.len());
+    let mut projected: Vec<Cow<'_, MessageRecord>> = Vec::with_capacity(messages.len());
     match system_len {
         0 => {}
-        1 => projected.push(messages[0].clone()),
-        _ => projected.push(MessageRecord {
+        1 => projected.push(Cow::Borrowed(&messages[0])),
+        _ => projected.push(Cow::Owned(MessageRecord {
             role: RecordRole::System,
             content: MessageContent::Text(
                 messages[..system_len]
@@ -171,7 +172,7 @@ fn project(messages: &[MessageRecord]) -> Vec<Message> {
             ),
             tool_calls: Vec::new(),
             meta: None,
-        }),
+        })),
     }
     for record in &messages[system_len..] {
         match projected.last_mut() {
@@ -187,7 +188,7 @@ fn project(messages: &[MessageRecord]) -> Vec<Message> {
                     RecordRole::User => "\n\n",
                     RecordRole::Assistant | RecordRole::System | RecordRole::Tool { .. } => "",
                 };
-                last.content = merge_content(&last.content, &record.content, separator);
+                append_content(&mut last.to_mut().content, &record.content, separator);
             }
             // Visible text merges into the tool-call turn it precedes rather
             // than breaking provider alternation as a lone assistant message.
@@ -196,42 +197,50 @@ fn project(messages: &[MessageRecord]) -> Vec<Message> {
                     && last.tool_calls.is_empty()
                     && record.role == RecordRole::Assistant =>
             {
-                last.content = merge_content(&last.content, &record.content, "");
+                let last = last.to_mut();
+                append_content(&mut last.content, &record.content, "");
                 last.tool_calls.clone_from(&record.tool_calls);
             }
-            _ => projected.push(record.clone()),
+            _ => projected.push(Cow::Borrowed(record)),
         }
     }
-    projected.iter().map(wire_message).collect()
+    projected
+        .iter()
+        .map(|record| wire_message(record))
+        .collect()
 }
 
-/// Merges two contents under one message: plain texts join with
-/// `separator`; when either side is a parts array the parts concatenate in
-/// arrival order with the separator as a text part between them. An empty
+/// Appends `right` onto `left` in place under one message: plain texts join
+/// with `separator`; when either side is a parts array the parts concatenate
+/// in arrival order with the separator as a text part between them. An empty
 /// text side contributes nothing, so stray empty fragments vanish into
 /// their run instead of poisoning the join.
-fn merge_content(left: &MessageContent, right: &MessageContent, separator: &str) -> MessageContent {
+fn append_content(left: &mut MessageContent, right: &MessageContent, separator: &str) {
     let separator_part = (!separator.is_empty()).then(|| ContentPart::Text(separator.to_owned()));
     match (left, right) {
         (MessageContent::Text(a), MessageContent::Text(b)) => {
             if a.is_empty() {
-                MessageContent::Text(b.clone())
-            } else if b.is_empty() {
-                MessageContent::Text(a.clone())
-            } else {
-                MessageContent::Text(format!("{a}{separator}{b}"))
+                a.clone_from(b);
+            } else if !b.is_empty() {
+                a.push_str(separator);
+                a.push_str(b);
             }
         }
         (MessageContent::Parts(parts), _) => {
-            let mut merged: NonEmpty<ContentPart> = parts.clone();
-            merged.extend(separator_part);
-            merged.extend(content_parts(right));
-            MessageContent::Parts(merged)
+            parts.extend(separator_part);
+            parts.extend(content_parts(right));
         }
-        (MessageContent::Text(_), MessageContent::Parts(parts)) => {
-            let mut leading = content_parts(left);
+        (left @ MessageContent::Text(_), MessageContent::Parts(parts)) => {
+            let leading_text = match std::mem::replace(left, MessageContent::Text(String::new())) {
+                MessageContent::Text(text) => text,
+                MessageContent::Parts(_) => unreachable!("matched MessageContent::Text"),
+            };
+            let mut leading = Vec::new();
+            if !leading_text.is_empty() {
+                leading.push(ContentPart::Text(leading_text));
+            }
             leading.extend(separator_part);
-            MessageContent::Parts(parts.clone().preceded_by(leading))
+            *left = MessageContent::Parts(parts.clone().preceded_by(leading));
         }
     }
 }
@@ -259,6 +268,21 @@ fn visible_text(content: &MessageContent) -> &str {
     }
 }
 
+/// Renders one tool call as the OpenAI function-call wire object.
+fn wire_tool_call(id: &str, name: &str, arguments: &Value) -> Value {
+    serde_json::json!({
+        "id": id,
+        "type": "function",
+        "function": {
+            "name": name,
+            // `Value::to_string` is infallible; never
+            // `serde_json::to_string(..).unwrap_or_default()`, whose failure
+            // mode is a silently empty `arguments` string.
+            "arguments": arguments.to_string(),
+        },
+    })
+}
+
 /// Converts one validated, projected record into its wire message: exactly
 /// the four contract fields, with each tool call rendered as the OpenAI
 /// function-call `{id, type: "function", function: {name, arguments}}`
@@ -283,30 +307,13 @@ fn wire_message(record: &MessageRecord) -> Message {
             })
             .collect(),
     };
-    let tool_calls = if record.tool_calls.is_empty() {
-        None
-    } else {
-        Some(
-            record
-                .tool_calls
-                .iter()
-                .map(|call| {
-                    serde_json::json!({
-                        "id": call.id,
-                        "type": "function",
-                        "function": {
-                            "name": call.name,
-                            // `Value::to_string` is infallible; never
-                            // `serde_json::to_string(..).unwrap_or_default()`,
-                            // whose failure mode is a silently empty
-                            // `arguments` string.
-                            "arguments": call.arguments.to_string(),
-                        },
-                    })
-                })
-                .collect(),
-        )
-    };
+    let tool_calls = (!record.tool_calls.is_empty()).then(|| {
+        record
+            .tool_calls
+            .iter()
+            .map(|call| wire_tool_call(&call.id, &call.name, &call.arguments))
+            .collect()
+    });
     message_from_validated_parts(
         record.role.kind(),
         content,
@@ -329,19 +336,20 @@ pub fn reply_message(outcome: &crate::protocol::ChatOutcome) -> Option<Message> 
             };
             Some(Message::assistant(stored))
         }
-        crate::protocol::ChatOutcome::ToolCalls(calls) => Some(wire_message(&MessageRecord {
-            role: RecordRole::Assistant,
-            content: MessageContent::Text(String::new()),
-            tool_calls: calls
-                .iter()
-                .map(|call| crate::protocol::ToolCallRecord {
-                    id: call.id.clone(),
-                    name: call.name.clone(),
-                    arguments: call.arguments.clone(),
-                })
-                .collect(),
-            meta: None,
-        })),
+        crate::protocol::ChatOutcome::ToolCalls(calls) => {
+            let tool_calls = (!calls.is_empty()).then(|| {
+                calls
+                    .iter()
+                    .map(|call| wire_tool_call(&call.id, &call.name, &call.arguments))
+                    .collect()
+            });
+            Some(message_from_validated_parts(
+                Role::Assistant,
+                Value::String(String::new()),
+                None,
+                tool_calls,
+            ))
+        }
         crate::protocol::ChatOutcome::Empty(_) | crate::protocol::ChatOutcome::Overflow(_) => None,
     }
 }

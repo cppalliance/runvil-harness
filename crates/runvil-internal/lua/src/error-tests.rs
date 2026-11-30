@@ -127,7 +127,7 @@ fn author_prose_names_what_failed_and_the_line_becomes_the_location() {
         make_lua_runtime_error("the message"),
         "agents/a.md",
         Some(line(12)),
-        "boom",
+        Some("boom"),
     );
     assert_eq!(
         located.prose,
@@ -139,7 +139,7 @@ fn author_prose_names_what_failed_and_the_line_becomes_the_location() {
         make_lua_runtime_error("the message"),
         "agents/a.md",
         None,
-        "boom",
+        Some("boom"),
     );
     assert_eq!(
         unlocated.prose, located.prose,

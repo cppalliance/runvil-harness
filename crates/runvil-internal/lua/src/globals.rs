@@ -81,8 +81,8 @@ pub(crate) fn install(lua: &Lua) -> Result<()> {
         .map_err(Error::clone)?
         .load(lua)?
         .call((
-            globals.clone(),
-            state.clone(),
+            &globals,
+            &state,
             refuse_args,
             refuse_prose,
             refuse_messages,
@@ -111,7 +111,7 @@ pub(crate) fn is_guard(lua: &Lua, function: &Function) -> mlua::Result<bool> {
         return Ok(false);
     };
     for event in ["__index", "__newindex"] {
-        if guard.raw_get::<Value>(event)? == Value::Function(function.clone()) {
+        if matches!(guard.raw_get::<Value>(event)?, Value::Function(ref f) if f == function) {
             return Ok(true);
         }
     }

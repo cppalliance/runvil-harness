@@ -15,14 +15,6 @@ mod tools;
 use mlua::{Lua, Value};
 use runvil_model_client::model::ModelBinding;
 
-use chat::parse_chat;
-use store::parse_store;
-use tasks::{
-    parse_cancel, parse_concurrency, parse_join_any, parse_note, parse_ready, parse_reply,
-    parse_send, parse_spawn, parse_status, parse_timer,
-};
-use tools::{parse_adhoc_tool_done, parse_tool_call, parse_tool_calls};
-
 use crate::error::{self, Error, make_lua_runtime_error};
 use crate::json::to_json;
 use crate::models::LuaModelHandle;
@@ -30,6 +22,13 @@ use crate::plain_json::json_of;
 use crate::section::{LibraryKey, resolve_section_target};
 
 use super::request::Request;
+use chat::parse_chat;
+use store::parse_store;
+use tasks::{
+    parse_cancel, parse_concurrency, parse_join_any, parse_note, parse_ready, parse_reply,
+    parse_send, parse_spawn, parse_status, parse_timer,
+};
+use tools::{parse_adhoc_tool_done, parse_tool_call, parse_tool_calls};
 
 /// The fixed failure for a yield that is not a well-formed request table.
 ///
@@ -209,14 +208,13 @@ impl Request {
         let Value::Table(table) = yielded else {
             return YieldParse::Malformed(make_direct_yield_error());
         };
-        let op = match table.raw_get::<Value>("op") {
-            Ok(Value::String(op)) => match op.to_str() {
-                Ok(op) => op.to_owned(),
-                Err(_) => return YieldParse::Malformed(make_direct_yield_error()),
-            },
-            _ => return YieldParse::Malformed(make_direct_yield_error()),
+        let Ok(Value::String(op_value)) = table.raw_get::<Value>("op") else {
+            return YieldParse::Malformed(make_direct_yield_error());
         };
-        match op.as_str() {
+        let Ok(op) = op_value.to_str() else {
+            return YieldParse::Malformed(make_direct_yield_error());
+        };
+        match &*op {
             "infer" => classify(parse_infer(table)),
             "call" => classify(parse_call(lua, table)),
             "execute" => classify(parse_execute(lua, table)),

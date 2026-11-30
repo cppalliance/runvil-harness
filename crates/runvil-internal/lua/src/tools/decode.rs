@@ -75,39 +75,31 @@ fn object_id(value: &Value) -> Option<String> {
 /// string, and each value is a bare type string or a `{type, description}`
 /// array; every declared parameter is required.
 ///
-/// A weak array is refused, whatever it holds: the collector can take its
-/// description, and the array would then be one of the two forms in one
-/// run and not in the next. The caller refuses a weak `params`.
-///
 /// A key that is a number is refused. Lua would read it as a string, and
 /// the keys `1` and `'1'` would then name one parameter, whose type would
 /// be that of the one Lua's own walk met last.
 ///
 /// One [`WalkBudget`] bounds the whole conversion, which is one Rust call
-/// that no instruction hook interrupts. Each parameter costs a value, each
-/// view on the way to its value costs what [`WalkBudget::charge_view`]
-/// takes, each `__mode` scanned on that way costs its bytes, and each
-/// name, type, and description costs its bytes before it is read. A
-/// description that many parameters share is copied once for each, and a
-/// chain of views that many parameters share is passed once for each, so
-/// the schema and the work can be far larger than the Lua heap that holds
-/// the table. What an entry costs does not depend on the entries read
-/// before it, so a table is too large in every order of Lua's own walk or
-/// in none.
+/// that no instruction hook interrupts. Each parameter costs a value and
+/// each name, type, and description costs its bytes before it is read. A
+/// description that many parameters share is copied once for each, so the
+/// schema and the work can be far larger than the Lua heap that holds the
+/// table. What an entry costs does not depend on the entries read before
+/// it, so a table is too large in every order of Lua's own walk or in none.
 ///
 /// The first refusal drops the schema built so far, and nothing is copied
 /// after it: a table to refuse costs the reads and no more. A refusal
 /// quotes a name and a type as [`quoted`] gives them, so its size does not
 /// follow theirs.
 ///
-/// `properties` is a `serde_json::Map`, a `BTreeMap` while `serde_json`'s
-/// `preserve_order` is off, so only `required` needs the sort below.
+/// `properties` is a `serde_json::Map` (backed by `BTreeMap` while
+/// `serde_json`'s `preserve_order` is off), so its keys are already in
+/// bytewise order matching `SortKey::Text`.
 ///
 /// # Errors
 /// Refuses a table past the budget. Refuses a key that is not a UTF-8
-/// string, a value that is a weak table, and a value that is not one of
-/// the two forms: of several such entries, the one whose key comes first
-/// in the shared order of keys.
+/// string and a value that is not one of the two forms: of several such
+/// entries, the one whose key comes first in the shared order of keys.
 pub(super) fn adhoc_params_schema(lua: &Lua, params: &Table) -> mlua::Result<Json> {
     let mut budget = WalkBudget::for_vm(lua);
     let mut properties = Some(serde_json::Map::new());
@@ -115,7 +107,7 @@ pub(super) fn adhoc_params_schema(lua: &Lua, params: &Table) -> mlua::Result<Jso
     for pair in params.pairs::<Value, Value>() {
         let (key, spec) = pair?;
         budget.charge_node().map_err(too_large)?;
-        match adhoc_param(lua, &mut budget, &key, &spec)? {
+        match adhoc_param(lua, &mut budget, &key, spec)? {
             Ok(param) => {
                 if let Some(properties) = &mut properties {
                     properties.insert(param.name.to_string_lossy(), param.schema());
@@ -129,15 +121,12 @@ pub(super) fn adhoc_params_schema(lua: &Lua, params: &Table) -> mlua::Result<Jso
     }
     refused.into_result()?;
     let properties = properties.unwrap_or_default();
-    // Bytewise sort, matching the shared `SortKey::Text` order, so the
-    // generated schema is the same text in every process.
-    let mut required = properties.keys().cloned().collect::<Vec<_>>();
-    required.sort();
-    Ok(json!({
-        "type": "object",
-        "properties": properties,
-        "required": required,
-    }))
+    let required: Vec<Json> = properties.keys().cloned().map(Json::String).collect();
+    let mut schema = serde_json::Map::with_capacity(3);
+    schema.insert("type".to_owned(), Json::String("object".to_owned()));
+    schema.insert("properties".to_owned(), Json::Object(properties));
+    schema.insert("required".to_owned(), Json::Array(required));
+    Ok(Json::Object(schema))
 }
 
 /// What the short form says when its conversion goes past the budget.
@@ -179,7 +168,7 @@ fn adhoc_param(
     lua: &Lua,
     budget: &mut WalkBudget,
     key: &Value,
-    spec: &Value,
+    spec: Value,
 ) -> mlua::Result<Result<AdhocParam, mlua::Error>> {
     let Value::String(name) = key else {
         return Ok(Err(mlua::Error::external(format!(
@@ -245,10 +234,10 @@ enum Declared {
 ///
 /// An array is read raw, and a registered Engine view as the table it
 /// stands for, so the read runs no code of the author.
-fn declared(lua: &Lua, spec: &Value) -> mlua::Result<Declared> {
+fn declared(lua: &Lua, spec: Value) -> mlua::Result<Declared> {
     let spec = match spec {
-        Value::String(ty) => return Ok(Declared::Typed(ty.clone(), None)),
-        Value::Table(spec) => view_data(lua, spec)?,
+        Value::String(ty) => return Ok(Declared::Typed(ty, None)),
+        Value::Table(spec) => view_data(lua, &spec)?,
         _ => return Ok(Declared::Other),
     };
     let mut ty: Option<LuaString> = None;

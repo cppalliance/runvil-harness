@@ -173,13 +173,8 @@ pub(crate) fn dispatch_body(
     // JSON before emitting `TOOL_CALL_SUCCEEDED` so invalid or untrusted
     // output reports `TOOL_CALL_FAILED` instead of succeeding first.
     let structured = if script.is_some() && binding.output_kind() == ToolOutputKind::Structured {
-        match ToolCallOutcome::from_dispatch(
-            ToolOutputKind::Structured,
-            binding.alias(),
-            content.clone(),
-        ) {
-            Ok(ToolCallOutcome::Structured(json)) => Some(json),
-            Ok(ToolCallOutcome::Plain(_) | ToolCallOutcome::Adhoc { .. }) => None,
+        match ToolCallOutcome::parse_structured(binding.alias(), &content) {
+            Ok(json) => Some(json),
             Err(error) => {
                 emitter.report(section, event_lifecycle::TOOL_CALL_FAILED);
                 return Err(error);

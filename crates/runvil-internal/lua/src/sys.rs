@@ -44,7 +44,6 @@ pub(crate) fn seal_sys(lua: &Lua, sys_live: &Arc<Mutex<Json>>) -> Result<mlua::T
                     "sys fields must be accessed by string key".to_owned(),
                 ));
             };
-            let field = name.to_string_lossy();
             let guard = live.lock().map_err(|_| {
                 mlua::Error::external(error::make_internal_error(SYS_LIVE_POISONED))
             })?;
@@ -54,8 +53,15 @@ pub(crate) fn seal_sys(lua: &Lua, sys_live: &Arc<Mutex<Json>>) -> Result<mlua::T
                     *guard
                 ))));
             };
-            match map.get(field.as_str()) {
-                None => Err(mlua::Error::runtime(format!("unknown sys field '{field}'"))),
+            let entry = match name.to_str() {
+                Ok(field) => map.get(&*field),
+                Err(_) => None,
+            };
+            match entry {
+                None => Err(mlua::Error::runtime(format!(
+                    "unknown sys field '{}'",
+                    name.to_string_lossy()
+                ))),
                 Some(Json::Null) => Ok(Value::Nil),
                 Some(value) => lua.to_value(value),
             }
