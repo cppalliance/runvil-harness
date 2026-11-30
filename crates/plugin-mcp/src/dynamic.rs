@@ -14,7 +14,7 @@ use runvil_plugin::{
 use serde_json::{Map, Value, json};
 use tokio::runtime::Handle;
 
-use crate::server::{self, Listed, Ready, Server, State};
+use crate::server::{self, Ready, Server, State};
 
 /// The listing tool's name under the Pack id.
 const GET: &str = "get_dynamic_tools";
@@ -106,29 +106,11 @@ fn string<'a>(members: &'a Map<String, Value>, key: &str) -> Result<Option<&'a s
     }
 }
 
-/// One tool as the listing shows it, with its input schema when
-/// `schemas` is set.
-fn tool_entry(tool: &Listed, schemas: bool) -> Value {
-    let mut entry = json!({ "tool": tool.name, "description": tool.description });
-    if schemas {
-        entry["inputSchema"] = tool.input_schema.clone();
-    }
-    entry
-}
-
-/// A namespace as the listing shows it: its status, the reason when it
-/// is `error`, and its tools when it is `ready`.
-fn namespace_entry(name: &str, status: Status<'_>, schemas: bool) -> Value {
+/// A non-ready namespace as the listing shows it: its status, and the reason
+/// when it is `error`.
+fn status_entry(name: &str, status: Status<'_>) -> Value {
     match status {
-        Status::Ready(ready) => json!({
-            "namespace": name,
-            "status": "ready",
-            "tools": ready
-                .tools
-                .iter()
-                .map(|tool| tool_entry(tool, schemas))
-                .collect::<Vec<_>>(),
-        }),
+        Status::Ready(ready) => ready.summary.clone(),
         Status::Loading => json!({ "namespace": name, "status": "loading" }),
         Status::Error(reason) => json!({ "namespace": name, "status": "error", "reason": reason }),
     }
@@ -216,13 +198,14 @@ impl Mcp {
         ))
     }
 
-    /// Answers `get_dynamic_tools` as JSON text.
+    /// Answers `get_dynamic_tools` as JSON text without cloning or
+    /// re-serializing tool schemas on the Harness poll thread.
     fn list(&self, args: Value) -> Result<String, Error> {
         let members = members(
             args,
             "get_dynamic_tools takes a JSON object with the optional strings `namespace` and `toolName`",
         )?;
-        let listing = match (
+        match (
             string(&members, "namespace")?,
             string(&members, "toolName")?,
         ) {
@@ -231,34 +214,30 @@ impl Mcp {
                     .namespaces
                     .iter()
                     .map(|(name, namespace)| {
-                        namespace.with_status(|status| namespace_entry(name, status, false))
+                        namespace.with_status(|status| status_entry(name, status))
                     })
                     .collect();
-                json!({ "namespaces": namespaces })
+                Ok(json!({ "namespaces": namespaces }).to_string())
             }
-            (None, Some(_)) => {
-                return Err(make_invalid_error(
-                    "`toolName` names a tool of one server, so it needs `namespace` too",
-                ));
-            }
-            (Some(name), None) => self
-                .namespace(name)?
-                .with_status(|status| namespace_entry(name, status, true)),
+            (None, Some(_)) => Err(make_invalid_error(
+                "`toolName` names a tool of one server, so it needs `namespace` too",
+            )),
+            (Some(name), None) => Ok(self.namespace(name)?.with_status(|status| match status {
+                Status::Ready(ready) => ready.full_json.clone(),
+                other => status_entry(name, other).to_string(),
+            })),
             (Some(name), Some(tool)) => self.namespace(name)?.with_status(|status| {
                 let Status::Ready(ready) = status else {
-                    return Ok(namespace_entry(name, status, true));
+                    return Ok(status_entry(name, status).to_string());
                 };
                 let listed = ready
                     .tools
                     .iter()
                     .find(|listed| listed.name == tool)
                     .ok_or_else(|| self.make_unknown_tool_error(name, tool))?;
-                let mut entry = tool_entry(listed, true);
-                entry["namespace"] = name.into();
-                Ok(entry)
-            })?,
-        };
-        Ok(listing.to_string())
+                Ok(listed.single_json.clone())
+            }),
+        }
     }
 
     /// The peer and tool name a `call_dynamic_tool` goes to, or why it

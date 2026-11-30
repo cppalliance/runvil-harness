@@ -2,7 +2,7 @@
 //! the tools, and publishes the server's state. This is the one place a
 //! transport is built, so a later local-server arm joins the HTTP one here.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
@@ -10,8 +10,10 @@ use std::time::Duration;
 use futures_util::StreamExt as _;
 use reqwest::header::{HeaderName, HeaderValue};
 use rmcp::ServiceExt;
-use rmcp::model::{ClientCapabilities, ClientConfig, ClientJsonRpcMessage, Implementation};
-use rmcp::service::ClientInitializeError;
+use rmcp::model::{
+    ClientCapabilities, ClientConfig, ClientJsonRpcMessage, Implementation, PaginatedRequestParams,
+};
+use rmcp::service::{ClientInitializeError, RoleClient, RunningService};
 use rmcp::transport::StreamableHttpClientTransport;
 use rmcp::transport::common::client_side_sse::BoxedSseResponse;
 use rmcp::transport::streamable_http_client::{
@@ -22,10 +24,16 @@ use tokio::sync::watch;
 
 use crate::entry::RemoteEntry;
 use crate::result::service_cause;
-use crate::server::{Ready, State, catalog};
+use crate::server::{Listed, MAX_CATALOG_BYTES, State, build_ready, catalog};
 
 /// How long a server has to finish the handshake and list its tools.
 pub(crate) const STARTUP_DEADLINE: Duration = Duration::from_mins(2);
+
+/// Maximum `tools/list` pages accepted from one MCP server.
+const MAX_TOOL_PAGES: usize = 64;
+
+/// Maximum tools accepted from one MCP server across all pages.
+const MAX_TOOLS: usize = 1_000;
 
 /// Lifecycle state of the startup cancellation gate for one connection
 /// attempt.
@@ -297,15 +305,69 @@ fn retry_delay(failures: u32) -> Duration {
     Duration::from_secs(1 << failures.min(6)).min(Duration::from_mins(1))
 }
 
+/// Lists tools page by page under explicit page, count, byte, and cursor
+/// cycle bounds so an untrusted server cannot loop or exhaust memory.
+async fn list_bounded_tools(
+    service: &RunningService<RoleClient, ClientConfig>,
+) -> Result<Vec<Listed>, String> {
+    let mut cursor: Option<String> = None;
+    let mut seen_cursors: HashSet<String> = HashSet::new();
+    let mut listed: Vec<Listed> = Vec::new();
+    let mut approx_bytes: usize = 0;
+
+    for _page in 0..MAX_TOOL_PAGES {
+        let params = PaginatedRequestParams::default().with_cursor(cursor);
+        let result = service.list_tools(Some(params)).await.map_err(|e| {
+            format!(
+                "listing the MCP server's tools failed: {}",
+                service_cause(&e)
+            )
+        })?;
+        let chunk = catalog(result.tools);
+        if listed.len().saturating_add(chunk.len()) > MAX_TOOLS {
+            return Err(format!(
+                "the MCP server's tool catalog exceeded the {MAX_TOOLS}-tool limit"
+            ));
+        }
+        for item in &chunk {
+            let schema_len = serde_json::to_string(&*item.input_schema)
+                .map_err(|_| "the MCP server's tool catalog could not be serialized".to_owned())?
+                .len();
+            approx_bytes = approx_bytes
+                .saturating_add(item.name.len())
+                .saturating_add(item.description.len())
+                .saturating_add(schema_len);
+            if approx_bytes > MAX_CATALOG_BYTES {
+                return Err(format!(
+                    "the MCP server's tool catalog exceeded the {MAX_CATALOG_BYTES}-byte size limit"
+                ));
+            }
+        }
+        listed.extend(chunk);
+        match result.next_cursor {
+            Some(next) if !next.is_empty() => {
+                if !seen_cursors.insert(next.clone()) {
+                    return Err(
+                        "the MCP server repeated a pagination cursor while listing tools"
+                            .to_owned(),
+                    );
+                }
+                cursor = Some(next);
+            }
+            _ => return Ok(listed),
+        }
+    }
+    Err(format!(
+        "the MCP server's tool catalog exceeded the {MAX_TOOL_PAGES}-page limit"
+    ))
+}
+
 /// Connects to `entry`, the server named `server` in the configuration,
 /// and publishes `Ready` or `Failed` on `state`, giving each attempt
 /// `deadline`. After a failure it logs the reason, waits [`retry_delay`],
 /// and tries again, until an attempt succeeds. Then it keeps the
 /// connection open until the task is aborted or the transport ends.
 /// Neither end changes the published state.
-///
-/// rmcp sets no handshake timeout and does not guard `list_all_tools`
-/// against a server that repeats a cursor, so `deadline` bounds both.
 pub(crate) async fn run(
     server: String,
     entry: RemoteEntry,
@@ -337,26 +399,19 @@ pub(crate) async fn run(
             StreamableHttpClientTransportConfig::with_uri(entry.url.clone())
                 .custom_headers(entry.headers.clone()),
         );
+        let server_name = server.clone();
         let start = async move {
             let service = client_config()
                 .serve(transport)
                 .await
                 .map_err(|e| format!("the MCP handshake failed: {}", handshake_cause(&e)))?;
             guard.disarm();
-            let tools = service.list_all_tools().await.map_err(|e| {
-                format!(
-                    "listing the MCP server's tools failed: {}",
-                    service_cause(&e)
-                )
-            })?;
-            Ok::<_, String>((service, tools))
+            let listed = list_bounded_tools(&service).await?;
+            let ready = build_ready(&server_name, service.peer().clone(), listed)?;
+            Ok::<_, String>((service, ready))
         };
         let reason = match tokio::time::timeout(deadline, start).await {
-            Ok(Ok((service, tools))) => {
-                let ready = Ready {
-                    peer: service.peer().clone(),
-                    tools: catalog(tools),
-                };
+            Ok(Ok((service, ready))) => {
                 state.send_replace(State::Ready(ready));
                 // Holding the service keeps the session open; its end changes no state.
                 let _ = service.waiting().await;

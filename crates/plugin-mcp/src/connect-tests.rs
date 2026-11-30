@@ -362,3 +362,159 @@ async fn handshake_timeout_and_abort_close_hanging_tcp_and_sse_sockets() {
         );
     }
 }
+
+async fn spawn_paginating_mcp(
+    repeat_cursor: bool,
+    pages: usize,
+    schema_bytes: usize,
+) -> (String, tokio::task::JoinHandle<()>) {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use axum::Router;
+    use axum::http::{HeaderMap, HeaderValue, StatusCode};
+    use axum::response::IntoResponse;
+    use axum::routing::post;
+    use serde_json::{Value, json};
+
+    let page_counter = Arc::new(AtomicUsize::new(0));
+    let app = Router::new().route(
+        "/mcp",
+        post(move |body: axum::Json<Value>| {
+            let page_counter = Arc::clone(&page_counter);
+            async move {
+                let method = body
+                    .get("method")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let id = body.get("id").cloned();
+                let mut headers = HeaderMap::new();
+                headers.insert("mcp-session-id", HeaderValue::from_static("sess-1"));
+                match method {
+                    "initialize" => (
+                        StatusCode::OK,
+                        headers,
+                        axum::Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "protocolVersion": "2025-03-26",
+                                "capabilities": { "tools": {} },
+                                "serverInfo": { "name": "paginating", "version": "0.1.0" }
+                            }
+                        })),
+                    )
+                        .into_response(),
+                    "notifications/initialized" => (StatusCode::ACCEPTED, headers).into_response(),
+                    "tools/list" => {
+                        let page = page_counter.fetch_add(1, Ordering::SeqCst);
+                        let next_cursor = if repeat_cursor {
+                            Some("loop".to_owned())
+                        } else if page + 1 < pages {
+                            Some(format!("p{}", page + 1))
+                        } else {
+                            None
+                        };
+                        let pad = "x".repeat(schema_bytes);
+                        let mut result = json!({
+                            "tools": [{
+                                "name": format!("tool_{page}"),
+                                "description": "big",
+                                "inputSchema": {
+                                    "type": "object",
+                                    "description": pad
+                                }
+                            }]
+                        });
+                        if let Some(cursor) = next_cursor {
+                            result["nextCursor"] = json!(cursor);
+                        }
+                        (
+                            StatusCode::OK,
+                            headers,
+                            axum::Json(json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": result
+                            })),
+                        )
+                            .into_response()
+                    }
+                    _ => StatusCode::NOT_FOUND.into_response(),
+                }
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("binds");
+    let addr = listener.local_addr().expect("addr");
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (format!("http://{addr}/mcp"), handle)
+}
+
+#[tokio::test]
+async fn a_server_repeating_a_tools_list_cursor_fails_promptly() {
+    let (url, server) = spawn_paginating_mcp(true, 100, 16).await;
+    let (state, mut watching) = watch::channel(State::Starting);
+    let entry = RemoteEntry {
+        url,
+        headers: HashMap::new(),
+    };
+    let task = tokio::spawn(run(
+        "looping".to_owned(),
+        entry,
+        Duration::from_secs(10),
+        state,
+    ));
+    let settled = tokio::time::timeout(
+        Duration::from_secs(2),
+        watching.wait_for(|now| !matches!(now, State::Starting)),
+    )
+    .await
+    .expect("repeating cursor must fail immediately rather than hitting startup deadline")
+    .expect("sender alive");
+    match &*settled {
+        State::Failed(reason) => assert!(
+            reason.contains("cursor") || reason.contains("pagination"),
+            "{reason}"
+        ),
+        other => panic!("expected Failed on repeating cursor, got {other:?}"),
+    }
+    drop(settled);
+    task.abort();
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_server_serving_an_oversized_multi_page_catalog_is_refused() {
+    let (url, server) = spawn_paginating_mcp(false, 12, 256 * 1024).await;
+    let (state, mut watching) = watch::channel(State::Starting);
+    let entry = RemoteEntry {
+        url,
+        headers: HashMap::new(),
+    };
+    let task = tokio::spawn(run(
+        "huge".to_owned(),
+        entry,
+        Duration::from_secs(10),
+        state,
+    ));
+    let settled = tokio::time::timeout(
+        Duration::from_secs(5),
+        watching.wait_for(|now| !matches!(now, State::Starting)),
+    )
+    .await
+    .expect("oversized catalog settles promptly")
+    .expect("sender alive");
+    match &*settled {
+        State::Failed(reason) => assert!(
+            reason.contains("catalog") || reason.contains("limit") || reason.contains("size"),
+            "{reason}"
+        ),
+        other => panic!("expected Failed on oversized catalog, got {other:?}"),
+    }
+    drop(settled);
+    task.abort();
+    server.abort();
+}
