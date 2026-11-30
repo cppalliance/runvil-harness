@@ -34,8 +34,6 @@ serde_json.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
-# The `display_chain` tests derive the source chains they render.
-thiserror.workspace = true
 # The suites drive runs on tokio's test runtime, pace performers with its
 # clock, and gate them with its semaphore and channels.
 tokio = { workspace = true, features = ["macros", "rt", "sync", "test-util", "time"] }

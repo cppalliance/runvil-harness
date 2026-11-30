@@ -371,7 +371,7 @@ pub fn runvil::RunSetup::has_user(self, has_user: bool) -> runvil::RunSetup
 pub fn runvil::RunSetup::limits(self, limits: runvil::RunLimits) -> runvil::RunSetup
 pub fn runvil::RunSetup::max_tool_calls_in_flight(self, max: core::num::nonzero::NonZeroUsize) -> runvil::RunSetup
 pub fn runvil::RunSetup::new(recorder: impl runvil::harness::IntoShared<dyn runvil::harness::RunRecorder>, broker: impl runvil::harness::IntoShared<dyn runvil::harness::InferenceBroker>, timer: impl runvil::harness::IntoShared<dyn runvil::harness::Timer>) -> runvil::RunSetup
-pub fn runvil::RunSetup::selected_model(self, model: impl core::convert::Into<alloc::string::String>) -> runvil::RunSetup
+pub fn runvil::RunSetup::selected_model(self, model: runvil::model::ModelId) -> runvil::RunSetup
 pub fn runvil::RunSetup::streaming(self, sink: impl core::ops::function::Fn(runvil::effect::Round, runvil::harness::Delta) + core::marker::Send + core::marker::Sync + 'static) -> runvil::RunSetup
 pub fn runvil::RunSetup::vfs(self, vfs: runvil::vfs::VfsRef) -> runvil::RunSetup
 pub fn runvil::SourceLoc::line(file: impl core::convert::Into<alloc::string::String>, line: core::num::nonzero::NonZeroU32) -> runvil::SourceLoc
@@ -427,7 +427,6 @@ pub fn runvil::harness::RunRecorder::begin_run(&self, meta: runvil::harness::Run
 pub fn runvil::harness::RunRecorder::end_run(&self, run: runvil::harness::RunId, result: core::result::Result<alloc::string::String, runvil::Error>) -> runvil::BoxFuture<'_, core::result::Result<(), runvil::Error>>
 pub fn runvil::harness::Timer::now(&self) -> runvil::Timestamp { .. }
 pub fn runvil::harness::Timer::sleep(&self, duration: core::time::Duration) -> runvil::BoxFuture<'static, ()>
-pub fn runvil::harness::display_chain(error: &dyn core::error::Error) -> alloc::string::String
 pub fn runvil::harness::insert_plugin_dir(packs: &mut runvil::plugin::PackRegistry, directory: &std::path::Path, resources: &runvil::harness::HostResources) -> core::io::error::Result<runvil::harness::PluginReport>
 pub fn runvil::harness::make_recorder_error(cause: impl core::convert::Into<alloc::boxed::Box<dyn core::error::Error + core::marker::Send + core::marker::Sync>>) -> runvil::Error
 pub fn runvil::ids::AbandonReason::why(self) -> &'static str
@@ -768,7 +767,7 @@ pub runvil::RunSetup::has_user: bool
 pub runvil::RunSetup::limits: runvil::RunLimits
 pub runvil::RunSetup::max_tool_calls_in_flight: core::num::nonzero::NonZeroUsize
 pub runvil::RunSetup::recorder: alloc::sync::Arc<dyn runvil::harness::RunRecorder>
-pub runvil::RunSetup::selected_model: core::option::Option<alloc::string::String>
+pub runvil::RunSetup::selected_model: core::option::Option<runvil::model::ModelId>
 pub runvil::RunSetup::streaming: core::option::Option<runvil::harness::HostSink>
 pub runvil::RunSetup::timer: alloc::sync::Arc<dyn runvil::harness::Timer>
 pub runvil::RunSetup::vfs: runvil::vfs::VfsRef

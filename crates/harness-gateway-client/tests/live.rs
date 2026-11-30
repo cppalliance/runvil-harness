@@ -76,7 +76,7 @@ impl Gateway {
         let host = Host::builder(FindTextPrompt::new(HELLO, hello)).build();
         let prompt = host.parse(HELLO)?;
         let mut setup = RunSetup::new(MemoryRecorder::new(), broker, TokioTimer);
-        setup.selected_model = selected;
+        setup.selected_model = selected.map(runvil::model::ModelId::gateway).transpose()?;
         let report = Harness::new(host, prompt, setup).run().await?;
         Ok(report.result?)
     }

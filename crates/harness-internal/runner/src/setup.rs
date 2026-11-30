@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use runvil_engine::RunLimits;
 use runvil_engine::effect::Round;
+use runvil_engine::model::ModelId;
 use runvil_engine::vfs::VfsRef;
 
 use crate::performers::{Delta, InferenceBroker, Timer};
@@ -141,7 +142,7 @@ pub struct RunSetup {
     /// and no report hands back.
     pub vfs: VfsRef,
     /// The model id the user selected, if any.
-    pub selected_model: Option<String>,
+    pub selected_model: Option<ModelId>,
     /// The run's arguments: the text of one JSON object, which the run's
     /// first step checks against the prompt's `args` declaration.
     pub args: String,
@@ -206,8 +207,8 @@ impl RunSetup {
 
     /// Sets the model id the user selected.
     #[must_use]
-    pub fn selected_model(mut self, model: impl Into<String>) -> RunSetup {
-        self.selected_model = Some(model.into());
+    pub fn selected_model(mut self, model: ModelId) -> RunSetup {
+        self.selected_model = Some(model);
         self
     }
 

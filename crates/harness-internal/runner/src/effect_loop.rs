@@ -132,7 +132,6 @@ use runvil_engine::{Run, Step};
 use runvil_plugin::ToolFiles;
 use tracing::Instrument as _;
 
-use crate::display_chain::display_chain;
 use crate::harness::{RunControl, SendQueue, StopSignal};
 use crate::performers::{InferenceBroker, PieceSink, Timer, ToolPerformer};
 use crate::recorder::{Record, RecordKind, RunId, RunRecorder, make_recorder_error, refused};
@@ -748,7 +747,7 @@ impl Driver {
                         Ok(rendered) => EffectAnswer::Render(rendered),
                         Err(error) => {
                             tracing::error!(
-                                error = %display_chain(&error),
+                                error = %error,
                                 "a render failed; its effect is dropped"
                             );
                             EffectAnswer::Dropped

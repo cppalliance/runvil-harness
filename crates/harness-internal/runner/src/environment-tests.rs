@@ -64,20 +64,63 @@ async fn a_model_list_the_broker_cannot_fetch_keeps_the_brokers_failure() {
 
 #[tokio::test]
 async fn a_selection_the_list_lacks_is_an_unmet_requirement_naming_the_selection() {
-    let error = current_model(Some("absent"), &OfflineBroker)
+    let absent = ModelId::gateway("absent").expect("valid model id");
+    let error = current_model(Some(&absent), &OfflineBroker)
         .await
         .expect_err("an absent selection fails the lookup");
     assert_eq!(error.code, ErrorCode::RequirementsUnmet);
     assert_eq!(
         error.message,
-        "the selected model `absent` is absent from the fetched catalog"
+        "the selected model `gateway/absent` is absent from the fetched catalog"
     );
     assert_eq!(error.prose, ErrorCode::RequirementsUnmet.prose());
-    assert_eq!(error.facts.get(&ErrorFact::Name), Some(&json!("absent")));
+    assert_eq!(
+        error.facts.get(&ErrorFact::Name),
+        Some(&json!("gateway/absent"))
+    );
     assert_eq!(
         error.facts.get(&ErrorFact::Reason),
         Some(&json!("model_absent"))
     );
+}
+
+#[tokio::test]
+async fn a_non_gateway_model_id_selection_resolves_from_catalog() {
+    struct LocalBroker(ModelCatalog);
+    impl InferenceBroker for LocalBroker {
+        fn models(&self) -> BoxFuture<'static, Result<ModelCatalog, Error>> {
+            let catalog = self.0.clone();
+            Box::pin(async move { Ok(catalog) })
+        }
+        fn supports_streaming(&self) -> bool {
+            false
+        }
+        fn chat(
+            &self,
+            binding: ModelBinding,
+            messages: Vec<Message>,
+            tools: Vec<ToolSchema>,
+            options: CompletionOptions,
+            round: Round,
+            on_piece: Option<PieceSink>,
+        ) -> BoxFuture<'static, Result<Box<Completion>, Error>> {
+            OfflineBroker.chat(binding, messages, tools, options, round, on_piece)
+        }
+    }
+
+    let id = ModelId::new("local", "llama").expect("valid non-gateway id");
+    let info = ModelInfo::new(
+        id.clone(),
+        "local model",
+        std::num::NonZeroU32::new(8192).expect("non-zero"),
+        runvil_engine::model::ThinkingMode::Never,
+    );
+    let catalog = ModelCatalog::new([info]).expect("valid catalog");
+    let resolved = current_model(Some(&id), &LocalBroker(catalog))
+        .await
+        .expect("lookup succeeds")
+        .expect("model selected");
+    assert_eq!(resolved.id(), &id);
 }
 
 /// Panics either synchronously in `models()` or when the returned future is

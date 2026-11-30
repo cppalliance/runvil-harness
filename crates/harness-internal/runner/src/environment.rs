@@ -19,19 +19,19 @@ use crate::performers::InferenceBroker;
 /// first listed when `selected` is `None`.
 ///
 /// The model is `None` only when there is no selection and the broker
-/// lists no model, or the selected id is not representable; the prompt's
-/// declared roles then stay unbound. A failed listing or a selection
-/// absent from the list is a reported failure, never a fabricated
-/// fallback model info. The recorded run ends with that failure as its
-/// result.
+/// lists no model; the prompt's declared roles then stay unbound. A failed
+/// listing or a selection absent from the list is a reported failure, never
+/// a fabricated fallback model info. The recorded run ends with that
+/// failure as its result.
 ///
 /// # Errors
 /// Returns the broker's own failure, its message after `the model catalog
 /// could not be fetched: `, when the model list cannot be fetched, and
-/// `RequirementsUnmet` with the selected id as the `Name` fact and the
-/// `Reason` fact `model_absent` when the selected id is not in it.
+/// `RequirementsUnmet` with the selected id (`server/name`) as the `Name`
+/// fact and the `Reason` fact `model_absent` when the selected id is not
+/// in it.
 pub(crate) async fn current_model(
-    selected: Option<&str>,
+    selected: Option<&ModelId>,
     broker: &dyn InferenceBroker,
 ) -> Result<Option<ModelInfo>, Error> {
     let listed = AssertUnwindSafe(async { broker.models().await })
@@ -57,21 +57,15 @@ pub(crate) async fn current_model(
     let Some(selected) = selected else {
         return Ok(catalog.models().first().cloned());
     };
-    let id = match ModelId::gateway(selected) {
-        Ok(id) => id,
-        Err(error) => {
-            tracing::warn!(%error, "the selected model id is invalid");
-            return Ok(None);
-        }
-    };
-    catalog.get(&id).cloned().map(Some).ok_or_else(|| {
+    catalog.get(selected).cloned().map(Some).ok_or_else(|| {
+        let label = format!("{}/{}", selected.server(), selected.name());
         let code = ErrorCode::RequirementsUnmet;
         let mut error = Error::new(
             code,
-            format!("the selected model `{selected}` is absent from the fetched catalog"),
+            format!("the selected model `{label}` is absent from the fetched catalog"),
             code.prose(),
         );
-        error.facts.insert(ErrorFact::Name, selected.into());
+        error.facts.insert(ErrorFact::Name, label.into());
         error.facts.insert(ErrorFact::Reason, "model_absent".into());
         error
     })

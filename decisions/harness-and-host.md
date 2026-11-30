@@ -90,7 +90,7 @@ The broker is a required argument because the Harness asks the broker of every r
 
 ### Each optional field of `RunSetup` has a method that sets it and returns the setup
 
-Each field that `RunSetup::new` starts at a default has a method of the same name, which takes the setup, sets the field, and returns the setup. A Host writes a setup as one expression, as in `RunSetup::new(recorder, broker, timer).args(text).has_user(true)`. The method `selected_model` takes the model id itself, and the method `streaming` takes the Host's callback for the live pieces of a reply (see Inference, the clock, and what a Host hands its Plugins). The fields are public too, so a Host that holds a setup assigns a field directly.
+Each field that `RunSetup::new` starts at a default has a method of the same name, which takes the setup, sets the field, and returns the setup. A Host writes a setup as one expression, as in `RunSetup::new(recorder, broker, timer).args(text).has_user(true)`. The method `selected_model` takes a `ModelId`, and the method `streaming` takes the Host's callback for the live pieces of a reply (see Inference, the clock, and what a Host hands its Plugins). The fields are public too, so a Host that holds a setup assigns a field directly.
 
 The methods let a Host name only the fields it changes. The recorder, the broker, and the timer are set by `RunSetup::new` alone, because they are its required arguments.
 
@@ -184,7 +184,7 @@ The map holds only `default` because `RunSetup` selects a model for the whole ru
 
 ### `OfflineBroker` is the stock broker of a Host that runs prompts without a model
 
-`runvil::harness` has a stock broker, `OfflineBroker`. Its `models()` lists an empty catalog, and its `chat` fails every round with the code `Unavailable`. A run over it that selects no model picks none, and the Harness passes the Engine an empty role map. A prompt that asks no model runs to its end. A `models.infer` or a `models.loop` raises an error of kind `model_required` before a round reaches the broker ([Model calls and conversations](models-and-conversations.md)). A run that selects a valid model id ends with `RequirementsUnmet`, because the list lacks the selection.
+`runvil::harness` has a stock broker, `OfflineBroker`. Its `models()` lists an empty catalog, and its `chat` fails every round with the code `Unavailable`. A run over it that selects no model picks none, and the Harness passes the Engine an empty role map. A prompt that asks no model runs to its end. A `models.infer` or a `models.loop` raises an error of kind `model_required` before a round reaches the broker ([Model calls and conversations](models-and-conversations.md)). A run that selects any `ModelId` ends with `RequirementsUnmet`, because the list lacks the selection.
 
 The Harness exports the broker because Hosts run prompts without a model: a tool that runs a prompt whose Lua does all the work, and a Host whose Gateway is not configured yet. Each would otherwise write the same broker and import the chat vocabulary of a round to do it. The Host still passes the broker to `RunSetup::new`, so a run without a model is a choice that the Host's code states.
 

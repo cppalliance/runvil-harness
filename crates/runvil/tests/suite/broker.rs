@@ -86,8 +86,8 @@ async fn a_sections_round_reaches_the_broker_as_chat_and_a_nested_infer_round_as
         catalog,
         rounds: Mutex::new(Vec::new()),
     });
-    let setup =
-        RunSetup::new(MemoryRecorder::new(), broker.clone(), TokioTimer).selected_model(MODEL);
+    let setup = RunSetup::new(MemoryRecorder::new(), broker.clone(), TokioTimer)
+        .selected_model(ModelId::gateway(MODEL).expect("valid model id"));
     let report = launch(INFERS_THEN_CHATS, setup)
         .run()
         .await
@@ -104,5 +104,30 @@ async fn a_sections_round_reaches_the_broker_as_chat_and_a_nested_infer_round_as
             Round::new(RoundId::new(1), ReplyOrigin::Chat),
         ],
         "each round reaches the broker numbered in dispatch order, under the path that sent it"
+    );
+}
+
+#[tokio::test]
+async fn a_non_gateway_model_id_can_be_selected_from_the_brokers_catalog() {
+    let local_id = ModelId::new("local", "llama").expect("valid non-gateway model id");
+    let catalog = ModelCatalog::new([ModelInfo::new(
+        local_id.clone(),
+        "a local model",
+        NonZeroU32::new(8192).expect("non-zero"),
+        ThinkingMode::Never,
+    )])
+    .expect("valid catalog");
+    let broker = Arc::new(ScriptedBroker {
+        catalog,
+        rounds: Mutex::new(Vec::new()),
+    });
+    let setup = RunSetup::new(MemoryRecorder::new(), broker, TokioTimer).selected_model(local_id);
+    let report = launch(INFERS_THEN_CHATS, setup)
+        .run()
+        .await
+        .expect("the run is reported");
+    assert_eq!(
+        report.result,
+        Ok("re: infer round|re: chat round".to_owned())
     );
 }
