@@ -391,3 +391,57 @@ fn functions_resolve_engine_globals_when_called_from_a_later_chunk() {
     );
     assert_eq!(crate::test_vm::scoped(&vm), ["fixtures_search"]);
 }
+
+#[test]
+fn a_rust_panic_during_start_or_resume_returns_an_internal_error() {
+    let vm = TestVm::new().shims().build();
+    let boom = vm
+        .lua()
+        .create_function(|_, ()| -> mlua::Result<()> {
+            panic!("simulated mlua panic");
+        })
+        .expect("registering test callback succeeds");
+    vm.lua()
+        .globals()
+        .raw_set("boom", boom)
+        .expect("installing test global succeeds");
+
+    let start_prog = program("boom()");
+    let start_err = vm
+        .start_block_coro(&start_prog)
+        .expect_err("panic during start_block_coro returns Err instead of unwinding");
+    assert_eq!(start_err.code, ErrorCode::Internal);
+    assert!(
+        start_err.message.contains("simulated mlua panic"),
+        "panic payload is preserved: {}",
+        start_err.message
+    );
+
+    let vm = TestVm::new().shims().build();
+    let boom = vm
+        .lua()
+        .create_function(|_, ()| -> mlua::Result<()> {
+            panic!("simulated resume panic");
+        })
+        .expect("registering test callback succeeds");
+    vm.lua()
+        .globals()
+        .raw_set("boom", boom)
+        .expect("installing test global succeeds");
+    let resume_prog = program("local _ = call('child')\nboom()");
+    let crate::CoroStep::Yielded(thread, _) = vm
+        .start_block_coro(&resume_prog)
+        .expect("block yields on call")
+    else {
+        panic!("expected call yield");
+    };
+    let resume_err = vm
+        .resume_block_coro_answer(&resume_prog, &thread, Ok(crate::Answer::Call(None)))
+        .expect_err("panic during resume_block_coro_answer returns Err instead of unwinding");
+    assert_eq!(resume_err.code, ErrorCode::Internal);
+    assert!(
+        resume_err.message.contains("simulated resume panic"),
+        "panic payload is preserved: {}",
+        resume_err.message
+    );
+}

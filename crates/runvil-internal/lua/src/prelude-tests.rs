@@ -558,3 +558,29 @@ fn a_prelude_that_calls_the_store_while_loading_fails_naming_its_pack() {
         "the traceback names the prelude chunk and line: {message}"
     );
 }
+
+#[test]
+fn a_rust_panic_during_install_preludes_returns_an_internal_error() {
+    let vm = section_vm();
+    let boom = vm
+        .lua()
+        .create_function(|_, ()| -> mlua::Result<()> {
+            panic!("simulated prelude panic");
+        })
+        .expect("registering test callback succeeds");
+    let json: mlua::Table = vm
+        .lua()
+        .globals()
+        .raw_get("json")
+        .expect("json table is installed");
+    json.raw_set("boom", boom)
+        .expect("installing test field succeeds");
+    let err = install_preludes(vm.lua(), &[prelude("boom", "json.boom()")])
+        .expect_err("panic during install_preludes returns Err instead of unwinding");
+    assert_eq!(err.code, runvil_types::error::ErrorCode::Internal);
+    assert!(
+        err.message.contains("simulated prelude panic"),
+        "panic payload is preserved: {}",
+        err.message
+    );
+}

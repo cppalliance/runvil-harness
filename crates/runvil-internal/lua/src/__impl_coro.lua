@@ -341,7 +341,8 @@ end
 -- failure must reach the Engine as mlua's own error so the runtime-error
 -- mapping keeps its source.
 local function guard_handler(failure)
-  stash_failure(failure)
+  local ok, err = raw_pcall(stash_failure, failure)
+  if not ok then return err end
   return failure
 end
 

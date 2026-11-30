@@ -211,6 +211,30 @@ pub fn make_internal_error(message: impl Into<Cow<'static, str>>) -> Error {
     make_internal_at_error(message, std::panic::Location::caller())
 }
 
+/// Runs `body`, turning any Rust panic (such as an `mlua` reference-stack
+/// panic near the VM memory limit) into an `Internal` failure so `Run::step`
+/// keeps its no-panic contract.
+#[track_caller]
+pub(crate) fn catch_lua_panic<T>(body: impl FnOnce() -> Result<T>) -> Result<T> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)) {
+        Ok(result) => result,
+        Err(payload) => Err(make_internal_error(format!(
+            "lua execution panicked: {}",
+            panic_payload_text(payload.as_ref())
+        ))),
+    }
+}
+
+fn panic_payload_text(payload: &(dyn std::any::Any + Send)) -> &str {
+    if let Some(text) = payload.downcast_ref::<&str>() {
+        text
+    } else if let Some(text) = payload.downcast_ref::<String>() {
+        text.as_str()
+    } else {
+        "non-string panic payload"
+    }
+}
+
 /// An author error raised across the Lua boundary: a `LuaRuntime`
 /// failure with `message`, which `pcall` reports as kind `lua`.
 pub(crate) fn author_refusal(message: String) -> mlua::Error {

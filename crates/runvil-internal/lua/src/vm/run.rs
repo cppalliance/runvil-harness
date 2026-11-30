@@ -76,20 +76,22 @@ impl SectionVm {
     /// never ran on this VM, or the thread cannot be created or hooked; a
     /// block failure returns the mapped runtime error.
     pub fn start_block_coro(&self, program: &LuaProgram) -> Result<CoroStep> {
-        self.clear_jump()?;
-        set_call_line(&self.lua, None);
-        let function = program.load(&self.lua)?;
-        let guard = block_guard(&self.lua)?;
-        let thread = self
-            .lua
-            .create_thread(guard)
-            .map_err(error::make_lua_error)?;
-        self.cancel_hook.install_on_thread(&thread)?;
-        let result = thread.resume::<MultiValue>((function, ran_off_marker()));
-        match self.step_block_coro(thread, result)? {
-            Ok(step) => Ok(step),
-            Err(error) => Err(self.block_failure(program, &error)?),
-        }
+        error::catch_lua_panic(|| {
+            self.clear_jump()?;
+            set_call_line(&self.lua, None);
+            let function = program.load(&self.lua)?;
+            let guard = block_guard(&self.lua)?;
+            let thread = self
+                .lua
+                .create_thread(guard)
+                .map_err(error::make_lua_error)?;
+            self.cancel_hook.install_on_thread(&thread)?;
+            let result = thread.resume::<MultiValue>((function, ran_off_marker()));
+            match self.step_block_coro(thread, result)? {
+                Ok(step) => Ok(step),
+                Err(error) => Err(self.block_failure(program, &error)?),
+            }
+        })
     }
 
     /// Resumes a suspended block coroutine with the driver's answer values.
@@ -103,11 +105,13 @@ impl SectionVm {
         thread: &Thread,
         args: impl mlua::IntoLuaMulti,
     ) -> Result<CoroStep> {
-        let result = thread.resume::<MultiValue>(args);
-        match self.step_block_coro(thread.clone(), result)? {
-            Ok(step) => Ok(step),
-            Err(error) => Err(self.block_failure(program, &error)?),
-        }
+        error::catch_lua_panic(|| {
+            let result = thread.resume::<MultiValue>(args);
+            match self.step_block_coro(thread.clone(), result)? {
+                Ok(step) => Ok(step),
+                Err(error) => Err(self.block_failure(program, &error)?),
+            }
+        })
     }
 
     /// Validates a suspended block coroutine's yielded values into the
@@ -147,13 +151,15 @@ impl SectionVm {
         thread: &Thread,
         answer: std::result::Result<Answer, Error>,
     ) -> Result<CoroStep> {
-        let (envelope, retained) =
-            render_envelope(&self.lua, answer).map_err(error::make_lua_error)?;
-        let result = thread.resume::<MultiValue>(envelope);
-        match self.step_block_coro(thread.clone(), result)? {
-            Ok(step) => Ok(step),
-            Err(error) => Err(self.answered_block_failure(program, &error, retained)),
-        }
+        error::catch_lua_panic(|| {
+            let (envelope, retained) =
+                render_envelope(&self.lua, answer).map_err(error::make_lua_error)?;
+            let result = thread.resume::<MultiValue>(envelope);
+            match self.step_block_coro(thread.clone(), result)? {
+                Ok(step) => Ok(step),
+                Err(error) => Err(self.answered_block_failure(program, &error, retained)),
+            }
+        })
     }
 
     /// Steps a resumed block coroutine: a yield suspends it with the

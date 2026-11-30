@@ -84,6 +84,10 @@ const VISIBLE_GLOBALS: [&str; 21] = [
 /// read of an environment's metatable fails with the cancellation error
 /// of the instruction hook, which names no Pack.
 pub fn install_preludes(lua: &Lua, preludes: &[Prelude]) -> Result<()> {
+    error::catch_lua_panic(|| install_preludes_inner(lua, preludes))
+}
+
+fn install_preludes_inner(lua: &Lua, preludes: &[Prelude]) -> Result<()> {
     let globals = lua.globals();
     let mut installed: BTreeMap<String, &PackId> = BTreeMap::new();
     for prelude in preludes {
