@@ -117,7 +117,8 @@ use std::num::NonZeroUsize;
 use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll, Waker};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Context, Poll, Wake, Waker};
 
 use futures_util::future::{AbortHandle, Abortable, Aborted, FutureExt as _};
 use futures_util::stream::{FuturesUnordered, StreamExt as _};
@@ -923,6 +924,21 @@ struct Waiting {
     answer: BoxFuture<'static, EffectAnswer>,
 }
 
+/// Records whether `FuturesUnordered` self-woke during a non-blocking
+/// `landed_now` poll (e.g. after cooperative yielding or `Dequeue::Inconsistent`).
+#[derive(Default)]
+struct WakeFlag(AtomicBool);
+
+impl Wake for WakeFlag {
+    fn wake(self: Arc<Self>) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
 /// The effects in flight and their futures, and the tool calls waiting
 /// for a slot.
 ///
@@ -940,15 +956,21 @@ struct Flights {
     waiting: BTreeMap<EffectId, Waiting>,
     /// The most tool calls in flight at once.
     cap: NonZeroUsize,
+    probe_flag: Arc<WakeFlag>,
+    probe_waker: Waker,
 }
 
 impl Flights {
     fn new(cap: NonZeroUsize) -> Self {
+        let probe_flag = Arc::new(WakeFlag::default());
+        let probe_waker = Waker::from(Arc::clone(&probe_flag));
         Self {
             futures: FuturesUnordered::new(),
             effects: HashMap::new(),
             waiting: BTreeMap::new(),
             cap,
+            probe_flag,
+            probe_waker,
         }
     }
 
@@ -1118,12 +1140,26 @@ impl Flights {
     }
 
     /// The next effect that has already landed, without waiting. Polling
-    /// also tears down every aborted future the set still holds.
+    /// also tears down every aborted future the set still holds. Uses a
+    /// wake-detecting `Waker` so `FuturesUnordered` early cooperative yields
+    /// do not hide ready answers behind yielding futures.
     fn landed_now(&mut self) -> Option<(EffectId, Provenance, EffectAnswer)> {
-        match self.poll_landed(&mut Context::from_waker(Waker::noop())) {
-            Poll::Ready(landed) => Some(landed),
-            Poll::Pending => None,
+        let max_passes = self.futures.len().div_ceil(2).saturating_add(4);
+        let probe_flag = Arc::clone(&self.probe_flag);
+        let probe_waker = self.probe_waker.clone();
+        let mut cx = Context::from_waker(&probe_waker);
+        for _ in 0..max_passes {
+            probe_flag.0.store(false, Ordering::Relaxed);
+            match self.poll_landed(&mut cx) {
+                Poll::Ready(landed) => return Some(landed),
+                Poll::Pending => {
+                    if !probe_flag.0.swap(false, Ordering::Acquire) {
+                        return None;
+                    }
+                }
+            }
         }
+        None
     }
 
     /// Takes every effect waiting or in flight that `reach` takes:
