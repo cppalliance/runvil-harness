@@ -24,7 +24,7 @@ pub(crate) use runvil_lua::{
     ToolCallCounts, ToolCallOutcome, ToolCallRecord, ToolSet, Uninjected, UsageAnchor, YieldParse,
     current_catalog_packs, current_dynamic_set, current_static_set, install_preludes,
     output_reserve, precheck, prepare_dispatch, prepare_model_dispatch, project_messages,
-    render_item, wire_name_of,
+    render_item, reply_message, wire_name_of,
 };
 
 // The model-facing message a store failure carries.

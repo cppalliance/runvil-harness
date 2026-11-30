@@ -250,7 +250,7 @@ impl ChainOps<'_> {
             Ok(completion) => completion,
             Err(error) => {
                 let failure = round.failed(error);
-                self.chain.anchor.settle(None);
+                self.chain.anchor.settle(None, None);
                 return Ok(failure.map(Answer::Chat));
             }
         };
@@ -287,7 +287,11 @@ impl ChainOps<'_> {
             .metrics
             .as_ref()
             .and_then(|metrics| metrics.usage.as_ref());
-        self.chain.anchor.settle(usage);
+        let reply = result
+            .as_ref()
+            .ok()
+            .and_then(|chat_result| crate::lua::reply_message(&chat_result.outcome));
+        self.chain.anchor.settle(reply, usage);
         Ok(result.map(|result| Answer::Chat(Box::new(result))))
     }
 }

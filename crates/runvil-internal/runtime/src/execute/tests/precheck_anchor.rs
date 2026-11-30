@@ -295,6 +295,27 @@ fn a_return_to_the_first_model_uses_the_estimate() {
     );
 }
 
+#[test]
+fn a_coalesced_author_assistant_message_invalidates_the_anchor() {
+    // Round 1 reports a tiny anchor (15 tokens) on a short reply. Appending a
+    // large author assistant record coalesces into that reply slot on
+    // projection; the anchor must not treat the modified slot as its measured
+    // reply and skip the 5000-token body.
+    let section = "messages:user('hi')\n\
+         models.loop()\n\
+         messages:assistant(string.rep('x', 20000))\n\
+         messages:user('next')\n\
+         local ok, err = pcall(models.loop)\n\
+         if ok then return 'sent' end\n\
+         return err.kind .. ':' .. err.reason";
+    let (out, gateway) = run_rounds(
+        section,
+        vec![reply_with_usage("ok", 10, 5, None), text("second")],
+    );
+    assert_eq!(out, "context_exhausted:precheck");
+    assert_eq!(gateway.call_count(), 1, "precheck stops before round 2");
+}
+
 /// Runs `lua` on a binding that sets `max_tokens`, over the 4096-token
 /// window.
 #[track_caller]

@@ -200,7 +200,7 @@ impl Scheduler {
             return Ok(());
         };
         self.abort_effect(round);
-        self.chains[chain].anchor.settle(None);
+        self.chains[chain].anchor.settle(None, None);
         self.answer_inline(chain, Ok(Answer::Arrivals(vec![text])))
     }
 

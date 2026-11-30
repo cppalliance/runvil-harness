@@ -308,12 +308,17 @@ fn sent_request() -> Vec<Message> {
     vec![Message::user("x".repeat(396))]
 }
 
+/// The reply a served round produced (`reply_chars` characters).
+fn reply_of(reply_chars: usize) -> Message {
+    Message::assistant("y".repeat(reply_chars))
+}
+
 /// The next round's request: the sent message, the reply the model gave
 /// (`reply_chars` characters), and a new user message of `tail_chars`.
 fn next_request(reply_chars: usize, tail_chars: usize) -> Vec<Message> {
     vec![
         Message::user("x".repeat(396)),
-        Message::assistant("y".repeat(reply_chars)),
+        reply_of(reply_chars),
         Message::user("z".repeat(tail_chars)),
     ]
 }
@@ -333,7 +338,7 @@ fn the_anchor_counts_the_reported_total_and_not_the_reply_twice() {
     // anchor is 1050 and already covers the 4000-character reply. The
     // 40-character tail adds 10 + 4, so the count is 1064; counting the
     // reply again would add 1004 and refuse the 1064-token window.
-    let anchor = UsageAnchor::new(sent_request(), &usage(1000, 50, None));
+    let anchor = UsageAnchor::new(sent_request(), reply_of(4000), &usage(1000, 50, None));
     assert_eq!(anchor.tokens(), 1050);
     let next = next_request(4000, 40);
     assert!(admits(&next, 1064, Some(&anchor)));
@@ -347,7 +352,7 @@ fn the_anchor_counts_the_reported_total_and_not_the_reply_twice() {
 
 #[test]
 fn the_anchor_leaves_the_reserve_on_top_of_its_count() {
-    let anchor = UsageAnchor::new(sent_request(), &usage(1000, 50, None));
+    let anchor = UsageAnchor::new(sent_request(), reply_of(4000), &usage(1000, 50, None));
     let next = next_request(4000, 40);
     precheck(&next, window(1164), 100, Some(&anchor))
         .expect("an anchored count plus the reserve equal to the window is admitted");
@@ -360,16 +365,16 @@ fn the_anchor_leaves_the_reserve_on_top_of_its_count() {
 fn reported_reasoning_tokens_come_off_the_anchor() {
     // The history never resends reasoning, so 30 of the 50 completion
     // tokens do not count: 1000 + 50 - 30 = 1020, and the count is 1034.
-    let anchor = UsageAnchor::new(sent_request(), &usage(1000, 50, Some(30)));
+    let anchor = UsageAnchor::new(sent_request(), reply_of(4000), &usage(1000, 50, Some(30)));
     assert_eq!(anchor.tokens(), 1020);
     let next = next_request(4000, 40);
     assert!(admits(&next, 1034, Some(&anchor)));
     assert!(!admits(&next, 1033, Some(&anchor)));
-    let more_than_all = UsageAnchor::new(sent_request(), &usage(5, 5, Some(100)));
+    let more_than_all = UsageAnchor::new(sent_request(), reply_of(4000), &usage(5, 5, Some(100)));
     assert_eq!(
         more_than_all.tokens(),
-        0,
-        "reasoning above the total saturates at zero"
+        5,
+        "reasoning above completion clamps completion to zero without eroding prompt tokens"
     );
 }
 
@@ -378,7 +383,7 @@ fn an_anchor_fits_a_request_the_full_estimate_would_refuse() {
     // A provider that counts far fewer tokens than chars/4 lets a long
     // conversation through: the tiny anchor admits where the estimate
     // of 1121 tokens refuses a 200-token window.
-    let anchor = UsageAnchor::new(sent_request(), &usage(10, 5, None));
+    let anchor = UsageAnchor::new(sent_request(), reply_of(4000), &usage(10, 5, None));
     let next = next_request(4000, 40);
     assert!(admits(&next, 200, Some(&anchor)));
     assert!(!admits(&next, 200, None));
@@ -386,7 +391,7 @@ fn an_anchor_fits_a_request_the_full_estimate_would_refuse() {
 
 #[test]
 fn a_different_prefix_falls_back_to_the_full_estimate() {
-    let anchor = UsageAnchor::new(sent_request(), &usage(10, 5, None));
+    let anchor = UsageAnchor::new(sent_request(), reply_of(4000), &usage(10, 5, None));
     let matching = next_request(4000, 40);
     assert!(admits(&matching, 200, Some(&anchor)), "the control anchors");
 
@@ -403,6 +408,10 @@ fn a_different_prefix_falls_back_to_the_full_estimate() {
     let mut compacted = next_request(4000, 40);
     compacted[0] = Message::user("summary");
     assert!(!admits(&compacted, 200, Some(&anchor)));
+    // A modified or coalesced assistant reply at index `n`.
+    let mut modified_reply = next_request(4000, 40);
+    modified_reply[1] = Message::assistant(format!("{}\n\nextra", "y".repeat(4000)));
+    assert!(!admits(&modified_reply, 200, Some(&anchor)));
     // A merged history: the projection folded the reply into the sent
     // message, so the first message is no longer the one that was sent.
     let merged = vec![
@@ -415,20 +424,24 @@ fn a_different_prefix_falls_back_to_the_full_estimate() {
 
 #[test]
 fn a_request_with_no_reply_after_the_prefix_falls_back_to_the_full_estimate() {
-    let anchor = UsageAnchor::new(sent_request(), &usage(10, 5, None));
+    let anchor = UsageAnchor::new(sent_request(), reply_of(4000), &usage(10, 5, None));
     // Exactly the sent request again: nothing follows the prefix, so
     // message `n` does not exist. Its estimate of 103 tokens is refused by
     // a 100-token window, while the anchor alone (15) would pass.
     assert!(!admits(&sent_request(), 100, Some(&anchor)));
     // Fewer messages than were sent: the anchor covers three messages,
     // the request holds one.
-    let longer = UsageAnchor::new(next_request(4000, 40), &usage(10, 5, None));
+    let longer = UsageAnchor::new(
+        next_request(4000, 40),
+        Message::assistant("ok"),
+        &usage(10, 5, None),
+    );
     assert!(!admits(&sent_request(), 100, Some(&longer)));
 }
 
 #[test]
 fn a_message_after_the_prefix_that_is_not_the_assistants_reply_falls_back() {
-    let anchor = UsageAnchor::new(sent_request(), &usage(10, 5, None));
+    let anchor = UsageAnchor::new(sent_request(), reply_of(4000), &usage(10, 5, None));
     let user_after = vec![
         Message::user("x".repeat(396)),
         Message::user("y".repeat(4000)),

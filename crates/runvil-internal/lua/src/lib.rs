@@ -164,7 +164,7 @@ pub use crate::globals::{RESERVED_NAMES, Reserved, reserved_name};
 pub use crate::messages::MessageList;
 pub use crate::prelude::install_preludes;
 pub use crate::program::LuaProgram;
-pub use crate::projection::project_messages;
+pub use crate::projection::{project_messages, reply_message};
 pub use crate::prose::ProseState;
 pub use crate::protocol::{
     AdhocToolOutcome, Answer, Blocked, ChatOutcome, ChatResult, ContentPart, MessageContent,

@@ -315,6 +315,37 @@ fn wire_message(record: &MessageRecord) -> Message {
     )
 }
 
+/// Builds the projected assistant [`Message`] that `outcome` appends to a
+/// conversation, for [`UsageAnchor`](crate::compactors::UsageAnchor) to verify
+/// that the next round's message at index `sent.len()` is still that reply.
+#[must_use]
+pub fn reply_message(outcome: &crate::protocol::ChatOutcome) -> Option<Message> {
+    match outcome {
+        crate::protocol::ChatOutcome::Reply(text) => {
+            let stored = if text.trim().is_empty() {
+                String::new()
+            } else {
+                text.clone()
+            };
+            Some(Message::assistant(stored))
+        }
+        crate::protocol::ChatOutcome::ToolCalls(calls) => Some(wire_message(&MessageRecord {
+            role: RecordRole::Assistant,
+            content: MessageContent::Text(String::new()),
+            tool_calls: calls
+                .iter()
+                .map(|call| crate::protocol::ToolCallRecord {
+                    id: call.id.clone(),
+                    name: call.name.clone(),
+                    arguments: call.arguments.clone(),
+                })
+                .collect(),
+            meta: None,
+        })),
+        crate::protocol::ChatOutcome::Empty(_) | crate::protocol::ChatOutcome::Overflow(_) => None,
+    }
+}
+
 #[cfg(test)]
 #[path = "projection-tests.rs"]
 mod tests;

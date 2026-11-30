@@ -24,7 +24,7 @@ use std::borrow::Cow;
 use std::num::NonZeroU32;
 
 use mlua::{Function, Lua, Table};
-use runvil_model_client::client::{Message, Role};
+use runvil_model_client::client::Message;
 use runvil_model_client::detail::{message_content_value, message_raw_tool_calls};
 use runvil_types::metrics::Usage;
 use serde_json::Value;
@@ -174,22 +174,31 @@ pub fn output_reserve(context: NonZeroU32, max_tokens: Option<NonZeroU32>) -> u3
 #[derive(Debug, Clone)]
 pub struct UsageAnchor {
     sent: Vec<Message>,
+    reply: Message,
     tokens: u64,
 }
 
 impl UsageAnchor {
-    /// Anchors on `sent`, the messages a round carried, and the `usage` the
-    /// provider reported for that round.
+    /// Anchors on `sent`, the messages a round carried, `reply`, the projected
+    /// assistant message that round produced, and the `usage` the provider
+    /// reported for that round.
     ///
-    /// The count is the prompt plus the completion tokens, less any
+    /// The count is the prompt tokens plus the completion tokens less any
     /// reported reasoning tokens: the history never resends reasoning, so
-    /// counting it would overflow early. The total already covers the
-    /// reply, so the reply is never estimated again.
+    /// counting it would overflow early, and reasoning subtraction is clamped
+    /// to completion tokens so an inconsistent provider count never erodes
+    /// `prompt_tokens`. The total already covers `reply`, so `reply` is never
+    /// estimated again when the next round keeps it intact.
     #[must_use]
-    pub fn new(sent: Vec<Message>, usage: &Usage) -> UsageAnchor {
-        let total = u64::from(usage.prompt_tokens) + u64::from(usage.completion_tokens);
-        let tokens = total.saturating_sub(u64::from(usage.reasoning_tokens.unwrap_or(0)));
-        UsageAnchor { sent, tokens }
+    pub fn new(sent: Vec<Message>, reply: Message, usage: &Usage) -> UsageAnchor {
+        let completion = u64::from(usage.completion_tokens)
+            .saturating_sub(u64::from(usage.reasoning_tokens.unwrap_or(0)));
+        let tokens = u64::from(usage.prompt_tokens) + completion;
+        UsageAnchor {
+            sent,
+            reply,
+            tokens,
+        }
     }
 
     /// The anchored token count: the request's prompt plus its reply.
@@ -200,13 +209,13 @@ impl UsageAnchor {
     }
 
     /// The request's token count measured from this anchor, or `None` when
-    /// the request does not extend the sent messages with an assistant
-    /// reply. The count is the anchor plus the estimate of the messages
-    /// after the reply.
+    /// the request does not extend the sent messages with the exact anchored
+    /// assistant reply. The count is the anchor plus the estimate of the
+    /// messages after the reply.
     fn count(&self, messages: &[Message]) -> Option<u64> {
         let sent = self.sent.len();
         let reply = messages.get(sent)?;
-        if reply.role() != Role::Assistant || messages[..sent] != self.sent[..] {
+        if *reply != self.reply || messages[..sent] != self.sent[..] {
             return None;
         }
         Some(self.tokens + estimate_tokens(&messages[sent + 1..]))

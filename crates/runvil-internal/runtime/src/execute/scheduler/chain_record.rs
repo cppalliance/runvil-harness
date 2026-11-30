@@ -334,13 +334,18 @@ impl ChatAnchor {
         self.in_flight = Some((model, messages));
     }
 
-    /// Settles the parked round: its model, sent messages, and `usage`
-    /// replace the measurement when it reported usage; a failed round, or
-    /// one with no usage, only releases the sent messages.
-    pub(in crate::execute::scheduler) fn settle(&mut self, usage: Option<&Usage>) {
+    /// Settles the parked round: its model, sent messages, projected `reply`,
+    /// and `usage` replace the measurement when the round produced a reply and
+    /// reported usage; a failed round, or one with no usage, only releases the
+    /// sent messages.
+    pub(in crate::execute::scheduler) fn settle(
+        &mut self,
+        reply: Option<Message>,
+        usage: Option<&Usage>,
+    ) {
         let sent = self.in_flight.take();
-        if let (Some((model, messages)), Some(usage)) = (sent, usage) {
-            self.measured = Some((model, UsageAnchor::new(messages, usage)));
+        if let (Some((model, messages)), Some(reply), Some(usage)) = (sent, reply, usage) {
+            self.measured = Some((model, UsageAnchor::new(messages, reply, usage)));
         }
     }
 }
@@ -883,11 +888,15 @@ mod tests {
         assert!(ChatAnchor::default().measured(&model("a")).is_none());
     }
 
+    fn reply() -> Message {
+        Message::assistant("ok")
+    }
+
     #[test]
     fn a_round_that_reported_usage_becomes_the_measurement() {
         let mut anchor = ChatAnchor::default();
         anchor.sending(model("a"), request("first"));
-        anchor.settle(Some(&usage(100, 20)));
+        anchor.settle(Some(reply()), Some(&usage(100, 20)));
         let measured = anchor
             .measured(&model("a"))
             .expect("the round reported usage");
@@ -898,9 +907,9 @@ mod tests {
     fn the_newest_round_that_reported_usage_replaces_the_measurement() {
         let mut anchor = ChatAnchor::default();
         anchor.sending(model("a"), request("first"));
-        anchor.settle(Some(&usage(100, 20)));
+        anchor.settle(Some(reply()), Some(&usage(100, 20)));
         anchor.sending(model("a"), request("second"));
-        anchor.settle(Some(&usage(300, 40)));
+        anchor.settle(Some(reply()), Some(&usage(300, 40)));
         assert_eq!(
             anchor.measured(&model("a")).map(UsageAnchor::tokens),
             Some(340)
@@ -911,9 +920,9 @@ mod tests {
     fn a_round_with_no_usage_keeps_the_older_measurement() {
         let mut anchor = ChatAnchor::default();
         anchor.sending(model("a"), request("first"));
-        anchor.settle(Some(&usage(100, 20)));
+        anchor.settle(Some(reply()), Some(&usage(100, 20)));
         anchor.sending(model("a"), request("second"));
-        anchor.settle(None);
+        anchor.settle(Some(reply()), None);
         assert_eq!(
             anchor.measured(&model("a")).map(UsageAnchor::tokens),
             Some(120),
@@ -925,10 +934,10 @@ mod tests {
     fn usage_with_no_round_in_flight_measures_nothing() {
         let mut anchor = ChatAnchor::default();
         anchor.sending(model("a"), request("first"));
-        anchor.settle(None);
+        anchor.settle(None, None);
         // The failed round released its messages, so a late usage has nothing
         // to attach to.
-        anchor.settle(Some(&usage(100, 20)));
+        anchor.settle(Some(reply()), Some(&usage(100, 20)));
         assert!(anchor.measured(&model("a")).is_none());
     }
 
@@ -936,7 +945,7 @@ mod tests {
     fn the_measurement_is_offered_only_to_the_model_that_made_it() {
         let mut anchor = ChatAnchor::default();
         anchor.sending(model("a"), request("first"));
-        anchor.settle(Some(&usage(100, 20)));
+        anchor.settle(Some(reply()), Some(&usage(100, 20)));
         assert_eq!(
             anchor.measured(&model("a")).map(UsageAnchor::tokens),
             Some(120),
@@ -957,9 +966,9 @@ mod tests {
     fn a_round_on_another_model_replaces_the_measurement() {
         let mut anchor = ChatAnchor::default();
         anchor.sending(model("a"), request("first"));
-        anchor.settle(Some(&usage(100, 20)));
+        anchor.settle(Some(reply()), Some(&usage(100, 20)));
         anchor.sending(model("b"), request("second"));
-        anchor.settle(Some(&usage(300, 40)));
+        anchor.settle(Some(reply()), Some(&usage(300, 40)));
         assert_eq!(
             anchor.measured(&model("b")).map(UsageAnchor::tokens),
             Some(340)
@@ -974,9 +983,9 @@ mod tests {
     fn a_round_on_another_model_with_no_usage_keeps_the_older_measurement() {
         let mut anchor = ChatAnchor::default();
         anchor.sending(model("a"), request("first"));
-        anchor.settle(Some(&usage(100, 20)));
+        anchor.settle(Some(reply()), Some(&usage(100, 20)));
         anchor.sending(model("b"), request("second"));
-        anchor.settle(None);
+        anchor.settle(Some(reply()), None);
         assert_eq!(
             anchor.measured(&model("a")).map(UsageAnchor::tokens),
             Some(120),
