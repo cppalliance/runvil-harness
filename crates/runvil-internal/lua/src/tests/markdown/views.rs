@@ -192,10 +192,7 @@ fn a_shared_list_walked_past_the_budget_is_refused() {
     // 17 levels of a section that holds the level below twice: 35 tables
     // in memory and about 260,000 blocks in the walk, more than the
     // 131,072 a 1 MiB heap allows.
-    let vm = TestVm::new()
-        .limits(1024 * 1024, DEFAULT_LUA_LOG_EVENTS)
-        .shims()
-        .build();
+    let vm = TestVm::new().limits(1024 * 1024).shims().build();
     vm.exec(
         "shared = {}\n\
          for _ = 1, 17 do\n\

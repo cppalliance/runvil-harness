@@ -164,8 +164,9 @@ fn both_reads_raise_for_a_mistake_and_only_section_raises_for_a_miss() {
             assert(not ok_call and not ok_read, 'both raise for a missing section')
             assert(tostring(err_call) == tostring(err_read), tostring(err_call) .. ' vs ' .. tostring(err_read))
             local message = tostring(err_read)
-            for _, other in ipairs({'Other', 'Kid', 'Nums', 'Niece', 'Grand'}) do
-              assert(not message:find(other, 1, true), 'the error lists ' .. other .. ': ' .. message)
+            assert(message:find('available: `Nums`, `Rules`, `Empty`, `Other`', 1, true), 'the error lists available siblings: ' .. message)
+            for _, other in ipairs({'Kid', 'Niece', 'Grand'}) do
+              assert(not message:find(other, 1, true), 'the error lists out-of-scope section ' .. other .. ': ' .. message)
             end
             return 'ok'",
         )],

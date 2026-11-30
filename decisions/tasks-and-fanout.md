@@ -24,7 +24,7 @@ These operations belong to the scheduler as a whole because its parts depend on 
 
 ### The chain that spawns a task owns it
 
-A task belongs to the chain that spawned it. A `jump` or a fall-through to the next section leaves the task running. The preamble is the Lua before a prompt's first heading ([The prompt language](prompt-language.md)). It and the sections after it are entries of the main walk, so a task that the preamble spawns belongs to the main walk, and a later section can wait on it. Only the owner may wait on, send to, or cancel the task, and any other chain receives a `task_not_owned` error. A chain may also call `tasks.status` and `tasks.note` for the task it runs inside, whose id is `sys.taskid`.
+A task belongs to the chain that spawned it. A `jump` or a fall-through to the next section leaves the task running. The preamble is the Lua before a prompt's first heading ([The prompt language](prompt-language.md)). It and the sections after it are entries of the main walk, so a task that the preamble spawns belongs to the main walk, and a later section can wait on it. Only the owner may wait on, send to, or cancel the task, and any other chain receives a `task_not_owned` error. A nonexistent task id fails with the same `task_not_owned` error kind, with a distinct message stating that the task does not exist rather than claiming another chain owns it. A chain may also call `tasks.status` and `tasks.note` for the task it runs inside, whose id is `sys.taskid`.
 
 A task is bound to the lifetime of `var`, the table that the sections of one chain share. Authors know that rule from `var`, and it matches the scheduler's record of chains exactly.
 

@@ -232,7 +232,6 @@ A caller changes a limit by assigning a field of `RunLimits::default()` and pass
 - `max_concurrency`: 8 tasks admitted at once.
 - `max_idle_tasks`: 8 tasks idle after a reply.
 - `lua_memory_bytes`: 64 MiB for each Lua VM.
-- `lua_log_events`: 1024 `log` calls for each Lua VM.
 
 The fields are public because `RunLimits` is a plain `Copy` value whose only invariant is in its `NonZero` types. The call depth cap is a constant of the Engine with the value 8, and a deeper `call`, `execute`, or task fails with the code `call_depth_exceeded`. Every prompt of a run counts against the run's one set of limits: a task that an executed prompt spawns takes a slot under `max_concurrency` and counts toward `max_idle_tasks`, as a task of the run's own prompt does.
 
@@ -246,7 +245,7 @@ Each Lua VM has a hook that fires every 10,000 instructions and reads the run's 
 
 The hook runs between two instructions of Lua, so a single Rust callback (such as a JSON or data conversion) finishes its bounded work before the hook runs again; the conversion's size budget and the VM memory limit keep each callback bounded.
 
-The Engine's quotas are on `log`: a count of events and a count of bytes. A call past either one raises an error with the code `lua_quota`.
+`log` has no event or byte quota: prompt Lua is trusted, and the VM memory limit already bounds Lua allocations.
 
 ## 7. The one error type
 

@@ -126,11 +126,11 @@ fn a_read_finds_the_named_sections_own_markdown_or_the_not_found_error() {
         ),
         (
             "../Missing",
-            "section `../Missing` not found: `/Grand/Parent/Self` has no sibling `Missing`",
+            "section `../Missing` not found: `/Grand/Parent/Self` has no sibling `Missing`; available: `Sibling`",
         ),
         (
             "/Grand/Missing",
-            "section `/Grand/Missing` not found: `/Grand` has no child `Missing`",
+            "section `/Grand/Missing` not found: `/Grand` has no child `Missing`; available: `Parent`, `Helpers`",
         ),
     ] {
         assert_eq!(
@@ -159,7 +159,7 @@ fn a_path_in_a_librarys_code_starts_at_the_library_whatever_section_is_running()
         };
         assert_eq!(
             error.to_string(),
-            "section `Niece` not found: `/Grand` has no child `Niece`",
+            "section `Niece` not found: `/Grand` has no child `Niece`; available: `Parent`, `Helpers`",
             "the miss names the library"
         );
     }
@@ -279,6 +279,6 @@ fn require_reaches_every_section_and_takes_no_relative_path() {
     let error = resolve_library(&prompt, "/Grand/Missing").expect_err("a miss is an error");
     assert_eq!(
         error.to_string(),
-        "section `/Grand/Missing` not found: `/Grand` has no child `Missing`"
+        "section `/Grand/Missing` not found: `/Grand` has no child `Missing`; available: `Parent`, `Helpers`"
     );
 }

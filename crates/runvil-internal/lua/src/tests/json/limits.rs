@@ -6,10 +6,7 @@ use super::*;
 /// A VM whose Lua heap is 4 MiB, so the walk budget is small and a refused
 /// value costs little to build.
 fn small_heap_vm() -> BuiltVm {
-    TestVm::new()
-        .limits(4 * 1024 * 1024, DEFAULT_LUA_LOG_EVENTS)
-        .shims()
-        .build()
+    TestVm::new().limits(4 * 1024 * 1024).shims().build()
 }
 
 /// Binds `t`, 19 levels of `{ t, t }` over one empty table: 20 tables in

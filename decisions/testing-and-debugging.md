@@ -106,7 +106,7 @@ Stored JSON reads back as the identical value, so that a replay can compare the 
 
 ### A prompt writes a trace line with `log`, and raw model bodies are opt-in events
 
-`log(message)` accepts one single-line string of at most 256 characters, and the Engine reports it as an `Event::Lua` under the current section (see [The prompt language](prompt-language.md)). The execution fixtures assert the exact list of these checkpoints.
+`log(message)` accepts one UTF-8 string, and the Engine reports it as an `Event::Lua` under the current section (see [The prompt language](prompt-language.md)). The execution fixtures assert the exact list of these checkpoints.
 
 `RunParams::with_report_debug(true)` adds the events `Request`, the JSON body sent, and `Response`, the body returned, to each model round. The events exist so that a developer can diagnose an empty reply, and they are optional so that only a run that asks for them pays their cost. A Harness run leaves them off.
 

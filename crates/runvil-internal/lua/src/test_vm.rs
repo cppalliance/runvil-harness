@@ -362,7 +362,7 @@ pub(crate) struct TestVm<'a> {
     args: Option<&'a Json>,
     sys: Option<&'a Json>,
     var: Option<&'a Json>,
-    limits: Option<(usize, u32)>,
+    limits: Option<usize>,
     /// The reader behind the `prompt` reads, set when the VM takes the
     /// control globals and the coroutine shims.
     shims: Option<TestRead>,
@@ -447,11 +447,10 @@ impl<'a> TestVm<'a> {
         self
     }
 
-    /// The run's Lua heap ceiling and `log()` event budget, applied before
-    /// Engine injection.
+    /// The run's Lua heap ceiling, applied before Engine injection.
     #[track_caller]
-    pub(crate) fn limits(mut self, memory_bytes: usize, log_events: u32) -> Self {
-        self.limits = Some((memory_bytes, log_events));
+    pub(crate) fn limits(mut self, memory_bytes: usize) -> Self {
+        self.limits = Some(memory_bytes);
         self
     }
 
@@ -524,9 +523,9 @@ impl<'a> TestVm<'a> {
         let fresh =
             SectionVm::new_for_section(&test_nonce(), &tools, &set, &self.emitter, self.section)
                 .expect("the test VM builds");
-        if let Some((memory_bytes, log_events)) = self.limits {
+        if let Some(memory_bytes) = self.limits {
             fresh
-                .apply_lua_limits(memory_bytes, log_events)
+                .apply_lua_limits(memory_bytes)
                 .expect("the limits apply");
         }
         let empty = json!({});

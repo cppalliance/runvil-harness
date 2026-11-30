@@ -252,9 +252,7 @@ fn a_walk_past_its_budget_is_refused() {
     // A 4 MiB heap gives the walk 524,288 values. `t` is 19 levels of
     // `{ t, t }` over one list: 20 tables in memory, and about 1 million
     // values in a walk that reads a shared table once per reference.
-    let vm = TestVm::new()
-        .limits(4 * 1024 * 1024, DEFAULT_LUA_LOG_EVENTS)
-        .build();
+    let vm = TestVm::new().limits(4 * 1024 * 1024).build();
     let lua = vm.lua();
     let value: Value = lua
         .load("local t = { 1 }\nfor _ = 1, 19 do t = { t, t } end\nreturn t")

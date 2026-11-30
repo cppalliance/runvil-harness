@@ -391,10 +391,7 @@ fn limited_vm(ctx: &ChainState, name: &str, entry_id: &str) -> Result<SectionVm<
     vm.seed_random(ctx.lua_random().entry_seed(entry_id))?;
     // A limits failure propagates bare: no teardown runs here, so no
     // LUA_TEARDOWN_* observation fires on this path.
-    vm.apply_lua_limits(
-        ctx.limits().lua_memory_bytes.get(),
-        ctx.limits().lua_log_events.get(),
-    )?;
+    vm.apply_lua_limits(ctx.limits().lua_memory_bytes.get())?;
     Ok(vm)
 }
 

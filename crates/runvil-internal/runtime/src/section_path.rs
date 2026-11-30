@@ -15,8 +15,8 @@
 //! a section, which take the two relative forms; [`find`] for the `prompt`
 //! reads, which take all three; and [`resolve_from_top`] for `require`,
 //! which takes only a path from the top. A well-formed path that names no
-//! section is a miss, and its error says where the lookup looked and
-//! lists nothing.
+//! section is a miss, and its error says where the lookup looked and lists
+//! the sections available at that level when any exist.
 
 use runvil_markdown::{Steps, escape_title, split};
 
@@ -260,11 +260,10 @@ fn from_top(given: &str, titles: &[String], prompt: &Prompt) -> Result<Lookup> {
 }
 
 /// The error for a path that names no section: the path as it was given,
-/// the section that was searched, or `None` for the top level, and what
-/// was wanted there. It lists no other section, so the error cannot show
-/// the rest of the prompt's structure. The preamble is named in words,
-/// because its address, the path of an empty name, would read as the top
-/// level.
+/// the section that was searched, or `None` for the top level, what was
+/// wanted there, and the sections available at that level when any exist.
+/// The preamble is named in words, because its address, the path of an
+/// empty name, would read as the top level.
 fn make_not_found_error(
     given: &str,
     prompt: &Prompt,
@@ -290,8 +289,46 @@ fn make_not_found_error(
             format!("{searched} has no {wanted} `{title}`")
         }
     };
+    let available = available_sections(prompt, searched, wanted);
+    let message = if available.is_empty() {
+        format!("section `{}` not found: {looked}", given.trim())
+    } else {
+        let names = available
+            .into_iter()
+            .map(|name| format!("`{name}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "section `{}` not found: {looked}; available: {names}",
+            given.trim()
+        )
+    };
+    error::make_lua_runtime_error(message)
+}
 
-    error::make_lua_runtime_error(format!("section `{}` not found: {looked}", given.trim()))
+/// The named sections available at the searched level, in prompt order,
+/// omitting the preamble (empty name) and, for sibling lookups, the
+/// section itself.
+fn available_sections<'a>(
+    prompt: &'a Prompt,
+    searched: Option<&SectionPos>,
+    wanted: Wanted,
+) -> Vec<&'a str> {
+    let (slice, skip): (&[Section], Option<SectionIndex>) = match searched {
+        None => (detail::sections(prompt), None),
+        Some(pos) => match wanted {
+            Wanted::Child => (pos.section(prompt).map_or(&[][..], Section::children), None),
+            Wanted::Sibling => (pos.siblings(prompt), Some(pos.index)),
+        },
+    };
+    slice
+        .iter()
+        .enumerate()
+        .filter(|(index, section)| {
+            Some(SectionIndex::new(*index)) != skip && !section.name().is_empty()
+        })
+        .map(|(_, section)| section.name())
+        .collect()
 }
 
 #[cfg(test)]

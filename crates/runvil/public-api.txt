@@ -754,7 +754,6 @@ pub runvil::ErrorFact::Tasks
 pub runvil::ErrorFact::ValidUpTo
 pub runvil::OutputTrust::Trusted
 pub runvil::OutputTrust::Untrusted
-pub runvil::RunLimits::lua_log_events: core::num::nonzero::NonZeroU32
 pub runvil::RunLimits::lua_memory_bytes: core::num::nonzero::NonZeroUsize
 pub runvil::RunLimits::max_concurrency: core::num::nonzero::NonZeroUsize
 pub runvil::RunLimits::max_idle_tasks: core::num::nonzero::NonZeroUsize

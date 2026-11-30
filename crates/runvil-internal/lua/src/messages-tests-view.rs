@@ -226,7 +226,7 @@ fn a_view_inside_a_value_nests_as_the_record_it_stands_for() {
 #[test]
 fn a_view_inside_a_value_spends_the_budget_of_the_record_it_stands_for() {
     // 262,144 bytes of text and 32,768 values.
-    let vm = TestVm::new().limits(262_144, 16).build();
+    let vm = TestVm::new().limits(262_144).build();
     vm.exec("messages:user(string.rep('x', 4096))");
     let with_views = |count: usize| {
         format!(
@@ -319,7 +319,7 @@ fn a_view_inside_a_value_spends_the_values_of_the_table_it_reads_as() {
     // strings, and so is the table of the same data. `rows` lists of
     // `each` of either, with `more` values beside them, are
     // `rows * (1 + 3 * each) + 1 + more` values.
-    let vm = TestVm::new().limits(262_144, 16).build();
+    let vm = TestVm::new().limits(262_144).build();
     vm.exec("messages:user('seed')");
     let refused = |item: &str, rows: usize, each: usize, more: &str| {
         refusal(
@@ -363,7 +363,7 @@ fn a_record_holds_at_most_the_values_one_conversion_spends() {
     // 65,536 values. A record of `parts` text parts is its object, its
     // role, the list of the parts, and three values for each part, so
     // `3 + 3 * parts` values and those of its `meta`.
-    let vm = TestVm::new().limits(524_288, 16).build();
+    let vm = TestVm::new().limits(524_288).build();
     let user = |meta: &str| {
         format!(
             "local part, parts = {{ type = 'text', text = 'x' }}, {{}} \
@@ -391,7 +391,7 @@ fn a_record_holds_at_most_the_bytes_of_text_one_conversion_spends() {
     // string in the Lua heap, and beside it its keys `role`, `content`,
     // and `tool_calls`, the role, the call's keys `id`, `name`,
     // `arguments`, and `text`, and the name `f`: 50 bytes and the id.
-    let vm = TestVm::new().limits(1_048_576, 16).build();
+    let vm = TestVm::new().limits(1_048_576).build();
     vm.exec("text = string.rep('x', 524262)");
     let assistant = |id: &str| {
         format!(

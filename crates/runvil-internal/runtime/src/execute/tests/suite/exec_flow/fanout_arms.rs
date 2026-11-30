@@ -205,13 +205,10 @@ fn jump_inside_a_fanout_arm_to_the_workers_parent_errors() {
     );
     let rendered = error.to_string();
     assert!(
-        rendered
-            .contains("section `../Parent` not found: `/Parent/Worker` has no sibling `Parent`"),
-        "the error says where it looked: {rendered}"
-    );
-    assert!(
-        !rendered.contains("Items"),
-        "the error lists no other section: {rendered}"
+        rendered.contains(
+            "section `../Parent` not found: `/Parent/Worker` has no sibling `Parent`; available: `Items`"
+        ),
+        "the error says where it looked and lists available siblings: {rendered}"
     );
 }
 

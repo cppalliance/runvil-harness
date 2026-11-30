@@ -590,10 +590,7 @@ fn a_var_write_writes_the_path_of_its_target_only_to_refuse() {
 /// A VM whose Lua heap is 4 MiB, so a write may read at most 524,288 values
 /// and 4 MiB of text.
 fn small_heap_vm() -> BuiltVm {
-    TestVm::new()
-        .limits(4 * 1024 * 1024, DEFAULT_LUA_LOG_EVENTS)
-        .shims()
-        .build()
+    TestVm::new().limits(4 * 1024 * 1024).shims().build()
 }
 
 /// Runs `var.x = t` on `vm` under `pcall` and returns whether it raised, the
@@ -669,10 +666,7 @@ fn a_var_write_of_a_table_that_contains_itself_is_refused_as_a_cycle() {
 
 #[test]
 fn replacing_guarded_var_tables_collects_dropped_proxies_under_a_tight_heap() {
-    let vm = TestVm::new()
-        .limits(2 * 1024 * 1024, DEFAULT_LUA_LOG_EVENTS)
-        .shims()
-        .build();
+    let vm = TestVm::new().limits(2 * 1024 * 1024).shims().build();
     let (restored, final_count) = vm.eval::<(i64, i64)>(
         "var.keep = { v = 7 }\n\
          local held = var.keep\n\

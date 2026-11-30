@@ -102,7 +102,7 @@ fn a_blocks_logs_are_reported_on_each_side_of_the_store_call_that_suspends_it() 
 }
 
 #[test]
-fn log_accepts_exactly_one_bounded_control_free_utf8_string() {
+fn log_accepts_exactly_one_utf8_string() {
     let invalid = [
         ("log()", "log expects exactly one argument"),
         ("log('one', 'two')", "log expects exactly one argument"),
@@ -110,18 +110,6 @@ fn log_accepts_exactly_one_bounded_control_free_utf8_string() {
         (
             "log(string.char(255))",
             "log message must be a UTF-8 string",
-        ),
-        (
-            "log('first\\nsecond')",
-            "log message must not contain newline or control characters",
-        ),
-        (
-            "log('first\\tsecond')",
-            "log message must not contain newline or control characters",
-        ),
-        (
-            "log('first\u{2028}second')",
-            "log message must not contain newline or control characters",
         ),
     ];
     for (source, expected) in invalid {
@@ -145,75 +133,36 @@ fn log_accepts_exactly_one_bounded_control_free_utf8_string() {
             "invalid log input must emit no report"
         );
     }
-
-    let too_long = "é".repeat(LUA_LOG_CHARACTER_LIMIT + 1);
-    let source = format!(
-        "log({})",
-        serde_json::to_string(&too_long).expect("test string must serialize")
-    );
-    let error = run(&source, &json!({})).expect_err("257 characters must fail");
-    assert!(error.to_string().contains(&format!(
-        "log message must be at most {LUA_LOG_CHARACTER_LIMIT} characters"
-    )));
-
-    let maximum = "é".repeat(LUA_LOG_CHARACTER_LIMIT);
-    let source = format!(
-        "log({})",
-        serde_json::to_string(&maximum).expect("test string must serialize")
-    );
-    let recorder = Recorder::default();
-    let observer = recorder.emitter().clone();
-    run_chunk(
-        &source,
-        &json!({}),
-        &json!({}),
-        &fresh_access(),
-        &observer,
-        "Validation",
-    )
-    .expect("256 Unicode characters must succeed");
-    assert_eq!(
-        recorder.observations(),
-        [("Validation".to_owned(), Observation::Lua(maximum.clone()),)]
-    );
 }
 
 #[test]
-fn log_cumulative_byte_budget_is_enforced_before_the_event_budget() {
-    // Many small events must not emit unbounded total log bytes.
-    // With a 4-event budget the byte budget is 4 * 256 = 1024 bytes; three
-    // 400-byte messages (200 two-byte chars each) exceed it on the third
-    // call, while only three of the four events have been spent - so the
-    // BYTE ceiling, not the event ceiling, is what refuses the call.
+fn log_accepts_multiline_long_and_many_messages_without_quota() {
     let recorder = Recorder::default();
     let vm = TestVm::new()
-        .limits(DEFAULT_LUA_MEMORY_BYTES, 4)
         .emitter(recorder.emitter())
+        .section("Logs")
         .build();
-    let program = program(
-        "log(string.rep('é', 200))\n\
-             log(string.rep('é', 200))\n\
-             log(string.rep('é', 200))\n\
-             return 'unreached'",
+    let long = "é".repeat(500);
+    let source = format!(
+        "log('line 1\\nline 2\\tindented')\n\
+         log({})\n\
+         for i = 1, 1500 do log('tick ' .. i) end",
+        serde_json::to_string(&long).expect("test string serializes")
     );
-    let error = run_scalar(&vm, &program, recorder.emitter(), "Budget")
-        .expect_err("the cumulative byte budget must refuse the third message");
-    // The refusal is the stable typed quota error, not an opaque
-    // Lua authoring string.
-    let quota = crate::make_lua_quota_error(crate::QuotaResource::LogByte);
-    assert!(
-        (error.code, &error.message, &error.facts) == (quota.code, &quota.message, &quota.facts),
-        "the byte ceiling must surface as a typed LuaQuota: {error:?}"
-    );
-    let logged = recorder
+    run_scalar(&vm, &program(&source), recorder.emitter(), "Logs")
+        .expect("multiline, long, and >1024 log calls must succeed without LuaQuota");
+    let logs: Vec<String> = recorder
         .observations()
         .into_iter()
-        .filter(|(_, event)| matches!(event, Observation::Lua(_)))
-        .count();
-    assert_eq!(
-        logged, 2,
-        "the first two messages fit under the byte budget; the third is refused"
-    );
+        .filter_map(|(_, obs)| match obs {
+            Observation::Lua(text) => Some(text),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(logs.len(), 1502);
+    assert_eq!(logs[0], "line 1\nline 2\tindented");
+    assert_eq!(logs[1], long);
+    assert_eq!(logs[1501], "tick 1500");
     vm.teardown();
 }
 

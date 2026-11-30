@@ -160,9 +160,7 @@ fn parser_and_argument_failures_raise_kind_lua_naming_the_function() {
 
 #[test]
 fn the_memory_limit_failing_mid_build_raises_the_memory_error_unprefixed() {
-    let vm = TestVm::new()
-        .limits(4 * 1024 * 1024, DEFAULT_LUA_LOG_EVENTS)
-        .build();
+    let vm = TestVm::new().limits(4 * 1024 * 1024).build();
     vm.exec("doc = '[' .. string.rep('[]', 200000, ',') .. ']'");
     let error = vm.eval_err("json.decode(doc)");
     let cause = callback_cause(&error);

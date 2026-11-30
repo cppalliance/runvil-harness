@@ -1,5 +1,4 @@
-//! Execution budgets: no instruction ceiling, the configured log budget,
-//! and the memory ceiling.
+//! Execution budgets: no instruction ceiling and the memory ceiling.
 
 use std::collections::BTreeSet;
 use std::convert::Infallible;
@@ -17,27 +16,6 @@ fn a_long_running_loop_completes_with_no_instruction_ceiling() {
     )
     .expect("a loop of 8000000 steps must complete");
     assert_eq!(out.returned.as_deref(), Some("8000000"));
-}
-
-#[test]
-fn the_first_chunk_consumes_the_configured_log_budget() {
-    // `apply_lua_limits` lands before any chunk runs, so the first chunk
-    // spends the configured log budget rather than the construction
-    // defaults.
-    let vm = TestVm::new().limits(DEFAULT_LUA_MEMORY_BYTES, 1).build();
-    let error = run_scalar(
-        &vm,
-        &program("log('one')\nlog('two')"),
-        &null_emitter(),
-        "Budget",
-    )
-    .expect_err("the second log must exhaust the configured budget");
-    let quota = crate::make_lua_quota_error(crate::QuotaResource::LogEvent);
-    assert!(
-        (error.code, &error.message, &error.facts) == (quota.code, &quota.message, &quota.facts),
-        "log-budget exhaustion must surface as a typed LuaQuota: {error:?}"
-    );
-    vm.teardown();
 }
 
 #[test]
@@ -68,9 +46,7 @@ fn an_author_raise_of_a_quota_refusals_text_is_an_ordinary_runtime_error() {
 fn the_memory_budget_error_stays_reachable() {
     // The heap ceiling refuses a block that allocates past the memory budget
     // `apply_lua_limits` set.
-    let vm = TestVm::new()
-        .limits(4 * 1024 * 1024, DEFAULT_LUA_LOG_EVENTS)
-        .build();
+    let vm = TestVm::new().limits(4 * 1024 * 1024).build();
     let error = run_scalar(
         &vm,
         &program(
@@ -144,7 +120,7 @@ const TABLES_IN_ARGS: [usize; 2] = [8, 36];
 fn injected_under(memory_bytes: usize, tables: usize) -> Result<SectionVm> {
     let emitter = null_emitter();
     let fresh = SectionVm::new(&test_nonce(), &emitter, TEST_SECTION)?;
-    fresh.apply_lua_limits(memory_bytes, DEFAULT_LUA_LOG_EVENTS)?;
+    fresh.apply_lua_limits(memory_bytes)?;
     let args = (0..tables)
         .map(|at| (format!("k{at}"), json!({ "at": at })))
         .collect::<serde_json::Map<_, _>>();

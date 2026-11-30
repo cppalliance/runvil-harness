@@ -20,7 +20,6 @@ use super::*;
 use runvil_types::error::ErrorCode;
 
 use crate::chunk_line::{ENGINE_CHUNK_OPENING, without_engine_position};
-use crate::engine_globals::LUA_LOG_CHARACTER_LIMIT;
 use crate::error::{Error, Result};
 use crate::hardening::install_cancel_hook;
 use crate::section::resolve_section_target;
@@ -29,7 +28,6 @@ use crate::test_vm::{
     run_chunk, test_nonce,
 };
 use crate::var::{guarded_var, var_snapshot_table, var_to_json};
-use crate::vm::DEFAULT_LUA_LOG_EVENTS;
 use crate::walk_budget::DEFAULT_LUA_MEMORY_BYTES;
 
 #[path = "tests-recording.rs"]

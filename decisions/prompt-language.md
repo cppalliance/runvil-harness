@@ -80,7 +80,7 @@ With names in raw source form, an author would have to write the entity `&amp;` 
 
 ### Lua names a section by a path, and a section is found by where it sits
 
-A section path is a Lua string of section names. `name` names a direct child of the section the code is written in. `../name` names a sibling, another section under the same parent, and from the preamble the top-level sections are siblings. `/a/b` starts at the top-level sections and names one section for each level, so it names the same section wherever it is written. Each name matches a section's name case-sensitively, with the whitespace around the name ignored, and a name that holds a slash writes it as `\/` in the path, which a quoted Lua string spells with the backslash twice, as in `prompt.section('A\\/B')`. `call`, `jump`, `tasks.spawn`, and `tasks.fanout` take the relative forms, `name` and `../name`, the `prompt` reads take every form, and `require` takes only a path from the top, as in `require '/helpers'`. A `jump` in a library's function differs from the library's other calls: it moves the walk of the section that is running, so its path starts at that section. A malformed path fails with a Lua error that quotes the path.
+A section path is a Lua string of section names. `name` names a direct child of the section the code is written in. `../name` names a sibling, another section under the same parent, and from the preamble the top-level sections are siblings. `/a/b` starts at the top-level sections and names one section for each level, so it names the same section wherever it is written. Each name matches a section's name case-sensitively, with the whitespace around the name ignored, and a name that holds a slash writes it as `\/` in the path, which a quoted Lua string spells with the backslash twice, as in `prompt.section('A\\/B')`. `call`, `jump`, `tasks.spawn`, and `tasks.fanout` take the relative forms, `name` and `../name`, the `prompt` reads take every form, and `require` takes only a path from the top, as in `require '/helpers'`. A `jump` in a library's function differs from the library's other calls: it moves the walk of the section that is running, so its path starts at that section. A malformed path fails with a Lua error that quotes the path. A well-formed path that names no section fails with an error naming the searched scope and, when sections exist at that level, listing the available section names.
 
 A section is found by where it sits, so the relative paths between a section and its neighbors stay the same when they all move to another depth. The calls that run a section take only the relative forms, because each of them reaches only a neighbor of the section it starts from (the entry "A section names its siblings and its direct children"). The reads and `require` leave the walk where it is, so they may name any section, and a path from the top gives a shared section one address at every depth. `require` takes that form alone so that a library has one spelling and one meaning on every line of the prompt, and a line that loads it stays correct when the line moves to another section.
 
@@ -433,11 +433,9 @@ A key that is not UTF-8 has no JSON form, so the read-back of `var` would fail o
 
 The table refuses writes because `sys` is runtime metadata: the Engine writes it, and an author only reads it. The Engine reads the start time from its caller ([The Engine](engine.md)).
 
-### `log` records one line of at most 256 characters, and the Engine removes `print`
+### `log` records a UTF-8 string checkpoint, and the Engine removes `print`
 
-`log(message)` takes exactly one string: a single line of at most 256 characters. A newline or a control character in it raises an error. The Engine reports the string as an `Event::Lua` under the current section. A section VM accepts 1024 calls by default and 262,144 bytes of text across them, and a call past either limit raises an error with the code `lua_quota`.
-
-The limits loosen only after examples from real prompt debugging establish a need for multiline or structured values.
+`log(message)` takes one valid UTF-8 string (multiline and arbitrary length included) and reports it as an `Event::Lua` under the current section. There is no event count or byte quota on `log`, and no character or control-character ban, because prompt Lua is trusted.
 
 ### `pairs` and `next` visit keys in a fixed order
 

@@ -248,13 +248,13 @@ impl TaskArena {
         self.entries.insert(task, entry);
     }
 
-    /// The entry of a task `caller` owns, or a `TaskNotOwned` failure - for
-    /// an unknown id too, so a caller learns nothing about tasks it never
-    /// started.
+    /// The entry of a task `caller` owns, or a `TaskNotOwned` failure that
+    /// distinguishes a nonexistent id from a task owned by another chain.
     pub(super) fn owned(&self, caller: ChainIndex, task: &TaskId) -> Result<&TaskEntry> {
         match self.entries.get(task) {
             Some(entry) if entry.owner == caller => Ok(entry),
-            _ => Err(error::make_task_not_owned_error(task)),
+            Some(_) => Err(error::make_task_not_owned_error(task)),
+            None => Err(error::make_task_not_found_error(task)),
         }
     }
 
@@ -269,7 +269,8 @@ impl TaskArena {
     ) -> Result<&TaskEntry> {
         match self.entries.get(task) {
             Some(entry) if entry.owner == caller || caller_task == task => Ok(entry),
-            _ => Err(error::make_task_not_owned_error(task)),
+            Some(_) => Err(error::make_task_not_owned_error(task)),
+            None => Err(error::make_task_not_found_error(task)),
         }
     }
 
@@ -1061,7 +1062,7 @@ mod tests {
         let unknown = TaskId::from(ChainId::root().child(9));
         assert!(matches!(
             arena.owned(chain(1), &unknown),
-            Err(refused) if refused == error::make_task_not_owned_error(&unknown)
+            Err(refused) if refused == error::make_task_not_found_error(&unknown)
         ));
     }
 
@@ -1084,6 +1085,34 @@ mod tests {
             arena.visible(chain(7), &unknown, &unknown),
             Err(refused) if refused.code == ErrorCode::TaskNotOwned
         ));
+    }
+
+    #[test]
+    fn owned_and_visible_distinguish_nonexistent_tasks_from_unowned_tasks() {
+        let mut arena = TaskArena::default();
+        let (task, _) = spawn(&mut arena, chain(1), 0);
+        let unknown = TaskId::from(ChainId::root().child(9));
+        let unowned = arena.owned(chain(2), &task).unwrap_err();
+        let missing = arena.owned(chain(1), &unknown).unwrap_err();
+        assert_eq!(unowned.code, ErrorCode::TaskNotOwned);
+        assert_eq!(missing.code, ErrorCode::TaskNotOwned);
+        assert!(
+            unowned.message.contains("is not a task this chain owns"),
+            "unowned task message: {}",
+            unowned.message
+        );
+        assert!(
+            missing.message.contains("does not exist"),
+            "nonexistent task message must distinguish missing from unowned: {}",
+            missing.message
+        );
+        let outside = TaskId::from(ChainId::root());
+        let missing_visible = arena.visible(chain(1), &outside, &unknown).unwrap_err();
+        assert!(
+            missing_visible.message.contains("does not exist"),
+            "visible must also distinguish missing from unowned: {}",
+            missing_visible.message
+        );
     }
 
     #[test]

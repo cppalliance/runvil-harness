@@ -302,18 +302,12 @@ pub struct RunLimits {
     pub max_idle_tasks: NonZeroUsize,
     /// The memory ceiling for each Lua virtual machine, in bytes.
     pub lua_memory_bytes: NonZeroUsize,
-    /// The maximum number of `log` events that a prompt's Lua code can
-    /// record in each Lua virtual machine.
-    ///
-    /// The log byte ceiling is derived from this count, so raising it raises
-    /// both budgets.
-    pub lua_log_events: NonZeroU32,
 }
 
 impl Default for RunLimits {
     /// Returns limits with the default values: 24 tool iterations under a
-    /// ceiling of 1000, 8 concurrent tasks, 8 idle tasks, 64 MiB of Lua
-    /// memory, and 1024 Lua log events.
+    /// ceiling of 1000, 8 concurrent tasks, 8 idle tasks, and 64 MiB of Lua
+    /// memory.
     fn default() -> RunLimits {
         RunLimits {
             max_tool_iterations: const { NonZero::new(24).unwrap() },
@@ -321,7 +315,6 @@ impl Default for RunLimits {
             max_concurrency: const { NonZero::new(8).unwrap() },
             max_idle_tasks: const { NonZero::new(8).unwrap() },
             lua_memory_bytes: const { NonZero::new(64 * 1024 * 1024).unwrap() },
-            lua_log_events: const { NonZero::new(1024).unwrap() },
         }
     }
 }
@@ -331,7 +324,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn run_limits_pins_all_six_defaults() {
+    fn run_limits_pins_all_five_defaults() {
         let defaults = RunLimits::default();
         assert_eq!(defaults.max_tool_iterations.get(), 24);
         assert_eq!(defaults.tool_iterations_ceiling.get(), 1000);
@@ -343,7 +336,6 @@ mod tests {
         assert_eq!(defaults.max_concurrency.get(), 8);
         assert_eq!(defaults.max_idle_tasks.get(), 8);
         assert_eq!(defaults.lua_memory_bytes.get(), 64 * 1024 * 1024);
-        assert_eq!(defaults.lua_log_events.get(), 1024);
     }
 
     #[test]

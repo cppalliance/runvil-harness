@@ -104,25 +104,25 @@ fn a_miss_says_which_section_was_searched_and_what_was_wanted_there() {
         // A grandchild and a sibling's child are not neighbors.
         (
             "Grand",
-            "section `Grand` not found: `/Main` has no child `Grand`",
+            "section `Grand` not found: `/Main` has no child `Grand`; available: `Kid`",
         ),
         (
             "Niece",
-            "section `Niece` not found: `/Main` has no child `Niece`",
+            "section `Niece` not found: `/Main` has no child `Niece`; available: `Kid`",
         ),
         // A sibling needs `../`, and a child takes none.
         (
             "Sibling",
-            "section `Sibling` not found: `/Main` has no child `Sibling`",
+            "section `Sibling` not found: `/Main` has no child `Sibling`; available: `Kid`",
         ),
         (
             "../Kid",
-            "section `../Kid` not found: `/Main` has no sibling `Kid`",
+            "section `../Kid` not found: `/Main` has no sibling `Kid`; available: `Sibling`, `Other`",
         ),
         // A section is not its own sibling.
         (
             "../Main",
-            "section `../Main` not found: `/Main` has no sibling `Main`",
+            "section `../Main` not found: `/Main` has no sibling `Main`; available: `Sibling`, `Other`",
         ),
     ] {
         assert_eq!(run(&prompt, &main, path), failed(message));
@@ -151,7 +151,7 @@ fn the_preambles_siblings_are_the_top_level_sections_and_it_has_no_children() {
         ),
         (
             "../Kid",
-            "section `../Kid` not found: the preamble has no sibling `Kid`",
+            "section `../Kid` not found: the preamble has no sibling `Kid`; available: `Main`, `Sibling`, `Other`",
         ),
     ] {
         assert_eq!(run(&prompt, &preamble, path), failed(message));
@@ -261,11 +261,11 @@ fn a_path_from_the_top_reports_the_step_where_it_stopped() {
     for (path, message) in [
         (
             "/Other/Neice",
-            "section `/Other/Neice` not found: `/Other` has no child `Neice`",
+            "section `/Other/Neice` not found: `/Other` has no child `Neice`; available: `Niece`",
         ),
         (
             "/Othr/Niece",
-            "section `/Othr/Niece` not found: the top level has no section `Othr`",
+            "section `/Othr/Niece` not found: the top level has no section `Othr`; available: `Main`, `Sibling`, `Other`",
         ),
         (
             "/Main/Kid/Grand/Deeper",
@@ -291,7 +291,9 @@ fn the_top_level_is_the_shallowest_heading_level() {
     assert_eq!(run(&prompt, &whole, "../Next"), found("/Next"));
     assert_eq!(
         read(&prompt, &whole, "/Part"),
-        failed("section `/Part` not found: the top level has no section `Part`")
+        failed(
+            "section `/Part` not found: the top level has no section `Part`; available: `Whole`, `Next`"
+        )
     );
 }
 
@@ -385,11 +387,11 @@ fn a_title_matches_exactly_and_whitespace_around_each_step_is_ignored() {
     // The error shows the path without the whitespace around it.
     assert_eq!(
         run(&prompt, &main, "  kid "),
-        failed("section `kid` not found: `/Main` has no child `kid`")
+        failed("section `kid` not found: `/Main` has no child `kid`; available: `Kid`")
     );
     assert_eq!(
         run(&prompt, &main, "K id"),
-        failed("section `K id` not found: `/Main` has no child `K id`")
+        failed("section `K id` not found: `/Main` has no child `K id`; available: `Kid`")
     );
 }
 
@@ -397,7 +399,7 @@ fn a_title_matches_exactly_and_whitespace_around_each_step_is_ignored() {
 fn a_name_that_starts_with_hash_marks_is_a_name_like_any_other() {
     let prompt = prompt(NEIGHBORS);
     let main = at(&prompt, "/Main");
-    let message = "section `### Kid` not found: `/Main` has no child `### Kid`";
+    let message = "section `### Kid` not found: `/Main` has no child `### Kid`; available: `Kid`";
     assert_eq!(run(&prompt, &main, "### Kid"), failed(message));
     assert_eq!(read(&prompt, &main, "### Kid"), failed(message));
 }
@@ -423,11 +425,42 @@ fn a_slash_and_a_trailing_bracketed_number_in_a_title_are_escaped() {
     // Unescaped, the slash splits the title in two.
     assert_eq!(
         read(&prompt, &users, "/Input/Output"),
-        failed("section `/Input/Output` not found: the top level has no section `Input`")
+        failed(
+            r"section `/Input/Output` not found: the top level has no section `Input`; available: `Input/Output`, `C:\Users`"
+        )
     );
     // The searched section is printed as a path that names it.
     assert_eq!(
         run(&prompt, &io, "Missing"),
-        failed(r"section `Missing` not found: `/Input\/Output` has no child `Missing`")
+        failed(
+            r"section `Missing` not found: `/Input\/Output` has no child `Missing`; available: `Appendix [2]`"
+        )
+    );
+}
+
+#[test]
+fn a_not_found_error_lists_available_sections_at_the_searched_level() {
+    let prompt = prompt(NEIGHBORS);
+    let main = at(&prompt, "/Main");
+    let top_miss = resolve_from_top("/Othr", &prompt)
+        .expect_err("missing top-level section fails")
+        .to_string();
+    assert!(
+        top_miss.contains("available: `Main`, `Sibling`, `Other`"),
+        "top-level miss should list available sections, got: {top_miss}"
+    );
+    let child_miss = resolve_neighbor("Missing", &prompt, &main)
+        .expect_err("missing child section fails")
+        .to_string();
+    assert!(
+        child_miss.contains("available: `Kid`"),
+        "child miss should list available children, got: {child_miss}"
+    );
+    let sibling_miss = resolve_neighbor("../Missing", &prompt, &main)
+        .expect_err("missing sibling section fails")
+        .to_string();
+    assert!(
+        sibling_miss.contains("available: `Sibling`, `Other`"),
+        "sibling miss should list available siblings, got: {sibling_miss}"
     );
 }

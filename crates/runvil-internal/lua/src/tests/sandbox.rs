@@ -1272,10 +1272,7 @@ fn a_block_joins_numbers_and_a_value_with_tostring_near_the_memory_limit() {
     // enough memory`. The VM has the shims, as the VM of every block has,
     // and the block holds a string of three sizes beside the list.
     for held in [0, 16_000, 32_000] {
-        let vm = TestVm::new()
-            .limits(4 * 1024 * 1024, DEFAULT_LUA_LOG_EVENTS)
-            .shims()
-            .build();
+        let vm = TestVm::new().limits(4 * 1024 * 1024).shims().build();
         let joined = vm.drive(&block(&format!(
             "local held = string.rep('x', {held})\n\
              local list = {{}}\n\
@@ -1366,10 +1363,7 @@ fn a_memory_error_under_a_replacement_is_caught_and_the_block_goes_on() {
     // a function next. The filler moves which one.
     for pad in 0..MEMORY_PADS {
         for call in ["tostring(hold)", "pcall(table.sort, { label, 1 })"] {
-            let vm = TestVm::new()
-                .limits(4 * 1024 * 1024, DEFAULT_LUA_LOG_EVENTS)
-                .shims()
-                .build();
+            let vm = TestVm::new().limits(4 * 1024 * 1024).shims().build();
             let block = program(&format!(
                 "local filler = string.rep('x', {pad})\n\
                  local hold = table.create(80000)\n\

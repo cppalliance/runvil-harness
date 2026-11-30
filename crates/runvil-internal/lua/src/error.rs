@@ -94,14 +94,25 @@ pub fn make_lua_quota_error(resource: QuotaResource) -> Error {
     )
 }
 
-/// A task operation that named `task`, which the caller does not own. An
-/// id that names no task at all is refused the same way, so a caller
-/// learns nothing about tasks it never started.
+/// A task operation that named `task`, which belongs to another chain.
 #[must_use]
 pub fn make_task_not_owned_error(task: &TaskId) -> Error {
     make_task_failure_error(
         ErrorCode::TaskNotOwned,
         format!("task `{task}` is not a task this chain owns"),
+        task,
+    )
+}
+
+/// A task operation that named `task`, which does not exist in this run.
+/// Keeps `ErrorCode::TaskNotOwned` (`err.kind == "task_not_owned"`) so Lua
+/// callers handle missing and unowned task ids under one kind while seeing
+/// clearly why the lookup failed.
+#[must_use]
+pub fn make_task_not_found_error(task: &TaskId) -> Error {
+    make_task_failure_error(
+        ErrorCode::TaskNotOwned,
+        format!("task `{task}` does not exist"),
         task,
     )
 }

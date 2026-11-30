@@ -28,20 +28,13 @@ impl SectionVm {
     /// section's whole lifecycle.
     ///
     /// Called once after Engine injection.
-    /// The `log` closure captures an owned section name, a clone of the
-    /// emitter, and Arc clones of the log budget counters, so it stays
-    /// valid across every chunk this VM runs.
+    /// The `log` closure captures an owned section name and a clone of the
+    /// emitter, so it stays valid across every chunk this VM runs.
     ///
     /// # Errors
     /// Returns a `LuaRuntime` failure if the globals cannot be installed.
     pub fn install_engine_globals(&self, emitter: &Emitter, section: &str) -> Result<()> {
-        install_log(
-            &self.lua,
-            emitter,
-            section,
-            &self.log_budget,
-            &self.log_byte_budget,
-        )?;
+        install_log(&self.lua, emitter, section)?;
         crate::json::install(&self.lua)?;
         crate::markdown::install(&self.lua)
     }

@@ -16,7 +16,7 @@
 //! in the fixed order above. The executor
 //! seeds each VM's `math.random` generator.
 //! Direct `print` and `warn` are unavailable. A persistent `log(message)`
-//! callback accepts one bounded, single-line UTF-8 string and reports it
+//! callback accepts one UTF-8 string and reports it
 //! through the run's emitter as an `Event::Lua` checkpoint. A persistent
 //! `json` table decodes JSON text into Lua values (`json.decode` and
 //! `json.decode_lines`), encodes Lua values as compact JSON text
@@ -153,7 +153,8 @@ pub use crate::engine_globals_store::{make_store_failure_error, store_error_mess
 pub use crate::error::{
     QuotaResource, make_context_exhausted_error, make_internal_at_error, make_internal_error,
     make_lua_quota_error, make_lua_runtime_error, make_task_canceled_error,
-    make_task_consumed_error, make_task_not_owned_error, make_tool_loop_exhausted_error,
+    make_task_consumed_error, make_task_not_found_error, make_task_not_owned_error,
+    make_tool_loop_exhausted_error,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use crate::error_value::store_error_value_fields;

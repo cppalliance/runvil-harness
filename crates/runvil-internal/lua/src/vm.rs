@@ -10,7 +10,7 @@ mod run;
 mod state;
 
 use std::num::NonZeroU32;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32};
 use std::sync::{Arc, Mutex};
 
 use mlua::{Function, Lua, LuaOptions, StdLib, Table};
@@ -22,7 +22,7 @@ use serde_json::Value as Json;
 
 use crate::adhoc::AdhocTools;
 use crate::bindings::ToolSet;
-use crate::engine_globals::{LUA_LOG_CHARACTER_LIMIT, install_untrusted};
+use crate::engine_globals::install_untrusted;
 use crate::error::{self, Error, Result};
 use crate::hardening::{CancelHook, harden, install_cancel_hook};
 use crate::messages::MessageList;
@@ -34,10 +34,6 @@ pub use inject::InjectFailure;
 pub use run::CoroStep;
 pub use state::{current_catalog_packs, current_dynamic_set, current_static_set};
 
-/// The `log()` event budget a VM holds from construction until
-/// [`apply_lua_limits`](SectionVm::apply_lua_limits) sets the run's.
-pub(crate) const DEFAULT_LUA_LOG_EVENTS: u32 = 1024;
-
 /// How many Lua values a new VM holds at once and then lets go of. That
 /// takes the stack `mlua` keeps such values in from 17 slots to 68. The
 /// build of a VM holds 32 at once, and one more for each table inside
@@ -45,15 +41,6 @@ pub(crate) const DEFAULT_LUA_LOG_EVENTS: u32 = 1024;
 /// makes a global, one for its environment while that lives, and what
 /// its code holds while it loads.
 const HELD_AT_ONCE: usize = 64;
-
-/// Returns the cumulative `log()` byte ceiling derived from the event budget.
-///
-/// Bounds total log volume (bytes) even when each event is under the per-event
-/// character ceiling. Derived as `events * LUA_LOG_CHARACTER_LIMIT` so it scales
-/// with the configured event budget.
-fn log_byte_budget(log_events: u32) -> usize {
-    (log_events as usize).saturating_mul(LUA_LOG_CHARACTER_LIMIT)
-}
 
 /// A `jump` the running chunk recorded: the target's section path, and the
 /// prompt line of the author's `jump` call.
@@ -125,11 +112,6 @@ pub struct SectionVm<S = Injected> {
     /// failure maps through them as well as through the started block, so
     /// library code reports its own location and prompt line.
     library_programs: Arc<Mutex<Vec<LuaProgram>>>,
-    /// Remaining `log()` events this VM may emit before the budget is exhausted.
-    log_budget: Arc<AtomicU32>,
-    /// Remaining cumulative `log()` message bytes this VM may emit. Bounds total
-    /// log volume even when each event is under the per-event ceilings.
-    log_byte_budget: Arc<AtomicUsize>,
     /// The adhoc tools `tools.adhoc` defined.
     adhoc_tools: AdhocTools,
     /// The VM's cancellation hook, shared with every block coroutine's hook
@@ -192,8 +174,6 @@ impl SectionVm<Uninjected> {
             loop_running: Arc::new(AtomicBool::new(false)),
             library_load_depth: Arc::new(AtomicU32::new(0)),
             library_programs: Arc::new(Mutex::new(Vec::new())),
-            log_budget: Arc::new(AtomicU32::new(DEFAULT_LUA_LOG_EVENTS)),
-            log_byte_budget: Arc::new(AtomicUsize::new(log_byte_budget(DEFAULT_LUA_LOG_EVENTS))),
             adhoc_tools: AdhocTools::default(),
             cancel_hook: CancelHook::default(),
             messages: MessageList::default(),
@@ -244,24 +224,20 @@ impl SectionVm<Uninjected> {
 
     /// Applies the run's Lua resource limits to this VM.
     ///
-    /// Sets the heap ceiling (`lua_memory_bytes`), records it for the
-    /// conversion walk budget, and resets the `log()` event budget
-    /// (`lua_log_events`) and the byte budget derived from it. Called by
-    /// the executor right after construction, ahead of the Pack preludes and
-    /// every block, so they spend the run's limits rather than the defaults
-    /// `SectionVm::new` installs.
+    /// Sets the heap ceiling (`lua_memory_bytes`) and records it for the
+    /// conversion walk budget. Called by the executor right after
+    /// construction, ahead of the Pack preludes and every block, so they
+    /// spend the run's limit rather than the default `SectionVm::new`
+    /// installs.
     ///
     /// # Errors
     /// Returns a `LuaRuntime` failure if the underlying VM rejects the memory
     /// limit.
-    pub fn apply_lua_limits(&self, memory_bytes: usize, log_events: u32) -> Result<()> {
+    pub fn apply_lua_limits(&self, memory_bytes: usize) -> Result<()> {
         self.lua
             .set_memory_limit(memory_bytes)
             .map_err(error::make_lua_error)?;
         self.lua.set_app_data(HeapCeiling(memory_bytes));
-        self.log_budget.store(log_events, Ordering::Relaxed);
-        self.log_byte_budget
-            .store(log_byte_budget(log_events), Ordering::Relaxed);
         Ok(())
     }
 
