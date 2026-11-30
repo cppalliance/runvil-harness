@@ -19,7 +19,7 @@ use crate::error::{self, Result};
 use crate::hardening::set_global_function;
 use crate::prose::ProseState;
 use crate::section::{Library, LibraryKey, SectionRead, resolve_section_target};
-use crate::sys::{SYS_LIVE_POISONED, seal_sys};
+use crate::sys::{SYS_LIVE_POISONED, check_sys_object};
 #[cfg(test)]
 use crate::var::var_to_json;
 
@@ -222,19 +222,15 @@ impl SectionVm {
     {
         crate::prompt_reads::install(&self.lua, globals, read)
     }
-    /// Replaces the sealed Lua `sys` global at the section entry's first
-    /// tool call, to expose `sys.model` once the section's current model is
-    /// fixed.
+    /// Updates the live `sys` metadata in place at the section entry's first
+    /// tool call, exposing `sys.model` through the existing `_G.sys` proxy so
+    /// cached references (`local s = sys`) stay live.
     ///
     /// # Errors
-    /// Returns an `Internal` failure if the live slot is poisoned, or the
-    /// install failure if the sealed table cannot be installed.
+    /// Returns an `Internal` failure if `sys` is not a JSON object or the live
+    /// slot is poisoned.
     pub fn re_seal_sys(&self, sys: &Json) -> Result<()> {
-        let globals = self.lua.globals();
-        let sys_table = seal_sys(&self.lua, sys)?;
-        globals
-            .raw_set("sys", sys_table)
-            .map_err(error::make_lua_error)?;
+        check_sys_object(sys)?;
         let mut live = self
             .state
             .sys_live

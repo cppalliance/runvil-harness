@@ -319,7 +319,8 @@ fn set_option(parsed: &mut UseOptions, key: &Value, value: &Value) -> mlua::Resu
 
 /// Installs the `models` table the module doc describes into one section VM;
 /// every section installs it through this one path.
-/// `models.use` stores its selection in `selection`.
+/// `models.use` stores its selection in `selection` and, once `sys.model` has
+/// been exposed in `sys_live`, keeps `sys.model` in sync with the new binding.
 ///
 /// # Errors
 /// Returns a `LuaRuntime` failure if a Lua table or callback cannot be created or
@@ -329,11 +330,13 @@ pub(crate) fn install_models(
     globals: &Table,
     set: &Arc<ModelSet>,
     selection: &Arc<Mutex<Option<ModelBinding>>>,
+    sys_live: &Arc<Mutex<serde_json::Value>>,
 ) -> Result<()> {
     let models = lua.create_table().map_err(error::make_lua_error)?;
 
     let frozen = Arc::clone(set);
     let current = Arc::clone(selection);
+    let sys_live = Arc::clone(sys_live);
     let use_fn = lua
         .create_function(
             move |lua,
@@ -359,6 +362,17 @@ pub(crate) fn install_models(
                 let options = parse_use_options(lua, options, &rest)?;
                 let binding = options.apply(binding);
                 *current.lock().map_err(|_| selection_poisoned())? = Some(binding.clone());
+                let mut live = sys_live.lock().map_err(|_| {
+                    mlua::Error::external(error::make_internal_error(crate::sys::SYS_LIVE_POISONED))
+                })?;
+                if let Some(map) = live.as_object_mut()
+                    && map.contains_key("model")
+                {
+                    map.insert(
+                        "model".to_owned(),
+                        serde_json::Value::String(binding.id().name().to_owned()),
+                    );
+                }
                 Ok(LuaModelHandle::from_binding(binding))
             },
         )

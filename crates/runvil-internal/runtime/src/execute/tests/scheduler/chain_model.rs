@@ -49,6 +49,43 @@ fn sys_model_at_the_first_tool_call_of_a_later_section_reflects_the_earlier_swit
 }
 
 #[test]
+fn sys_updates_in_place_and_tracks_models_use_after_first_tool_call() {
+    let md = "\
+---
+name: sys-live
+description: sys live update test
+runvil: 0
+uses:
+  - tools
+---
+
+## Only
+
+```lua
+local s = sys
+local ok_before, err_before = pcall(function() return s.model end)
+assert(not ok_before and tostring(err_before):find(\"unknown sys field 'model'\", 1, true))
+models.use('default')
+local ok_still, _ = pcall(function() return sys.model end)
+assert(not ok_still, 'models.use before first tool call must not expose sys.model early')
+tools.call('tools/echo', { value = 'y' })
+assert(s == sys, 're_seal_sys must update sys in place without replacing _G.sys')
+assert(s.model == 'test-model' and sys.model == 'test-model')
+models.use('strong')
+assert(s.model == 'model-b' and sys.model == 'model-b', 'models.use after first call must update sys.model, got ' .. tostring(sys.model))
+```
+
+model={{ sys.model }}
+
+```lua
+return prose
+```
+";
+    let trace = chain_scenario(md).offer("echo", echo_tool()).run();
+    assert_eq!(trace.text(), "model=model-b");
+}
+
+#[test]
 fn a_call_child_and_a_spawned_task_inherit_the_parents_switch() {
     let md = sections(&[
         (

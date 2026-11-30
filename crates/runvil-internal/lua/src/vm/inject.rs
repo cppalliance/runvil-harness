@@ -70,14 +70,15 @@ impl SectionVm<Uninjected> {
         initial_var: Option<&Json>,
         selection: &Arc<Mutex<Option<ModelBinding>>>,
     ) -> std::result::Result<SectionVm, InjectFailure> {
-        if let Err(error) = self.install_values(args, sys, initial_var, selection) {
+        let sys_live = Arc::new(Mutex::new(sys.clone()));
+        if let Err(error) = self.install_values(args, &sys_live, initial_var, selection) {
             return Err(InjectFailure {
                 vm: Box::new(self),
                 error: Box::new(error),
             });
         }
         Ok(self.injected(Injected {
-            sys_live: Arc::new(Mutex::new(sys.clone())),
+            sys_live,
             selection: Arc::clone(selection),
         }))
     }
@@ -85,13 +86,13 @@ impl SectionVm<Uninjected> {
     fn install_values(
         &self,
         args: &Json,
-        sys: &Json,
+        sys_live: &Arc<Mutex<Json>>,
         initial_var: Option<&Json>,
         selection: &Arc<Mutex<Option<ModelBinding>>>,
     ) -> Result<()> {
         let globals = self.lua.globals();
         crate::args::install(&self.lua, args)?;
-        let sys_table = seal_sys(&self.lua, sys)?;
+        let sys_table = seal_sys(&self.lua, sys_live)?;
         globals
             .raw_set("sys", sys_table)
             .map_err(error::make_lua_error)?;
@@ -105,7 +106,7 @@ impl SectionVm<Uninjected> {
             &self.adhoc_tools,
             &self.messages,
         )?;
-        install_models(&self.lua, &globals, &self.bound_models, selection)?;
+        install_models(&self.lua, &globals, &self.bound_models, selection, sys_live)?;
         install_messages(&self.lua, &self.messages)?;
         install_compactors(&self.lua, &globals, &self.messages)
     }
