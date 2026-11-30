@@ -66,7 +66,8 @@ pub(crate) fn is_segment(name: &str) -> bool {
 /// RV_ERR_REFUSED, or RV_ERR_MISUSE for a `ctx` it doesn't answer or a
 /// second refusal.
 pub(crate) unsafe extern "C" fn refuse(ctx: *mut c_void, reason: RvStr) -> RvStatus {
-    session::refuse(ctx, &LOAD, reason)
+    // SAFETY: the contract makes `reason` readable for its length during this call.
+    unsafe { session::refuse(ctx, &LOAD, reason) }
 }
 
 /// Records the Plugin's description once, validated; returns RV_OK or

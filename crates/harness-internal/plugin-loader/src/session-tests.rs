@@ -169,9 +169,11 @@ fn a_call_inside_a_call_keeps_the_outer_session_open() {
 #[test]
 fn a_refusal_is_recorded_once_with_its_reason() {
     let (status, session) = open(Verb::PackNew, |ctx| {
-        let first = refuse(ctx, &PACK_NEW, rv_str("no network"));
+        // SAFETY: `rv_str` borrows live string literals for the call.
+        let first = unsafe { refuse(ctx, &PACK_NEW, rv_str("no network")) };
         assert_eq!(first, RV_ERR_REFUSED);
-        refuse(ctx, &PACK_NEW, rv_str("again"))
+        // SAFETY: `rv_str` borrows a live string literal for the call.
+        unsafe { refuse(ctx, &PACK_NEW, rv_str("again")) }
     });
     assert_eq!(status, RV_ERR_MISUSE);
     assert_eq!(session.refusal.as_deref(), Some("no network"));

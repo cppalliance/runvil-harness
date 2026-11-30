@@ -79,7 +79,7 @@ const ENTRY_POINT: &[u8] = b"runvil_plugin\0";
 /// dependencies resolve only from its directory and System32, with
 /// `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32`.
 #[cfg(target_os = "windows")]
-fn open_library(path: &Path) -> io::Result<libloading::Library> {
+fn open_library(path: &Path) -> Result<libloading::Library, libloading::Error> {
     use libloading::os::windows::{LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32};
 
     let flags = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32;
@@ -87,30 +87,16 @@ fn open_library(path: &Path) -> io::Result<libloading::Library> {
     // requires. Opening a library runs its initialization code, which the
     // contract in `insert_plugin_dir`'s documentation covers, and its
     // dependencies resolve only beside it or from System32.
-    let library = unsafe { libloading::os::windows::Library::load_with_flags(path, flags) }
-        .map_err(open_error)?;
+    let library = unsafe { libloading::os::windows::Library::load_with_flags(path, flags) }?;
     Ok(library.into())
 }
 
 /// Opens the library at `path`.
 #[cfg(not(target_os = "windows"))]
-fn open_library(path: &Path) -> io::Result<libloading::Library> {
+fn open_library(path: &Path) -> Result<libloading::Library, libloading::Error> {
     // SAFETY: opening a library runs its initialization code, which the
     // contract in `insert_plugin_dir`'s documentation covers.
-    unsafe { libloading::Library::new(path) }.map_err(open_error)
-}
-
-/// The `io::Error` for a library that did not open: `error`'s text and,
-/// when it has a cause, the cause's text after it. On Windows
-/// `libloading` reports only "LoadLibraryExW failed" and keeps the system's
-/// reason, such as "The specified module could not be found. (os error
-/// 126)", as the error's `source`, which a plain `Display` of the error
-/// would lose.
-fn open_error(error: libloading::Error) -> io::Error {
-    match std::error::Error::source(&error) {
-        Some(cause) => io::Error::other(format!("{error}: {cause}")),
-        None => io::Error::other(error),
-    }
+    unsafe { libloading::Library::new(path) }
 }
 
 /// Opens the library at `path` and resolves `ENTRY_POINT`. The entry point
@@ -118,16 +104,13 @@ fn open_error(error: libloading::Error) -> io::Error {
 /// missing, the library closes before this returns.
 pub(crate) fn open_entry(path: &Path) -> Result<(libloading::Library, PluginEntry), Error> {
     let library = open_library(path).map_err(|error| {
-        make_load_error("open", format!("the library could not be opened: {error}"))
+        make_load_error("open", "the library could not be opened").with_cause(&error)
     })?;
     let entry = {
         // SAFETY: the C contract gives `runvil_plugin` the shape of
         // `PluginEntry`, and `ENTRY_POINT` ends in NUL.
         let symbol = unsafe { library.get::<PluginEntry>(ENTRY_POINT) }.map_err(|error| {
-            make_load_error(
-                "missing_entry",
-                format!("runvil_plugin is missing: {error}"),
-            )
+            make_load_error("missing_entry", "runvil_plugin is missing").with_cause(&error)
         })?;
         *symbol
     };
@@ -217,7 +200,7 @@ impl Loaded {
 /// registry: a `PluginLoadFailed` error with `message` and the `Reason`
 /// fact `reason`, one of `open`, `missing_entry`, `refused`, `misuse`,
 /// `status`, `undescribed`, `duplicate`, or `pack`.
-pub(crate) fn make_load_error(reason: &str, message: String) -> Error {
+pub(crate) fn make_load_error(reason: &str, message: impl Into<String>) -> Error {
     let code = ErrorCode::PluginLoadFailed;
     let mut error = Error::new(code, message, code.prose());
     error.facts.insert(ErrorFact::Reason, reason.into());
