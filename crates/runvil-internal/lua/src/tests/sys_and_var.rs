@@ -686,6 +686,30 @@ fn a_var_write_of_a_table_that_contains_itself_is_refused_as_a_cycle() {
     );
 }
 
+#[test]
+fn replacing_guarded_var_tables_collects_dropped_proxies_under_a_tight_heap() {
+    let vm = TestVm::new()
+        .limits(2 * 1024 * 1024, DEFAULT_LUA_LOG_EVENTS)
+        .shims()
+        .build();
+    let (restored, final_count) = vm.eval::<(i64, i64)>(
+        "var.keep = { v = 7 }\n\
+         local held = var.keep\n\
+         var.keep = nil\n\
+         local pad = string.rep('x', 2000)\n\
+         for i = 1, 2000 do\n\
+             var.scratch = { payload = pad .. tostring(i), n = i }\n\
+         end\n\
+         var.scratch = nil\n\
+         var.restored = held\n\
+         return var.restored.v, 2000",
+    );
+    assert_eq!(restored, 7);
+    assert_eq!(final_count, 2000);
+    let stored = vm.var().expect("var reads back cleanly after GC cycles");
+    assert_eq!(stored, json!({ "restored": { "v": 7 } }));
+}
+
 /// Runs `write` on a fresh VM under `pcall`, and returns whether it
 /// raised, its refusal line, and the read-back of `var` as JSON text
 /// after it when it did not raise.

@@ -25,6 +25,8 @@ const VAR_DATA_REGISTRY: &str = "runvil.var_data";
 const VAR_PROXY_REGISTRY: &str = "runvil.var_proxy";
 
 /// Registry map from every guarded proxy table to its hidden data table.
+/// Weak-keyed (`__mode = "k"`) so replaced or removed guarded sub-tables
+/// collect on GC instead of accumulating for the VM's lifetime.
 const VAR_GUARDED_DATA_REGISTRY: &str = "runvil.var_guarded_data";
 
 /// The step of the root `var` table, whose fields are all named.
@@ -306,6 +308,13 @@ pub(crate) fn guarded_var(lua: &Lua, initial: Option<&Json>) -> Result<mlua::Tab
         None => Json::Object(serde_json::Map::new()),
     };
     let guarded_data = lua.create_table().map_err(error::make_lua_error)?;
+    let weak_keys = lua.create_table().map_err(error::make_lua_error)?;
+    weak_keys
+        .raw_set("__mode", "k")
+        .map_err(error::make_lua_error)?;
+    guarded_data
+        .set_metatable(Some(weak_keys))
+        .map_err(error::make_lua_error)?;
     let Value::Table(proxy) = guarded_json_value(lua, &initial, &Place::root, &guarded_data)
         .map_err(error::make_lua_error)?
     else {
