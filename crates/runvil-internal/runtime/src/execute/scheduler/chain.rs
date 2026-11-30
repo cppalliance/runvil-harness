@@ -74,7 +74,7 @@ pub(super) struct ChainStart {
     /// The `var` the chain's first section seeds from: a call or task
     /// chain's caller snapshot, discarded with the chain, and an empty
     /// table for the root walk and for the chain an `execute` starts.
-    pub(super) var: serde_json::Value,
+    pub(super) var: Arc<serde_json::Value>,
     /// The chain's call nesting depth.
     pub(super) call_depth: CallDepth,
     /// The chain's effective admission limit for the tasks it spawns:

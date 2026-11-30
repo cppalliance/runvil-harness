@@ -60,7 +60,7 @@ fn call_parses_target_args_and_var_snapshot() {
         } => {
             assert_eq!(target, "../Child");
             assert_eq!(args, Some(json!({ "query": "papers", "limit": 3 })));
-            assert_eq!(var, json!({ "k": 1 }));
+            assert_eq!(*var, json!({ "k": 1 }));
             assert_eq!(from, None, "a request with no `from` names no library");
         }
         other => panic!("expected a call request, got {other:?}"),
@@ -93,7 +93,7 @@ fn a_var_snapshot_holds_the_key_that_serde_json_keeps_for_itself_as_a_name() {
     );
     match expect_request(Request::from_yield(&lua, &Value::Table(table))) {
         Request::Call { var, .. } => assert_eq!(
-            var,
+            *var,
             json!({ "t": { "$serde_json::private::RawValue": "[1,2]" } })
         ),
         other => panic!("expected a call request, got {other:?}"),

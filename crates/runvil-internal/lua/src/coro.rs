@@ -36,7 +36,7 @@ use crate::meta_names::MetaNames;
 use crate::models::{LuaModelHandle, selection_poisoned};
 use crate::program::LuaProgram;
 use crate::proxy::view_data;
-use crate::var::var_snapshot_table;
+use crate::var::var_snapshot;
 use crate::weak::field_weakness;
 
 /// The shim chunk's name.
@@ -241,7 +241,7 @@ pub(crate) fn install_shims(
     let coroutine: Table = globals.raw_get("coroutine").map_err(map_lua)?;
     let yield_fn = recording_yield(lua, coroutine.raw_get("yield").map_err(map_lua)?)?;
     let var_snapshot = lua
-        .create_function(|lua, ()| var_snapshot_table(lua).map_err(mlua::Error::external))
+        .create_function(|lua, ()| var_snapshot(lua).map_err(mlua::Error::external))
         .map_err(map_lua)?;
     let models: Table = globals.raw_get("models").map_err(map_lua)?;
     let tools: Table = globals.raw_get("tools").map_err(map_lua)?;

@@ -43,7 +43,7 @@ fn call_yields_target_args_and_the_var_snapshot() {
         } => {
             assert_eq!(target, "../Child");
             assert_eq!(args, Some(json!({ "query": "papers" })));
-            assert_eq!(var, json!({ "k": 1 }));
+            assert_eq!(*var, json!({ "k": 1 }));
             assert_eq!(from, None, "a section's own call names no library");
         }
         other => panic!("expected a call request, got {other:?}"),
@@ -91,11 +91,34 @@ fn fanout_yields_a_spawn_per_member_starting_with_the_first() {
             assert_eq!(args, None, "an arm reads its caller's args");
             assert_eq!(item, Some(json!("a")));
             assert_eq!(index, Some(1));
-            assert_eq!(var, json!({}));
+            assert_eq!(*var, json!({}));
             assert_eq!(from, None, "a section's own fanout names no library");
         }
         other => panic!("expected a spawn request, got {other:?}"),
     }
+}
+
+#[test]
+fn fanout_spawns_share_one_var_snapshot_allocation() {
+    let initial = json!({ "k": 1, "nested": [10, 20] });
+    let vm = scheduler_vm(&ModelSet::default(), Some(&initial));
+    let (thread, first_yield) = start(&vm, r#"return tasks.fanout("Worker", {"a", "b"})"#);
+    let Request::Spawn { var: first_var, .. } = parse_request(&vm, first_yield) else {
+        panic!("expected first spawn request");
+    };
+    let task_id: runvil_types::ids::TaskId = "0.0".parse().expect("valid task id");
+    let second_yield = resume_with(&vm, &thread, Answer::Spawn(task_id));
+    let Request::Spawn {
+        var: second_var, ..
+    } = parse_request(&vm, second_yield)
+    else {
+        panic!("expected second spawn request");
+    };
+    assert_eq!(*first_var, initial);
+    assert!(
+        std::sync::Arc::ptr_eq(&first_var, &second_var),
+        "all fanout arms must share the same Arc<Value> var snapshot"
+    );
 }
 
 #[test]
@@ -138,7 +161,7 @@ fn tasks_spawn_yields_the_target_seeds_and_var() {
             assert_eq!(args, Some(json!({ "query": "in" })));
             assert_eq!(item, Some(json!({ "name": "a" })));
             assert_eq!(index, Some(2));
-            assert_eq!(var, json!({ "k": 1 }));
+            assert_eq!(*var, json!({ "k": 1 }));
             assert_eq!(from, None, "a section's own spawn names no library");
         }
         other => panic!("expected a spawn request, got {other:?}"),

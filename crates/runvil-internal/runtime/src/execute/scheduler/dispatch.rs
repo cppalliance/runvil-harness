@@ -89,7 +89,7 @@ impl Scheduler {
                 args,
                 var,
                 from,
-            } => self.dispatch_call(id, &target, args, &var, from.as_ref()),
+            } => self.dispatch_call(id, &target, args, var, from.as_ref()),
             Request::Execute { name, args } => self.dispatch_execute(id, &name, args),
             Request::Spawn {
                 target,
@@ -142,7 +142,7 @@ impl Scheduler {
         id: ChainIndex,
         target: &str,
         args: Option<serde_json::Value>,
-        var: &serde_json::Value,
+        var: Arc<serde_json::Value>,
         from: Option<&LibraryKey>,
     ) -> Result<()> {
         match self.prepare_call(id, target, args, var, from) {
@@ -163,7 +163,7 @@ impl Scheduler {
         id: ChainIndex,
         target: &str,
         args: Option<serde_json::Value>,
-        var: &serde_json::Value,
+        var: Arc<serde_json::Value>,
         from: Option<&LibraryKey>,
     ) -> Result<ChainIndex> {
         let chain = &self.chains[id];
@@ -198,7 +198,7 @@ impl Scheduler {
             access,
             start: resolved.pos,
             kind: ChainKind::Call { parent: id },
-            var: var.clone(),
+            var,
             call_depth: depth,
             concurrency: child_concurrency,
         })
@@ -298,7 +298,7 @@ impl Scheduler {
             access,
             start: SectionPos::top(SectionIndex::FIRST),
             kind: ChainKind::Call { parent: id },
-            var: serde_json::json!({}),
+            var: Arc::new(serde_json::json!({})),
             call_depth: depth,
             concurrency: child_concurrency,
         })

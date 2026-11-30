@@ -64,7 +64,7 @@ impl Scheduler {
                     access: Arc::new(access),
                     start: SectionPos::top(SectionIndex::FIRST),
                     kind: ChainKind::Task,
-                    var: serde_json::json!({}),
+                    var: Arc::new(serde_json::json!({})),
                     call_depth: CallDepth::ROOT,
                     concurrency: NonZeroUsize::MIN,
                 })
@@ -249,7 +249,7 @@ fn start_probe_chain(scheduler: &mut Scheduler, index: usize) -> Result<ChainInd
         access: Arc::new(access),
         start: SectionPos::top(SectionIndex::new(index)),
         kind: ChainKind::Root,
-        var: serde_json::json!({}),
+        var: Arc::new(serde_json::json!({})),
         call_depth: CallDepth::ROOT,
         concurrency: NonZeroUsize::MIN,
     })

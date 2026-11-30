@@ -60,7 +60,7 @@ impl Scheduler {
             access: Arc::new(access),
             start: SectionPos::top(SectionIndex::FIRST),
             kind: ChainKind::Root,
-            var: serde_json::json!({}),
+            var: Arc::new(serde_json::json!({})),
             call_depth: CallDepth::ROOT,
             concurrency: self.ctx.limits().max_concurrency,
         })?;
@@ -160,9 +160,11 @@ impl ChainOps<'_> {
                 "a section end implies a live frame",
             ));
         };
-        chain.var = frame
-            .read_var()
-            .map_err(|error| place(error, prompt.file(), block.lua_line(blocks)))?;
+        chain.var = Arc::new(
+            frame
+                .read_var()
+                .map_err(|error| place(error, prompt.file(), block.lua_line(blocks)))?,
+        );
         frame.mark_completed();
         drop(frame);
         chain.walk.advance();
@@ -194,9 +196,11 @@ impl ChainOps<'_> {
             else {
                 return Err(error::make_internal_error("a jump implies a live frame"));
             };
-            chain.var = frame
-                .read_var()
-                .map_err(|error| place(error, prompt.file(), block.lua_line(blocks)))?;
+            chain.var = Arc::new(
+                frame
+                    .read_var()
+                    .map_err(|error| place(error, prompt.file(), block.lua_line(blocks)))?,
+            );
             frame.mark_completed();
             drop(frame);
         }

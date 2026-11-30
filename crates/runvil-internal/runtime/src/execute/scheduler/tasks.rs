@@ -568,7 +568,7 @@ impl Scheduler {
         target: &str,
         args: Option<serde_json::Value>,
         seed: TaskSeed,
-        var: serde_json::Value,
+        var: Arc<serde_json::Value>,
         from: Option<&LibraryKey>,
     ) -> Result<()> {
         match self.prepare_spawn(id, target, args, seed, var, from) {
@@ -601,7 +601,7 @@ impl Scheduler {
         target: &str,
         args: Option<serde_json::Value>,
         seed: TaskSeed,
-        var: serde_json::Value,
+        var: Arc<serde_json::Value>,
         from: Option<&LibraryKey>,
     ) -> Result<(TaskId, ChainIndex, SpawnRecord)> {
         let chain = &self.chains[id];

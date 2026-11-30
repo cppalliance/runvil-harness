@@ -6,7 +6,7 @@
 use std::fmt;
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::ops::{Index, IndexMut};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use mlua::Thread;
 use runvil_types::ids::{ChainId, TaskId};
@@ -444,7 +444,7 @@ pub(super) struct Chain {
     /// from an empty table when an `execute` started the chain, and is
     /// discarded with the chain, so the caller never sees the chain's
     /// writes.
-    pub(super) var: serde_json::Value,
+    pub(super) var: Arc<serde_json::Value>,
     /// The chain's call nesting depth, which the recursion cap checks.
     pub(super) call_depth: CallDepth,
     /// The chain's effective admission limit: the most tasks this chain
@@ -667,7 +667,7 @@ impl Chain {
     /// keeping `kind`, `task`, `call_depth`, `ctx`'s shared/prompt/reporting
     /// handles, and `entered_name` intact for the append-only arena.
     pub(super) fn clear_ended(&mut self) {
-        self.var = serde_json::Value::Null;
+        self.var = null_var();
         self.anchor = ChatAnchor::default();
         self.seed = TaskSeed::default();
         match self.selection.lock() {
@@ -679,6 +679,13 @@ impl Chain {
         self.ctx.release_store();
         self.ctx.release_args();
     }
+}
+
+/// One shared JSON null installed in place of an ended chain's `var` so
+/// clearing an ended chain allocates nothing.
+fn null_var() -> Arc<serde_json::Value> {
+    static NULL: OnceLock<Arc<serde_json::Value>> = OnceLock::new();
+    Arc::clone(NULL.get_or_init(|| Arc::new(serde_json::Value::Null)))
 }
 
 #[cfg(test)]
@@ -716,7 +723,7 @@ impl Chain {
             entered: None,
             walk: Walk::new(SectionPos::top(SectionIndex::FIRST)),
             entered_name: "Only".to_owned(),
-            var: serde_json::json!({}),
+            var: Arc::new(serde_json::json!({})),
             call_depth: CallDepth::ROOT,
             concurrency,
             anchor: ChatAnchor::default(),

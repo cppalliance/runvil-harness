@@ -386,6 +386,22 @@ pub(crate) fn var_snapshot_table(lua: &Lua) -> Result<mlua::Table> {
     }
 }
 
+/// An opaque handle holding a shared `var` JSON snapshot across the
+/// coroutine yield boundary so fanout arms share one `Arc<Value>` instead of
+/// copying a Lua table and re-converting it per arm.
+pub(crate) struct VarSnapshot(pub(crate) Arc<Json>);
+
+impl mlua::UserData for VarSnapshot {}
+
+/// Reads the hidden `var` data table back as an opaque shared JSON snapshot
+/// for the shims' `var_snapshot` capture.
+///
+/// # Errors
+/// Fails as [`var_to_json`] does.
+pub(crate) fn var_snapshot(lua: &Lua) -> Result<VarSnapshot> {
+    var_to_json(lua).map(|json| VarSnapshot(Arc::new(json)))
+}
+
 /// Reads the hidden `var` data table back as JSON.
 ///
 /// # Errors

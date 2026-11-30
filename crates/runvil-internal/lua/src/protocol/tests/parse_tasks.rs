@@ -29,7 +29,7 @@ fn spawn_parses_target_seeds_and_var() {
             assert_eq!(args, Some(json!({ "query": "papers" })));
             assert_eq!(item, Some(json!({ "name": "alpha" })));
             assert_eq!(index, Some(3));
-            assert_eq!(var, json!({ "k": 1 }));
+            assert_eq!(*var, json!({ "k": 1 }));
             assert_eq!(from, None, "a request with no `from` names no library");
         }
         other => panic!("expected a spawn request, got {other:?}"),

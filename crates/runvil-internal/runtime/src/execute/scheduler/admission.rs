@@ -371,7 +371,7 @@ impl Scheduler {
         let task = chain.task.clone();
         let item = chain.seed.item.clone();
         let index = chain.seed.index;
-        let var = chain.var.clone();
+        let var = (*chain.var).clone();
         let (Some(owner), Some(target)) = (self.tasks.owner_of(&task), self.tasks.target_of(&task))
         else {
             return Err(error::make_internal_error("a task chain has an entry"));

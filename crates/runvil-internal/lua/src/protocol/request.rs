@@ -11,6 +11,7 @@
 //! scheduler can report the call and answer it.
 
 use std::num::NonZeroU64;
+use std::sync::Arc;
 use std::time::Duration;
 
 use runvil_model_client::model::ModelBinding;
@@ -53,7 +54,7 @@ pub enum Request {
         args: Option<serde_json::Value>,
         /// The caller's `var` snapshot, seeded into the chain and discarded
         /// when it ends.
-        var: serde_json::Value,
+        var: Arc<serde_json::Value>,
         /// The library whose code made the call, when a library's did.
         /// The target's path then starts at that library's section, and
         /// otherwise at the section that is running.
@@ -89,7 +90,7 @@ pub enum Request {
         index: Option<u64>,
         /// The caller's `var` snapshot, seeded into the chain and discarded
         /// when it ends.
-        var: serde_json::Value,
+        var: Arc<serde_json::Value>,
         /// The library whose code spawned, when a library's did. The
         /// target's path then starts at that library's section, and
         /// otherwise at the section that is running.

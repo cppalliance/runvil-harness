@@ -149,15 +149,21 @@ fn shim_optional_u32(
     }
 }
 
-/// Reads the shim-produced `var` snapshot; a failure is a malformed yield,
-/// since the snapshot helper produces a plain JSON-representable table by
-/// construction.
+/// Reads the shim-produced `var` snapshot: an opaque [`crate::var::VarSnapshot`]
+/// userdata cloned by `Arc` in O(1), or a plain JSON-representable table for
+/// synthetic protocol tests.
 fn shim_var(
     lua: &Lua,
     table: &mlua::Table,
-) -> std::result::Result<serde_json::Value, FieldFailure> {
+) -> std::result::Result<std::sync::Arc<serde_json::Value>, FieldFailure> {
     match table.raw_get::<Value>("var") {
-        Ok(value @ Value::Table(_)) => json_of(lua, value).map_err(|_| FieldFailure::Malformed),
+        Ok(Value::UserData(ud)) => ud
+            .borrow::<crate::var::VarSnapshot>()
+            .map(|snapshot| std::sync::Arc::clone(&snapshot.0))
+            .map_err(|_| FieldFailure::Malformed),
+        Ok(value @ Value::Table(_)) => json_of(lua, value)
+            .map(std::sync::Arc::new)
+            .map_err(|_| FieldFailure::Malformed),
         Ok(_) | Err(_) => Err(FieldFailure::Malformed),
     }
 }
