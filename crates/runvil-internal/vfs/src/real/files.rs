@@ -76,13 +76,68 @@ fn create_temp_file(
     })
 }
 
-/// Creates the destination's ancestor directories, matching the memory
-/// backend's materialize-on-write semantics.
-pub(super) fn create_parent(real: &Path, path: &VfsPath) -> Result<(), VfsError> {
-    if let Some(parent) = real.parent() {
-        fs::create_dir_all(parent).map_err(|err| map_io(path.as_str(), &err))?;
+/// Creates the destination's missing ancestor directories top-down, matching
+/// the memory backend's materialize-on-write semantics, returning the created
+/// paths so the caller can roll them back if the follow-up operation fails.
+///
+/// An existing non-directory ancestor fails with [`VfsError::NotADirectory`]
+/// naming that ancestor's virtual path.
+pub(super) fn create_parent(real: &Path, path: &VfsPath) -> Result<Vec<PathBuf>, VfsError> {
+    let mut pairs: Vec<(String, PathBuf)> = Vec::new();
+    let mut v_cur = path.as_str();
+    let mut r_cur = real;
+    while let Some((v_parent, _)) = v_cur.rsplit_once('/') {
+        let Some(r_parent) = r_cur.parent() else {
+            break;
+        };
+        if v_parent.is_empty() {
+            break;
+        }
+        pairs.push((v_parent.to_owned(), r_parent.to_path_buf()));
+        v_cur = v_parent;
+        r_cur = r_parent;
     }
-    Ok(())
+    pairs.reverse();
+
+    let mut created = Vec::new();
+    for (v_anc, r_anc) in pairs {
+        match fs::metadata(&r_anc) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => {
+                rollback_dirs(&created);
+                return Err(VfsError::NotADirectory { path: v_anc });
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                match fs::create_dir(&r_anc) {
+                    Ok(()) => created.push(r_anc),
+                    Err(create_err) if create_err.kind() == std::io::ErrorKind::AlreadyExists => {
+                        if !fs::metadata(&r_anc).is_ok_and(|meta| meta.is_dir()) {
+                            rollback_dirs(&created);
+                            return Err(VfsError::NotADirectory { path: v_anc });
+                        }
+                    }
+                    Err(create_err) => {
+                        rollback_dirs(&created);
+                        return Err(map_io(&v_anc, &create_err));
+                    }
+                }
+            }
+            Err(err) => {
+                rollback_dirs(&created);
+                return Err(map_io(&v_anc, &err));
+            }
+        }
+    }
+    Ok(created)
+}
+
+/// Removes directories newly created by [`create_parent`] in reverse order
+/// when the following operation fails. `remove_dir` refuses non-empty
+/// directories, so concurrent entries are never harmed.
+pub(super) fn rollback_dirs(created: &[PathBuf]) {
+    for dir in created.iter().rev() {
+        let _ = fs::remove_dir(dir);
+    }
 }
 
 /// The directory the walk must start from: the literal leading

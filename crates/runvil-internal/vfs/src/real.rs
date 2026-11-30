@@ -41,7 +41,10 @@ use crate::path::{VfsPath, canonicalize_absolute};
 use crate::stat::{Entry, Stat};
 use crate::traits::{AcquireContext, ExecId, Vfs, VfsAccess};
 
-use files::{GlobFilter, atomic_write, create_parent, stat_of, utf8_name, walk_glob, walk_root};
+use files::{
+    GlobFilter, atomic_write, create_parent, rollback_dirs, stat_of, utf8_name, walk_glob,
+    walk_root,
+};
 use resolve::{RealRoot, contain, contain_no_follow, join_virtual};
 
 /// Maps an I/O failure to the error kind the trait surface promises.
@@ -301,8 +304,12 @@ impl VfsAccess for RealAccess {
                 path: path.to_string(),
             });
         }
-        create_parent(&real, path)?;
-        atomic_write(&real, path, contents)
+        let created = create_parent(&real, path)?;
+        let result = atomic_write(&real, path, contents);
+        if result.is_err() {
+            rollback_dirs(&created);
+        }
+        result
     }
 
     fn append(&mut self, path: &VfsPath, contents: &[u8]) -> Result<(), VfsError> {
@@ -313,14 +320,20 @@ impl VfsAccess for RealAccess {
                 path: path.to_string(),
             });
         }
-        create_parent(&real, path)?;
-        let mut file = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&real)
-            .map_err(|err| map_io(path.as_str(), &err))?;
-        file.write_all(contents)
-            .map_err(|err| map_io(path.as_str(), &err))
+        let created = create_parent(&real, path)?;
+        let result = (|| {
+            let mut file = fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&real)
+                .map_err(|err| map_io(path.as_str(), &err))?;
+            file.write_all(contents)
+                .map_err(|err| map_io(path.as_str(), &err))
+        })();
+        if result.is_err() {
+            rollback_dirs(&created);
+        }
+        result
     }
 
     fn remove(&mut self, path: &VfsPath, recursive: bool) -> Result<(), VfsError> {
@@ -407,11 +420,25 @@ impl VfsAccess for RealAccess {
             });
         }
         if recursive {
-            fs::create_dir_all(&real)
+            let created = create_parent(&real, path)?;
+            let result = fs::create_dir(&real).map_err(|err| map_io(path.as_str(), &err));
+            if result.is_err() {
+                rollback_dirs(&created);
+            }
+            result
         } else {
-            fs::create_dir(&real)
+            if let Some((v_parent, _)) = path.as_str().rsplit_once('/')
+                && !v_parent.is_empty()
+                && let Some(r_parent) = real.parent()
+                && let Ok(meta) = fs::metadata(r_parent)
+                && !meta.is_dir()
+            {
+                return Err(VfsError::NotADirectory {
+                    path: v_parent.to_owned(),
+                });
+            }
+            fs::create_dir(&real).map_err(|err| map_io(path.as_str(), &err))
         }
-        .map_err(|err| map_io(path.as_str(), &err))
     }
 
     fn rename(&mut self, from: &VfsPath, to: &VfsPath) -> Result<(), VfsError> {
@@ -436,9 +463,59 @@ impl VfsAccess for RealAccess {
         let real_to = self.resolve_no_follow(to)?;
         // Validation finishes before the rename syscall, so a failed
         // rename changes nothing; the rename itself is atomic.
-        fs::symlink_metadata(&real_from).map_err(|err| map_io(from.as_str(), &err))?;
-        create_parent(&real_to, to)?;
-        fs::rename(&real_from, &real_to).map_err(|err| map_io(from.as_str(), &err))
+        let from_meta =
+            fs::symlink_metadata(&real_from).map_err(|err| map_io(from.as_str(), &err))?;
+        if from == to {
+            return Ok(());
+        }
+        let from_is_dir = from_meta.is_dir();
+        if from_is_dir
+            && let (Ok(canon_from), Some(to_parent)) =
+                (fs::canonicalize(&real_from), real_to.parent())
+            && let Ok(canon_parent) = fs::canonicalize(to_parent)
+            && canon_parent.starts_with(&canon_from)
+        {
+            return Err(VfsError::InvalidPath {
+                path: from.to_string(),
+                reason: PathReason::IntoDescendant,
+            });
+        }
+        let replace_empty_dir = match check_rename_dest(&real_from, &real_to, from_is_dir, to)? {
+            RenameDest::SameDir => return Ok(()),
+            RenameDest::Ready => false,
+            RenameDest::ReplaceEmptyDir => true,
+        };
+        let created = create_parent(&real_to, to)?;
+        #[cfg(windows)]
+        let removed_empty_dest = if replace_empty_dir {
+            fs::remove_dir(&real_to).map_err(|err| {
+                rollback_dirs(&created);
+                map_io(to.as_str(), &err)
+            })?;
+            true
+        } else {
+            false
+        };
+        #[cfg(not(windows))]
+        let _ = replace_empty_dir;
+
+        match fs::rename(&real_from, &real_to) {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                #[cfg(windows)]
+                if removed_empty_dest {
+                    let _ = fs::create_dir(&real_to);
+                }
+                rollback_dirs(&created);
+                let blame = match err.kind() {
+                    std::io::ErrorKind::IsADirectory
+                    | std::io::ErrorKind::NotADirectory
+                    | std::io::ErrorKind::DirectoryNotEmpty => to.as_str(),
+                    _ => from.as_str(),
+                };
+                Err(map_io(blame, &err))
+            }
+        }
     }
 
     fn copy(&mut self, from: &VfsPath, to: &VfsPath) -> Result<(), VfsError> {
@@ -450,13 +527,65 @@ impl VfsAccess for RealAccess {
                 path: from.to_string(),
             });
         }
-        let bytes = fs::read(&real_from).map_err(|err| map_io(from.as_str(), &err))?;
         if real_to.is_dir() {
             return Err(VfsError::IsADirectory {
                 path: to.to_string(),
             });
         }
-        create_parent(&real_to, to)?;
-        atomic_write(&real_to, to, &bytes)
+        let bytes = fs::read(&real_from).map_err(|err| map_io(from.as_str(), &err))?;
+        let created = create_parent(&real_to, to)?;
+        let result = atomic_write(&real_to, to, &bytes);
+        if result.is_err() {
+            rollback_dirs(&created);
+        }
+        result
+    }
+}
+
+enum RenameDest {
+    Ready,
+    SameDir,
+    ReplaceEmptyDir,
+}
+
+fn check_rename_dest(
+    real_from: &Path,
+    real_to: &Path,
+    from_is_dir: bool,
+    to: &VfsPath,
+) -> Result<RenameDest, VfsError> {
+    match fs::symlink_metadata(real_to) {
+        Ok(to_meta) => {
+            let to_is_dir = to_meta.is_dir();
+            if !from_is_dir && to_is_dir {
+                return Err(VfsError::IsADirectory {
+                    path: to.to_string(),
+                });
+            }
+            if from_is_dir && !to_is_dir {
+                return Err(VfsError::NotADirectory {
+                    path: to.to_string(),
+                });
+            }
+            if from_is_dir && to_is_dir {
+                let same_dir = fs::canonicalize(real_from)
+                    .ok()
+                    .zip(fs::canonicalize(real_to).ok())
+                    .is_some_and(|(a, b)| a == b);
+                if same_dir {
+                    return Ok(RenameDest::SameDir);
+                }
+                let mut entries = fs::read_dir(real_to).map_err(|err| map_io(to.as_str(), &err))?;
+                if entries.next().is_some() {
+                    return Err(VfsError::DirectoryNotEmpty {
+                        path: to.to_string(),
+                    });
+                }
+                return Ok(RenameDest::ReplaceEmptyDir);
+            }
+            Ok(RenameDest::Ready)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(RenameDest::Ready),
+        Err(err) => Err(map_io(to.as_str(), &err)),
     }
 }

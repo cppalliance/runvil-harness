@@ -144,3 +144,70 @@ fn atomic_write_preserves_existing_unix_permissions() -> Result<(), VfsError> {
     }
     Ok(())
 }
+
+#[test]
+fn rename_reports_destination_errors_under_destination_and_replaces_empty_dir()
+-> Result<(), VfsError> {
+    let temp = TempRoot::new("rename_reports_destination_errors_under_destination");
+    let mut access = rooted_access(temp.path())?;
+    access.write(&path("/file.txt")?, b"f")?;
+    access.mkdir(&path("/dir1")?, false)?;
+    access.write(&path("/dir1/a.txt")?, b"a")?;
+    access.mkdir(&path("/nonempty")?, false)?;
+    access.write(&path("/nonempty/b.txt")?, b"b")?;
+    access.mkdir(&path("/empty")?, false)?;
+
+    assert_eq!(
+        access.rename(&path("/file.txt")?, &path("/dir1")?),
+        Err(VfsError::IsADirectory {
+            path: "/dir1".to_owned()
+        })
+    );
+    assert_eq!(
+        access.rename(&path("/dir1")?, &path("/file.txt")?),
+        Err(VfsError::NotADirectory {
+            path: "/file.txt".to_owned()
+        })
+    );
+    assert_eq!(
+        access.rename(&path("/dir1")?, &path("/nonempty")?),
+        Err(VfsError::DirectoryNotEmpty {
+            path: "/nonempty".to_owned()
+        })
+    );
+    // Self-rename of a non-empty directory is a no-op.
+    access.rename(&path("/dir1")?, &path("/dir1")?)?;
+    // Renaming a directory onto an empty directory replaces it on every OS.
+    access.rename(&path("/dir1")?, &path("/empty")?)?;
+    assert!(!access.exists(&path("/dir1")?)?);
+    assert_eq!(access.read(&path("/empty/a.txt")?)?, b"a");
+    Ok(())
+}
+
+#[test]
+fn file_ancestors_report_not_a_directory_and_copy_checks_dest_before_read() -> Result<(), VfsError>
+{
+    let temp = TempRoot::new("file_ancestors_report_not_a_directory");
+    let mut access = rooted_access(temp.path())?;
+    access.write(&path("/f.txt")?, b"original")?;
+    assert_eq!(
+        access.write(&path("/f.txt/g.txt")?, b"x"),
+        Err(VfsError::NotADirectory {
+            path: "/f.txt".to_owned()
+        })
+    );
+    assert_eq!(
+        access.mkdir(&path("/f.txt/sub/deep")?, true),
+        Err(VfsError::NotADirectory {
+            path: "/f.txt".to_owned()
+        })
+    );
+    assert_eq!(
+        access.rename(&path("/f.txt")?, &path("/f.txt/child")?),
+        Err(VfsError::InvalidPath {
+            path: "/f.txt".to_owned(),
+            reason: PathReason::IntoDescendant
+        })
+    );
+    Ok(())
+}
