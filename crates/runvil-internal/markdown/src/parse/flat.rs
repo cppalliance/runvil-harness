@@ -39,7 +39,7 @@ pub(super) enum Flat {
 /// Returns the flat form of `body`, whose top-level constructs are
 /// `marks`, in file order. `first_line` is the line number of the body's
 /// first line. A body of blank lines alone has no entry.
-pub(super) fn flatten(body: &str, marks: Vec<Mark>, first_line: usize) -> Vec<Flat> {
+pub(super) fn flatten(body: &str, marks: Vec<Mark<'_>>, first_line: usize) -> Vec<Flat> {
     let mut lines = Lines::new(body, first_line);
     // Each entry beside the byte its first line starts at. Its source is
     // empty until every start is known.

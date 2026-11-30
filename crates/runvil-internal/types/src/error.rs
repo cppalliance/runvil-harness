@@ -65,9 +65,11 @@ impl Error {
     /// The prose stays as it was.
     #[must_use]
     pub fn with_cause(mut self, cause: &(dyn std::error::Error + 'static)) -> Error {
+        let mut text = String::new();
         let mut next = Some(cause);
         while let Some(current) = next {
-            let text = current.to_string();
+            text.clear();
+            let _ = fmt::Write::write_fmt(&mut text, format_args!("{current}"));
             if !text.is_empty() && !self.message.contains(&text) {
                 let repeated = text
                     .rmatch_indices(": ")
@@ -89,63 +91,60 @@ impl Error {
     /// its causes, then where the failure happened.
     ///
     /// A structure or fence failure, the parser's own, ends with its
-    /// prompt name, line, and column, each when known, as
-    /// `(prompt {name}, line {line}, column {column})`. A frontmatter failure
-    /// ends with its line and column alone, each when known, as
-    /// `(line {line}, column {column})`: it predates the prompt's name, and
-    /// its `Name` fact, when it has one, is the refused Pack id or the
-    /// repeated `prompts:` entry. Any other
+    /// prompt name, file (when non-empty), line, and column, each when known,
+    /// as `(prompt {name}, {file}, line {line}, column {column})`. A
+    /// frontmatter failure omits the prompt name and ends with
+    /// `({file}, line {line}, column {column})` (each part when known): it
+    /// predates the prompt's name, and its `Name` fact, when it has one, is
+    /// the refused Pack id or the repeated `prompts:` entry. Any other
     /// failure with a location ends with it as `(at {file}:{line})`: its
     /// prompt file and line, or for an internal fault the Rust source file
     /// and line of the broken invariant.
     #[must_use]
     pub fn located_message(&self) -> String {
-        let mut rendered = self.message.clone();
-        if let Some(location) = location(self) {
-            rendered.push_str(" (");
-            rendered.push_str(&location);
-            rendered.push(')');
-        }
+        let mut rendered = String::with_capacity(self.message.len() + 32);
+        rendered.push_str(&self.message);
+        write_location(self, &mut rendered);
         rendered
     }
 }
 
-/// Where the failure happened, for the end of its located message, or
-/// `None` when the failure has no location or the parser found none of its
-/// parts.
-fn location(error: &Error) -> Option<String> {
+/// Appends the parenthesized location suffix for `error` directly into `out`,
+/// when `error` has a location or parser prompt name to display.
+fn write_location(error: &Error, out: &mut String) {
     match error.code {
         ErrorCode::FrontmatterInvalid | ErrorCode::StructureInvalid | ErrorCode::FenceInvalid => {
-            let parts: Vec<String> = [
-                error
-                    .facts
-                    .get(&ErrorFact::Name)
-                    .filter(|_| error.code != ErrorCode::FrontmatterInvalid)
-                    .and_then(serde_json::Value::as_str)
-                    .map(|name| format!("prompt {name}")),
-                error
-                    .at
-                    .as_ref()
-                    .filter(|at| !at.file.is_empty())
-                    .map(|at| at.file.clone()),
-                error
-                    .at
-                    .as_ref()
-                    .map(|at| format!("line {}", at.start_line)),
-                error
-                    .at
-                    .as_ref()
-                    .map(|at| format!("column {}", at.start_column)),
-            ]
-            .into_iter()
-            .flatten()
-            .collect();
-            (!parts.is_empty()).then(|| parts.join(", "))
+            let prompt_name = error
+                .facts
+                .get(&ErrorFact::Name)
+                .filter(|_| error.code != ErrorCode::FrontmatterInvalid)
+                .and_then(serde_json::Value::as_str);
+            if prompt_name.is_none() && error.at.is_none() {
+                return;
+            }
+            out.push_str(" (");
+            let mut sep = "";
+            if let Some(name) = prompt_name {
+                let _ = fmt::Write::write_fmt(out, format_args!("{sep}prompt {name}"));
+                sep = ", ";
+            }
+            if let Some(at) = &error.at {
+                if !at.file.is_empty() {
+                    let _ = fmt::Write::write_fmt(out, format_args!("{sep}{}", at.file));
+                    sep = ", ";
+                }
+                let _ = fmt::Write::write_fmt(
+                    out,
+                    format_args!("{sep}line {}, column {}", at.start_line, at.start_column),
+                );
+            }
+            out.push(')');
         }
-        _ => error
-            .at
-            .as_ref()
-            .map(|at| format!("at {}", coordinates(at))),
+        _ => {
+            if let Some(at) = &error.at {
+                let _ = fmt::Write::write_fmt(out, format_args!(" (at {})", coordinates(at)));
+            }
+        }
     }
 }
 

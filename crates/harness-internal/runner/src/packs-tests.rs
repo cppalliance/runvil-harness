@@ -223,7 +223,7 @@ fn refused(by: Option<&str>, id: &str, reason: &str) -> Refused {
 fn begin(host: &Packs, failures: BTreeMap<&'static str, String>, prompt: &Prompt) -> RunPacks {
     let picked = host.pick(prompt);
     let made = host.make(&picked, false);
-    RunPacks::snapshot(made, failures, &picked.unresolved)
+    RunPacks::snapshot(made, failures, picked.unresolved)
 }
 
 /// The snapshot of a run with no user of `prompt`'s Packs, or `None` when
@@ -574,7 +574,7 @@ fn only_a_run_with_a_user_holds_runvil_user_usable() {
     let roster = |prompt: &Prompt, has_user: bool| {
         let picked = host.pick(prompt);
         let made = host.make(&picked, has_user);
-        RunPacks::snapshot(made, BTreeMap::new(), &picked.unresolved).roster()
+        RunPacks::snapshot(made, BTreeMap::new(), picked.unresolved).roster()
     };
     for prompt in [prompt(""), prompt("uses:\n  - user\n")] {
         assert_eq!(
@@ -590,11 +590,8 @@ fn only_a_run_with_a_user_holds_runvil_user_usable() {
     }
     let declares = prompt("uses:\n  - user\n");
     let picked = host.pick(&declares);
-    let run = RunPacks::snapshot(
-        host.make(&picked, true),
-        BTreeMap::new(),
-        &picked.unresolved,
-    );
+    let made = host.make(&picked, true);
+    let run = RunPacks::snapshot(made, BTreeMap::new(), picked.unresolved);
     assert!(
         run.catalog().tools().is_empty() && run.preludes(&declares).is_empty(),
         "runvil/user adds no catalog tool and no prelude"

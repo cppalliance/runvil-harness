@@ -76,21 +76,23 @@ pub(crate) fn make_prompts_refusal_error(
 /// and column when it reported both, or the whole line when the column is
 /// unknown.
 pub(crate) fn make_frontmatter_decode_error(cause: &serde_yaml_ng::Error) -> Error {
+    let location = cause.location();
     let raw = cause.to_string();
-    let shifted_message = match cause.location().and_then(|location| {
-        location
-            .line()
-            .checked_add(1)
-            .map(|shifted| (location.line(), shifted))
+    let message = match location.as_ref().and_then(|loc| {
+        let rel = loc.line();
+        let shifted = rel.checked_add(1)?;
+        let span = yaml_line_number_span(&raw, rel)?;
+        Some((span, shifted))
     }) {
-        Some((rel, shifted)) => shift_yaml_line(&raw, rel, shifted),
-        None => raw,
+        Some((span, shifted)) => format!(
+            "invalid frontmatter: {}{shifted}{}",
+            &raw[..span.start],
+            &raw[span.end..]
+        ),
+        None => format!("invalid frontmatter: {raw}"),
     };
-    let mut error = make_failure_error(
-        ErrorCode::FrontmatterInvalid,
-        format!("invalid frontmatter: {shifted_message}"),
-    );
-    error.at = cause.location().and_then(|location| {
+    let mut error = make_failure_error(ErrorCode::FrontmatterInvalid, message);
+    error.at = location.and_then(|location| {
         // The location is relative to the frontmatter block, which starts
         // on file line 2 (line 1 is the opening `---` delimiter).
         let line = u32::try_from(location.line())
@@ -108,22 +110,37 @@ pub(crate) fn make_frontmatter_decode_error(cause: &serde_yaml_ng::Error) -> Err
     error
 }
 
-/// Shifts `serde_yaml_ng`'s relative `at line {rel}` suffix to file line
-/// `{shifted}` (`rel + 1`) so the message matches `Error::at`.
-fn shift_yaml_line(message: &str, rel: usize, shifted: usize) -> String {
-    let with_col = format!(" at line {rel} column ");
-    if let Some(at) = message.rfind(&with_col) {
-        return format!(
-            "{} at line {shifted} column {}",
-            &message[..at],
-            &message[at + with_col.len()..]
-        );
+/// Finds the byte span of `rel` inside `serde_yaml_ng`'s trailing
+/// ` at line {rel} column ...` (preferred) or ` at line {rel}` suffix without
+/// allocating temporary search strings.
+fn yaml_line_number_span(message: &str, rel: usize) -> Option<Range<usize>> {
+    const PREFIX: &str = " at line ";
+    let mut bare_match = None;
+    for (at, _) in message.rmatch_indices(PREFIX) {
+        let digits_start = at + PREFIX.len();
+        let rest = &message[digits_start..];
+        let digit_len = rest.bytes().take_while(u8::is_ascii_digit).count();
+        if digit_len == 0 {
+            continue;
+        }
+        let digits = &rest[..digit_len];
+        // Reject leading zeros so only canonical decimal formatting matches.
+        if digits.len() > 1 && digits.starts_with('0') {
+            continue;
+        }
+        if digits.parse::<usize>().ok() != Some(rel) {
+            continue;
+        }
+        let digits_end = digits_start + digit_len;
+        let tail = &message[digits_end..];
+        if tail.starts_with(" column ") {
+            return Some(digits_start..digits_end);
+        }
+        if tail.is_empty() && bare_match.is_none() {
+            bare_match = Some(digits_start..digits_end);
+        }
     }
-    let bare = format!(" at line {rel}");
-    if let Some(prefix) = message.strip_suffix(&bare) {
-        return format!("{prefix} at line {shifted}");
-    }
-    message.to_owned()
+    bare_match
 }
 
 /// Builds the failure for a Lua block that did not compile, or for a
@@ -132,9 +149,9 @@ fn shift_yaml_line(message: &str, rel: usize, shifted: usize) -> String {
 ///
 /// A compile failure is located on the file line its diagnostic names, as
 /// the compiler located it.
-pub(crate) fn make_lua_error(cause: &Error) -> Error {
-    let mut error = make_failure_error(cause.code, cause.message.clone());
-    error.at.clone_from(&cause.at);
+pub(crate) fn make_lua_error(cause: Error) -> Error {
+    let mut error = make_failure_error(cause.code, cause.message);
+    error.at = cause.at;
     error
 }
 

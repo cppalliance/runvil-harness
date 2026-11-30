@@ -1,5 +1,6 @@
 //! Splits a prompt's YAML frontmatter from its body and models what it declares.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::num::NonZeroU32;
@@ -304,8 +305,9 @@ pub(crate) struct SplitSource {
 ///
 /// The file must open with a `---` line and close the frontmatter with another
 /// `---` line starting at column 0; an indented `---` is YAML block scalar
-/// text. `str::lines` handles both `\n` and `\r\n`. Whitespace before or after
-/// the dashes of the opening line is ignored.
+/// text. `\r\n` and bare `\r` line endings are normalized to `\n` before
+/// splitting. Whitespace before or after the dashes of the opening line is
+/// ignored.
 ///
 /// A YAML line declares a key when it starts at column 0 with the key, plain
 /// or in double or single quotes, then optional spaces or tabs, a colon, and
@@ -319,16 +321,27 @@ pub(crate) struct SplitSource {
 /// when the file does not open with `---` or the frontmatter is never closed.
 pub(crate) fn split_frontmatter(input: &str) -> Result<SplitSource> {
     let stripped = input.strip_prefix('\u{feff}').unwrap_or(input); // drop BOM
-    // Normalize CRLF and bare CR to LF before splitting so `lines()`,
+    // Normalize CRLF and bare CR to LF in a single pass so splitting,
     // `fence.rs`, and CommonMark (`pulldown-cmark`) agree on every line break.
-    let normalized: std::borrow::Cow<'_, str> = if stripped.contains('\r') {
-        std::borrow::Cow::Owned(stripped.replace("\r\n", "\n").replace('\r', "\n"))
+    let normalized: Cow<'_, str> = if stripped.contains('\r') {
+        let mut out = String::with_capacity(stripped.len());
+        let mut rest = stripped;
+        while let Some(cr) = rest.find('\r') {
+            out.push_str(&rest[..cr]);
+            out.push('\n');
+            rest = &rest[cr + 1..];
+            if let Some(after_lf) = rest.strip_prefix('\n') {
+                rest = after_lf;
+            }
+        }
+        out.push_str(rest);
+        Cow::Owned(out)
     } else {
-        std::borrow::Cow::Borrowed(stripped)
+        Cow::Borrowed(stripped)
     };
-    let mut lines = normalized.lines();
-    match lines.next() {
-        Some(l) if l.trim() == "---" => {}
+    let mut lines = normalized.split_inclusive('\n');
+    let first = match lines.next() {
+        Some(line) if line.trim() == "---" => line,
         _ => {
             return Err(error::on_line(
                 error::make_failure_error(
@@ -338,14 +351,20 @@ pub(crate) fn split_frontmatter(input: &str) -> Result<SplitSource> {
                 Some(NonZeroU32::MIN),
             ));
         }
-    }
-    let mut yaml = String::new();
+    };
+    let yaml_start = first.len();
+    let mut end = yaml_start;
+    let mut yaml_end = yaml_start;
     let mut closed = false;
     let mut line_count: u32 = 1; // opening ---
     let mut declared: BTreeMap<&str, Option<NonZeroU32>> = BTreeMap::new();
-    for line in lines.by_ref() {
+    for raw_line in lines {
+        let line_start = end;
+        end += raw_line.len();
         line_count += 1;
+        let line = raw_line.strip_suffix('\n').unwrap_or(raw_line);
         if line.trim_end() == "---" {
+            yaml_end = line_start;
             closed = true;
             break;
         }
@@ -355,8 +374,6 @@ pub(crate) fn split_frontmatter(input: &str) -> Result<SplitSource> {
                 .and_modify(|first| *first = None)
                 .or_insert(NonZeroU32::new(line_count));
         }
-        yaml.push_str(line);
-        yaml.push('\n');
     }
     if !closed {
         return Err(error::on_line(
@@ -367,15 +384,18 @@ pub(crate) fn split_frontmatter(input: &str) -> Result<SplitSource> {
             Some(NonZeroU32::MIN),
         ));
     }
-    let body = lines.collect::<Vec<_>>().join("\n");
+    let yaml = normalized[yaml_start..yaml_end].to_owned();
+    let raw_body = &normalized[end..];
+    let body = raw_body.strip_suffix('\n').unwrap_or(raw_body);
+    let key_lines = declared
+        .into_iter()
+        .filter_map(|(key, line)| Some((key.to_owned(), line?)))
+        .collect();
     Ok(SplitSource {
         yaml,
         body: Arc::from(body),
         frontmatter_lines: line_count,
-        key_lines: declared
-            .into_iter()
-            .filter_map(|(key, line)| Some((key.to_owned(), line?)))
-            .collect(),
+        key_lines,
     })
 }
 

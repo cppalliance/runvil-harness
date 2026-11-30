@@ -7,10 +7,13 @@
 //! metadata it still needs through the accessors first.
 
 use runvil_types::error::{Error, ErrorCode, ErrorFact};
+use runvil_types::metrics::CallMetrics;
 use runvil_types::names::is_alias;
 use serde_json::Value;
 
-use crate::client::{Completion, CompletionResult, Message, Role, ToolCall, ToolSchema};
+use crate::client::{
+    Completion, CompletionResult, Message, RawExchange, Role, ToolCall, ToolSchema,
+};
 
 /// Constructs a message from parts a caller has already validated.
 ///
@@ -49,6 +52,31 @@ pub fn message_raw_tool_calls(message: &Message) -> Option<&[Value]> {
     message.tool_calls.as_deref()
 }
 
+/// Validates a tool's wire name and parameters schema without constructing
+/// or cloning a [`ToolSchema`].
+///
+/// # Errors
+/// Returns [`ToolSchemaInvalid`](ErrorCode::ToolSchemaInvalid) with reason
+/// `invalid_name` when `name` is not a valid alias, or `non_object_schema`
+/// when `parameters` is not a JSON object.
+pub fn validate_tool_schema(name: &str, parameters: &Value) -> Result<(), Error> {
+    if !is_alias(name) {
+        return Err(make_schema_error(
+            "invalid_name",
+            format!("invalid tool wire name {name:?}: expected [A-Za-z][A-Za-z0-9_-]{{0,63}}"),
+            name,
+        ));
+    }
+    if !parameters.is_object() {
+        return Err(make_schema_error(
+            "non_object_schema",
+            format!("tool {name:?} parameters schema must be a JSON object"),
+            name,
+        ));
+    }
+    Ok(())
+}
+
 /// Builds a tool schema, validating the wire name and that the parameters
 /// are a JSON object.
 ///
@@ -69,20 +97,7 @@ pub fn tool_schema_new(
     parameters: Value,
 ) -> Result<ToolSchema, Error> {
     let name = name.into();
-    if !is_alias(&name) {
-        return Err(make_schema_error(
-            "invalid_name",
-            format!("invalid tool wire name {name:?}: expected [A-Za-z][A-Za-z0-9_-]{{0,63}}"),
-            &name,
-        ));
-    }
-    if !parameters.is_object() {
-        return Err(make_schema_error(
-            "non_object_schema",
-            format!("tool {name:?} parameters schema must be a JSON object"),
-            &name,
-        ));
-    }
+    validate_tool_schema(&name, &parameters)?;
     Ok(ToolSchema {
         name,
         description: description.into(),
@@ -120,4 +135,44 @@ pub fn tool_call_arguments(call: &ToolCall) -> Value {
 #[must_use]
 pub fn completion_into_result(completion: Completion) -> CompletionResult {
     completion.result
+}
+
+/// Owned fields unpacked from a [`Completion`] so the Engine moves metadata,
+/// reasoning text, and raw debug bodies out without cloning.
+#[derive(Debug)]
+pub struct CompletionParts {
+    /// The text reply or tool-call batch.
+    pub result: CompletionResult,
+    /// Stop reason reported by the backend, if any.
+    pub finish_reason: Option<String>,
+    /// Reasoning/thinking text returned by the backend, if any.
+    pub reasoning_content: Option<String>,
+    /// Model identifier that served the completion.
+    pub model: String,
+    /// Usage metrics reported for the call, if any.
+    pub metrics: Option<CallMetrics>,
+    /// Diagnostic warnings collected while normalizing metadata.
+    pub metadata_diagnostics: Vec<String>,
+    /// Raw request and response JSON bodies when debug capture was enabled.
+    pub raw: Option<RawExchange>,
+}
+
+/// Unpacks every owned field out of `completion` without cloning.
+#[must_use]
+pub fn completion_into_parts(completion: Completion) -> CompletionParts {
+    CompletionParts {
+        result: completion.result,
+        finish_reason: completion.finish_reason,
+        reasoning_content: completion.reasoning_content,
+        model: completion.model,
+        metrics: completion.metrics,
+        metadata_diagnostics: completion.metadata_diagnostics,
+        raw: completion.raw,
+    }
+}
+
+/// Unpacks the owned `(request, response)` JSON bodies out of `raw`.
+#[must_use]
+pub fn raw_exchange_into_parts(raw: RawExchange) -> (Value, Value) {
+    (raw.request, raw.response)
 }

@@ -298,7 +298,7 @@ fn waited(host: &Packs, prompt: &Prompt) -> (BTreeMap<&'static str, String>, Run
     let failures = wait_ready(&made, &CancelHandle::new())
         .now_or_never()
         .unwrap();
-    let run = RunPacks::snapshot(made, failures.clone(), &picked.unresolved);
+    let run = RunPacks::snapshot(made, failures.clone(), picked.unresolved);
     (failures, run)
 }
 

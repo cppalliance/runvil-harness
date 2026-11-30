@@ -11,9 +11,26 @@ use crate::{Block, Kind};
 /// [`Writer`], which keeps two of them from running into each other.
 #[must_use]
 pub fn render(blocks: &[Block]) -> String {
-    let mut writer = Writer::new();
+    let mut writer = Writer {
+        out: String::with_capacity(source_bytes(blocks)),
+        after_prose: false,
+    };
     write_blocks(&mut writer, blocks);
     writer.finish()
+}
+
+/// Sums the raw source byte length of `blocks` and any nested blocks.
+fn source_bytes(blocks: &[Block]) -> usize {
+    blocks
+        .iter()
+        .map(|block| {
+            let nested = match block {
+                Block::Section { blocks, .. } => source_bytes(blocks),
+                _ => 0,
+            };
+            block.source().len() + nested
+        })
+        .sum()
 }
 
 /// Writes `blocks` and the blocks under them to `writer`.
@@ -52,7 +69,7 @@ pub struct Writer {
 }
 
 impl Writer {
-    /// A writer that has written nothing.
+    /// Creates an empty writer.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
@@ -82,7 +99,7 @@ impl Writer {
         self.after_prose = prose;
     }
 
-    /// The text written.
+    /// Returns the written text.
     #[must_use]
     pub fn finish(self) -> String {
         self.out

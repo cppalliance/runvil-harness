@@ -301,10 +301,10 @@ pub enum CompletionResult {
 #[non_exhaustive]
 pub struct RawExchange {
     /// The request as it left for the backend.
-    request: Value,
+    pub(crate) request: Value,
     /// The response as the backend returned it, reassembled into the
     /// buffered chat-completion shape when it streamed.
-    response: Value,
+    pub(crate) response: Value,
 }
 
 impl RawExchange {
@@ -343,20 +343,20 @@ pub struct Completion {
     /// The text or tool-call outcome the tool loop consumes.
     pub(crate) result: CompletionResult,
     /// The choice's `finish_reason`, when the backend supplied one.
-    finish_reason: Option<String>,
+    pub(crate) finish_reason: Option<String>,
     /// The message's reasoning side channel, when the backend supplied one.
-    reasoning_content: Option<String>,
+    pub(crate) reasoning_content: Option<String>,
     /// The model that served the call, empty when the body named none.
-    model: String,
+    pub(crate) model: String,
     /// Everything the call measured, when anything reported: the backend's
     /// `usage` and timing extensions, and the client's own clock.
-    metrics: Option<CallMetrics>,
+    pub(crate) metrics: Option<CallMetrics>,
     /// One line per response metadata section that was present but
     /// malformed and degraded to `None`; empty for a well-formed body. The
     /// Engine reports each line as a `model_metadata_degraded` event.
-    metadata_diagnostics: Vec<String>,
+    pub(crate) metadata_diagnostics: Vec<String>,
     /// The request and response the broker attached for debug capture.
-    raw: Option<RawExchange>,
+    pub(crate) raw: Option<RawExchange>,
 }
 
 impl Completion {
@@ -381,20 +381,26 @@ impl Completion {
         result: CompletionResult,
         model: impl Into<String>,
     ) -> Result<Completion, Error> {
+        Self::from_result_inner(result, model.into())
+    }
+
+    fn from_result_inner(result: CompletionResult, model: String) -> Result<Completion, Error> {
         if let CompletionResult::ToolCalls(calls) = &result {
             if calls.is_empty() {
                 return Err(make_empty_reply_error());
             }
-            let mut seen = HashMap::new();
-            for (index, call) in calls.iter().enumerate() {
-                check_unique_call_id(&mut seen, index + 1, &call.id)?;
+            if calls.len() > 1 {
+                let mut seen = HashMap::with_capacity(calls.len());
+                for (index, call) in calls.iter().enumerate() {
+                    check_unique_call_id(&mut seen, index + 1, &call.id)?;
+                }
             }
         }
         Ok(Completion {
             result,
             finish_reason: None,
             reasoning_content: None,
-            model: model.into(),
+            model,
             metrics: None,
             metadata_diagnostics: Vec::new(),
             raw: None,

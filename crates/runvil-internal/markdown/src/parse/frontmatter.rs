@@ -57,9 +57,6 @@ pub(super) fn split(text: &str) -> Option<Opening> {
         lines += 1;
         if line.trim_end() == "---" {
             let data = decode_yaml(&text[yaml_start..line_start])?;
-            if !data.is_object() {
-                return None;
-            }
             for blank in rest.take_while(|line| line.trim_matches(BLANK).is_empty()) {
                 end += blank.len();
                 lines += 1;
@@ -72,12 +69,47 @@ pub(super) fn split(text: &str) -> Option<Opening> {
 
 fn decode_yaml(yaml: &str) -> Option<Json> {
     let mut budget = Budget::default();
-    let seed = BoundedValue {
+    let seed = BoundedRoot {
         budget: &mut budget,
-        depth: 0,
     };
     seed.deserialize(serde_yaml_ng::Deserializer::from_str(yaml))
         .ok()
+}
+
+/// Root YAML seed that rejects non-mapping values on the first YAML event
+/// without materializing scalars or sequences into JSON.
+struct BoundedRoot<'a> {
+    budget: &'a mut Budget,
+}
+
+impl<'de> DeserializeSeed<'de> for BoundedRoot<'_> {
+    type Value = Json;
+
+    fn deserialize<D: de::Deserializer<'de>>(self, deserializer: D) -> Result<Json, D::Error> {
+        deserializer.deserialize_any(RootVisitor {
+            budget: self.budget,
+        })
+    }
+}
+
+struct RootVisitor<'a> {
+    budget: &'a mut Budget,
+}
+
+impl<'de> Visitor<'de> for RootVisitor<'_> {
+    type Value = Json;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a YAML mapping")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Json, A::Error> {
+        ValueVisitor {
+            budget: self.budget,
+            depth: 0,
+        }
+        .visit_map(map)
+    }
 }
 
 #[derive(Default)]

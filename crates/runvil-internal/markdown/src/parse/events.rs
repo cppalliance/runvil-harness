@@ -6,19 +6,20 @@
 //! nested in another construct is left alone, and so is everything the
 //! library reports that is none of the four.
 
+use std::borrow::Cow;
 use std::ops::Range;
 
-use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag};
+use pulldown_cmark::{CodeBlockKind, CowStr, Event, Options, Parser, Tag};
 
 /// One top-level construct of a body.
-pub(super) struct Mark {
+pub(super) struct Mark<'a> {
     /// The bytes of the body the construct covers.
     pub(super) range: Range<usize>,
     /// What the construct is.
-    pub(super) what: What,
+    pub(super) what: What<'a>,
 }
 
-impl Mark {
+impl Mark<'_> {
     /// Returns the mark with its range ended where its construct ends.
     ///
     /// The library ends a list where the next block starts. That is past
@@ -36,7 +37,7 @@ impl Mark {
 }
 
 /// What a [`Mark`] records.
-pub(super) enum What {
+pub(super) enum What<'a> {
     /// A heading.
     Heading {
         /// The heading's level, 1 to 6.
@@ -48,7 +49,7 @@ pub(super) enum What {
     /// A fenced code block.
     Fence {
         /// The info string as written.
-        info: String,
+        info: Cow<'a, str>,
         /// The lines between the fence lines, each with its line ending.
         text: String,
     },
@@ -77,7 +78,7 @@ pub(super) struct Item {
 ///
 /// The body is read as CommonMark with no extensions, the options the
 /// prompt parser uses.
-pub(super) fn marks(body: &str) -> Vec<Mark> {
+pub(super) fn marks(body: &str) -> Vec<Mark<'_>> {
     let mut reader = Reader {
         body,
         marks: Vec::new(),
@@ -95,20 +96,20 @@ struct Reader<'a> {
     /// The normalized body being parsed.
     body: &'a str,
     /// The marks recorded so far.
-    marks: Vec<Mark>,
+    marks: Vec<Mark<'a>>,
     /// How many constructs are open around the next event.
     depth: usize,
     /// The top-level construct being read, when it is one a mark records.
-    open: Option<Mark>,
+    open: Option<Mark<'a>>,
 }
 
-impl Reader<'_> {
+impl<'a> Reader<'a> {
     /// Takes the next event and the bytes it covers.
-    fn read(&mut self, event: Event<'_>, range: Range<usize>) {
+    fn read(&mut self, event: Event<'a>, range: Range<usize>) {
         match event {
             Event::Start(tag) => {
                 if self.depth == 0 {
-                    self.open = opened(&tag).map(|what| Mark { range, what });
+                    self.open = opened(tag).map(|what| Mark { range, what });
                 } else if self.depth == 1 && matches!(tag, Tag::Item) {
                     self.open_item(range);
                 }
@@ -196,14 +197,17 @@ fn item_content_start(body: &str, range: &Range<usize>) -> Option<usize> {
 
 /// Returns what a mark records for the top-level construct `tag` opens,
 /// or `None` when it is not one of the four.
-fn opened(tag: &Tag<'_>) -> Option<What> {
+fn opened(tag: Tag<'_>) -> Option<What<'_>> {
     match tag {
         Tag::Heading { level, .. } => Some(What::Heading {
-            level: *level as u8,
+            level: level as u8,
             title: String::new(),
         }),
         Tag::CodeBlock(CodeBlockKind::Fenced(info)) => Some(What::Fence {
-            info: info.to_string(),
+            info: match info {
+                CowStr::Borrowed(s) => Cow::Borrowed(s),
+                other => Cow::Owned(other.into_string()),
+            },
             text: String::new(),
         }),
         Tag::List(first) => Some(What::List {
@@ -313,7 +317,7 @@ mod tests {
         let fences: Vec<(String, String)> = marks("~~~json strict\n{ }\n\n# not a heading\n~~~\n")
             .into_iter()
             .filter_map(|mark| match mark.what {
-                What::Fence { info, text } => Some((info, text)),
+                What::Fence { info, text } => Some((info.into_owned(), text)),
                 _ => None,
             })
             .collect();

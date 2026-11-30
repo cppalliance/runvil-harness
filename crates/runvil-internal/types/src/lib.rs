@@ -45,8 +45,8 @@
 //! - A located failure's
 //!   [`located_message`](error::Error::located_message) ends with
 //!   ` (at file:line)`, except that a structure or fence failure, the
-//!   parser's own, ends with ` (prompt ..., line ..., column ...)`,
-//!   and a frontmatter failure with ` (line ..., column ...)`.
+//!   parser's own, ends with ` (prompt ..., file, line ..., column ...)`,
+//!   and a frontmatter failure with ` (file, line ..., column ...)`.
 
 pub mod cancel;
 pub mod emitter;

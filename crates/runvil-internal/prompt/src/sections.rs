@@ -352,7 +352,7 @@ impl<'a> SectionWalker<'a> {
                         &fence::lua_block_location(location, &role),
                         nz_source_line(abs_line)?,
                     )
-                    .map_err(|cause| error::make_lua_error(&cause))?;
+                    .map_err(error::make_lua_error)?;
                     blocks.push(Block::Lua(program));
                 }
             }

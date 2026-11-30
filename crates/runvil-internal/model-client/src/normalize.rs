@@ -8,6 +8,7 @@
 //! wire decoder would accept.
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 
 use runvil_types::error::Error;
 use serde_json::Value;
@@ -59,13 +60,16 @@ pub(crate) fn check_unique_call_id<'a>(
     position: usize,
     id: &'a str,
 ) -> Result<()> {
-    if let Some(&first) = seen.get(id) {
-        return Err(make_invalid_parts_error(format!(
-            "duplicate tool call id at call {position} (matches call {first}) within one turn"
-        )));
+    match seen.entry(id) {
+        Entry::Occupied(entry) => Err(make_invalid_parts_error(format!(
+            "duplicate tool call id at call {position} (matches call {}) within one turn",
+            entry.get()
+        ))),
+        Entry::Vacant(entry) => {
+            entry.insert(position);
+            Ok(())
+        }
     }
-    seen.insert(id, position);
-    Ok(())
 }
 
 #[cfg(test)]

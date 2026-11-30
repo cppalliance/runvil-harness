@@ -230,7 +230,7 @@ impl Packs {
         let picked = self.pick(prompt);
         let made = self.make(&picked, has_user);
         let failures = wait_ready(&made, cancel).await;
-        RunPacks::snapshot(made, failures, &picked.unresolved)
+        RunPacks::snapshot(made, failures, picked.unresolved)
     }
 
     /// Picks the Packs a run of `prompt` holds: every installed Pack, the
@@ -268,15 +268,13 @@ impl Packs {
                 .get(fqn)
                 .is_some_and(|installed| !unresolved.contains_key(&installed.id))
         });
-        let others: Vec<&'static str> = self
-            .installed
-            .iter()
-            .filter(|(fqn, installed)| {
-                !fqns.contains(fqn) && !unresolved.contains_key(&installed.id)
-            })
-            .map(|(fqn, _)| *fqn)
-            .collect();
-        fqns.extend(others);
+        let declared = fqns.len();
+        fqns.reserve(self.installed.len().saturating_sub(declared));
+        for (&fqn, installed) in &self.installed {
+            if !fqns[..declared].contains(&fqn) && !unresolved.contains_key(&installed.id) {
+                fqns.push(fqn);
+            }
+        }
         Picked { fqns, unresolved }
     }
 
@@ -345,20 +343,22 @@ impl Packs {
     /// id, or simply missing, with no reason, when no vendor has one; a
     /// `vendor/name` the Host did not install is unavailable.
     fn find(&self, entry: &PackRef) -> Result<(&'static str, &Installed), Option<String>> {
-        let wanted = format!("{}/{}", entry.vendor(), entry.id());
-        if let Some((fqn, installed)) = self.installed.get_key_value(wanted.as_str()) {
-            return Ok((*fqn, installed));
+        let mut other: Option<&'static str> = None;
+        for (&fqn, installed) in &self.installed {
+            if installed.id == *entry.id() {
+                if fqn
+                    .split_once('/')
+                    .is_some_and(|(vendor, _)| vendor == entry.vendor())
+                {
+                    return Ok((fqn, installed));
+                }
+                other = Some(fqn);
+            }
         }
+        let wanted = format!("{}/{}", entry.vendor(), entry.id());
         if entry.vendor() != RUNVIL {
             return Err(Some(format!("{wanted} is not installed")));
         }
-        // The registry holds one Pack per Pack id, so at most one other
-        // vendor's Pack has this one.
-        let other = self
-            .installed
-            .iter()
-            .find(|(_, installed)| installed.id == *entry.id())
-            .map(|(fqn, _)| *fqn);
         Err(other.map(|other| {
             format!(
                 "{id} means {wanted}, which is not installed; write {other} to use that Pack",
@@ -372,18 +372,18 @@ impl fmt::Debug for Packs {
     /// Shows each installed Pack's FQN and Pack id, and whether it was
     /// inserted unavailable.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let installed: Vec<(&str, &PackId, &str)> = self
-            .installed
-            .iter()
-            .map(|(fqn, installed)| {
+        let installed = fmt::from_fn(|f| {
+            let mut list = f.debug_list();
+            for (fqn, installed) in &self.installed {
                 let state = if installed.factory.is_ok() {
                     "installed"
                 } else {
                     "unavailable"
                 };
-                (*fqn, &installed.id, state)
-            })
-            .collect();
+                list.entry(&(*fqn, &installed.id, state));
+            }
+            list.finish()
+        });
         f.debug_struct("Packs")
             .field("installed", &installed)
             .finish()
@@ -484,7 +484,7 @@ async fn wait_ready(made: &[Made<'_>], cancel: &CancelHandle) -> BTreeMap<&'stat
 /// `tools` panics. A Pack's `tools` must not panic, and one that does
 /// leaves only its own Pack unavailable rather than unwinding through the
 /// run's setup future.
-fn tools_of(pack: &Arc<dyn Pack>) -> std::result::Result<Vec<ToolInfo>, String> {
+fn tools_of(pack: &dyn Pack) -> Result<Vec<ToolInfo>, String> {
     match catch_unwind(AssertUnwindSafe(|| pack.tools())) {
         Ok(tools) => Ok(tools),
         Err(panic) => {
@@ -533,7 +533,7 @@ impl RunPacks {
     fn snapshot(
         made: Vec<Made<'_>>,
         mut failures: BTreeMap<&'static str, String>,
-        unresolved: &BTreeMap<PackId, Option<String>>,
+        unresolved: BTreeMap<PackId, Option<String>>,
     ) -> RunPacks {
         let mut seen = BTreeSet::new();
         // The input arrives in pick order, declared Packs first, so the
@@ -545,7 +545,7 @@ impl RunPacks {
             .map(|made| {
                 let state = match (made.pack, failures.remove(made.fqn)) {
                     (Err(reason), _) | (Ok(_), Some(reason)) => PackState::Unavailable(reason),
-                    (Ok(pack), None) => match tools_of(&pack) {
+                    (Ok(pack), None) => match tools_of(pack.as_ref()) {
                         Ok(tools) => {
                             usable_tools.insert(made.id, validated(made.id, tools, &mut seen));
                             PackState::Usable {
@@ -559,10 +559,11 @@ impl RunPacks {
                 (made.id.clone(), state)
             })
             .collect();
-        packs.extend(unresolved.iter().filter_map(|(name, reason)| {
-            let reason = reason.clone()?;
-            Some((name.clone(), PackState::Unavailable(reason)))
-        }));
+        packs.extend(
+            unresolved
+                .into_iter()
+                .filter_map(|(name, reason)| Some((name, PackState::Unavailable(reason?)))),
+        );
         let catalog =
             ToolCatalog::new(usable_tools.into_values().flatten()).unwrap_or_else(|error| {
                 // Every tool passed containment and uniqueness validation one
@@ -640,7 +641,7 @@ impl ToolPerformer for RunPacks {
         args: Value,
         files: Arc<dyn ToolFiles>,
     ) -> BoxFuture<'static, Result<ToolOutput, Error>> {
-        let pack = self.usable(&tool.pack()).cloned();
+        let pack = self.usable(&tool.pack()).map(Arc::clone);
         Box::pin(async move {
             let Some(pack) = pack else {
                 tracing::error!(
@@ -672,7 +673,7 @@ impl ToolPerformer for RunPacks {
     ) -> BoxFuture<'static, Result<Vec<PackToolSets<ToolInfo>>, Error>> {
         let packs: Vec<Option<Arc<dyn Pack>>> = offered
             .iter()
-            .map(|sets| self.usable(&sets.pack).cloned())
+            .map(|sets| self.usable(&sets.pack).map(Arc::clone))
             .collect();
         Box::pin(async move {
             let mut rendered = offered;
@@ -681,7 +682,7 @@ impl ToolPerformer for RunPacks {
                     tracing::error!(pack = %sets.pack, "a Render names no usable Pack of the run");
                     continue;
                 };
-                let name = sets.pack.to_string();
+                let pack_id = &sets.pack;
                 for set in [&mut sets.static_set, &mut sets.dynamic_set] {
                     if !set.is_empty() {
                         let tools = std::mem::take(set);
@@ -691,7 +692,7 @@ impl ToolPerformer for RunPacks {
                             .map_err(|error| {
                                 make_tool_error(
                                     ErrorCode::ToolOther,
-                                    format!("the {name} Pack could not render its tools"),
+                                    format!("the {pack_id} Pack could not render its tools"),
                                 )
                                 .with_cause(&error)
                             })?;
@@ -706,17 +707,17 @@ impl ToolPerformer for RunPacks {
 impl fmt::Debug for RunPacks {
     /// Shows each Pack's name and state, and the catalog's tool ids.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let packs: Vec<(&PackId, &str)> = self
-            .packs
-            .iter()
-            .map(|(name, pack)| {
+        let packs = fmt::from_fn(|f| {
+            let mut list = f.debug_list();
+            for (name, pack) in &self.packs {
                 let state = match pack {
                     PackState::Usable { .. } => "usable",
                     PackState::Unavailable(_) => "unavailable",
                 };
-                (name, state)
-            })
-            .collect();
+                list.entry(&(name, state));
+            }
+            list.finish()
+        });
         f.debug_struct("RunPacks")
             .field("packs", &packs)
             .field("catalog", &self.catalog)
