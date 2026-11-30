@@ -259,8 +259,9 @@ fn a_view_inside_a_value_spends_the_budget_of_the_record_it_stands_for() {
             "{item}"
         );
     }
-    // And so does a view that nests too deep for the conversion: under
-    // 126 tables one view is refused for its depth, and 70 are too large.
+    // And so does a view that nests too deep for the conversion: in a
+    // list under 126 tables one view is refused for its depth, and 70 are
+    // too large.
     let deep = format!(
         "value{} is nested more than 127 levels deep",
         "[1]".repeat(127)
@@ -356,6 +357,36 @@ fn a_view_inside_a_value_spends_the_values_of_the_table_it_reads_as() {
             "{item}"
         );
     }
+    // A view that the conversion does not read spends its values too:
+    // the 32,768 under a name of a list, with the list and its item, are
+    // too many, where the views hold 206,150 bytes of the 262,144.
+    for item in ["'a'", "function() end"] {
+        assert_eq!(
+            refusal(
+                &vm,
+                &format!(
+                    "local row, value = {{}}, {{}} \
+                     for i = 1, 50 do row[i] = messages[1] end \
+                     for i = 1, 217 do value['r' .. i] = row end \
+                     messages:user('ok', {{ {item}, x = value }})"
+                )
+            ),
+            too_large,
+            "{item}"
+        );
+    }
+    // And so does a view that nests too deep: 131 values. The 126 tables,
+    // the list, its two numbers, and the three values of the view are 132.
+    vm.lua().set_app_data(HeapCeiling(131 * 8));
+    assert_eq!(
+        refusal(
+            &vm,
+            "local held = { messages[1], 1, 2 } \
+             for _ = 1, 126 do held = { held } end \
+             messages:user('ok', held)"
+        ),
+        too_large
+    );
 }
 
 #[test]

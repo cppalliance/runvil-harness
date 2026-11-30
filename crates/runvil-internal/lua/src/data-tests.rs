@@ -48,6 +48,21 @@ fn a_list_with_a_gap_is_refused_and_names_the_missing_item_in_every_vm() {
             json!(["a"]),
             "state {state}"
         );
+        // A list has no gap by the order in which Lua's walk meets its
+        // items: here they are in the part of the table that holds names.
+        for (source, data) in [
+            (
+                "return { [1] = 'a', [2] = 'b', [3] = 'c' }",
+                json!(["a", "b", "c"]),
+            ),
+            (
+                "local t = { a = 1, b = 2, c = 3, d = 4 } \
+                 t[3] = 'z' t[2] = 'y' t[1] = 'x' return t",
+                json!(["x", "y", "z"]),
+            ),
+        ] {
+            assert_eq!(converted(&lua, source), data, "state {state}: {source}");
+        }
     }
 }
 
@@ -118,6 +133,10 @@ fn of_several_faults_the_one_under_the_first_key_is_named_in_every_vm() {
             (
                 "return { [io.stdout] = 1 }",
                 "value has a userdata key; object keys must be strings",
+            ),
+            (
+                "return { [-1] = 1 }",
+                "invalid type: integer `-1`, expected a string key",
             ),
             (
                 "return { [coroutine.create(function() end)] = 1 }",
@@ -444,8 +463,16 @@ fn what_a_list_holds_beside_its_items_is_left_out_and_not_checked() {
             "return setmetatable({ x = { [1] = 1, [3] = 3 } }, marked)",
             json!([]),
         ),
-        // The key 0 is no item of a list.
+        // The key 0 is no item of a list, and no integer below it is.
         ("return { 'a', [0] = { [2] = 1 } }", json!(["a"])),
+        ("return { 'a', [-1] = { [2] = 1 } }", json!(["a"])),
+        // A marked table that holds a view under a name is a list still.
+        (
+            "local t = setmetatable({}, marked) \
+             t.x = setmetatable({}, { __metatable = false, __index = { 1 } }) \
+             return { rows = t }",
+            json!({ "rows": [] }),
+        ),
     ] {
         assert_eq!(converted(&lua, source), data, "{source}");
     }
@@ -466,6 +493,15 @@ fn what_a_list_holds_beside_its_items_is_left_out_and_not_checked() {
             "{source}"
         );
     }
+    // An item of a marked table is read as that of any list.
+    assert_eq!(
+        refusal(
+            &lua,
+            "return setmetatable({ 'a', setmetatable({}, { __mode = 'k' }) }, marked)"
+        ),
+        "value[2] is a weak table, one whose metatable sets __mode: the entries the \
+         collector leaves in it are not the same in two runs"
+    );
 }
 
 #[test]
@@ -528,6 +564,16 @@ fn a_value_past_the_budget_is_too_large_whatever_else_it_holds() {
             "state {state}"
         );
     }
+    // And so is a table with a gap that itself holds the values.
+    let lua = Lua::new();
+    lua.set_app_data(HeapCeiling(4 * 1024 * 1024));
+    assert_eq!(
+        refusal(
+            &lua,
+            "local t = { 1 }\nfor _ = 1, 19 do t = { t, t } end\nreturn { [1] = t, [3] = 1 }"
+        ),
+        "the value is too large to convert"
+    );
 }
 
 #[test]
