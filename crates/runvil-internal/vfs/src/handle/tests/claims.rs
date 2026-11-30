@@ -34,12 +34,16 @@ fn a_write_conflicts_with_another_identitys_read_claim() -> Result<(), VfsError>
         "names the attempted kind: {message}"
     );
     assert!(
-        message.contains(&format!("{:?}", reader.id)),
-        "names the claimant: {message}"
+        message.contains("identity #"),
+        "names the attempting identity by ordinal: {message}"
     );
     assert!(
-        message.contains(&format!("{:?}", writer.id)),
-        "names the attempter: {message}"
+        message.contains("from another scope"),
+        "names the standing cross-scope claim without leaking process-wide ExecId: {message}"
+    );
+    assert!(
+        !message.contains("ExecId("),
+        "must not leak process-wide ExecId counter: {message}"
     );
     Ok(())
 }
@@ -158,8 +162,45 @@ fn transfer_of_control_moves_the_identity_with_the_access() -> Result<(), VfsErr
     let moved = original;
     let other = access(&vfs)?;
     let message = conflict_message(other.write("/f.txt", b"new"));
-    assert!(message.contains(&format!("{:?}", moved.id)));
+    assert!(
+        message.contains("identity #0") && message.contains("from another scope"),
+        "names the deterministic ordinal and cross-scope standing claim: {message}"
+    );
     assert_eq!(moved.read("/f.txt")?, b"data");
+    Ok(())
+}
+
+#[test]
+fn conflict_messages_are_identical_across_fresh_scopes_and_independent_of_map_order()
+-> Result<(), VfsError> {
+    let run_once = || -> Result<String, VfsError> {
+        let vfs = handle(TestFs::seeded(&[("/multi.txt", "data")]));
+        let (root, scope) = vfs.acquire_scope(Origin::new("root"))?;
+        let readers: Vec<Access> = (0..6)
+            .map(|i| scope.spawn(&root, Origin::new(format!("r{i}"))))
+            .collect::<Result<_, _>>()?;
+        let writer = scope.spawn(&root, Origin::new("w"))?;
+        for reader in &readers {
+            reader.read("/multi.txt")?;
+        }
+        Ok(conflict_message(writer.write("/multi.txt", b"new")))
+    };
+    let first = run_once()?;
+    assert!(
+        first.contains("identity #7") && first.contains("identity #1"),
+        "names writer ordinal #7 against smallest conflicting reader ordinal #1: {first}"
+    );
+    assert!(
+        !first.contains("ExecId("),
+        "must not leak process-wide ExecId counter: {first}"
+    );
+    for _ in 0..8 {
+        assert_eq!(
+            run_once()?,
+            first,
+            "fresh scopes produce byte-identical conflict messages"
+        );
+    }
     Ok(())
 }
 

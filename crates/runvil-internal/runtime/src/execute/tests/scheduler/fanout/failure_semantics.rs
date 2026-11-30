@@ -217,9 +217,13 @@ fn two_arms_writing_one_path_terminate_the_run_with_a_determinism_violation() {
         "the conflict is named: {detail}"
     );
     assert_eq!(
-        detail.matches("ExecId(").count(),
+        detail.matches("identity #").count(),
         2,
-        "both arms' identities are named: {detail}"
+        "both arms' deterministic ordinals are named: {detail}"
+    );
+    assert!(
+        !detail.contains("ExecId("),
+        "must not leak process-wide ExecId counter: {detail}"
     );
     assert_eq!(
         error.at,
@@ -277,8 +281,14 @@ fn two_live_arms_appending_one_path_terminate_with_a_determinism_violation() {
     let detail = &error.message;
     assert!(detail.contains("evidence.md"), "error was: {detail}");
     assert_eq!(
-        detail.matches("ExecId(").count(),
+        detail.matches("identity #").count(),
         2,
-        "both arms' identities are named: {detail}"
+        "both arms' deterministic ordinals are named: {detail}"
+    );
+    let second = scheduler_scenario(md).run();
+    assert_eq!(
+        second.error().message,
+        error.message,
+        "two identical conflicting runs in one process produce the same message"
     );
 }

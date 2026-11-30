@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use super::claims::{ClaimKind, Claims, ClaimsTables, Epoch, conflict};
+use super::claims::{ClaimKind, Claims, ClaimsTables, ConflictSearch, Epoch};
 use super::prune::prune;
 use super::region::{
     parent_of, pattern_base, pattern_matches_path, pattern_overlaps_subtree, subtree_covers,
@@ -28,31 +28,18 @@ impl Claims {
     ) -> Result<(), VfsError> {
         let mut tables = self.tables();
         let view = &scope.view(id, dir)?;
+        let mut search = ConflictSearch::new(&tables, scope, view);
         if let Some(region) = tables.ancestors.get(dir) {
-            for (&other, &(other_scope, other_clock)) in &region.created {
-                if tables.conflicts(scope, view, other_scope, other, other_clock) {
-                    return Err(conflict(dir, id, ClaimKind::Read, other, ClaimKind::Write));
-                }
-            }
+            search.check_map(&region.created, ClaimKind::Write);
         }
         for (subtree, region) in &tables.subtrees {
-            if !subtree_covers(subtree, dir) && parent_of(subtree).as_ref() != Some(dir) {
-                continue;
-            }
-            if let Some((other_scope, epoch)) = region.write
-                && tables.conflicts(scope, view, other_scope, epoch.id, epoch.clock)
-            {
-                return Err(conflict(
-                    dir,
-                    id,
-                    ClaimKind::Read,
-                    epoch.id,
-                    ClaimKind::Write,
-                ));
+            if subtree_covers(subtree, dir) || parent_of(subtree).as_ref() == Some(dir) {
+                search.check_epoch(region.write, ClaimKind::Write);
             }
         }
+        search.finish(dir, ClaimKind::Read)?;
         let region = tables.children.entry(dir.clone()).or_default();
-        region.reads.insert(id, (scope.id, view.own));
+        region.reads.insert(id, (scope.id, view.ordinal, view.own));
         Self::finish_claim(scope, id, &mut tables, view.own, 1);
         Ok(())
     }
@@ -69,55 +56,25 @@ impl Claims {
     ) -> Result<(), VfsError> {
         let mut tables = self.tables();
         let view = &scope.view(id, pattern)?;
+        let mut search = ConflictSearch::new(&tables, scope, view);
         for (path, region) in &tables.paths {
-            if !pattern_matches_path(pattern, path) {
-                continue;
-            }
-            if let Some((other_scope, epoch)) = region.write
-                && tables.conflicts(scope, view, other_scope, epoch.id, epoch.clock)
-            {
-                return Err(conflict(
-                    pattern,
-                    id,
-                    ClaimKind::Read,
-                    epoch.id,
-                    ClaimKind::Write,
-                ));
+            if pattern_matches_path(pattern, path) {
+                search.check_epoch(region.write, ClaimKind::Write);
             }
         }
         for ancestor in pattern_base(pattern) {
             if let Some(region) = tables.ancestors.get(&ancestor) {
-                for (&other, &(other_scope, other_clock)) in &region.created {
-                    if tables.conflicts(scope, view, other_scope, other, other_clock) {
-                        return Err(conflict(
-                            pattern,
-                            id,
-                            ClaimKind::Read,
-                            other,
-                            ClaimKind::Write,
-                        ));
-                    }
-                }
+                search.check_map(&region.created, ClaimKind::Write);
             }
         }
         for (subtree, region) in &tables.subtrees {
-            if !pattern_overlaps_subtree(pattern, subtree) {
-                continue;
-            }
-            if let Some((other_scope, epoch)) = region.write
-                && tables.conflicts(scope, view, other_scope, epoch.id, epoch.clock)
-            {
-                return Err(conflict(
-                    pattern,
-                    id,
-                    ClaimKind::Read,
-                    epoch.id,
-                    ClaimKind::Write,
-                ));
+            if pattern_overlaps_subtree(pattern, subtree) {
+                search.check_epoch(region.write, ClaimKind::Write);
             }
         }
+        search.finish(pattern, ClaimKind::Read)?;
         let region = tables.patterns.entry(pattern.clone()).or_default();
-        region.reads.insert(id, (scope.id, view.own));
+        region.reads.insert(id, (scope.id, view.ordinal, view.own));
         Self::finish_claim(scope, id, &mut tables, view.own, 1);
         Ok(())
     }
@@ -190,98 +147,34 @@ impl Claims {
         view: &View,
         path: &VfsPath,
     ) -> Result<(), VfsError> {
-        let id = view.id;
+        let mut search = ConflictSearch::new(tables, scope, view);
         for (other, region) in &tables.subtrees {
-            if !subtree_covers(path, other) && !subtree_covers(other, path) {
-                continue;
-            }
-            if let Some((other_scope, epoch)) = region.write
-                && tables.conflicts(scope, view, other_scope, epoch.id, epoch.clock)
-            {
-                return Err(conflict(
-                    path,
-                    id,
-                    ClaimKind::Write,
-                    epoch.id,
-                    ClaimKind::Write,
-                ));
+            if subtree_covers(path, other) || subtree_covers(other, path) {
+                search.check_epoch(region.write, ClaimKind::Write);
             }
         }
         if let Some(parent) = parent_of(path)
             && let Some(region) = tables.children.get(&parent)
         {
-            for (&reader, &(other_scope, other_clock)) in &region.reads {
-                if tables.conflicts(scope, view, other_scope, reader, other_clock) {
-                    return Err(conflict(
-                        path,
-                        id,
-                        ClaimKind::Write,
-                        reader,
-                        ClaimKind::Read,
-                    ));
-                }
-            }
+            search.check_map(&region.reads, ClaimKind::Read);
         }
         for (other, region) in &tables.paths {
-            if !subtree_covers(path, other) {
-                continue;
-            }
-            if let Some((other_scope, epoch)) = region.write
-                && tables.conflicts(scope, view, other_scope, epoch.id, epoch.clock)
-            {
-                return Err(conflict(
-                    path,
-                    id,
-                    ClaimKind::Write,
-                    epoch.id,
-                    ClaimKind::Write,
-                ));
-            }
-            for (&reader, &(other_scope, other_clock)) in &region.reads {
-                if tables.conflicts(scope, view, other_scope, reader, other_clock) {
-                    return Err(conflict(
-                        path,
-                        id,
-                        ClaimKind::Write,
-                        reader,
-                        ClaimKind::Read,
-                    ));
-                }
+            if subtree_covers(path, other) {
+                search.check_epoch(region.write, ClaimKind::Write);
+                search.check_map(&region.reads, ClaimKind::Read);
             }
         }
         for (dir, region) in &tables.children {
-            if !subtree_covers(path, dir) {
-                continue;
-            }
-            for (&reader, &(other_scope, other_clock)) in &region.reads {
-                if tables.conflicts(scope, view, other_scope, reader, other_clock) {
-                    return Err(conflict(
-                        path,
-                        id,
-                        ClaimKind::Write,
-                        reader,
-                        ClaimKind::Read,
-                    ));
-                }
+            if subtree_covers(path, dir) {
+                search.check_map(&region.reads, ClaimKind::Read);
             }
         }
         for (pattern, region) in &tables.patterns {
-            if !pattern_overlaps_subtree(pattern, path) {
-                continue;
-            }
-            for (&reader, &(other_scope, other_clock)) in &region.reads {
-                if tables.conflicts(scope, view, other_scope, reader, other_clock) {
-                    return Err(conflict(
-                        path,
-                        id,
-                        ClaimKind::Write,
-                        reader,
-                        ClaimKind::Read,
-                    ));
-                }
+            if pattern_overlaps_subtree(pattern, path) {
+                search.check_map(&region.reads, ClaimKind::Read);
             }
         }
-        Ok(())
+        search.finish(path, ClaimKind::Write)
     }
 
     /// Records a checked whole-subtree claim on `path` by `view` of
@@ -292,6 +185,7 @@ impl Claims {
             scope.id,
             Epoch {
                 id: view.id,
+                ordinal: view.ordinal,
                 clock: view.own,
             },
         ));

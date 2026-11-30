@@ -54,10 +54,10 @@ fn prune_dead_scopes(tables: &mut ClaimsTables) {
             .filter(|(scope_id, _)| !dead.contains(scope_id));
         region
             .reads
-            .retain(|_, (scope_id, _)| !dead.contains(scope_id));
+            .retain(|_, (scope_id, _, _)| !dead.contains(scope_id));
         region
             .created
-            .retain(|_, (scope_id, _)| !dead.contains(scope_id));
+            .retain(|_, (scope_id, _, _)| !dead.contains(scope_id));
     };
     for region in tables.paths.values_mut() {
         retain(region);
@@ -103,6 +103,7 @@ fn prune_ordered_epochs(tables: &mut ClaimsTables) {
             .filter(|(_, identity)| identity.refs > 0 && !identity.ended)
             .map(|(&id, identity)| View {
                 id,
+                ordinal: identity.ordinal,
                 own: identity.own,
                 seen: Arc::clone(&identity.seen),
                 forked: identity.forked.clone(),
@@ -148,22 +149,24 @@ fn prune_ordered_epochs(tables: &mut ClaimsTables) {
 /// per-identity counters, so that identity is not necessarily the most
 /// recent.
 fn collapse_ordered(
-    epochs: &mut HashMap<ExecId, (ScopeId, Clock)>,
+    epochs: &mut HashMap<ExecId, (ScopeId, u64, Clock)>,
     ordered: &impl Fn(ScopeId, Epoch) -> bool,
 ) {
     let mut kept: HashMap<ScopeId, Epoch> = HashMap::new();
-    epochs.retain(|&id, &mut (scope_id, clock)| {
-        let epoch = Epoch { id, clock };
+    epochs.retain(|&id, &mut (scope_id, ordinal, clock)| {
+        let epoch = Epoch { id, ordinal, clock };
         if !ordered(scope_id, epoch) {
             return true;
         }
         let latest = kept.entry(scope_id).or_insert(epoch);
-        if epoch.clock > latest.clock {
+        if epoch.clock > latest.clock
+            || (epoch.clock == latest.clock && epoch.ordinal < latest.ordinal)
+        {
             *latest = epoch;
         }
         false
     });
     for (scope_id, epoch) in kept {
-        epochs.insert(epoch.id, (scope_id, Clock::ZERO));
+        epochs.insert(epoch.id, (scope_id, epoch.ordinal, Clock::ZERO));
     }
 }

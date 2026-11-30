@@ -75,10 +75,15 @@ pub(super) struct ScopeInner {
     /// ended through [`Scope::end`] keeps no seen snapshot, only its own
     /// entry and fork record, so a later join of it merges just those.
     pub(super) identities: HashMap<ExecId, Identity>,
+    /// Next deterministic per-scope ordinal, allocated in attach/fork order.
+    next_ordinal: u64,
 }
 
 /// One identity's happens-before state.
 pub(super) struct Identity {
+    /// Deterministic per-scope ordinal (0 for the scope's first identity,
+    /// incremented on each fresh attach or fork).
+    pub(super) ordinal: u64,
     /// The vector clock's shared snapshot: how much of every other
     /// identity's activity the identity has seen, without its own
     /// entry. Children fork this `Arc` read-only, so a fanout shares
@@ -104,8 +109,13 @@ pub(super) struct Identity {
 impl Identity {
     /// A fresh identity holding one reference, its own entry at
     /// [`Clock::FIRST`].
-    fn fresh(seen: Arc<HashMap<ExecId, Clock>>, forked: Option<Arc<ForkEdge>>) -> Identity {
+    fn fresh(
+        ordinal: u64,
+        seen: Arc<HashMap<ExecId, Clock>>,
+        forked: Option<Arc<ForkEdge>>,
+    ) -> Identity {
         Identity {
+            ordinal,
             seen,
             forked,
             own: Clock::FIRST,
@@ -144,6 +154,7 @@ pub(super) struct ForkEdge {
 /// so one check and its record read one epoch.
 pub(super) struct View {
     pub(super) id: ExecId,
+    pub(super) ordinal: u64,
     pub(super) own: Clock,
     pub(super) seen: Arc<HashMap<ExecId, Clock>>,
     pub(super) forked: Option<Arc<ForkEdge>>,
@@ -179,6 +190,7 @@ impl Scope {
             closed: AtomicBool::new(false),
             inner: Mutex::new(ScopeInner {
                 identities: HashMap::new(),
+                next_ordinal: 0,
             }),
         })
     }
@@ -221,15 +233,16 @@ impl Scope {
     pub(super) fn attach(&self, id: ExecId, path: &VfsPath) -> Result<(), VfsError> {
         self.refuse_if_closed(path)?;
         let mut inner = self.lock();
-        match inner.identities.entry(id) {
-            std::collections::hash_map::Entry::Occupied(mut entry) => {
-                entry.get().refuse_if_ended(path)?;
-                entry.get_mut().refs += 1;
-            }
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                entry.insert(Identity::fresh(Arc::new(HashMap::new()), None));
-                self.live.fetch_add(1, Ordering::AcqRel);
-            }
+        if let Some(identity) = inner.identities.get_mut(&id) {
+            identity.refuse_if_ended(path)?;
+            identity.refs += 1;
+        } else {
+            let ordinal = inner.next_ordinal;
+            inner.next_ordinal += 1;
+            inner
+                .identities
+                .insert(id, Identity::fresh(ordinal, Arc::new(HashMap::new()), None));
+            self.live.fetch_add(1, Ordering::AcqRel);
         }
         Ok(())
     }
@@ -249,6 +262,7 @@ impl Scope {
         path: &VfsPath,
     ) -> Result<(), VfsError> {
         let mut inner = self.lock();
+        let ordinal = inner.next_ordinal;
         #[expect(
             clippy::expect_used,
             reason = "a live access's identity stays registered until its scope is dropped"
@@ -259,6 +273,7 @@ impl Scope {
             .expect("a live access's identity is registered");
         parent_identity.refuse_if_ended(path)?;
         let child_identity = Identity::fresh(
+            ordinal,
             Arc::clone(&parent_identity.seen),
             Some(Arc::new(ForkEdge {
                 parent,
@@ -267,6 +282,7 @@ impl Scope {
             })),
         );
         parent_identity.own = parent_identity.own.next();
+        inner.next_ordinal += 1;
         inner.identities.insert(child, child_identity);
         self.live.fetch_add(1, Ordering::AcqRel);
         Ok(())
@@ -333,6 +349,7 @@ impl Scope {
         identity.refuse_if_ended(path)?;
         Ok(View {
             id,
+            ordinal: identity.ordinal,
             own: identity.own,
             seen: Arc::clone(&identity.seen),
             forked: identity.forked.clone(),
@@ -358,6 +375,7 @@ impl ScopeInner {
         };
         let child_view = View {
             id: child,
+            ordinal: child_identity.ordinal,
             own: child_identity.own,
             seen: Arc::clone(&child_identity.seen),
             forked: child_identity.forked.clone(),

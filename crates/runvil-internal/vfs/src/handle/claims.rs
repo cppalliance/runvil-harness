@@ -13,7 +13,7 @@ use crate::path::VfsPath;
 use crate::traits::ExecId;
 
 /// Whether an operation claims read or write intent on its region.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum ClaimKind {
     Read,
     Write,
@@ -28,11 +28,12 @@ impl fmt::Display for ClaimKind {
     }
 }
 
-/// One recorded access: the identity paired with its own clock entry at
-/// that moment.
+/// One recorded access: the identity, its deterministic per-scope ordinal,
+/// and its own clock entry at that moment.
 #[derive(Clone, Copy)]
 pub(super) struct Epoch {
     pub(super) id: ExecId,
+    pub(super) ordinal: u64,
     pub(super) clock: Clock,
 }
 
@@ -50,15 +51,15 @@ pub(super) const PRUNE_AT: usize = 4096;
 /// One region's claims: the last write as a single epoch, reads as the
 /// latest epoch per identity, and may-create writes the same way - the
 /// FastTrack representation, which never stores a full vector clock per
-/// claim. Every claim is tagged with its scope.
+/// claim. Every claim is tagged with its scope and per-scope ordinal.
 #[derive(Default)]
 pub(super) struct RegionClaims {
     /// The last write epoch and its scope.
     pub(super) write: Option<(ScopeId, Epoch)>,
-    /// Read epochs: the latest per identity, tagged by scope.
-    pub(super) reads: HashMap<ExecId, (ScopeId, Clock)>,
-    /// May-create write epochs: the latest per identity, tagged by scope.
-    pub(super) created: HashMap<ExecId, (ScopeId, Clock)>,
+    /// Read epochs: the latest per identity, tagged by scope and ordinal.
+    pub(super) reads: HashMap<ExecId, (ScopeId, u64, Clock)>,
+    /// May-create write epochs: the latest per identity, tagged by scope and ordinal.
+    pub(super) created: HashMap<ExecId, (ScopeId, u64, Clock)>,
 }
 
 pub(super) struct ClaimsTables {
@@ -168,53 +169,18 @@ impl Claims {
         view: &View,
         path: &VfsPath,
     ) -> Result<(), VfsError> {
-        let id = view.id;
+        let mut search = ConflictSearch::new(tables, scope, view);
         if let Some(region) = tables.paths.get(path) {
-            if let Some((other_scope, epoch)) = region.write
-                && tables.conflicts(scope, view, other_scope, epoch.id, epoch.clock)
-            {
-                return Err(conflict(
-                    path,
-                    id,
-                    ClaimKind::Write,
-                    epoch.id,
-                    ClaimKind::Write,
-                ));
-            }
-            for (&other, &(other_scope, other_clock)) in &region.reads {
-                if tables.conflicts(scope, view, other_scope, other, other_clock) {
-                    return Err(conflict(path, id, ClaimKind::Write, other, ClaimKind::Read));
-                }
-            }
+            search.check_epoch(region.write, ClaimKind::Write);
+            search.check_map(&region.reads, ClaimKind::Read);
         }
         if let Some(region) = tables.ancestors.get(path) {
-            for (&other, &(other_scope, other_clock)) in &region.created {
-                if tables.conflicts(scope, view, other_scope, other, other_clock) {
-                    return Err(conflict(
-                        path,
-                        id,
-                        ClaimKind::Write,
-                        other,
-                        ClaimKind::Write,
-                    ));
-                }
-            }
+            search.check_map(&region.created, ClaimKind::Write);
         }
-        Self::check_observers(tables, scope, view, path, path)?;
+        Self::check_observers(&mut search, path);
         for (subtree, region) in &tables.subtrees {
-            if !subtree_covers(subtree, path) {
-                continue;
-            }
-            if let Some((other_scope, epoch)) = region.write
-                && tables.conflicts(scope, view, other_scope, epoch.id, epoch.clock)
-            {
-                return Err(conflict(
-                    path,
-                    id,
-                    ClaimKind::Write,
-                    epoch.id,
-                    ClaimKind::Write,
-                ));
+            if subtree_covers(subtree, path) {
+                search.check_epoch(region.write, ClaimKind::Write);
             }
         }
         for ancestor in may_create(path) {
@@ -225,62 +191,30 @@ impl Claims {
             // observes the entry this write may create under it, and a
             // write or remove of the ancestor itself races with the
             // creation, while another write may create alongside.
-            Self::check_observers(tables, scope, view, path, &ancestor)?;
-            let Some(region) = tables.paths.get(&ancestor) else {
-                continue;
-            };
-            if let Some((other_scope, epoch)) = region.write
-                && tables.conflicts(scope, view, other_scope, epoch.id, epoch.clock)
-            {
-                return Err(conflict(
-                    path,
-                    id,
-                    ClaimKind::Write,
-                    epoch.id,
-                    ClaimKind::Write,
-                ));
-            }
-            for (&other, &(other_scope, other_clock)) in &region.reads {
-                if tables.conflicts(scope, view, other_scope, other, other_clock) {
-                    return Err(conflict(path, id, ClaimKind::Write, other, ClaimKind::Read));
-                }
+            Self::check_observers(&mut search, &ancestor);
+            if let Some(region) = tables.paths.get(&ancestor) {
+                search.check_epoch(region.write, ClaimKind::Write);
+                search.check_map(&region.reads, ClaimKind::Read);
             }
         }
-        Ok(())
+        search.finish(path, ClaimKind::Write)
     }
 
-    /// The checks of a write of `path` by `view` of `scope` that creates
-    /// `entry` (the path itself or an ancestor it may create) against the
-    /// accesses that observe the entry's presence: listings of its parent
-    /// and patterns that match it. Records nothing.
-    fn check_observers(
-        tables: &ClaimsTables,
-        scope: &Scope,
-        view: &View,
-        path: &VfsPath,
-        entry: &VfsPath,
-    ) -> Result<(), VfsError> {
-        let id = view.id;
+    /// The checks of a write that creates `entry` (the path itself or an
+    /// ancestor it may create) against the accesses that observe the entry's
+    /// presence: listings of its parent and patterns that match it. Records
+    /// nothing.
+    fn check_observers(search: &mut ConflictSearch<'_>, entry: &VfsPath) {
         if let Some(parent) = parent_of(entry)
-            && let Some(region) = tables.children.get(&parent)
+            && let Some(region) = search.tables.children.get(&parent)
         {
-            for (&other, &(other_scope, other_clock)) in &region.reads {
-                if tables.conflicts(scope, view, other_scope, other, other_clock) {
-                    return Err(conflict(path, id, ClaimKind::Write, other, ClaimKind::Read));
-                }
+            search.check_map(&region.reads, ClaimKind::Read);
+        }
+        for (pattern, region) in &search.tables.patterns {
+            if pattern_matches_path(pattern, entry) {
+                search.check_map(&region.reads, ClaimKind::Read);
             }
         }
-        for (pattern, region) in &tables.patterns {
-            if !pattern_matches_path(pattern, entry) {
-                continue;
-            }
-            for (&other, &(other_scope, other_clock)) in &region.reads {
-                if tables.conflicts(scope, view, other_scope, other, other_clock) {
-                    return Err(conflict(path, id, ClaimKind::Write, other, ClaimKind::Read));
-                }
-            }
-        }
-        Ok(())
     }
 
     /// Records a checked write of `path` by `view` of `scope`: the last
@@ -298,17 +232,20 @@ impl Claims {
             scope.id,
             Epoch {
                 id: view.id,
+                ordinal: view.ordinal,
                 clock: view.own,
             },
         ));
         region
             .reads
-            .retain(|&other, &mut (other_scope, other_clock)| {
+            .retain(|&other, &mut (other_scope, _, other_clock)| {
                 other_scope != scope.id || other_clock > view.seen_clock(other)
             });
         for ancestor in may_create(path) {
             let region = tables.ancestors.entry(ancestor).or_default();
-            region.created.insert(view.id, (scope.id, view.own));
+            region
+                .created
+                .insert(view.id, (scope.id, view.ordinal, view.own));
         }
     }
 
@@ -338,43 +275,19 @@ impl Claims {
         view: &View,
         path: &VfsPath,
     ) -> Result<(), VfsError> {
-        let id = view.id;
-        if let Some(region) = tables.paths.get(path)
-            && let Some((other_scope, epoch)) = region.write
-            && tables.conflicts(scope, view, other_scope, epoch.id, epoch.clock)
-        {
-            return Err(conflict(
-                path,
-                id,
-                ClaimKind::Read,
-                epoch.id,
-                ClaimKind::Write,
-            ));
+        let mut search = ConflictSearch::new(tables, scope, view);
+        if let Some(region) = tables.paths.get(path) {
+            search.check_epoch(region.write, ClaimKind::Write);
         }
         if let Some(region) = tables.ancestors.get(path) {
-            for (&other, &(other_scope, other_clock)) in &region.created {
-                if tables.conflicts(scope, view, other_scope, other, other_clock) {
-                    return Err(conflict(path, id, ClaimKind::Read, other, ClaimKind::Write));
-                }
-            }
+            search.check_map(&region.created, ClaimKind::Write);
         }
         for (subtree, region) in &tables.subtrees {
-            if !subtree_covers(subtree, path) {
-                continue;
-            }
-            if let Some((other_scope, epoch)) = region.write
-                && tables.conflicts(scope, view, other_scope, epoch.id, epoch.clock)
-            {
-                return Err(conflict(
-                    path,
-                    id,
-                    ClaimKind::Read,
-                    epoch.id,
-                    ClaimKind::Write,
-                ));
+            if subtree_covers(subtree, path) {
+                search.check_epoch(region.write, ClaimKind::Write);
             }
         }
-        Ok(())
+        search.finish(path, ClaimKind::Read)
     }
 
     /// Records a checked read of `path` by `view` of `scope`.
@@ -385,24 +298,109 @@ impl Claims {
         path: &VfsPath,
     ) {
         let region = tables.paths.entry(path.clone()).or_default();
-        region.reads.insert(view.id, (scope.id, view.own));
+        region
+            .reads
+            .insert(view.id, (scope.id, view.ordinal, view.own));
     }
 }
 
-/// The conflict error names the path, both identities, and both claim
-/// kinds: the executor maps it to a fatal run error, and the message is
-/// the whole diagnosis.
-pub(super) fn conflict(
-    path: &VfsPath,
-    id: ExecId,
-    kind: ClaimKind,
-    other: ExecId,
+/// Deterministic winner selected across all conflicting claims checked for
+/// one operation: same-scope conflicts sort ahead of cross-scope ones, then
+/// by smallest per-scope ordinal, clock, and claim kind.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct ConflictPick {
+    cross_scope: bool,
+    other_ordinal: u64,
+    other_clock: Clock,
     other_kind: ClaimKind,
-) -> VfsError {
+}
+
+/// Accumulates conflicting claims across unordered `HashMap` scans so the
+/// reported conflict is independent of map iteration order and process-wide
+/// `ExecId` values.
+pub(super) struct ConflictSearch<'a> {
+    tables: &'a ClaimsTables,
+    scope: &'a Scope,
+    view: &'a View,
+    best: Option<ConflictPick>,
+}
+
+impl<'a> ConflictSearch<'a> {
+    pub(super) fn new(tables: &'a ClaimsTables, scope: &'a Scope, view: &'a View) -> Self {
+        Self {
+            tables,
+            scope,
+            view,
+            best: None,
+        }
+    }
+
+    pub(super) fn check_epoch(&mut self, claim: Option<(ScopeId, Epoch)>, kind: ClaimKind) {
+        if let Some((other_scope, epoch)) = claim {
+            self.check(other_scope, epoch.id, epoch.ordinal, epoch.clock, kind);
+        }
+    }
+
+    pub(super) fn check_map(
+        &mut self,
+        claims: &HashMap<ExecId, (ScopeId, u64, Clock)>,
+        kind: ClaimKind,
+    ) {
+        for (&other, &(other_scope, other_ordinal, other_clock)) in claims {
+            self.check(other_scope, other, other_ordinal, other_clock, kind);
+        }
+    }
+
+    fn check(
+        &mut self,
+        other_scope: ScopeId,
+        other: ExecId,
+        other_ordinal: u64,
+        other_clock: Clock,
+        other_kind: ClaimKind,
+    ) {
+        if !self
+            .tables
+            .conflicts(self.scope, self.view, other_scope, other, other_clock)
+        {
+            return;
+        }
+        let pick = ConflictPick {
+            cross_scope: other_scope != self.scope.id,
+            other_ordinal,
+            other_clock,
+            other_kind,
+        };
+        if self.best.is_none_or(|current| pick < current) {
+            self.best = Some(pick);
+        }
+    }
+
+    pub(super) fn finish(self, path: &VfsPath, kind: ClaimKind) -> Result<(), VfsError> {
+        match self.best {
+            Some(pick) => Err(conflict(path, self.view.ordinal, kind, pick)),
+            None => Ok(()),
+        }
+    }
+}
+
+/// The conflict error names the path, deterministic per-scope ordinals (or
+/// another scope), and both claim kinds so two identical runs in one process
+/// produce identical diagnostics and answer records.
+fn conflict(path: &VfsPath, ordinal: u64, kind: ClaimKind, pick: ConflictPick) -> VfsError {
+    let detail = if pick.cross_scope {
+        format!(
+            "{kind} on {path} by identity #{ordinal} conflicts with a {} claim from another scope",
+            pick.other_kind
+        )
+    } else {
+        format!(
+            "{kind} on {path} by identity #{ordinal} conflicts with a {} claim by identity #{}",
+            pick.other_kind, pick.other_ordinal
+        )
+    };
     VfsError::Conflict {
         path: path.to_string(),
-        detail: format!(
-            "{kind} on {path} by {id:?} conflicts with a {other_kind} claim by {other:?}"
-        ),
+        detail,
     }
 }

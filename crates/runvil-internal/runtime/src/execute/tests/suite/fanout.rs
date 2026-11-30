@@ -120,9 +120,13 @@ fn a_cross_arm_append_terminates_the_run_with_a_determinism_violation() {
         "the violation names the conflicting claim: {text}"
     );
     assert_eq!(
-        text.matches("ExecId(").count(),
+        text.matches("identity #").count(),
         2,
-        "the violation names both arms' identities: {text}"
+        "the violation names both arms' deterministic ordinals: {text}"
+    );
+    assert!(
+        !text.contains("ExecId("),
+        "must not leak process-wide ExecId counter: {text}"
     );
     // The losing arm's append never reached the backend: exactly one arm's
     // line landed.
