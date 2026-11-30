@@ -145,6 +145,31 @@ pub(super) fn library_position(key: &LibraryKey) -> Result<SectionPos> {
     })
 }
 
+/// Resolves `path` for a `require` to its stable library identity and
+/// canonical path from the top, without building or cloning its blocks.
+///
+/// # Errors
+/// Returns a `LuaRuntime` failure when the path is malformed, does not
+/// start with `/`, or names no section.
+pub(super) fn resolve_library_key(prompt: &Prompt, path: &str) -> Result<(LibraryKey, String)> {
+    let pos = section_path::resolve_from_top(path, prompt)?;
+    Ok((library_key(&pos), section_path::path_from_top(prompt, &pos)))
+}
+
+/// Loads the library named by `key` on a `require` cache miss.
+///
+/// # Errors
+/// Returns an `Internal` failure when `key` names no section position or
+/// holds a block kind the Engine cannot run.
+pub(super) fn load_library(prompt: &Prompt, key: &LibraryKey) -> Result<Library> {
+    let pos = library_position(key)?;
+    build_library(
+        found_section(prompt, &pos)?,
+        key.clone(),
+        section_path::path_from_top(prompt, &pos),
+    )
+}
+
 /// Resolves `path` for a `require` and builds the library it names. The
 /// path starts at the top of the prompt, so it names the same library
 /// wherever the `require` is written.
@@ -153,13 +178,10 @@ pub(super) fn library_position(key: &LibraryKey) -> Result<SectionPos> {
 /// Returns a `LuaRuntime` failure when the path is malformed, does not
 /// start with `/`, or names no section, and an `Internal` failure for a
 /// block kind the Engine cannot run.
+#[cfg(test)]
 pub(super) fn resolve_library(prompt: &Prompt, path: &str) -> Result<Library> {
-    let pos = section_path::resolve_from_top(path, prompt)?;
-    build_library(
-        found_section(prompt, &pos)?,
-        library_key(&pos),
-        section_path::path_from_top(prompt, &pos),
-    )
+    let (key, _) = resolve_library_key(prompt, path)?;
+    load_library(prompt, &key)
 }
 
 /// The library `section` makes under `key`, reported by `path`: each Lua

@@ -2,6 +2,7 @@
 
 use std::ffi::c_void;
 use std::num::NonZeroU32;
+use std::sync::Arc;
 
 use mlua::{Function, LightUserData, Lua, LuaOptions, StdLib, Value};
 use runvil_types::error::ErrorCode;
@@ -101,6 +102,30 @@ fn compile_block(lua: &Lua, source: &str, chunk_name: &str) -> mlua::Result<Vec<
     )
 }
 
+/// Shared immutable payload behind [`LuaProgram`].
+#[derive(Debug, PartialEq, Eq)]
+struct LuaProgramInner {
+    source: String,
+    bytecode: Vec<u8>,
+    /// Name the chunk was compiled under: `line {source_line}` for a prompt
+    /// block, which Lua renders in its errors as `[string "{chunk_name}"]`,
+    /// and the explicit name for an internal chunk, which starts with `@`
+    /// and renders as a file path. Mapping finds a chunk's lines by this
+    /// name, so it must be unique among the programs one VM maps through,
+    /// and short enough that Lua keeps it whole: under 45 bytes for a
+    /// prompt block, and at most 59 after the `@` for an internal chunk.
+    chunk_name: String,
+    /// Parser location string that mapped runtime errors name (for example
+    /// ``section `Web Search` epilog``).
+    location: String,
+    /// 1-based line number in the prompt source where this Lua region begins.
+    ///
+    /// A [`NonZeroU32`] so line zero is unrepresentable. Used together with
+    /// chunk-relative line numbers from Lua runtime errors to produce an
+    /// absolute prompt-source line: `source_line + chunk_line - 1`.
+    source_line: NonZeroU32,
+}
+
 /// Compiled Lua 5.5 source that can be loaded into multiple process-local VMs.
 ///
 /// A program retains its original source for diagnostics and stores bytecode
@@ -123,25 +148,7 @@ fn compile_block(lua: &Lua, source: &str, chunk_name: &str) -> mlua::Result<Vec<
 /// retained source.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LuaProgram {
-    source: String,
-    bytecode: Vec<u8>,
-    /// Name the chunk was compiled under: `line {source_line}` for a prompt
-    /// block, which Lua renders in its errors as `[string "{chunk_name}"]`,
-    /// and the explicit name for an internal chunk, which starts with `@`
-    /// and renders as a file path. Mapping finds a chunk's lines by this
-    /// name, so it must be unique among the programs one VM maps through,
-    /// and short enough that Lua keeps it whole: under 45 bytes for a
-    /// prompt block, and at most 59 after the `@` for an internal chunk.
-    chunk_name: String,
-    /// Parser location string that mapped runtime errors name (for example
-    /// ``section `Web Search` epilog``).
-    location: String,
-    /// 1-based line number in the prompt source where this Lua region begins.
-    ///
-    /// A [`NonZeroU32`] so line zero is unrepresentable. Used together with
-    /// chunk-relative line numbers from Lua runtime errors to produce an
-    /// absolute prompt-source line: `source_line + chunk_line - 1`.
-    source_line: NonZeroU32,
+    inner: Arc<LuaProgramInner>,
 }
 
 impl LuaProgram {
@@ -196,11 +203,13 @@ impl LuaProgram {
                 })
             })?;
         Ok(Self {
-            source: source.to_owned(),
-            bytecode,
-            chunk_name,
-            location: location.to_owned(),
-            source_line,
+            inner: Arc::new(LuaProgramInner {
+                source: source.to_owned(),
+                bytecode,
+                chunk_name,
+                location: location.to_owned(),
+                source_line,
+            }),
         })
     }
 
@@ -224,13 +233,13 @@ impl LuaProgram {
     /// Returns the original Lua source retained for diagnostics.
     #[must_use]
     pub fn source(&self) -> &str {
-        &self.source
+        &self.inner.source
     }
 
     /// Returns the 1-based prompt-source line where this Lua region begins.
     #[must_use]
     pub fn source_line(&self) -> NonZeroU32 {
-        self.source_line
+        self.inner.source_line
     }
 
     /// Loads the compiled function into `lua` without executing it.
@@ -246,7 +255,7 @@ impl LuaProgram {
     /// Returns a `LuaRuntime` failure if the VM rejects the internally
     /// compiled bytecode.
     pub fn load(&self, lua: &Lua) -> Result<Function> {
-        lua.load(self.bytecode.as_slice())
+        lua.load(self.inner.bytecode.as_slice())
             .into_function()
             .map_err(error::make_lua_error)
     }
@@ -284,7 +293,7 @@ impl LuaProgram {
     /// Returns a `LuaRuntime` failure if the VM rejects the internally
     /// compiled bytecode.
     pub(crate) fn load_in(&self, lua: &Lua, env: mlua::Table) -> Result<Function> {
-        lua.load(self.bytecode.as_slice())
+        lua.load(self.inner.bytecode.as_slice())
             .set_environment(env)
             .into_function()
             .map_err(error::make_lua_error)
@@ -327,9 +336,9 @@ impl LuaProgram {
             .chain(loaded)
             .map(|program| {
                 (
-                    program.chunk_name.as_str(),
+                    program.inner.chunk_name.as_str(),
                     program.location(),
-                    program.source_line,
+                    program.inner.source_line,
                 )
             })
             .collect();
@@ -351,7 +360,7 @@ impl LuaProgram {
     /// the name mapped runtime errors give this chunk.
     #[must_use]
     pub fn location(&self) -> &str {
-        &self.location
+        &self.inner.location
     }
 
     /// Compiles one of the crate's embedded Lua chunks, with no debug info
@@ -361,11 +370,13 @@ impl LuaProgram {
             .and_then(|lua| compile_chunk(&lua, source, chunk_name, strip))
             .map_err(error::make_lua_error)?;
         Ok(Self {
-            source: source.to_owned(),
-            bytecode,
-            chunk_name: chunk_name.to_owned(),
-            location: chunk_name.to_owned(),
-            source_line: NonZeroU32::MIN,
+            inner: Arc::new(LuaProgramInner {
+                source: source.to_owned(),
+                bytecode,
+                chunk_name: chunk_name.to_owned(),
+                location: chunk_name.to_owned(),
+                source_line: NonZeroU32::MIN,
+            }),
         })
     }
 }
@@ -795,6 +806,17 @@ mod tests {
                 .code,
             ErrorCode::LuaRuntime,
             "an author who raises the same text fails as a runtime error"
+        );
+    }
+
+    #[test]
+    fn cloning_a_lua_program_shares_its_source_and_bytecode_allocation() {
+        let original = compiled("local x = 1\nreturn x", 10);
+        let cloned = original.clone();
+        assert_eq!(original, cloned);
+        assert!(
+            std::ptr::eq(original.source().as_ptr(), cloned.source().as_ptr()),
+            "cloning LuaProgram must share its Arc allocation rather than copying source and bytecode"
         );
     }
 }

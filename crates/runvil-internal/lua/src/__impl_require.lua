@@ -3,8 +3,8 @@
 -- The Engine installs this once per VM. The chunk arguments are Engine
 -- captures, never globals: `resolve(path)` asks the caller's resolver for
 -- the library a path from the top of the prompt names, and returns the
--- library's identity, its path as the Engine prints it, and the library
--- itself; `begin_load(library)` reports the
+-- library's identity and its path as the Engine prints it;
+-- `begin_load(identity)` loads the library on a cache miss, reports the
 -- load's start, loads the library's blocks, marks the library as the one
 -- loading, which makes `jump` refuse, and returns the blocks, their prose
 -- templates, and the prompt lines the templates start on, in order;
@@ -98,7 +98,7 @@ local function run(blocks, templates, lines)
 end
 
 local function require(path)
-  local identity, library_path, library = resolve(path)
+  local identity, library_path = resolve(path)
   local saved = cache[identity]
   if saved == LOADING then raise(cycle(identity, library_path)) end
   if saved ~= nil then return saved end
@@ -108,7 +108,7 @@ local function require(path)
   )
   cache[identity] = LOADING
   loading[#loading + 1] = entry
-  local blocks, templates, lines = begin_load(library)
+  local blocks, templates, lines = begin_load(identity)
   entry.begun = true
   local value = run(blocks, templates, lines)
   cache[identity] = value

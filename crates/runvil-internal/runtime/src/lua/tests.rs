@@ -31,7 +31,9 @@ use runvil_types::untrusted::GuardNonce;
 use serde_json::json;
 
 use crate::execute::section_vm::{SectionVmSetup, VmSeed, setup_section_vm};
-use crate::lua::{Answer, Library, Request, SectionRead, SectionVm, ToolSet, YieldParse};
+use crate::lua::{
+    Answer, Library, LibraryKey, Request, SectionRead, SectionVm, ToolSet, YieldParse,
+};
 use crate::model::ModelSet;
 use crate::test_support::recording::null_emitter;
 use crate::test_support::scenario::{TEST_SEED, test_binding};
@@ -139,12 +141,18 @@ fn set_up_vm(binds: &VmBinds<'_>) -> SectionVm {
             format!("section `{path}` not found"),
         )))
     };
-    let resolve = |path: String| -> std::result::Result<Library, crate::Error> {
+    let resolve = |path: String| -> std::result::Result<(LibraryKey, String), crate::Error> {
         Err(crate::error::make_lua_runtime_error(format!(
             "section `{path}` not found"
         )))
     };
-    setup_section_vm(vm, &setup, read, resolve, |template, _, _| {
+    let load = |key: &LibraryKey| -> std::result::Result<Library, crate::Error> {
+        Err(crate::error::make_lua_runtime_error(format!(
+            "library `{}` not found",
+            key.identity()
+        )))
+    };
+    setup_section_vm(vm, &setup, read, resolve, load, |template, _, _| {
         Ok(template.to_owned())
     })
     .expect("the setup installs")

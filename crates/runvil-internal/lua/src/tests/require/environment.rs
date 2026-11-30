@@ -21,8 +21,12 @@ fn env_vm(vm: TestVm<'_>, entries: Vec<Entry>) -> BuiltVm {
 /// Installs `require` over `entries` on a built VM.
 #[track_caller]
 fn install(vm: &BuiltVm, entries: Vec<Entry>) {
+    let entries = Arc::new(entries);
+    let resolve = test_resolver(Arc::clone(&entries), &Calls::default());
+    let load = test_loader(entries, &Calls::default());
     vm.install_require(
-        resolver(entries, &Calls::default()),
+        resolve,
+        load,
         |template, _, _| Ok(template.to_owned()),
         &null_emitter(),
         TEST_SECTION,

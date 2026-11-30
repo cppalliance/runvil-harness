@@ -154,15 +154,17 @@ impl SectionVm {
     ///
     /// # Errors
     /// Returns a `LuaRuntime` failure if the loader cannot install.
-    pub fn install_require<R, E, P>(
+    pub fn install_require<R, L, E, P>(
         &self,
         resolver: R,
+        loader: L,
         render: P,
         emitter: &Emitter,
         section: &str,
     ) -> Result<()>
     where
-        R: Fn(String) -> std::result::Result<Library, E> + Send + Sync + 'static,
+        R: Fn(String) -> std::result::Result<(LibraryKey, String), E> + Send + Sync + 'static,
+        L: Fn(&LibraryKey) -> std::result::Result<Library, E> + Send + Sync + 'static,
         E: std::error::Error + Send + Sync + 'static,
         P: Fn(&str, Option<NonZeroU32>, ProseState<'_>) -> mlua::Result<String>
             + Send
@@ -172,6 +174,7 @@ impl SectionVm {
         crate::require::install(
             &self.lua,
             resolver,
+            loader,
             render,
             emitter,
             section,

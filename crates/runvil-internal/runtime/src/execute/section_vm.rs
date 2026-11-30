@@ -107,11 +107,12 @@ pub(crate) struct SectionVmSetup<'a> {
 /// yield shims' install, the prelude install (a prelude that fails to
 /// load, as one that calls a tool or the store does, or whose global
 /// collides), or the `require` install.
-pub(crate) fn setup_section_vm<R, L, P>(
+pub(crate) fn setup_section_vm<R, K, L, P>(
     vm: SectionVm<Uninjected>,
     setup: &SectionVmSetup<'_>,
     read: R,
-    resolve: L,
+    resolve: K,
+    load: L,
     render: P,
 ) -> Result<SectionVm>
 where
@@ -119,14 +120,15 @@ where
         + Send
         + Sync
         + 'static,
-    L: Fn(String) -> std::result::Result<Library, Error> + Send + Sync + 'static,
+    K: Fn(String) -> std::result::Result<(LibraryKey, String), Error> + Send + Sync + 'static,
+    L: Fn(&LibraryKey) -> std::result::Result<Library, Error> + Send + Sync + 'static,
     P: Fn(&str, Option<NonZeroU32>, ProseState<'_>) -> mlua::Result<String> + Send + Sync + 'static,
 {
     vm.set_prompt_file(setup.file);
     let mut vm = vm
         .inject_values(setup.args, setup.sys, setup.seed.var, setup.selection)
         .map_err(|failure| failure.teardown(setup.emitter, setup.section_name))?;
-    match install_after_injection(&mut vm, setup, read, resolve, render) {
+    match install_after_injection(&mut vm, setup, read, resolve, load, render) {
         Ok(()) => Ok(vm),
         Err(error) => {
             vm.teardown(setup.emitter, setup.section_name);
@@ -136,11 +138,12 @@ where
 }
 
 /// The setup steps after Engine injection, in [`setup_section_vm`]'s order.
-fn install_after_injection<R, L, P>(
+fn install_after_injection<R, K, L, P>(
     vm: &mut SectionVm,
     setup: &SectionVmSetup<'_>,
     read: R,
-    resolve: L,
+    resolve: K,
+    load: L,
     render: P,
 ) -> Result<()>
 where
@@ -148,7 +151,8 @@ where
         + Send
         + Sync
         + 'static,
-    L: Fn(String) -> std::result::Result<Library, Error> + Send + Sync + 'static,
+    K: Fn(String) -> std::result::Result<(LibraryKey, String), Error> + Send + Sync + 'static,
+    L: Fn(&LibraryKey) -> std::result::Result<Library, Error> + Send + Sync + 'static,
     P: Fn(&str, Option<NonZeroU32>, ProseState<'_>) -> mlua::Result<String> + Send + Sync + 'static,
 {
     vm.install_engine_globals(setup.emitter, setup.section_name)?;
@@ -164,7 +168,7 @@ where
     crate::lua::install_preludes(vm.lua(), setup.preludes)?;
     // `require` follows the preludes, so a prelude that calls it while it
     // installs finds none.
-    vm.install_require(resolve, render, setup.emitter, setup.section_name)?;
+    vm.install_require(resolve, load, render, setup.emitter, setup.section_name)?;
     #[cfg(test)]
     if setup.raw_shims {
         runvil_lua::test_support::install_model_tool_call_shim(vm.lua())?;

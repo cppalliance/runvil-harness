@@ -1070,8 +1070,14 @@ fn an_installed_require_is_runvils_and_loads_no_module() {
     let vm = TestVm::new().shims().build();
     vm.install_require(
         |path| {
-            Err::<Library, _>(crate::make_lua_runtime_error(format!(
+            Err::<(LibraryKey, String), _>(crate::make_lua_runtime_error(format!(
                 "section `{path}` not found"
+            )))
+        },
+        |key| {
+            Err::<Library, _>(crate::make_lua_runtime_error(format!(
+                "library `{}` not found",
+                key.identity()
             )))
         },
         |template, _, _| Ok(template.to_owned()),
@@ -1419,8 +1425,14 @@ fn an_argument_error_names_a_stock_function_by_its_stock_name_alone() {
     let vm = TestVm::new().shims().build();
     vm.install_require(
         |path| {
-            Err::<Library, _>(crate::make_lua_runtime_error(format!(
+            Err::<(LibraryKey, String), _>(crate::make_lua_runtime_error(format!(
                 "section `{path}` not found"
+            )))
+        },
+        |key| {
+            Err::<Library, _>(crate::make_lua_runtime_error(format!(
+                "library `{}` not found",
+                key.identity()
             )))
         },
         |template, _, _| Ok(template.to_owned()),

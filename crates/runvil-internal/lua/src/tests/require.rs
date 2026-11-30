@@ -44,14 +44,14 @@ fn library(identity: &str, path: &str, sources: &[&str]) -> Library {
     }
 }
 
-/// A resolver over fixed entries that records every call. A path resolves
-/// to the entry written the same way; any other names no section.
-fn resolver(
-    entries: Vec<Entry>,
+/// A resolver over fixed entries that records every path queried. A path
+/// resolves to the entry written the same way; any other names no section.
+fn test_resolver(
+    entries: Arc<Vec<Entry>>,
     calls: &Calls,
-) -> impl Fn(String) -> Result<Library> + Send + Sync + 'static {
+) -> impl Fn(String) -> Result<(LibraryKey, String)> + Send + Sync + 'static {
     let calls = Arc::clone(calls);
-    move |path| {
+    move |path: String| {
         calls
             .lock()
             .expect("the calls lock must not be poisoned")
@@ -59,8 +59,29 @@ fn resolver(
         entries
             .iter()
             .find(|(written, _)| *written == path)
-            .map(|(_, library)| library.clone())
+            .map(|(_, library)| (library.key.clone(), library.path.clone()))
             .ok_or_else(|| crate::make_lua_runtime_error(format!("section `{path}` not found")))
+    }
+}
+
+/// A loader over fixed entries that records every library identity loaded.
+fn test_loader(
+    entries: Arc<Vec<Entry>>,
+    loads: &Calls,
+) -> impl Fn(&LibraryKey) -> Result<Library> + Send + Sync + 'static {
+    let loads = Arc::clone(loads);
+    move |key: &LibraryKey| {
+        loads
+            .lock()
+            .expect("the loads lock must not be poisoned")
+            .push(key.identity().to_owned());
+        entries
+            .iter()
+            .find(|(_, library)| &library.key == key)
+            .map(|(_, library)| library.clone())
+            .ok_or_else(|| {
+                crate::make_lua_runtime_error(format!("library `{}` not found", key.identity()))
+            })
     }
 }
 
@@ -79,8 +100,12 @@ where
     P: Fn(&str, Option<NonZeroU32>, ProseState<'_>) -> mlua::Result<String> + Send + Sync + 'static,
 {
     let calls = Calls::default();
+    let loads = Calls::default();
+    let entries = Arc::new(entries);
+    let resolve = test_resolver(Arc::clone(&entries), &calls);
+    let load = test_loader(entries, &loads);
     let vm = TestVm::new().shims().build();
-    vm.install_require(resolver(entries, &calls), render, emitter, TEST_SECTION)
+    vm.install_require(resolve, load, render, emitter, TEST_SECTION)
         .expect("require must install");
     (vm, calls)
 }
@@ -553,5 +578,42 @@ fn a_suspending_library_call_yields_from_the_callers_coroutine() {
     assert!(
         matches!(step, CoroStep::Done(LuaBlockResult::Returned(Some(ref text))) if text == "worker said hi"),
         "the load must finish and the block return, got {step:?}"
+    );
+}
+
+#[test]
+fn cached_require_calls_load_only_once_while_resolving_each_path() {
+    let calls = Calls::default();
+    let loads = Calls::default();
+    let lib = library("lib", "/lib", &["return { ok = true }"]);
+    let entries = Arc::new(vec![("/lib", lib.clone()), (" / lib ", lib)]);
+    let resolve = test_resolver(Arc::clone(&entries), &calls);
+    let load = test_loader(entries, &loads);
+    let vm = TestVm::new().shims().build();
+    vm.install_require(
+        resolve,
+        load,
+        |template, _, _| Ok(template.to_owned()),
+        &null_emitter(),
+        TEST_SECTION,
+    )
+    .expect("require must install");
+    let same = returned(
+        &vm,
+        "local a = require '/lib'\n\
+         local b = require ' / lib '\n\
+         local c = require '/lib'\n\
+         return tostring(a == b and b == c and a.ok)",
+    );
+    assert_eq!(same.as_deref(), Some("true"));
+    assert_eq!(
+        *calls.lock().expect("the calls lock must not be poisoned"),
+        ["/lib", " / lib ", "/lib"],
+        "resolve runs for each require call"
+    );
+    assert_eq!(
+        *loads.lock().expect("the loads lock must not be poisoned"),
+        ["lib"],
+        "load runs only once on the initial cache miss"
     );
 }

@@ -192,6 +192,7 @@ impl SectionContext {
             .report(section.name(), event_lifecycle::SECTION_STARTED);
         let vm = limited_vm(ctx, section.name(), section_id)?;
         let resolve = library_resolver(Arc::clone(ctx.prompt()));
+        let load = library_loader(Arc::clone(ctx.prompt()));
         let render = prose_renderer(ctx, seed.item.clone());
         // The `prompt` reads resolve from the section, or from the library
         // whose code makes the read; the suspending calls (`call`,
@@ -214,7 +215,7 @@ impl SectionContext {
         );
         // Setup runs on the bare VM and tears it down itself on failure:
         // the frame does not exist yet, so its `Drop` cannot own this path.
-        let vm = section_vm::setup_section_vm(vm, &setup, read, resolve, render)?;
+        let vm = section_vm::setup_section_vm(vm, &setup, read, resolve, load, render)?;
         // The live frame: not yet completed, with no tool-call counts and
         // no open adhoc call.
         Ok(Self {
@@ -352,11 +353,20 @@ fn live_vm(vm: Option<&SectionVm>) -> &SectionVm {
 }
 
 /// The resolver behind a frame's `require`: each path resolves from the
-/// top of `prompt`, so every frame's resolver is the same.
+/// top of `prompt` to its library key and canonical path without cloning
+/// block data.
 fn library_resolver(
     prompt: Arc<Prompt>,
-) -> impl Fn(String) -> Result<Library> + Send + Sync + 'static {
-    move |path: String| walk_target::resolve_library(&prompt, &path)
+) -> impl Fn(String) -> Result<(LibraryKey, String)> + Send + Sync + 'static {
+    move |path: String| walk_target::resolve_library_key(&prompt, &path)
+}
+
+/// The loader behind a frame's `require`: builds the [`Library`] for a key
+/// only on a cache miss.
+fn library_loader(
+    prompt: Arc<Prompt>,
+) -> impl Fn(&LibraryKey) -> Result<Library> + Send + Sync + 'static {
+    move |key: &LibraryKey| walk_target::load_library(&prompt, key)
 }
 
 /// Builds the section VM for `name` over the sets of the chain's prompt,
