@@ -194,3 +194,70 @@ fn the_list_runs_under_the_hardened_section_sandbox() {
         json!([{ "role": "system", "content": "s" }, { "role": "user", "content": "u" }])
     );
 }
+
+#[test]
+fn dot_call_on_messages_with_wrong_userdata_classifies_as_lua_not_internal() {
+    let vm = TestVm::new().shims().build();
+    let (ok, kind): (bool, String) = vm.eval(
+        "messages:user('hi')\n\
+         local ok, err = pcall(function() messages.append(messages[1]) end)\n\
+         return ok, err.kind",
+    );
+    assert!(!ok, "dot-call with a record view must fail");
+    assert_eq!(
+        kind, "lua",
+        "UserDataTypeMismatch from dot-vs-colon mistake must classify as lua, not internal"
+    );
+    vm.teardown();
+}
+
+#[test]
+fn memory_error_during_messages_append_is_not_wrapped_as_json_validation() {
+    let vm = TestVm::new().shims().build();
+    // Pre-compile the call over a `var` view so `data_of` must allocate Lua
+    // tables to materialize the view, hitting `MemoryError` inside `data_of`.
+    let append: mlua::Function = vm
+        .lua()
+        .load(
+            "local big = { role = 'user', content = 'x', meta = {} }\n\
+             for i = 1, 50 do big.meta['k' .. i] = { a = i, b = 'val' } end\n\
+             var.big = big\n\
+             local view = var.big\n\
+             local fn = messages.append\n\
+             return function() fn(messages, view) end",
+        )
+        .eval()
+        .expect("append closure builds");
+    let lua = vm.lua();
+    let mut wrapped = false;
+    let mut saw_memory = false;
+    for headroom in (0..8192).step_by(32) {
+        lua.gc_collect().unwrap();
+        let limit = lua.used_memory() + headroom;
+        lua.set_memory_limit(limit).unwrap();
+        let outcome = append.call::<()>(());
+        lua.set_memory_limit(0).unwrap();
+        match outcome {
+            Ok(()) => break,
+            Err(err) => {
+                let text = err.to_string();
+                if text.contains("must be a JSON-representable message table") {
+                    wrapped = true;
+                    break;
+                }
+                if text.contains("not enough memory") || text.contains("memory error") {
+                    saw_memory = true;
+                }
+            }
+        }
+    }
+    assert!(
+        !wrapped,
+        "MemoryError inside data_of must not be wrapped as a JSON validation error"
+    );
+    assert!(
+        saw_memory,
+        "tight heap headroom should trigger a MemoryError during messages:append"
+    );
+    vm.teardown();
+}

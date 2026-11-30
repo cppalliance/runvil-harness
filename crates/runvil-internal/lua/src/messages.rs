@@ -366,22 +366,26 @@ fn handle(this: &AnyUserData) -> mlua::Result<MessageList> {
     Ok(this.borrow::<MessageList>()?.clone())
 }
 
-/// One Lua value in its JSON form, or why it has none. A view inside the
-/// value is read as the table it stands for.
-fn json(lua: &Lua, value: Value) -> std::result::Result<Json, String> {
+/// One Lua value in its JSON form. A `DeserializeError` (non-JSON data,
+/// gap, cycle, or size limit) is wrapped through `wrap_deserialize`; every
+/// other `mlua` error (such as `MemoryError` or a cancel abort) propagates
+/// untouched. A view inside the value is read as the table it stands for.
+fn json(
+    lua: &Lua,
+    value: Value,
+    wrap_deserialize: impl FnOnce(String) -> String,
+) -> mlua::Result<Json> {
     data_of(lua, value).map_err(|error| match error {
-        mlua::Error::DeserializeError(reason) => reason,
-        other => other.to_string(),
+        mlua::Error::DeserializeError(reason) => author_refusal(wrap_deserialize(reason)),
+        other => other,
     })
 }
 
 /// A whole record given to `append` or `replace`, in its JSON form, for
 /// the position `index` it takes.
 fn record_json(lua: &Lua, index: usize, value: Value) -> mlua::Result<Json> {
-    json(lua, value).map_err(|reason| {
-        author_refusal(format!(
-            "messages[{index}] must be a JSON-representable message table: {reason}"
-        ))
+    json(lua, value, |reason| {
+        format!("messages[{index}] must be a JSON-representable message table: {reason}")
     })
 }
 
@@ -414,10 +418,8 @@ fn build<const N: usize>(
     entry.insert("role".to_owned(), Json::from(role.as_str()));
     for (name, value) in fields {
         if !value.is_nil() {
-            let value = json(lua, value).map_err(|reason| {
-                author_refusal(format!(
-                    "messages[{index}] {name} must be JSON-representable: {reason}"
-                ))
+            let value = json(lua, value, |reason| {
+                format!("messages[{index}] {name} must be JSON-representable: {reason}")
             })?;
             entry.insert(name.to_owned(), value);
         }

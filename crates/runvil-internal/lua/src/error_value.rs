@@ -767,6 +767,7 @@ fn classified(lua: &Lua, error: &mlua::Error) -> Error {
             | mlua::Error::MemoryError(_)
             | mlua::Error::BadArgument { .. }
             | mlua::Error::FromLuaConversionError { .. }
+            | mlua::Error::UserDataTypeMismatch
             | mlua::Error::SerializeError(_)
             | mlua::Error::DeserializeError(_)
             | mlua::Error::ExternalError(_)) => {
