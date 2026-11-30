@@ -465,7 +465,7 @@ The Pack refuses the legacy `sse` type and `headers` that set `accept`, `Mcp-Ses
 
 A value in an entry's `env` or `headers` is often a secret. Each refusal reason, log line, `Debug` output, and tool error of the Pack may name a key and omits the value. The Pack leaves the values out because a reason appears in the notice of a refusal, and a secret inside it would appear there too.
 
-The Pack uses `rmcp`'s own HTTP client, which refuses redirects, so the client sends the configured headers to the configured server only. A case is still open: `rmcp`'s own logs can name a URL that contains an expanded variable.
+The Pack wraps `rmcp`'s Streamable HTTP transport with a no-redirect `reqwest::Client` adapter that strips request URLs from `reqwest` errors before they reach `rmcp`'s logs, and cancels in-flight startup requests and SSE streams when the startup deadline expires or the server drops.
 
 ### `user` marks a prompt that needs a person
 
