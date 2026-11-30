@@ -43,7 +43,6 @@
 //! Pack its id's first segment names, so a call reaches such a tool as it
 //! reaches a catalog tool.
 
-use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -64,6 +63,7 @@ use runvil_plugin::{
 };
 use serde_json::Value;
 
+use crate::effect_loop::panic_message;
 use crate::packs_builtin::{BUILTIN, builtin, builtin_id};
 use crate::performers::ToolPerformer;
 
@@ -219,18 +219,25 @@ impl Packs {
     ///
     /// A Pack whose factory refuses or panics, or whose `ready` fails, is
     /// unavailable to this run, with the reason, and so is `runvil/user`
-    /// when `has_user` is false. A cancel ends the wait, and each Pack is
-    /// snapshotted as it stands.
+    /// when `has_user` is false. Returns `None` when `cancel` fires before
+    /// or during the ready wait, dropping the Pack instances without
+    /// calling `Pack::tools()`.
     pub(crate) async fn snapshot(
         &self,
         prompt: &Prompt,
         has_user: bool,
         cancel: &CancelHandle,
-    ) -> RunPacks {
+    ) -> Option<RunPacks> {
+        if cancel.is_canceled() {
+            return None;
+        }
         let picked = self.pick(prompt);
         let made = self.make(&picked, has_user);
-        let failures = wait_ready(&made, cancel).await;
-        RunPacks::snapshot(made, failures, picked.unresolved)
+        let failures = wait_ready(&made, cancel).await?;
+        if cancel.is_canceled() {
+            return None;
+        }
+        Some(RunPacks::snapshot(made, failures, picked.unresolved))
     }
 
     /// Picks the Packs a run of `prompt` holds: every installed Pack, the
@@ -418,23 +425,14 @@ fn new_pack(factory: &dyn PackFactory, installed: &Installed) -> Result<Arc<dyn 
     }
 }
 
-/// A panic payload's message, when it carries one.
-fn panic_message(payload: &(dyn Any + Send)) -> &str {
-    payload
-        .downcast_ref::<&str>()
-        .copied()
-        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
-        .unwrap_or("a panic with no message")
-}
-
 /// Waits until the `ready` of each instance in `made` resolves, polling
 /// them together, and returns the reason of each one that will not be
-/// ready, by FQN. A Pack the run could not make is never waited on.
-///
-/// A cancel on `cancel` ends the wait with no failures, so each Pack is
-/// snapshotted as it stands, and a run canceled here ends canceled
-/// whatever the snapshot holds.
-async fn wait_ready(made: &[Made<'_>], cancel: &CancelHandle) -> BTreeMap<&'static str, String> {
+/// ready, by FQN, or `None` when `cancel` fires. A Pack the run could not
+/// make is never waited on.
+async fn wait_ready(
+    made: &[Made<'_>],
+    cancel: &CancelHandle,
+) -> Option<BTreeMap<&'static str, String>> {
     let waits = made.iter().filter_map(|made| {
         let pack = made.pack.as_ref().ok()?;
         // A Pack's `ready` must not panic, and one that does leaves only
@@ -464,19 +462,26 @@ async fn wait_ready(made: &[Made<'_>], cancel: &CancelHandle) -> BTreeMap<&'stat
     // The cancel arm is polled first, so a run canceled already does not
     // wait.
     match select(cancel.canceled(), joined).await {
-        Either::Left(((), _)) => BTreeMap::new(),
-        Either::Right((results, _)) => results
-            .into_iter()
-            .filter_map(|(fqn, result)| {
-                let error = result.err()?;
-                tracing::warn!(
-                    fqn,
-                    %error,
-                    "Pack will not be ready; this run treats it as unavailable"
-                );
-                Some((fqn, error.to_string()))
-            })
-            .collect(),
+        Either::Left(((), _)) => None,
+        Either::Right((results, _)) => {
+            if cancel.is_canceled() {
+                return None;
+            }
+            Some(
+                results
+                    .into_iter()
+                    .filter_map(|(fqn, result)| {
+                        let error = result.err()?;
+                        tracing::warn!(
+                            fqn,
+                            %error,
+                            "Pack will not be ready; this run treats it as unavailable"
+                        );
+                        Some((fqn, error.to_string()))
+                    })
+                    .collect(),
+            )
+        }
     }
 }
 

@@ -124,7 +124,7 @@ The Engine derives the nonce of the untrusted-output envelope from the seed, and
 
 Before the first step the Harness creates the run's Pack instances and awaits every instance's `ready` together, until all resolve or the Host cancels the run. Each Pack bounds its own `ready`, because a timeout in the Harness would be a policy that belongs to each Pack. `ready` is a method of the Rust trait `Pack`, and its default resolves at once. The C contract omits a readiness call, so a Pack of a contract Plugin is ready when `RV_PACK_NEW` returns, and the Packs that ship keep the default.
 
-The run's first step checks the run's requirements. For a shortfall, such as a Pack whose factory refused this run, it ends the run with a `RequirementsUnmet` error that lists every gap. When the cancel flag is set, the step ends the run with the canceled error. A cancel that ends the wait early leaves a Pack that is still starting with no tools, and the check would otherwise end a canceled run as refused. [The Engine](engine.md) lists the checks.
+The run's first step checks the run's requirements. For a shortfall, such as a Pack whose factory refused this run, it ends the run with a `RequirementsUnmet` error that lists every gap. A cancel raised before or during the `ready` wait ends the run canceled before the Engine starts, dropping the Pack instances without calling `tools` and keeping any queued early messages in `unread`, the same way a cancel during model resolution does. [The Engine](engine.md) lists the checks.
 
 ## 3. The effect loop
 

@@ -315,3 +315,211 @@ async fn a_run_over_the_offline_broker_binds_no_model_and_fails_a_round_where_th
         "no round reaches the broker"
     );
 }
+
+struct PanickingCatalogBroker {
+    in_future: bool,
+}
+
+impl harness_runner::performers::InferenceBroker for PanickingCatalogBroker {
+    fn models(
+        &self,
+    ) -> runvil_engine::BoxFuture<'static, Result<runvil_engine::model::ModelCatalog, Error>> {
+        assert!(self.in_future, "models panicked synchronously");
+        Box::pin(async {
+            panic!("models panicked while polled");
+        })
+    }
+
+    fn supports_streaming(&self) -> bool {
+        false
+    }
+
+    fn chat(
+        &self,
+        binding: runvil_engine::model::ModelBinding,
+        messages: Vec<runvil_engine::model::Message>,
+        tools: Vec<runvil_engine::model::ToolSchema>,
+        options: runvil_engine::model::CompletionOptions,
+        round: runvil_engine::effect::Round,
+        on_piece: Option<harness_runner::performers::PieceSink>,
+    ) -> runvil_engine::BoxFuture<'static, Result<Box<Completion>, Error>> {
+        OfflineBroker.chat(binding, messages, tools, options, round, on_piece)
+    }
+}
+
+#[tokio::test]
+async fn a_panicking_broker_models_closes_the_begun_run_and_returns_unread() {
+    for in_future in [false, true] {
+        let recorder = Arc::new(MemoryRecorder::new());
+        let setup = RunSetup::new(
+            recorder.clone(),
+            PanickingCatalogBroker { in_future },
+            PendingTimer::default(),
+        );
+        let harness = harness_with(PLAIN, setup);
+        let control = harness.control();
+        assert!(control.send("early".to_owned()));
+
+        let report = harness
+            .run()
+            .await
+            .expect("a panicking broker::models is reported, not unwound");
+        assert_eq!(
+            report.result.as_ref().map_err(|error| error.code),
+            Err(ErrorCode::Internal),
+            "in_future={in_future}"
+        );
+        assert_eq!(
+            recorder.result(report.run_id),
+            Some(report.result),
+            "the recorder closes the begun run"
+        );
+        assert_eq!(report.unread, ["early"]);
+    }
+}
+
+struct SendsInEndRunRecorder {
+    inner: Arc<MemoryRecorder>,
+    control: std::sync::OnceLock<harness_runner::RunControl>,
+    late_accepted: std::sync::atomic::AtomicBool,
+}
+
+impl harness_runner::recorder::RunRecorder for SendsInEndRunRecorder {
+    fn begin_run(
+        &self,
+        meta: harness_runner::recorder::RunMeta,
+    ) -> runvil_engine::BoxFuture<'_, Result<RunId, Error>> {
+        self.inner.begin_run(meta)
+    }
+
+    fn append(
+        &self,
+        run: RunId,
+        record: harness_runner::recorder::Record,
+    ) -> runvil_engine::BoxFuture<'_, Result<(), Error>> {
+        self.inner.append(run, record)
+    }
+
+    fn end_run(
+        &self,
+        run: RunId,
+        result: Result<String, Error>,
+    ) -> runvil_engine::BoxFuture<'_, Result<(), Error>> {
+        if let Some(control) = self.control.get() {
+            let accepted = control.send("late".to_owned());
+            self.late_accepted.store(accepted, Ordering::SeqCst);
+        }
+        self.inner.end_run(run, result)
+    }
+}
+
+#[tokio::test]
+async fn early_end_run_closes_the_send_queue_before_recording_the_end() {
+    let recorder = Arc::new(SendsInEndRunRecorder {
+        inner: Arc::new(MemoryRecorder::new()),
+        control: std::sync::OnceLock::new(),
+        late_accepted: std::sync::atomic::AtomicBool::new(true),
+    });
+    let setup = RunSetup::new(
+        recorder.clone(),
+        ScriptedBroker::replying(),
+        PendingTimer::default(),
+    );
+    let harness = harness_with(PLAIN, setup);
+    let control = harness.control();
+    let _ = recorder.control.set(control.clone());
+    control.cancel();
+
+    let report = harness.run().await.expect("canceled run is reported");
+    assert!(report.result.as_ref().is_err_and(Error::is_canceled));
+    assert!(
+        !recorder.late_accepted.load(Ordering::SeqCst),
+        "send queue must close before end_run runs"
+    );
+    assert!(report.unread.is_empty());
+}
+
+struct FactRecorder {
+    fail_begin: bool,
+}
+
+impl harness_runner::recorder::RunRecorder for FactRecorder {
+    fn begin_run(
+        &self,
+        _meta: harness_runner::recorder::RunMeta,
+    ) -> runvil_engine::BoxFuture<'_, Result<RunId, Error>> {
+        let fail_begin = self.fail_begin;
+        Box::pin(async move {
+            if fail_begin {
+                let mut error = Error::new(
+                    ErrorCode::RecorderFailed,
+                    "begin refused",
+                    ErrorCode::RecorderFailed.prose(),
+                );
+                error.facts.insert(ErrorFact::Run, 99.into());
+                return Err(error);
+            }
+            Ok(RunId::from_raw(7))
+        })
+    }
+
+    fn append(
+        &self,
+        _run: RunId,
+        _record: harness_runner::recorder::Record,
+    ) -> runvil_engine::BoxFuture<'_, Result<(), Error>> {
+        Box::pin(async {
+            let mut error = Error::new(ErrorCode::Io, "disk full", ErrorCode::Io.prose());
+            error.facts.insert(ErrorFact::Path, "/var/runs.db".into());
+            Err(error)
+        })
+    }
+
+    fn end_run(
+        &self,
+        _run: RunId,
+        _result: Result<String, Error>,
+    ) -> runvil_engine::BoxFuture<'_, Result<(), Error>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+#[tokio::test]
+async fn recorder_refusals_keep_non_recorder_facts_and_strip_stray_run_on_begin() {
+    let append_err = harness_with(
+        STORES,
+        RunSetup::new(
+            Arc::new(FactRecorder { fail_begin: false }),
+            ScriptedBroker::replying(),
+            PendingTimer::default(),
+        ),
+    )
+    .run()
+    .await
+    .expect_err("append refusal is returned");
+    assert_eq!(append_err.code, ErrorCode::RecorderFailed);
+    assert_eq!(run_of(&append_err), Some(RunId::from_raw(7)));
+    assert_eq!(
+        append_err.facts.get(&ErrorFact::Path),
+        Some(&serde_json::json!("/var/runs.db")),
+        "facts from non-RecorderFailed errors survive wrapping"
+    );
+
+    let begin_err = harness_with(
+        STORES,
+        RunSetup::new(
+            Arc::new(FactRecorder { fail_begin: true }),
+            ScriptedBroker::replying(),
+            PendingTimer::default(),
+        ),
+    )
+    .run()
+    .await
+    .expect_err("begin_run refusal is returned");
+    assert_eq!(begin_err.code, ErrorCode::RecorderFailed);
+    assert_eq!(
+        run_of(&begin_err),
+        None,
+        "begin_run refusal must not carry a stray Run fact"
+    );
+}

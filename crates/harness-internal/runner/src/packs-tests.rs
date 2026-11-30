@@ -231,6 +231,7 @@ fn begin(host: &Packs, failures: BTreeMap<&'static str, String>, prompt: &Prompt
 fn snapshot(host: &Packs, prompt: &Prompt) -> Option<RunPacks> {
     host.snapshot(prompt, false, &CancelHandle::new())
         .now_or_never()
+        .flatten()
 }
 
 /// The ids in `run`'s catalog, in catalog order.

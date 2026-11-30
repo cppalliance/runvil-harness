@@ -64,11 +64,14 @@ pub(crate) fn is_refusal(error: &Error) -> bool {
 /// A recorder's refusal of a write for run `run`: `RecorderFailed` with
 /// the run's `Run` fact, the refusal built with [`make_recorder_error`] when
 /// the recorder returned another code.
-pub(crate) fn refused(run: RunId, error: Error) -> Error {
+pub(crate) fn refused(run: RunId, mut error: Error) -> Error {
     let mut error = if is_refusal(&error) {
         error
     } else {
-        make_recorder_error(error)
+        let facts = std::mem::take(&mut error.facts);
+        let mut wrapped = make_recorder_error(error);
+        wrapped.facts = facts;
+        wrapped
     };
     error.facts.insert(ErrorFact::Run, run.get().into());
     error

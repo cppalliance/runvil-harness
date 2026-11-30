@@ -37,6 +37,8 @@ struct Startup {
     phase: watch::Receiver<Phase>,
     /// Notified when the Harness first polls the Pack's `ready`.
     asked: Notify,
+    /// Number of times `Pack::tools()` was called.
+    tools_calls: std::sync::atomic::AtomicUsize,
 }
 
 /// One [`Starting`] Pack's sender that moves its startup, beside the
@@ -92,6 +94,9 @@ fn starting(startup: Arc<Startup>) -> impl PackFactory {
 
 impl Pack for Starting {
     fn tools(&self) -> Vec<ToolInfo> {
+        self.startup
+            .tools_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         match *self.startup.phase.borrow() {
             Phase::Starting => Vec::new(),
             Phase::Ready | Phase::Failed(_) => self.echo.tools(),
@@ -138,6 +143,7 @@ fn starting_host(fqns: &[&'static str], phase: Phase) -> (Arc<Host>, Vec<Startup
         let startup = Arc::new(Startup {
             phase: watched,
             asked: Notify::new(),
+            tools_calls: std::sync::atomic::AtomicUsize::new(0),
         });
         packs
             .insert(PackInfo::new(fqn), starting(Arc::clone(&startup)))
@@ -448,4 +454,81 @@ async fn a_pack_that_keeps_the_default_ready_is_ready_at_once_and_serves_the_run
         "hi",
         "its tools reach the run as before"
     );
+}
+
+#[derive(Debug)]
+struct RefusingAcquireVfs;
+
+impl runvil_engine::vfs::Vfs for RefusingAcquireVfs {
+    fn acquire(
+        &mut self,
+        _ctx: &runvil_engine::vfs::AcquireContext,
+    ) -> Result<Box<dyn runvil_engine::vfs::VfsAccess>, runvil_engine::vfs::VfsError> {
+        Err(runvil_engine::vfs::VfsError::PermissionDenied {
+            path: "/".to_owned(),
+            reason: "acquire refused".to_owned(),
+        })
+    }
+
+    fn release(
+        &mut self,
+        _id: runvil_engine::vfs::ExecId,
+    ) -> Result<(), runvil_engine::vfs::VfsError> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_cancel_during_ready_skips_tools_records_nothing_and_keeps_early_sends_unread() {
+    let (host, _moves, startup) = slow_host(Phase::Starting);
+    let recorder = recorder();
+    let harness = launch(host, CALLS_SLOW, setup_over(&recorder));
+    let control = harness.control();
+    assert!(control.send("early".to_owned()));
+    let (report, ()) = tokio::time::timeout(PATIENCE, async {
+        tokio::join!(harness.run(), async {
+            startup.asked.notified().await;
+            control.cancel();
+        })
+    })
+    .await
+    .expect("the cancel ends the wait");
+
+    let report = report.expect("a canceled run is reported");
+    crate::support::assert_canceled(&report.result);
+    assert_eq!(recorder.result(report.run_id), Some(report.result));
+    assert_no_records(&recorder, report.run_id);
+    assert_eq!(report.unread, ["early"]);
+    assert_eq!(
+        startup
+            .tools_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "tools() must not run on unready packs after cancel"
+    );
+}
+
+#[tokio::test]
+async fn a_cancel_during_ready_with_failing_vfs_acquire_stays_canceled() {
+    let (host, _moves, startup) = slow_host(Phase::Starting);
+    let recorder = recorder();
+    let vfs = runvil_engine::vfs::VfsRef::builder()
+        .mount("/", RefusingAcquireVfs)
+        .build();
+    let setup = setup_over(&recorder).vfs(vfs);
+    let harness = launch(host, CALLS_SLOW, setup);
+    let control = harness.control();
+    let (report, ()) = tokio::time::timeout(PATIENCE, async {
+        tokio::join!(harness.run(), async {
+            startup.asked.notified().await;
+            control.cancel();
+        })
+    })
+    .await
+    .expect("the cancel ends the wait");
+
+    let report = report.expect("a canceled run is reported");
+    crate::support::assert_canceled(&report.result);
+    assert_eq!(recorder.result(report.run_id), Some(report.result));
+    assert_no_records(&recorder, report.run_id);
 }

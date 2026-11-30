@@ -79,3 +79,50 @@ async fn a_selection_the_list_lacks_is_an_unmet_requirement_naming_the_selection
         Some(&json!("model_absent"))
     );
 }
+
+/// Panics either synchronously in `models()` or when the returned future is
+/// polled.
+struct PanickingModelsBroker {
+    in_future: bool,
+}
+
+impl InferenceBroker for PanickingModelsBroker {
+    fn models(&self) -> BoxFuture<'static, Result<ModelCatalog, Error>> {
+        assert!(self.in_future, "broker panicked synchronously in models()");
+        Box::pin(async {
+            panic!("broker panicked while polling models()");
+        })
+    }
+
+    fn supports_streaming(&self) -> bool {
+        OfflineBroker.supports_streaming()
+    }
+
+    fn chat(
+        &self,
+        binding: ModelBinding,
+        messages: Vec<Message>,
+        tools: Vec<ToolSchema>,
+        options: CompletionOptions,
+        round: Round,
+        on_piece: Option<PieceSink>,
+    ) -> BoxFuture<'static, Result<Box<Completion>, Error>> {
+        OfflineBroker.chat(binding, messages, tools, options, round, on_piece)
+    }
+}
+
+#[tokio::test]
+async fn a_panicking_models_call_becomes_an_internal_error() {
+    for in_future in [false, true] {
+        let error = current_model(None, &PanickingModelsBroker { in_future })
+            .await
+            .expect_err("a panicking broker returns an Internal error");
+        assert_eq!(error.code, ErrorCode::Internal, "in_future={in_future}");
+        assert!(
+            error
+                .message
+                .starts_with("the model catalog could not be fetched:"),
+            "{error}"
+        );
+    }
+}

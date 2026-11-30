@@ -54,17 +54,14 @@ pub(crate) async fn begin(setup: &RunSetup) -> Result<(RunId, RunParams), Error>
 }
 
 /// Makes the run's Packs from `host.packs` and snapshots them once each
-/// is ready or `cancel` fires, and builds the `Run` over `params` under
-/// `setup.limits`.
+/// is ready, and builds the `Run` over `params` under `setup.limits`.
 ///
 /// `model` fills all five roles, so the run's first step checks each
 /// declared role's requirements against it. A Pack whose factory
 /// refuses or panics, or whose `ready` fails, is unavailable to this run,
 /// with the reason, and so is `runvil/user` when `setup.has_user` is
-/// false. A cancel ends the wait, and each Pack is snapshotted as it
-/// stands. A prompt the environment cannot satisfy is prepared all the
-/// same: the run's first step ends it with the Engine's notice, or as
-/// canceled when the run's cancel fired first.
+/// false. Returns `None` when `cancel` fires before or during the ready
+/// wait so the Harness ends the run canceled before starting the Engine.
 pub(crate) async fn prepare(
     host: &Host,
     prompt: Arc<Prompt>,
@@ -72,16 +69,16 @@ pub(crate) async fn prepare(
     params: RunParams,
     model: Option<ModelInfo>,
     cancel: &CancelHandle,
-) -> (Run, RunPacks) {
+) -> Option<(Run, RunPacks)> {
     // The filesystem the run's tool calls work in goes to the params as
     // given. The run makes its instance of
     // each of its Packs, and the snapshot of them is taken once each is
-    // ready or the run is canceled: its catalog is what the run offers,
+    // ready: its catalog is what the run offers,
     // its roster gives each Pack's object in the run's Lua and is what the
     // run's first step checks the declared Packs against, its preludes,
     // those of the Packs the prompt and the prompts it links declare, go
     // to the run, and the snapshot itself is the run's tool performer.
-    let packs = host.packs.snapshot(&prompt, setup.has_user, cancel).await;
+    let packs = host.packs.snapshot(&prompt, setup.has_user, cancel).await?;
     let params = params
         .with_cancel(cancel.clone())
         .with_limits(setup.limits)
@@ -97,5 +94,5 @@ pub(crate) async fn prepare(
         );
 
     let run = Run::new(prompt, &setup.args, params);
-    (run, packs)
+    Some((run, packs))
 }
