@@ -5,18 +5,16 @@
 //! Each test drops its report, then removes its directory.
 
 use std::fs;
-use std::io;
 use std::path::Path;
 
 use harness_plugin_loader::{HostResources, PluginReport, insert_plugin_dir, insert_plugin_file};
-use runvil_plugin::{ErrorFact, PackRegistry};
+use runvil_plugin::{ErrorCode, ErrorFact, PackRegistry};
 
 use crate::support::{copy_fixture, fact, library_path, library_source, remove, scratch};
 
 /// Inserts every library in `dir` into a fresh Pack registry.
 fn insert(dir: &Path) -> PluginReport {
     insert_plugin_dir(&mut PackRegistry::new(), dir, &HostResources::new())
-        .expect("the directory reads")
 }
 
 #[test]
@@ -145,11 +143,10 @@ fn a_pack_the_registry_already_holds_is_reported_and_its_plugin_still_loads() {
     let second_file = copy_fixture(&second_dir, "plugin");
     let mut packs = PackRegistry::new();
     let resources = HostResources::new();
-    let first = insert_plugin_dir(&mut packs, &first_dir, &resources).expect("the directory reads");
+    let first = insert_plugin_dir(&mut packs, &first_dir, &resources);
     assert!(first.failures().is_empty(), "{:?}", first.failures());
 
-    let second =
-        insert_plugin_dir(&mut packs, &second_dir, &resources).expect("the directory reads");
+    let second = insert_plugin_dir(&mut packs, &second_dir, &resources);
     assert_eq!(second.plugins().len(), 1, "the second Plugin did load");
     let [failure] = second.failures() else {
         panic!("its Pack is refused, got {:?}", second.failures());
@@ -264,15 +261,23 @@ fn a_file_whose_pack_the_registry_already_holds_stays_in_the_report_with_the_ref
 }
 
 #[test]
-fn a_missing_directory_returns_an_io_error() {
-    let dir = scratch("a_missing_directory_returns_an_io_error");
-    let error = insert_plugin_dir(
-        &mut PackRegistry::new(),
-        &dir.join("missing"),
-        &HostResources::new(),
-    )
-    .expect_err("a missing directory is an I/O error");
-    assert_eq!(error.kind(), io::ErrorKind::NotFound);
+fn a_missing_directory_returns_a_directory_failure_in_its_report() {
+    let dir = scratch("a_missing_directory_returns_a_directory_failure");
+    let missing = dir.join("missing");
+    let report = insert_plugin_dir(&mut PackRegistry::new(), &missing, &HostResources::new());
+    assert!(report.plugins().is_empty());
+    let [failure] = report.failures() else {
+        panic!(
+            "expected one directory failure, got {:?}",
+            report.failures()
+        );
+    };
+    assert_eq!(failure.code, ErrorCode::PluginLoadFailed);
+    assert_eq!(fact(failure, ErrorFact::Reason), Some("directory"));
+    assert_eq!(
+        fact(failure, ErrorFact::Path),
+        Some(missing.display().to_string().as_str())
+    );
     remove(&dir);
 }
 

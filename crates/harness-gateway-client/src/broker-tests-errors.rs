@@ -6,9 +6,10 @@
 
 use std::num::NonZeroU32;
 
+use crate::config::{GatewayEndpoint, SecretString};
 use axum::http::StatusCode;
 use axum::routing::post;
-use gateway_client::{Gateway, GatewayEndpoint, SecretString};
+use gateway_client::Gateway;
 use runvil::effect::Round;
 use runvil::event::ReplyOrigin;
 use runvil::harness::InferenceBroker;

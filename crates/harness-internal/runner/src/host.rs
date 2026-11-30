@@ -7,8 +7,7 @@
 //! the Host's Packs.
 
 use std::fmt::{self, Write as _};
-use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use harness_plugin_loader::{
@@ -302,9 +301,7 @@ impl HostBuilder {
                 let report = match step {
                     Step::Rust(install) => make_report(install(&mut registry)),
                     Step::Dir(directory) => {
-                        insert_plugin_dir(&mut registry, &directory, &resources).unwrap_or_else(
-                            |cause| make_report(Err(make_directory_error(&directory, &cause))),
-                        )
+                        insert_plugin_dir(&mut registry, &directory, &resources)
                     }
                     Step::File(path) => insert_plugin_file(&mut registry, &path, &resources),
                     Step::Entry(entry) => insert_plugin(&mut registry, entry, &resources),
@@ -329,20 +326,6 @@ impl fmt::Debug for HostBuilder {
             .field("steps", &self.steps)
             .finish_non_exhaustive()
     }
-}
-
-/// The failure of a step whose Plugin directory cannot be read: a
-/// `PluginLoadFailed` error with the `Reason` fact `directory`, the
-/// directory as its `Path` fact, and the system's reason as its cause.
-fn make_directory_error(directory: &Path, cause: &io::Error) -> Error {
-    let code = ErrorCode::PluginLoadFailed;
-    let mut error =
-        Error::new(code, "the Plugin directory could not be read", code.prose()).with_cause(cause);
-    error.facts.insert(ErrorFact::Reason, "directory".into());
-    error
-        .facts
-        .insert(ErrorFact::Path, directory.display().to_string().into());
-    error
 }
 
 /// Logs the report of one step: each Plugin it holds, at the info level,

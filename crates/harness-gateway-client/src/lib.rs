@@ -40,8 +40,9 @@
 //! its sleeps is one sleep on tokio's timer. It is in this crate because
 //! `runvil` excludes tokio, and this crate depends on tokio for the sleeps.
 //!
-//! [`GatewayEndpoint`] and [`SecretString`] are the client's types, which
-//! this crate re-exports because a Host builds a broker from them.
+//! [`GatewayEndpoint`] and [`SecretString`] wrap the client's endpoint and
+//! bearer-key types so their constructors report failures as universal
+//! [`runvil::Error`], while keeping key exposure crate-private.
 //!
 //! ## Invariants
 //!
@@ -49,13 +50,14 @@
 //!   validating constructors, so the Engine's model-independent reply
 //!   checks run on every decoded turn.
 //! - The key is read in one place: `provide_gateway_resources` reads it
-//!   with `SecretString::expose_secret` to write the `runvil/web-search`
+//!   with `expose_secret` to write the `runvil/web-search`
 //!   entry that the Plugin calling the Gateway presents. The broker hands
 //!   the key to the client as a `SecretString` and never reads it, and the
 //!   broker's `Debug` output redacts it.
 
 mod broker;
 mod catalog;
+mod config;
 mod convert;
 mod fail;
 mod metrics;
@@ -65,6 +67,6 @@ mod test_support;
 mod timer;
 
 pub use broker::GatewayBroker;
-pub use gateway_client::{GatewayEndpoint, SecretString};
+pub use config::{GatewayEndpoint, SecretString};
 pub use resources::provide_gateway_resources;
 pub use timer::TokioTimer;

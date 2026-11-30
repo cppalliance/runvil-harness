@@ -3,7 +3,6 @@
 //! comes back, with each Plugin that loaded and each failure.
 
 use std::fmt;
-use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -11,7 +10,7 @@ use runvil_plugin::{Error, ErrorFact, PackInfo, PackRegistry};
 use runvil_plugin_sys::PluginEntry;
 
 use crate::host::{Loading, send_load};
-use crate::load::{Instance, Loaded, make_load_error, open_entry, plugin_files};
+use crate::load::{Instance, ListedEntry, Loaded, make_load_error, open_entry, plugin_files};
 use crate::pack::EntryFactory;
 use crate::park::Slots;
 use crate::resources::HostResources;
@@ -45,20 +44,37 @@ mod tests;
 /// only at a directory of libraries it trusts, and each `runvil_plugin`
 /// must follow the contract in `runvil-plugin-sys` and must not unwind.
 ///
-/// # Errors
-/// Returns the I/O error when `directory`, or the metadata of an entry in
-/// it with the platform's library extension, cannot be read. Other entries
-/// are never examined beyond their names.
+/// When `directory` itself cannot be read, the report holds one
+/// `PluginLoadFailed` failure with `Reason = "directory"` and `Path =
+/// directory`. When a single library-extension entry's metadata cannot be
+/// read, the report records an `"open"` failure naming that entry and
+/// continues loading the remaining libraries.
+#[must_use = "the report holds each failure, and a Plugin that inserted no Pack unloads when \
+              the report drops"]
 pub fn insert_plugin_dir(
     packs: &mut PackRegistry,
     directory: &Path,
     resources: &HostResources,
-) -> io::Result<PluginReport> {
+) -> PluginReport {
     let mut report = PluginReport::empty();
-    for path in plugin_files(directory)? {
-        report.insert_library(packs, &path, resources);
+    let entries = match plugin_files(directory) {
+        Ok(entries) => entries,
+        Err(error) => {
+            report.failures.push(error);
+            return report;
+        }
+    };
+    for entry in entries {
+        match entry {
+            ListedEntry::File(path) => report.insert_library(packs, &path, resources),
+            ListedEntry::Failed { path, cause } => {
+                let failure =
+                    make_load_error("open", "the library could not be opened").with_cause(&cause);
+                report.failures.push(with_path(failure, &path));
+            }
+        }
     }
-    Ok(report)
+    report
 }
 
 /// Opens the dynamic library at `path`, loads its Plugin by sending it

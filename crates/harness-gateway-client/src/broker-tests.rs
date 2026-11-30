@@ -9,7 +9,7 @@
 use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex};
 
-use gateway_client::{GatewayEndpoint, SecretString};
+use crate::config::{GatewayEndpoint, SecretString};
 use runvil::effect::Round;
 use runvil::event::ReplyOrigin;
 use runvil::harness::{Delta, InferenceBroker, PieceSink};
