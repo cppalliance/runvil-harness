@@ -4,7 +4,7 @@
 
 use std::fs;
 use std::os::windows::fs::FileTypeExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::stat::FileType;
 
@@ -44,4 +44,14 @@ pub(super) fn is_dir_link(metadata: &fs::Metadata) -> bool {
 /// The POSIX mode bits, which Windows does not track.
 pub(super) fn mode_of(_: &fs::Metadata) -> Option<u32> {
     None
+}
+
+/// No-op on Windows, where POSIX mode bits do not exist and copying the
+/// readonly attribute onto a temp file would block cleanup or rename.
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "matches the Unix implementation's Result signature"
+)]
+pub(super) fn copy_permissions(_dest: &Path, _file: &fs::File) -> std::io::Result<()> {
+    Ok(())
 }

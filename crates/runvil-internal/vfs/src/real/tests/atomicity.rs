@@ -81,3 +81,66 @@ fn a_failed_rename_leaves_source_and_destination_unchanged() -> Result<(), VfsEr
     assert_no_temp_files_left(temp.path())?;
     Ok(())
 }
+
+#[test]
+fn atomic_write_never_clobbers_a_preplanted_temp_entry_and_handles_long_names()
+-> Result<(), VfsError> {
+    let temp = TempRoot::new("atomic_write_never_clobbers_a_preplanted_temp_entry");
+    let mut access = rooted_access(temp.path())?;
+    let pid = std::process::id();
+    // Plant sentinels for the next several counter values under both the old
+    // `.target.vfs-tmp-` and short `.vfs-tmp-` spellings. Because other tests
+    // may share the process counter, read its current value by priming a wide
+    // range around a fresh write's neighborhood or planting 0..64 when tests
+    // run isolated in nextest (each nextest test runs in its own process!).
+    let mut planted = Vec::new();
+    for seq in 0..8u64 {
+        let old_name = temp.path().join(format!(".target.txt.vfs-tmp-{pid}-{seq}"));
+        fs::write(&old_name, b"sentinel").expect("planting old-format sentinel");
+        planted.push(old_name);
+        let new_name = temp.path().join(format!(".vfs-tmp-{pid}-{seq}"));
+        fs::write(&new_name, b"sentinel").expect("planting new-format sentinel");
+        planted.push(new_name);
+    }
+
+    access.write(&path("/target.txt")?, b"written")?;
+    assert_eq!(access.read(&path("/target.txt")?)?, b"written");
+    for sentinel in &planted {
+        assert_eq!(
+            fs::read(sentinel).expect("pre-planted sentinel must not be clobbered or removed"),
+            b"sentinel",
+            "sentinel was modified: {}",
+            sentinel.display()
+        );
+    }
+
+    // A 240-byte file name is valid on NTFS/ext4/APFS, but appending
+    // `.vfs-tmp-{pid}-{seq}` to the filename exceeds the 255-byte component cap.
+    let long_name = format!("/{}", "a".repeat(240));
+    access.write(&path(&long_name)?, b"long")?;
+    assert_eq!(access.read(&path(&long_name)?)?, b"long");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn atomic_write_preserves_existing_unix_permissions() -> Result<(), VfsError> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = TempRoot::new("atomic_write_preserves_existing_unix_permissions");
+    let mut access = rooted_access(temp.path())?;
+    for (name, mode) in [("/run.sh", 0o755u32), ("/secret.key", 0o600u32)] {
+        access.write(&path(name)?, b"v1")?;
+        let real = temp.path().join(&name[1..]);
+        fs::set_permissions(&real, fs::Permissions::from_mode(mode))
+            .expect("setting initial permissions");
+        access.write(&path(name)?, b"v2")?;
+        let after = fs::metadata(&real)
+            .expect("reading overwritten metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(after, mode, "{name} must keep mode {mode:o}, got {after:o}");
+    }
+    Ok(())
+}

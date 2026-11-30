@@ -4,7 +4,7 @@
 //! kept.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::stat::FileType;
 
@@ -38,4 +38,13 @@ pub(super) fn is_dir_link(_: &fs::Metadata) -> bool {
 /// The POSIX mode bits, which `std` does not expose here.
 pub(super) fn mode_of(_: &fs::Metadata) -> Option<u32> {
     None
+}
+
+/// No-op on platforms without exposed POSIX mode bits.
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "matches the Unix implementation's Result signature"
+)]
+pub(super) fn copy_permissions(_dest: &Path, _file: &fs::File) -> std::io::Result<()> {
+    Ok(())
 }

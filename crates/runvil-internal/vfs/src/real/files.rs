@@ -2,8 +2,8 @@
 //! the glob walk, the UTF-8 check of real names, and the metadata
 //! mapping.
 
-use std::ffi::{OsStr, OsString};
-use std::fs::{self, File};
+use std::ffi::OsStr;
+use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -16,9 +16,14 @@ use crate::stat::Stat;
 /// Uniquifies failure-atomic temp file names within the process.
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// Maximum collisions tolerated while allocating a sibling temp file.
+const TEMP_ATTEMPTS: usize = 256;
+
 /// Writes `contents` to `dest`, the real path of `path`,
-/// failure-atomically: a sibling temp file plus rename, so a failed
-/// write leaves the destination unchanged and no temp file behind.
+/// failure-atomically: an exclusively created sibling temp file plus rename,
+/// so a pre-planted symlink or file is never followed or clobbered, existing
+/// Unix permissions are preserved, and a failed write leaves the destination
+/// unchanged with no temp file behind.
 pub(super) fn atomic_write(dest: &Path, path: &VfsPath, contents: &[u8]) -> Result<(), VfsError> {
     let Some(parent) = dest.parent() else {
         // A destination without a parent names only the filesystem root:
@@ -30,22 +35,15 @@ pub(super) fn atomic_write(dest: &Path, path: &VfsPath, contents: &[u8]) -> Resu
             message: format!("write destination of {path} has no parent directory"),
         });
     };
-    let Some(name) = dest.file_name() else {
+    if dest.file_name().is_none() {
         return Err(VfsError::Backend {
             message: format!("write destination of {path} has no file name"),
         });
-    };
-    let mut temp_name = OsString::from(".");
-    temp_name.push(name);
-    temp_name.push(format!(
-        ".vfs-tmp-{}-{}",
-        std::process::id(),
-        TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
-    ));
-    let temp = parent.join(temp_name);
+    }
     let failed = |err: std::io::Error| map_io(path.as_str(), &err);
+    let (temp, mut file) = create_temp_file(parent, path, &failed)?;
     let outcome = (|| {
-        let mut file = File::create(&temp).map_err(failed)?;
+        platform::copy_permissions(dest, &file).map_err(failed)?;
         file.write_all(contents).map_err(failed)?;
         file.sync_all().map_err(failed)?;
         drop(file);
@@ -55,6 +53,26 @@ pub(super) fn atomic_write(dest: &Path, path: &VfsPath, contents: &[u8]) -> Resu
         let _ = fs::remove_file(&temp);
     }
     outcome
+}
+
+fn create_temp_file(
+    parent: &Path,
+    path: &VfsPath,
+    failed: &impl Fn(std::io::Error) -> VfsError,
+) -> Result<(std::path::PathBuf, fs::File), VfsError> {
+    let pid = std::process::id();
+    for _ in 0..TEMP_ATTEMPTS {
+        let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let temp = parent.join(format!(".vfs-tmp-{pid}-{seq}"));
+        match OpenOptions::new().write(true).create_new(true).open(&temp) {
+            Ok(file) => return Ok((temp, file)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(failed(err)),
+        }
+    }
+    Err(VfsError::Backend {
+        message: format!("could not allocate temporary file for {path}"),
+    })
 }
 
 /// Creates the destination's ancestor directories, matching the memory

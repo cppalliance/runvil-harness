@@ -4,7 +4,7 @@
 
 use std::fs;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::stat::FileType;
 
@@ -51,4 +51,18 @@ pub(super) fn is_dir_link(_: &fs::Metadata) -> bool {
 )]
 pub(super) fn mode_of(metadata: &fs::Metadata) -> Option<u32> {
     Some(metadata.permissions().mode())
+}
+
+/// Copies the existing target file's Unix permission bits (`0o777`) onto
+/// `file` before contents are written, leaving a brand-new file at default
+/// umask permissions.
+pub(super) fn copy_permissions(dest: &Path, file: &fs::File) -> std::io::Result<()> {
+    match fs::metadata(dest) {
+        Ok(meta) => {
+            let mode = meta.permissions().mode() & 0o777;
+            file.set_permissions(fs::Permissions::from_mode(mode))
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
 }
