@@ -296,19 +296,24 @@ fn is_fatal(mapped: &Error) -> bool {
 
 /// The failure a block keeps, given what the guard `stashed` and the
 /// failure `mapped` to its prompt line: the mapping for a cancellation, an
-/// Engine quota, a raise that is no error table, or a shim-built `LuaRuntime`
-/// table (whose mapped runtime error keeps the full traceback and mapped
-/// prompt line); any retained Engine error table (including typed
-/// `ErrorKind::Lua` codes like `CallDepthExceeded`, `ArgsInvalid`,
-/// `Substitution`, and `LuaQuota` re-raised after another yield or fanout
-/// cleanup) or any non-`LuaRuntime` structured table as the universal error
-/// it stands for, placed on the mapped line when it has no location yet.
+/// Engine quota, a raise that is no error table, or a `LuaRuntime` error
+/// raised on the same location (whose mapped runtime error keeps the full
+/// Lua traceback and mapped prompt line); any non-`LuaRuntime` structured
+/// error (including typed `ErrorKind::Lua` codes like `CallDepthExceeded`,
+/// `ArgsInvalid`, `Substitution`, and `LuaQuota` re-raised after another
+/// yield or fanout cleanup), or a retained `LuaRuntime` error originating
+/// from another location (such as a failed child or fanout arm), as the
+/// universal error it stands for, placed on the mapped line when it has no
+/// location yet.
 fn kept_failure(stashed: StashedFailure, mapped: Error) -> Error {
     if is_fatal(&mapped) {
         return mapped;
     }
     match stashed.raised {
-        Some(raised) if stashed.retained || raised.code != ErrorCode::LuaRuntime => {
+        Some(raised)
+            if raised.code != ErrorCode::LuaRuntime
+                || (stashed.retained && raised.at.is_some() && raised.at != mapped.at) =>
+        {
             placed_like(raised, &mapped)
         }
         _ => mapped,
