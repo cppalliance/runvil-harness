@@ -2836,6 +2836,9 @@ Known:
   One function for the text of a key serves these messages and the lookup of a tool by its name, so a cut there would change the lookup.
 - **A fault in `mlua`'s words names no place.** The conversion gives a fault that `mlua` names `mlua`'s own text, which has no path: `tasks.spawn('S', { item = { f = function() end } })` raises `item must be a JSON-representable value: deserialize error: unsupported value type` and the type, as on `22a0992f`.
   The short form of `tools.adhoc` does the same for a parameter's name or description that is not UTF-8: `error converting Lua string to &str (invalid utf-8 sequence of 1 bytes from index 0)`, on the line of the call, as on `22a0992f`.
+  A commit after the merge of pull request #78 words both as the other refusals of `tools.adhoc`, with the other texts of [#55](https://github.com/cppalliance/runvil-harness/issues/55).
+  The same commit words the key of a `tasks.fanout` collection, the id in a `tasks.join` set, and the field of an assignment to a tool object or a Pack object, and the guide's sentence on the fanout key changes with it.
+  A string that is not UTF-8 inside a value that becomes data keeps the text of the conversion, `invalid type: byte array, expected any valid JSON value`, as the function of this entry keeps its own.
   The second walk has the steps to that fault, and a text with the path in front would differ from the one `mlua` gives for the same value, which the rule on a table that becomes data keeps and a test compares.
   It is a change of the wording of every such refusal, and of the chapters that quote them, and is a change of its own.
 - **NaN and the infinities in the conversion.** `{ 0/0, 1/0 }` converts to `[null,null]` with no error, as on `22a0992f`, where `json.encode` and a write to `var` refuse such a number.

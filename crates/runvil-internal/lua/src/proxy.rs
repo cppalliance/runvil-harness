@@ -259,13 +259,24 @@ pub(crate) fn registry_object(
 }
 
 /// Installs the `__newindex` refusal of a frozen userdata: assigning any
-/// field raises `{label} are frozen: cannot assign field {key:?}`.
+/// field raises `{label} are frozen: cannot assign field {field}`. The
+/// field is a string key, or the text that Lua makes of a number key, as
+/// Rust's `{:?}` shows a string, and the type name of any other key as it
+/// is. Of a string that is not UTF-8, `{:?}` shows what [`quoted`] gives,
+/// so its refusal does not grow with it.
 pub(crate) fn add_frozen_guard<T, M: UserDataMethods<T>>(methods: &mut M, label: &'static str) {
     methods.add_meta_method(
         MetaMethod::NewIndex,
-        move |_, _, (key, _): (String, Value)| -> mlua::Result<()> {
+        move |lua, _, (key, _): (Value, Value)| -> mlua::Result<()> {
+            let field = match lua.coerce_string(key.clone())? {
+                Some(text) => match text.to_str() {
+                    Ok(text) => format!("{:?}", &*text),
+                    Err(_) => format!("{:?}", quoted(&text.as_bytes())),
+                },
+                None => key.type_name().to_owned(),
+            };
             Err(mlua::Error::external(format!(
-                "{label} are frozen: cannot assign field {key:?}"
+                "{label} are frozen: cannot assign field {field}"
             )))
         },
     );

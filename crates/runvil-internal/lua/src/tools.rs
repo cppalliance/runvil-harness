@@ -347,7 +347,7 @@ fn install_tool_objects(lua: &Lua, set: &ToolSet) -> Result<()> {
 fn install_tool_get(lua: &Lua, tools: &Table) -> Result<()> {
     let get = lua
         .create_function(|lua, id: Value| match id {
-            Value::String(id) => tool_object(lua, &id.to_str()?),
+            Value::String(id) => tool_object(lua, &error::utf8_text(&id, "tools.get id")?),
             other => Err(mlua::Error::external(format!(
                 "tools.get takes a tool id, got {}",
                 other.type_name()
@@ -417,10 +417,13 @@ fn adhoc_params_schema(lua: &Lua, params: &Table) -> mlua::Result<Json> {
             budget
                 .charge_bytes(name.as_bytes().len())
                 .map_err(too_large)?;
-            if let Err(error) = name.to_str() {
-                return Ok(Err(error));
-            }
             let shown = || quoted(&name.as_bytes());
+            if name.to_str().is_err() {
+                return Ok(Err(mlua::Error::external(format!(
+                    "tools.adhoc: param {:?} has a name that is not valid UTF-8",
+                    shown()
+                ))));
+            }
             let declared = match spec {
                 Value::String(ty) => Some((ty, None)),
                 Value::Table(spec) => {
@@ -472,8 +475,11 @@ fn adhoc_params_schema(lua: &Lua, params: &Table) -> mlua::Result<Json> {
                 budget
                     .charge_bytes(description.as_bytes().len())
                     .map_err(too_large)?;
-                if let Err(error) = description.to_str() {
-                    return Ok(Err(error));
+                if description.to_str().is_err() {
+                    return Ok(Err(mlua::Error::external(format!(
+                        "tools.adhoc: param {:?} has a description that is not valid UTF-8",
+                        shown()
+                    ))));
                 }
                 property["description"] = Json::String(description.to_string_lossy());
             }

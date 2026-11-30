@@ -16,7 +16,7 @@ use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex};
 
 use gateway_types::{ModelBinding, ModelSet, Temperature};
-use mlua::{BorrowedStr, Lua, MultiValue, Table, UserData, UserDataFields, Value};
+use mlua::{Lua, MultiValue, Table, UserData, UserDataFields, Value};
 use runvil_types::models::ModelRole;
 
 use crate::error::{self, Result};
@@ -287,15 +287,14 @@ pub(crate) fn install_models(
 
     let frozen = Arc::clone(set);
     let get_fn = lua
-        .create_function(
-            move |_, label: BorrowedStr| -> mlua::Result<LuaModelHandle> {
-                Ok(LuaModelHandle::from_binding(role_binding(
-                    &frozen,
-                    "models.get",
-                    &label,
-                )?))
-            },
-        )
+        .create_function(move |lua, label: Value| -> mlua::Result<LuaModelHandle> {
+            let label = error::text_argument(lua, label, "models.get label")?;
+            Ok(LuaModelHandle::from_binding(role_binding(
+                &frozen,
+                "models.get",
+                &label,
+            )?))
+        })
         .map_err(error::make_lua_error)?;
     models.set("get", get_fn).map_err(error::make_lua_error)?;
 

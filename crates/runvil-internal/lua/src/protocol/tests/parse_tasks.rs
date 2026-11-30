@@ -209,6 +209,10 @@ fn task_operation_author_argument_errors_are_refused() {
             "item must be a JSON-representable value: deserialize error: value.rows is missing list item [4]",
         ),
         ("{ op = 'ready', task = '0.x' }", &bad_task),
+        (
+            "{ op = 'join_any', tasks = { '0.1', '0\\xff' } }",
+            "task must be a valid UTF-8 string",
+        ),
         ("{ op = 'send', task = '0.x', text = 'hi' }", &bad_task),
         (
             "{ op = 'reply', value = { done = true } }",
