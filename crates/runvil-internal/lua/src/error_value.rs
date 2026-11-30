@@ -851,6 +851,7 @@ fn kind_code(kind: ErrorKind, field: impl Fn(&str) -> Option<String>) -> ErrorCo
         ErrorKind::ToolLoopExhausted => ErrorCode::ToolLoopExhausted,
         ErrorKind::ContextExhausted if field("reason").is_some() => ErrorCode::ContextExhausted,
         ErrorKind::EmptyModelReply => ErrorCode::EmptyReply,
+        ErrorKind::ModelRequired => ErrorCode::ModelRequired,
         ErrorKind::Canceled if task() => ErrorCode::TaskCanceled,
         ErrorKind::Canceled => ErrorCode::Canceled,
         ErrorKind::Tool => ErrorCode::ToolOther,
@@ -872,7 +873,6 @@ fn kind_code(kind: ErrorKind, field: impl Fn(&str) -> Option<String>) -> ErrorCo
         | ErrorKind::TasksLive
         | ErrorKind::Lua
         | ErrorKind::ModelFailure
-        | ErrorKind::ModelRequired
         | ErrorKind::Internal => ErrorCode::LuaRuntime,
     }
 }

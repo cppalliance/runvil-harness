@@ -462,5 +462,48 @@ fn a_second_delivery_before_resume_is_an_internal_error() {
     assert!(holds_first, "the block still holds the first answer");
 }
 
+#[test]
+fn fanout_arm_failing_with_substitution_while_sibling_is_live_preserves_code_and_child_location() {
+    let md = "\
+---
+name: fanout-subst-fail
+description: test
+runvil: 0
+---
+
+## Main
+
+```lua
+return tasks.fanout('Worker', {'slow', 'fail'})
+```
+
+### Worker
+
+```lua
+if item == 'slow' then
+  return models.infer('wait')
+end
+```
+
+Bad: {{ ghost }}
+
+```lua
+return prose
+```
+";
+    let trace = scheduler_scenario(md).run();
+    let err = trace.error();
+    assert_eq!(
+        err.code,
+        ErrorCode::Substitution,
+        "fanout canceling live sibling must preserve arm's Substitution code: {err:?}"
+    );
+    assert_eq!(
+        err.at.as_ref().map(|loc| loc.start_line.get()),
+        Some(21),
+        "fanout must preserve child arm's placeholder line (21), not parent fanout line: {err:?}"
+    );
+}
+
 #[path = "failures-script-tools.rs"]
 mod script_tools;

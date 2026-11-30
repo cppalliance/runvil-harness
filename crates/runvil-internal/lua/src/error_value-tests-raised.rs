@@ -202,6 +202,7 @@ fn a_table_with_no_usable_code_reads_back_as_the_failure_its_kind_names() {
         ),
         ("task_consumed", vec![], ErrorCode::LuaRuntime),
         ("empty_model_reply", vec![], ErrorCode::EmptyReply),
+        ("model_required", vec![], ErrorCode::ModelRequired),
         ("tool", vec![], ErrorCode::ToolOther),
         ("store", vec![("reason", "determinism")], ErrorCode::Backend),
         ("store", vec![], ErrorCode::Backend),

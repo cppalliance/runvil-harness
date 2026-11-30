@@ -8,7 +8,6 @@ use runvil_types::error::{ErrorCode, place};
 use super::{JUMP_SLOT_POISONED, Jump, SectionVm};
 use crate::coro::{StashedFailure, block_guard, take_failure};
 use crate::error::{self, Error, Result, authored_at, failure_text, prompt_file, set_call_line};
-use crate::error_value::{ErrorKind, error_kind};
 use crate::program::{LuaProgram, ran_off_marker};
 use crate::protocol::{Answer, Request, Retained, YieldParse, render_envelope};
 use crate::section::{LuaBlockResult, block_result};
@@ -297,18 +296,21 @@ fn is_fatal(mapped: &Error) -> bool {
 
 /// The failure a block keeps, given what the guard `stashed` and the
 /// failure `mapped` to its prompt line: the mapping for a cancellation, an
-/// Engine quota, a raise that is no error table, or a `lua`-kind table,
-/// whose mapped runtime error keeps the same message with its source and
-/// the mapped prompt line; any other structured table as the universal
-/// error it stands for, placed on the mapped line when it has no location
-/// yet. A raise that is no error table keeps its mapping, so an uncaught
-/// direct `compactors.fail` call is its context exhaustion.
+/// Engine quota, a raise that is no error table, or a shim-built `LuaRuntime`
+/// table (whose mapped runtime error keeps the full traceback and mapped
+/// prompt line); any retained Engine error table (including typed
+/// `ErrorKind::Lua` codes like `CallDepthExceeded`, `ArgsInvalid`,
+/// `Substitution`, and `LuaQuota` re-raised after another yield or fanout
+/// cleanup) or any non-`LuaRuntime` structured table as the universal error
+/// it stands for, placed on the mapped line when it has no location yet.
 fn kept_failure(stashed: StashedFailure, mapped: Error) -> Error {
     if is_fatal(&mapped) {
         return mapped;
     }
     match stashed.raised {
-        Some(raised) if error_kind(&raised) != ErrorKind::Lua => placed_like(raised, &mapped),
+        Some(raised) if stashed.retained || raised.code != ErrorCode::LuaRuntime => {
+            placed_like(raised, &mapped)
+        }
         _ => mapped,
     }
 }

@@ -90,3 +90,61 @@ fn a_main_chunk_tail_call_keeps_its_line_for_the_call_and_its_answer() {
         other => panic!("the block must fail with the answered error, got {other:?}"),
     }
 }
+
+#[test]
+fn re_raising_a_retained_lua_kind_error_after_another_yield_preserves_its_code() {
+    use runvil_types::error::{Error, ErrorCode};
+    use runvil_vfs::VfsOutcome;
+
+    let errors = [
+        quota(),
+        Error::new(
+            ErrorCode::CallDepthExceeded,
+            "recursion exceeded cap of 8",
+            "recursion exceeded cap of 8",
+        ),
+        Error::new(ErrorCode::ArgsInvalid, "invalid args", "invalid args"),
+        Error::new(
+            ErrorCode::Substitution,
+            "missing {{ x }}",
+            "missing {{ x }}",
+        ),
+    ];
+    for expected in errors {
+        let vm = TestVm::new().shims().build();
+        let program = LuaProgram::compile(
+            "local ok, err = pcall(models.infer, 'hi')\n\
+             assert(not ok)\n\
+             store.exists('after.txt')\n\
+             error(err, 0)",
+            "prompt",
+            "test program",
+            NonZeroU32::MIN,
+        )
+        .expect("block compiles");
+        let CoroStep::Yielded(thread, _) = vm.start_block_coro(&program).expect("block starts")
+        else {
+            panic!("expected models.infer yield");
+        };
+        let CoroStep::Yielded(thread, _) = vm
+            .resume_block_coro_answer(&program, &thread, Err(expected.clone()))
+            .expect("block catches error and yields store.exists")
+        else {
+            panic!("expected store.exists yield");
+        };
+        let ended = vm
+            .resume_block_coro_answer(
+                &program,
+                &thread,
+                Ok(Answer::Store(VfsOutcome::Bool(false))),
+            )
+            .expect_err("block re-raises the caught error table");
+        assert_eq!(
+            ended.code, expected.code,
+            "re-raising retained error table after another yield must preserve {:?}, got {:?}",
+            expected.code, ended
+        );
+        drop(thread);
+        vm.teardown();
+    }
+}

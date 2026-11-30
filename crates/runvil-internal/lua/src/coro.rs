@@ -113,6 +113,10 @@ pub(crate) struct StashedFailure {
     /// was a plain string, an author's own table, or a Rust callback's
     /// wrapped failure.
     pub(crate) raised: Option<Error>,
+    /// Whether `raised` came from `retained_error` (an Engine-rendered error
+    /// table carrying a full universal `Error`), rather than `raised_from`
+    /// (a shim-built error table).
+    pub(crate) retained: bool,
     /// The raised value itself when it was a table, which identifies the
     /// raise of one particular table.
     table: Option<Table>,
@@ -556,9 +560,9 @@ pub(crate) fn take_failure(lua: &Lua) -> Result<StashedFailure> {
         Value::String(text) => Some(text.to_string_lossy()),
         _ => None,
     };
-    let raised = match retained_error(lua, &failure).map_err(map_lua)? {
-        Some(retained) => Some(retained),
-        None => raised_from(lua, &failure).map_err(map_lua)?,
+    let (raised, retained) = match retained_error(lua, &failure).map_err(map_lua)? {
+        Some(retained) => (Some(retained), true),
+        None => (raised_from(lua, &failure).map_err(map_lua)?, false),
     };
     let table = match failure {
         Value::Table(table) => Some(table),
@@ -566,6 +570,7 @@ pub(crate) fn take_failure(lua: &Lua) -> Result<StashedFailure> {
     };
     Ok(StashedFailure {
         raised,
+        retained,
         table,
         traceback,
     })
