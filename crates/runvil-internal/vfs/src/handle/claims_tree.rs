@@ -7,7 +7,7 @@ use std::sync::Arc;
 use super::claims::{ClaimKind, Claims, ClaimsTables, ConflictSearch, Epoch};
 use super::prune::prune;
 use super::region::{
-    parent_of, pattern_base, pattern_matches_path, pattern_overlaps_subtree, subtree_covers,
+    compile_pattern, parent_of, pattern_overlaps_subtree, subtree_covers, tokens_match_path,
 };
 use super::scope::{Clock, Scope, View};
 use crate::error::VfsError;
@@ -16,10 +16,10 @@ use crate::traits::ExecId;
 
 impl Claims {
     /// Checks and records a list of `dir`'s children by `id` of `scope`:
-    /// the may-create writes that would change the listing, every
-    /// subtree that covers it, and every subtree rooted at one of its
-    /// direct children. A subtree rooted deeper leaves the listing
-    /// unchanged, so it is not a conflict.
+    /// direct-child writes, may-create writes whose created directory is a
+    /// direct child of `dir`, every subtree that covers `dir`, and every
+    /// subtree rooted at one of its direct children. A subtree rooted deeper
+    /// leaves the listing unchanged, so it is not a conflict.
     pub(super) fn claim_list(
         &self,
         scope: &Arc<Scope>,
@@ -29,8 +29,15 @@ impl Claims {
         let mut tables = self.tables();
         let view = &scope.view(id, dir)?;
         let mut search = ConflictSearch::new(&tables, scope, view);
-        if let Some(region) = tables.ancestors.get(dir) {
-            search.check_map(&region.created, ClaimKind::Write);
+        for (path, region) in &tables.paths {
+            if parent_of(path).as_ref() == Some(dir) {
+                search.check_epoch(region.write, ClaimKind::Write);
+            }
+        }
+        for (ancestor, region) in &tables.ancestors {
+            if parent_of(ancestor).as_ref() == Some(dir) {
+                search.check_map(&region.created, ClaimKind::Write);
+            }
         }
         for (subtree, region) in &tables.subtrees {
             if subtree_covers(subtree, dir) || parent_of(subtree).as_ref() == Some(dir) {
@@ -45,8 +52,8 @@ impl Claims {
     }
 
     /// Checks and records a glob of `pattern` by `id` of `scope`: every
-    /// path the pattern matches, the may-create writes under its literal
-    /// base, and every subtree it overlaps. The pattern itself is the
+    /// path the pattern matches, every may-create ancestor the pattern
+    /// matches, and every subtree it overlaps. The pattern itself is the
     /// claim, not each match.
     pub(super) fn claim_glob(
         &self,
@@ -57,13 +64,14 @@ impl Claims {
         let mut tables = self.tables();
         let view = &scope.view(id, pattern)?;
         let mut search = ConflictSearch::new(&tables, scope, view);
+        let tokens = compile_pattern(pattern);
         for (path, region) in &tables.paths {
-            if pattern_matches_path(pattern, path) {
+            if tokens_match_path(tokens.as_deref(), path) {
                 search.check_epoch(region.write, ClaimKind::Write);
             }
         }
-        for ancestor in pattern_base(pattern) {
-            if let Some(region) = tables.ancestors.get(&ancestor) {
+        for (ancestor, region) in &tables.ancestors {
+            if tokens_match_path(tokens.as_deref(), ancestor) {
                 search.check_map(&region.created, ClaimKind::Write);
             }
         }

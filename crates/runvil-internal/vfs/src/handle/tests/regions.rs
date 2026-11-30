@@ -195,3 +195,73 @@ fn a_pattern_whose_wildcard_segment_begins_with_dots_claims_without_panicking()
     conflict_message(writer.write("/..y", b"y"));
     Ok(())
 }
+
+#[test]
+fn glob_list_write_and_subtree_claims_are_symmetric_in_both_orders() -> Result<(), VfsError> {
+    // Pairs that MUST conflict in BOTH orders (op_a -> op_b AND op_b -> op_a).
+    let must_conflict: [(&str, ClaimStep, ClaimStep); 5] = [
+        (
+            "root wildcard glob /* vs nested write /d/x.md",
+            |a| a.glob("/*").map(|_| ()),
+            |a| a.write("/d/x.md", b"x"),
+        ),
+        (
+            "directory glob /*/ vs nested write /d/x.md",
+            |a| a.glob("/*/").map(|_| ()),
+            |a| a.write("/d/x.md", b"x"),
+        ),
+        (
+            "partial-segment wildcard glob /a/foo* vs recursive remove /a/foobar",
+            |a| a.glob("/a/foo*").map(|_| ()),
+            |a| a.remove("/a/foobar", true).map(|_| ()),
+        ),
+        (
+            "root list / vs top-level write /top.txt",
+            |a| a.list("/").map(|_| ()),
+            |a| a.write("/top.txt", b"t"),
+        ),
+        (
+            "root list / vs nested write /d/x.md",
+            |a| a.list("/").map(|_| ()),
+            |a| a.write("/d/x.md", b"x"),
+        ),
+    ];
+    for (name, one, other) in must_conflict {
+        let ab = run_pair(one, other, false)?;
+        let ba = run_pair(other, one, false)?;
+        assert!(
+            matches!(ab, Err(VfsError::Conflict { .. })),
+            "{name} (A->B) must conflict, got {ab:?}"
+        );
+        assert!(
+            matches!(ba, Err(VfsError::Conflict { .. })),
+            "{name} (B->A) must conflict, got {ba:?}"
+        );
+    }
+
+    // Pairs that MUST NOT conflict in EITHER order.
+    let must_pass: [(&str, ClaimStep, ClaimStep); 3] = [
+        (
+            "disjoint sibling glob /work/2/*.md vs write /work/1/a.md",
+            |a| a.glob("/work/2/*.md").map(|_| ()),
+            |a| a.write("/work/1/a.md", b"a"),
+        ),
+        (
+            "non-matching extension glob /out/*.md vs write /out/log.txt",
+            |a| a.glob("/out/*.md").map(|_| ()),
+            |a| a.write("/out/log.txt", b"log"),
+        ),
+        (
+            "partial-segment wildcard glob /a/foo* vs disjoint remove /a/bar",
+            |a| a.glob("/a/foo*").map(|_| ()),
+            |a| a.remove("/a/bar", true).map(|_| ()),
+        ),
+    ];
+    for (name, one, other) in must_pass {
+        let ab = run_pair(one, other, false)?;
+        let ba = run_pair(other, one, false)?;
+        assert!(ab.is_ok(), "{name} (A->B) must pass, got {ab:?}");
+        assert!(ba.is_ok(), "{name} (B->A) must pass, got {ba:?}");
+    }
+    Ok(())
+}
