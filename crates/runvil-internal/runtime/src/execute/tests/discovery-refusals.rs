@@ -123,3 +123,22 @@ fn every_refusal_answers_trusted_text_reports_a_failed_call_and_the_loop_goes_on
         .collect();
     assert_eq!(outcomes, vec![failed; refused.len()]);
 }
+
+#[test]
+fn a_regex_past_the_compiled_size_limit_is_refused() {
+    let (_, gateway) = discovering(&[
+        &[("call_1", "GetDynamicTools", r#"{"pattern":"a{100}{100}"}"#)],
+        &[("call_2", "GetDynamicTools", r#"{"pattern":"(?i)LOOK"}"#)],
+    ]);
+    let turns = tool_turns(&gateway);
+    assert!(
+        turns[0].contains("exceeds size limit"),
+        "a huge compiled regex is refused: {}",
+        turns[0]
+    );
+    assert!(
+        turns[1].contains("tools_lookup"),
+        "a normal case-insensitive regex still compiles and matches: {}",
+        turns[1]
+    );
+}

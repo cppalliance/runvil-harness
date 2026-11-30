@@ -65,7 +65,7 @@ use std::borrow::Cow;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use regex::Regex;
+use regex::{Regex, RegexBuilder};
 use runvil_types::event_lifecycle;
 use runvil_types::tools::{OutputTrust, ToolId};
 use serde::Serialize;
@@ -747,9 +747,13 @@ fn dynamic_target<'a>(
     }
 }
 
+/// Compiled NFA and DFA size ceiling for model-supplied `GetDynamicTools`
+/// regexes, so a short nested-repetition pattern cannot stall the step thread.
+const REGEX_SIZE_LIMIT: usize = 256 * 1024;
+
 /// Compiles a search's `pattern`, or the refusal for one past
-/// [`PATTERN_LIMIT`] characters or that is no regex, naming the parser's
-/// reason, the last line of its report.
+/// [`PATTERN_LIMIT`] characters, past [`REGEX_SIZE_LIMIT`], or that is no
+/// regex, naming the parser's reason, the last line of its report.
 fn compiled(pattern: &str) -> std::result::Result<Regex, String> {
     let tool = DiscoveryTool::Search.wire_name();
     let length = pattern.chars().count();
@@ -759,15 +763,22 @@ fn compiled(pattern: &str) -> std::result::Result<Regex, String> {
              {PATTERN_LIMIT}; shorten it"
         ));
     }
-    Regex::new(pattern).map_err(|error| {
-        let report = error.to_string();
-        let reason = report.lines().next_back().unwrap_or_default().trim();
-        let reason = reason.strip_prefix("error: ").unwrap_or(reason);
-        format!(
-            "{tool}: pattern {pattern:?} is not a valid regex: {reason}; fix it, or \
-             omit it to list every tool"
-        )
-    })
+    RegexBuilder::new(pattern)
+        .size_limit(REGEX_SIZE_LIMIT)
+        .dfa_size_limit(REGEX_SIZE_LIMIT)
+        .build()
+        .map_err(|error| {
+            let report = error.to_string();
+            let reason = report.lines().next_back().unwrap_or_default().trim();
+            let reason = reason
+                .strip_prefix("error: ")
+                .unwrap_or(reason)
+                .trim_end_matches('.');
+            format!(
+                "{tool}: pattern {pattern:?} is not a valid regex: {reason}; fix it, or \
+                 omit it to list every tool"
+            )
+        })
 }
 
 /// `description` whole, or its first [`DESCRIPTION_LIMIT`] characters and
