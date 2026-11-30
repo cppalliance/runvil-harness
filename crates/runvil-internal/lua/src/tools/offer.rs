@@ -25,7 +25,7 @@ use crate::messages::MessageList;
 use crate::order::{FirstRefusal, listed};
 use crate::packs::{LuaPackHandle, is_adhoc, pack_object};
 use crate::proxy::{key_text, view_data};
-use crate::scope::{OFFERS_POISONED, OfferMode, OfferTarget, Offers};
+use crate::scope::{OFFERS_POISONED, OfferMode, OfferTarget, Offers, ToolCallCounts};
 use crate::walk_budget::HELD_KEY_LIMIT;
 
 /// The refusal of an offer verb once the section's sets are frozen,
@@ -68,10 +68,40 @@ pub(super) fn install_offer(
                 .offers
                 .lock()
                 .map_err(|_| mlua::Error::external(error::make_internal_error(OFFERS_POISONED)))?;
-            for target in targets {
+            for target in &targets {
                 match target {
-                    OfferTarget::Tool(id) => offers.add_tool(id, mode),
-                    OfferTarget::Pack(pack) => offers.add_pack(pack, mode),
+                    OfferTarget::Tool(id) => offers.add_tool(id.clone(), mode),
+                    OfferTarget::Pack(pack) => offers.add_pack(pack.clone(), mode),
+                }
+            }
+            drop(offers);
+            if let Some(counts) = lua.app_data_ref::<ToolCallCounts>() {
+                for target in &targets {
+                    match target {
+                        OfferTarget::Tool(id) => {
+                            counts
+                                .ensure(&id.to_string())
+                                .map_err(mlua::Error::external)?;
+                        }
+                        OfferTarget::Pack(pack) if is_adhoc(pack) => {
+                            for binding in
+                                offering.adhoc.bindings().map_err(mlua::Error::external)?
+                            {
+                                counts
+                                    .ensure(&binding.id().to_string())
+                                    .map_err(mlua::Error::external)?;
+                            }
+                        }
+                        OfferTarget::Pack(pack) => {
+                            for info in offering.set.catalog().tools() {
+                                if info.id.pack() == *pack {
+                                    counts
+                                        .ensure(&info.id.to_string())
+                                        .map_err(mlua::Error::external)?;
+                                }
+                            }
+                        }
+                    }
                 }
             }
             Ok(())

@@ -405,6 +405,30 @@ fn tool_calls_typo_alias_is_a_hard_error_with_seeded_set() {
 }
 
 #[test]
+fn tool_offered_after_first_tool_call_is_seeded_immediately_in_tools_stats() {
+    let source = PromptSource::new()
+        .front("uses: [tools]")
+        .section(
+            "Only",
+            "local _ = tools.call('tools/other', { value = 'x' })
+             tools.offer('tools/search')
+             tools.offer_dynamic('tools/echo')
+             return tools.stats.tools['tools/other'] .. '|' .. tools.stats.tools['tools/search'] .. '|' .. tools.stats.tools['tools/echo']",
+        )
+        .build();
+    let (other, _) = scoped_tool("other", "Other tool.");
+    let (search, _) = scoped_tool("search", "Search tool.");
+    let (echo, _) = scoped_tool("echo", "Echo tool.");
+    let trace = Scenario::new(source)
+        .bound()
+        .tool(other)
+        .tool(search)
+        .tool(echo)
+        .run();
+    assert_eq!(trace.text(), "1|0|0");
+}
+
+#[test]
 fn handle_infer_returns_text_without_touching_reply_or_sys() {
     // The one infer shape: `models.infer(handle, prompt)` returns the round's text and never
     // sets `reply` or `sys.reply_finish_reason`.

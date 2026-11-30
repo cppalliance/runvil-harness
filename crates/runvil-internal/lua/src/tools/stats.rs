@@ -179,6 +179,7 @@ pub(crate) fn install_tool_call_counts(
     tools
         .raw_set("stats", proxy)
         .map_err(error::make_lua_error)?;
+    lua.set_app_data(counts.clone());
     Ok(counts)
 }
 

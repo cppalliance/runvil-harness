@@ -32,9 +32,9 @@ use crate::error::{self, Result};
 use crate::json::to_json;
 use crate::messages::MessageList;
 use crate::order::FirstRefusal;
-use crate::packs::{ADHOC_PACK, install_pack_list, install_pack_objects};
+use crate::packs::{ADHOC_PACK, install_pack_list, install_pack_objects, is_adhoc};
 use crate::proxy::{key_text, quoted, view_data};
-use crate::scope::{OfferMode, Offers};
+use crate::scope::{OFFERS_POISONED, OfferMode, OfferTarget, Offers, ToolCallCounts};
 
 mod decode;
 mod objects;
@@ -111,7 +111,7 @@ pub(crate) fn install_tools(
     };
     install_offer(lua, &tools, "offer", OfferMode::Static, &offering)?;
     install_offer(lua, &tools, "offer_dynamic", OfferMode::Dynamic, &offering)?;
-    install_adhoc(lua, &tools, adhoc_tools)?;
+    install_adhoc(lua, &tools, adhoc_tools, offers, list)?;
     install_tool_get(lua, &tools)?;
 
     globals
@@ -128,13 +128,21 @@ pub(crate) fn install_tools(
 /// fails at any point leaves no tool defined and the name free to define
 /// again. Defining offers nothing, and works before and after the section
 /// renders.
-fn install_adhoc(lua: &Lua, tools: &Table, adhoc_tools: &AdhocTools) -> Result<()> {
+fn install_adhoc(
+    lua: &Lua,
+    tools: &Table,
+    adhoc_tools: &AdhocTools,
+    offers: &Arc<Mutex<Offers>>,
+    list: &MessageList,
+) -> Result<()> {
     lua.set_named_registry_value(
         ADHOC_HANDLERS_REGISTRY,
         lua.create_table().map_err(error::make_lua_error)?,
     )
     .map_err(error::make_lua_error)?;
     let adhoc = adhoc_tools.clone();
+    let offers = Arc::clone(offers);
+    let list = list.clone();
     let define = lua
         .create_function(move |lua, args: MultiValue| {
             let mut args = args.into_iter();
@@ -172,6 +180,23 @@ fn install_adhoc(lua: &Lua, tools: &Table, adhoc_tools: &AdhocTools) -> Result<(
                 handlers.raw_set(name, Value::Nil)?;
                 remove_tool_object(lua, &id)?;
                 return Err(mlua::Error::external(error));
+            }
+            if list.rendered_tools().is_none()
+                && let Some(counts) = lua.app_data_ref::<ToolCallCounts>()
+            {
+                let adhoc_offered = offers
+                    .lock()
+                    .map_err(|_| {
+                        mlua::Error::external(error::make_internal_error(OFFERS_POISONED))
+                    })?
+                    .offers
+                    .iter()
+                    .any(
+                        |offer| matches!(&offer.target, OfferTarget::Pack(pack) if is_adhoc(pack)),
+                    );
+                if adhoc_offered {
+                    counts.ensure(&id).map_err(mlua::Error::external)?;
+                }
             }
             Ok(object)
         })
