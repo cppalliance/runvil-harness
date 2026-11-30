@@ -7,7 +7,7 @@
 //! `InvalidParts`-kind failure, so a completion is built only from parts a
 //! wire decoder would accept.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 
 use runvil_types::error::Error;
 use serde_json::Value;
@@ -52,13 +52,19 @@ pub(crate) fn checked_call_arguments(arguments: Value) -> Result<serde_json::Map
     }
 }
 
-/// Records `id` in `seen`, refusing an id another call in the turn has.
-pub(crate) fn check_unique_call_id<'a>(seen: &mut HashSet<&'a str>, id: &'a str) -> Result<()> {
-    if !seen.insert(id) {
+/// Records `id` at 1-based `position` in `seen`, refusing an id another call
+/// in the turn has without echoing provider-chosen text into the error prose.
+pub(crate) fn check_unique_call_id<'a>(
+    seen: &mut HashMap<&'a str, usize>,
+    position: usize,
+    id: &'a str,
+) -> Result<()> {
+    if let Some(&first) = seen.get(id) {
         return Err(make_invalid_parts_error(format!(
-            "duplicate tool call id {id:?} within one turn"
+            "duplicate tool call id at call {position} (matches call {first}) within one turn"
         )));
     }
+    seen.insert(id, position);
     Ok(())
 }
 

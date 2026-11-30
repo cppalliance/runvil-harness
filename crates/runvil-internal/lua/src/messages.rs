@@ -133,6 +133,37 @@ impl MessageList {
         self.state().records.get(position).cloned()
     }
 
+    /// Returns one unique tool-call id for each id in `raw`, preserving every
+    /// id that neither this list nor an earlier entry in `raw` already holds
+    /// and adding a numeric suffix (`_2`, `_3`, ...) to each collision.
+    pub(crate) fn unique_tool_call_ids(&self, raw: &[&str]) -> Vec<String> {
+        let state = self.state();
+        let mut out: Vec<String> = Vec::with_capacity(raw.len());
+        for &id in raw {
+            let taken = |candidate: &str| {
+                out.iter().any(|prev| prev == candidate)
+                    || state.records.iter().any(|record| {
+                        record.role.tool_call_id() == Some(candidate)
+                            || record.tool_calls.iter().any(|call| call.id == candidate)
+                    })
+            };
+            if !taken(id) {
+                out.push(id.to_owned());
+                continue;
+            }
+            let mut suffix = 2u64;
+            loop {
+                let candidate = format!("{id}_{suffix}");
+                if !taken(&candidate) {
+                    out.push(candidate);
+                    break;
+                }
+                suffix += 1;
+            }
+        }
+        out
+    }
+
     /// Appends `record`. A system record after any non-system record is
     /// refused.
     ///

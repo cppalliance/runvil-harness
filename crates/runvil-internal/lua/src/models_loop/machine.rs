@@ -409,24 +409,27 @@ impl<V: Clone> Machine<V> {
         let calls = std::mem::take(&mut self.calls);
         let results = std::mem::take(&mut self.results);
         self.answered += calls.len();
+        let raw_ids: Vec<&str> = calls.iter().map(|call| call.id.as_str()).collect();
+        let stored_ids = self.list.unique_tool_call_ids(&raw_ids);
         let mut assistant = text_record(RecordRole::Assistant, String::new());
         assistant.tool_calls = calls
-            .iter()
-            .map(|call| ToolCallRecord {
-                id: call.id.clone(),
-                name: call.name.clone(),
-                arguments: call.arguments.clone(),
+            .into_iter()
+            .zip(&stored_ids)
+            .map(|(call, id)| ToolCallRecord {
+                id: id.clone(),
+                name: call.name,
+                arguments: call.arguments,
             })
             .collect();
         let mut records = vec![assistant];
-        records.extend(calls.into_iter().zip(results).map(|(call, result)| {
-            text_record(
-                RecordRole::Tool {
-                    tool_call_id: call.id,
-                },
-                result,
-            )
-        }));
+        records.extend(
+            stored_ids
+                .into_iter()
+                .zip(results)
+                .map(|(tool_call_id, result)| {
+                    text_record(RecordRole::Tool { tool_call_id }, result)
+                }),
+        );
         self.push(records, Self::next_round)
     }
 

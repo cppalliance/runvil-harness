@@ -4,7 +4,7 @@
 //! constructors, which refuse as `InvalidParts` the tool-call shapes a
 //! wire decoder refuses.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 
 use runvil_types::error::Error;
 use runvil_types::metrics::CallMetrics;
@@ -385,9 +385,9 @@ impl Completion {
             if calls.is_empty() {
                 return Err(make_empty_reply_error());
             }
-            let mut seen = HashSet::new();
-            for call in calls {
-                check_unique_call_id(&mut seen, &call.id)?;
+            let mut seen = HashMap::new();
+            for (index, call) in calls.iter().enumerate() {
+                check_unique_call_id(&mut seen, index + 1, &call.id)?;
             }
         }
         Ok(Completion {

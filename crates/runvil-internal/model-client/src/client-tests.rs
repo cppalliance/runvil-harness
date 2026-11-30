@@ -175,8 +175,14 @@ fn from_result_refuses_an_empty_batch_and_duplicate_ids_and_accepts_text() {
     let duplicate = Completion::from_result(twice, "m").expect_err("a duplicate id is refused");
     assert_eq!(duplicate.code, ErrorCode::InvalidParts);
     assert!(
-        duplicate.to_string().contains("\"call_1\""),
-        "the message names the repeated id: {duplicate}"
+        duplicate
+            .to_string()
+            .contains("duplicate tool call id at call 2 (matches call 1)"),
+        "the message names the colliding call positions: {duplicate}"
+    );
+    assert!(
+        !duplicate.prose.contains("call_1"),
+        "the provider id stays out of prose: {duplicate}"
     );
     assert_eq!(pong("m").model(), "m");
     Completion::from_result(CompletionResult::ToolCalls(vec![call]), "m")

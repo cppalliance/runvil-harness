@@ -533,3 +533,44 @@ fn the_clean_exit_reads_the_inbox_once_more_before_it_returns() {
         ["assistant ||".to_owned(), from_operator("more")]
     );
 }
+
+#[test]
+fn a_tool_call_id_repeated_across_rounds_is_disambiguated_on_storage() {
+    let list = MessageList::default();
+    let mut machine = chatting(4, &list);
+    assert_eq!(
+        show(&machine.step(batch(&["call_0"]))),
+        "tool_calls call_0@7"
+    );
+    assert_eq!(show(&machine.step(batched(&["r1"]))), "chat list -");
+    assert_eq!(
+        show(&machine.step(batch(&["call_0"]))),
+        "tool_calls call_0@7"
+    );
+    assert_eq!(show(&machine.step(batched(&["r2"]))), "chat list -");
+    assert_eq!(
+        show(&machine.step(batch(&["call_0", "call_0_2", "unique"]))),
+        "tool_calls call_0,call_0_2,unique@7"
+    );
+    assert_eq!(
+        show(&machine.step(batched(&["r3", "r4", "r5"]))),
+        "chat list -"
+    );
+    assert_eq!(show(&machine.step(reply("done"))), "return");
+    assert_eq!(
+        records(&list),
+        [
+            "assistant |call_0|",
+            "tool r1||call_0",
+            "assistant |call_0_2|",
+            "tool r2||call_0_2",
+            "assistant |call_0_3,call_0_2_2,unique|",
+            "tool r3||call_0_3",
+            "tool r4||call_0_2_2",
+            "tool r5||unique",
+            "assistant done||",
+        ]
+    );
+    crate::projection::project_messages(&list.to_records())
+        .expect("disambiguated ids project cleanly across rounds");
+}

@@ -68,14 +68,22 @@ fn checked_call_arguments_hands_back_the_object_it_proved() {
 
 #[test]
 fn duplicate_tool_call_ids_are_rejected() {
-    let call = |name: &str| ToolCall::from_parts("dup", name, json!({})).expect("a whole call");
+    let call = |name: &str| {
+        ToolCall::from_parts("provider_call_99", name, json!({})).expect("a whole call")
+    };
     let error =
         Completion::from_result(CompletionResult::ToolCalls(vec![call("a"), call("b")]), "m")
             .expect_err("two calls sharing an id are refused");
     assert_eq!(error.code, ErrorCode::InvalidParts);
     assert_eq!(
         error.to_string(),
-        format!("{INVALID_PARTS_PHRASE}: duplicate tool call id \"dup\" within one turn")
+        format!(
+            "{INVALID_PARTS_PHRASE}: duplicate tool call id at call 2 (matches call 1) within one turn"
+        )
+    );
+    assert!(
+        !error.prose.contains("provider_call_99"),
+        "provider-chosen call id must not enter prose"
     );
 }
 
