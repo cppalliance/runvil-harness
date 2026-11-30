@@ -26,6 +26,25 @@ fn var_and_its_tables_encode_their_stored_data() {
 }
 
 #[test]
+fn json_encode_unseals_view_options() {
+    let args = json!({ "opts": { "debug": true } });
+    let vm = TestVm::new().args(&args).shims().build();
+    vm.exec("var.opts = { debug = true }\nvar.bad = { bogus = true }");
+    assert_eq!(
+        encoded(&vm, "json.encode({ f = function() end }, var.opts)"),
+        r#"{"f":"[function]"}"#
+    );
+    assert_eq!(
+        encoded(&vm, "json.encode({ f = function() end }, args.opts)"),
+        r#"{"f":"[function]"}"#
+    );
+    assert_eq!(
+        caught(&vm, "json.encode({}, var.bad)"),
+        lua_error("json.encode: unknown option bogus")
+    );
+}
+
+#[test]
 fn args_encodes_its_stored_data() {
     let args = json!({ "query": "papers", "tags": [], "nested": { "hits": [1, 2] } });
     let vm = TestVm::new().args(&args).shims().build();

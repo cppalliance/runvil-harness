@@ -21,7 +21,6 @@
 //! `sys` is, and each is raw-set into `_G`.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
 
 use mlua::chunk::ChunkMode;
 use mlua::{Lua, Table, Value};
@@ -29,8 +28,7 @@ use runvil_types::packs::{PackId, Prelude};
 
 use crate::error::{self, Error, Result, TRACEBACK_HEADING, make_lua_runtime_error, raised_text};
 use crate::order::FirstRefusal;
-use crate::proxy::{key_step, key_text, read_only_proxy};
-use crate::var::Place;
+use crate::proxy::{key_text, read_only_proxy};
 
 /// The `_G` names a prelude's environment reads, as bound when it installs.
 const VISIBLE_GLOBALS: [&str; 21] = [
@@ -129,11 +127,7 @@ fn environment(lua: &Lua, globals: &Table) -> Result<Table> {
         let value: Value = globals.raw_get(name).map_err(error::make_lua_error)?;
         lookup.raw_set(name, value).map_err(error::make_lua_error)?;
     }
-    if let Value::Table(var) = globals
-        .raw_get::<Value>("var")
-        .map_err(error::make_lua_error)?
-    {
-        let view = read_only_var(lua, var, Place::root()).map_err(error::make_lua_error)?;
+    if let Some(view) = crate::var::read_only_var(lua)? {
         lookup.raw_set("var", view).map_err(error::make_lua_error)?;
     }
     let metatable = lua.create_table().map_err(error::make_lua_error)?;
@@ -144,35 +138,6 @@ fn environment(lua: &Lua, globals: &Table) -> Result<Table> {
     env.set_metatable(Some(metatable))
         .map_err(error::make_lua_error)?;
     Ok(env)
-}
-
-/// Builds a read-only view of a guarded `var` table at `place`: a
-/// read-only proxy whose `__index` reads `target` and hands back each
-/// table it finds as a view of its own, so no depth of `var` is writable
-/// through it. A view keeps the step to its table and shares the places
-/// above it, and its path is written only for a refusal.
-fn read_only_var(lua: &Lua, target: Table, place: Arc<Place>) -> mlua::Result<Table> {
-    let above = Arc::clone(&place);
-    let index = lua.create_function(move |lua, (_view, key): (Value, Value)| {
-        match target.get::<Value>(key.clone())? {
-            Value::Table(nested) => {
-                read_only_var(lua, nested, above.under(key_step(&key))).map(Value::Table)
-            }
-            other => Ok(other),
-        }
-    })?;
-    read_only_proxy(
-        lua,
-        Value::Function(index),
-        move |key| {
-            format!(
-                "{} is read-only inside a Pack prelude; cannot set '{}'",
-                place.path(),
-                key_text(key)
-            )
-        },
-        "var is read-only",
-    )
 }
 
 /// Reads the names of the prelude's globals off its environment table's own

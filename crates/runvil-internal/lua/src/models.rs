@@ -256,8 +256,9 @@ fn decode_max_tokens(value: &Value) -> mlua::Result<NonZeroU32> {
 }
 
 /// Decodes the `models.use` arguments after the label: an optional options
-/// table and nothing more.
-fn parse_use_options(_lua: &Lua, options: Value, rest: &MultiValue) -> mlua::Result<UseOptions> {
+/// table (unsealing Engine views such as `var.opts` or `args.opts`) and
+/// nothing more.
+fn parse_use_options(lua: &Lua, options: Value, rest: &MultiValue) -> mlua::Result<UseOptions> {
     if !rest.is_empty() {
         return Err(mlua::Error::external(format!(
             "models.use takes at most 2 arguments, got {}",
@@ -266,7 +267,14 @@ fn parse_use_options(_lua: &Lua, options: Value, rest: &MultiValue) -> mlua::Res
     }
     let table = match options {
         Value::Nil => return Ok(UseOptions::default()),
-        Value::Table(table) => table,
+        Value::Table(table) => match crate::proxy::unseal(lua, &table)? {
+            crate::proxy::Unsealed::Data(data) => data,
+            crate::proxy::Unsealed::Unreadable(label) => {
+                return Err(mlua::Error::external(format!(
+                    "models.use options cannot be read ({label})"
+                )));
+            }
+        },
         other => {
             return Err(mlua::Error::external(format!(
                 "models.use options must be a table, got {}",

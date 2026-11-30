@@ -14,10 +14,15 @@ use mlua::{
     AnyUserData, Function, Lua, MaybeSend, MetaMethod, MultiValue, Table, UserDataMethods, Value,
 };
 
+/// Registry slot caching the shared stateless `__len` metamethod function for
+/// table-backed Engine views so per-table proxies hold zero Rust `Table`
+/// references on `mlua`'s auxiliary stack.
+const VIEW_LEN_REGISTRY: &str = "runvil.view_len";
+
 /// Weak-keyed registry map from every Engine view proxy to its backing
 /// target: the backing `Table` for table-backed views (`args`, `var`,
-/// sealed Pack prelude tables), or the label `String` for function-backed
-/// views (`sys`, `tools.packs`, `tools.stats`, prelude `var` views).
+/// Pack prelude `var` views, sealed Pack prelude tables), or the label
+/// `String` for function-backed views (`sys`, `tools.packs`, `tools.stats`).
 const VIEW_BACKING_REGISTRY: &str = "runvil.view_backing";
 
 /// Returns (creating on first use) the weak-keyed `VIEW_BACKING_REGISTRY`
@@ -134,7 +139,7 @@ pub(crate) fn read_only_proxy(
     )?;
     let metatable = lua.create_table()?;
     let backing = if let Value::Table(data) = &index {
-        metatable.raw_set("__len", view_len(lua, data)?)?;
+        metatable.raw_set("__len", view_len(lua)?)?;
         Value::Table(data.clone())
     } else {
         Value::String(lua.create_string(label)?)
@@ -174,12 +179,24 @@ pub(crate) fn unseal(lua: &Lua, table: &Table) -> mlua::Result<Unsealed> {
     }
 }
 
-/// The `__len` of a view whose data table is `data`: the length of `data`
-/// itself, so `#`, `table.concat`, `table.unpack`, and `table.insert`
-/// measure the view as the table it stands for.
-pub(crate) fn view_len(lua: &Lua, data: &Table) -> mlua::Result<Function> {
-    let data = data.clone();
-    lua.create_function(move |_, _: MultiValue| Ok(data.raw_len()))
+/// The shared `__len` metamethod for table-backed Engine views: looks up the
+/// proxy's backing table in [`VIEW_BACKING_REGISTRY`] and returns its raw
+/// length, so `#`, `table.concat`, `table.unpack`, and `table.insert` measure
+/// the view as the table it stands for without pinning a per-table Rust
+/// reference on `mlua`'s auxiliary stack.
+pub(crate) fn view_len(lua: &Lua) -> mlua::Result<Function> {
+    if let Value::Function(cached) = lua.named_registry_value::<Value>(VIEW_LEN_REGISTRY)? {
+        return Ok(cached);
+    }
+    let len = lua.create_function(|lua, args: MultiValue| {
+        let Some(Value::Table(proxy)) = args.front() else {
+            return Ok(0);
+        };
+        let backing = view_data(lua, proxy)?;
+        Ok(backing.raw_len())
+    })?;
+    lua.set_named_registry_value(VIEW_LEN_REGISTRY, len.clone())?;
+    Ok(len)
 }
 
 /// The table `table` stands for: the backing data table of a registered

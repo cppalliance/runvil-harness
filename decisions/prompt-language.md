@@ -530,7 +530,7 @@ The table is always present because `require` loads only sections of the running
 
 `json.encode` raises for a function, a thread, a userdata other than `json.null`, NaN, an infinity, a table that mixes list items and named keys, and a list with a gap. The message names the place, as in `value.items[3]`. The encoder writes keys sorted, so the same value produces the same text and the same error on every run. The option `{ debug = true }` writes a placeholder string such as `"[function]"` for each refused value.
 
-The Engine walks the value itself, because the Lua binding's own conversion silently drops keys from mixed tables and leaves the path out of its errors. The walk reads through sealed tables such as `var`, because `json.encode(var.items)` would otherwise produce `{}` silently.
+The Engine walks the value itself, because the Lua binding's own conversion silently drops keys from mixed tables and leaves the path out of its errors. The walk reads through sealed views such as `var`, `args`, and a Pack prelude's read-only `var` view, and options tables passed to `json.encode` and `models.use` unseal views the same way so `json.encode(x, var.opts)` and `models.use('strong', var.opts)` read the stored options instead of seeing an empty proxy.
 
 ### A table that the Engine converts to data has no gap and nests at most 127 deep
 

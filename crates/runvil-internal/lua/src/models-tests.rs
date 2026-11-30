@@ -54,6 +54,44 @@ fn the_models_namespace_offers_use_and_get_and_leaves_infer_to_the_shims() {
 }
 
 #[test]
+fn models_use_unseals_view_options() {
+    let mut models = ModelSet::default();
+    models.push(bound_role("default", "m1"));
+    models.push(bound_role("strong", "m2"));
+    let args = serde_json::json!({ "opts": { "temperature": 0.5, "max_tokens": 64 } });
+    let vm = TestVm::new().models(models).args(&args).build();
+    vm.exec("var.opts = { temperature = 0.25, max_tokens = 128 }");
+    vm.exec("models.use('strong', var.opts)");
+    let binding = vm
+        .current_model()
+        .expect("selection readable")
+        .expect("strong selected");
+    assert_eq!(binding.alias(), "strong");
+    assert_eq!(
+        binding.invocation().temperature,
+        Some(Temperature::new(0.25).unwrap())
+    );
+    assert_eq!(
+        binding.invocation().max_tokens.map(std::num::NonZero::get),
+        Some(128)
+    );
+    vm.exec("models.use('default', args.opts)");
+    let binding = vm
+        .current_model()
+        .expect("selection readable")
+        .expect("default selected");
+    assert_eq!(
+        binding.invocation().temperature,
+        Some(Temperature::new(0.5).unwrap())
+    );
+    assert_eq!(
+        binding.invocation().max_tokens.map(std::num::NonZero::get),
+        Some(64)
+    );
+    vm.teardown();
+}
+
+#[test]
 fn a_handle_exposes_fields_and_no_methods() {
     // A handle is an inspectable value: the fields read, and a name it does
     // not have raises, so `infer` and `loop` are absent however the VM is

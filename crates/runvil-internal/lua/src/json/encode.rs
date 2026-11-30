@@ -92,14 +92,22 @@ pub(super) fn encode_lines(lua: &Lua, (list, options): (Value, Value)) -> mlua::
 
 /// Reads the options argument, nil or a table whose only key is `debug`, a
 /// boolean, and returns whether debug mode is on. Keys are checked in
-/// visiting order, so the first offending key is the one reported. A weak
-/// table is refused before its keys are read: the collector takes its
-/// entries, so the first offending key left would differ from one run to
-/// the next.
-fn debug_option(_lua: &Lua, options: &Value, function: &str) -> mlua::Result<bool> {
+/// Reads the optional second argument of `json.encode` / `json.encode_lines`
+/// (unsealing any Engine view such as `var.opts` or `args.opts`). Keys are
+/// checked in deterministic visiting order, so the first offending key is the
+/// one reported.
+fn debug_option(lua: &Lua, options: &Value, function: &str) -> mlua::Result<bool> {
     let table = match options {
         Value::Nil => return Ok(false),
-        Value::Table(table) => table,
+        Value::Table(table) => match unseal(lua, table)? {
+            Unsealed::Data(data) => data,
+            Unsealed::Unreadable(label) => {
+                return Err(author_refusal(format!(
+                    "{function}: options cannot be read ({label}); \
+                     copy the fields you need into a plain table"
+                )));
+            }
+        },
         other => {
             return Err(author_refusal(format!(
                 "{function}: options must be a table, got {}",
@@ -107,7 +115,7 @@ fn debug_option(_lua: &Lua, options: &Value, function: &str) -> mlua::Result<boo
             )));
         }
     };
-    let Some(options) = entries(table, HELD_KEY_LIMIT)? else {
+    let Some(options) = entries(&table, HELD_KEY_LIMIT)? else {
         return Err(too_large(function));
     };
     let mut debug = false;

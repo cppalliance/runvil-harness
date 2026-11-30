@@ -206,7 +206,7 @@ fn a_prelude_function_calls_json_encode() {
 }
 
 #[test]
-fn json_encode_of_var_inside_a_prelude_function_cannot_read_the_view() {
+fn json_encode_of_var_inside_a_prelude_function_encodes_live_var() {
     let vm = section_vm_with_var(&json!({ "mode": "fast" }));
     install_preludes(
         vm.lua(),
@@ -216,26 +216,80 @@ fn json_encode_of_var_inside_a_prelude_function_cannot_read_the_view() {
         )],
     )
     .expect("the prelude installs");
-    let (ok, kind, message): (bool, String, String) = vm.eval(
-        "local ok, err = pcall(kit.encode_var)\n\
-         return ok, err.kind, tostring(err)",
-    );
-    assert!(!ok, "encoding the prelude's var view raises");
+    let prelude_text: String = vm.eval("return kit.encode_var()");
     assert_eq!(
-        (kind.as_str(), message),
-        (
-            "lua",
-            crate::tests::refused(
-                "json.encode: value cannot be read (var is read-only); \
-                 copy the fields you need into a plain table"
-            )
-        )
+        prelude_text, r#"{"mode":"fast"}"#,
+        "prelude code encodes its live read-only var view"
     );
     let section_text: String = vm.eval("return json.encode(var)");
     assert_eq!(
         section_text, r#"{"mode":"fast"}"#,
         "section code reads its own var"
     );
+}
+
+#[test]
+fn prelude_var_view_supports_len_pairs_next_concat_and_json_encode_live_while_staying_read_only() {
+    let vm = section_vm_with_var(&json!({
+        "mode": "fast",
+        "items": ["a", "b"],
+        "nested": { "k": 1 },
+    }));
+    install_preludes(
+        vm.lua(),
+        &[prelude(
+            "kit",
+            "\
+kit = {}
+function kit.inspect()
+  local keys = {}
+  for k in pairs(var) do keys[#keys + 1] = k end
+  local first_k = next(var)
+  return #var.items, table.concat(var.items, ','), table.concat(keys, ','), first_k, json.encode(var)
+end
+function kit.mutate_nested_via_pairs()
+  for k, v in pairs(var) do
+    if k == 'nested' then v.k = 99 end
+  end
+end",
+        )],
+    )
+    .expect("the prelude installs");
+
+    let (len, joined, keys, first_k, encoded): (i64, String, String, String, String) =
+        vm.eval("return kit.inspect()");
+    assert_eq!(len, 2);
+    assert_eq!(joined, "a,b");
+    assert_eq!(keys, "items,mode,nested");
+    assert_eq!(first_k, "items");
+    assert_eq!(
+        encoded,
+        r#"{"items":["a","b"],"mode":"fast","nested":{"k":1}}"#
+    );
+
+    // Mutations in section code are visible live through the prelude's var view.
+    vm.exec("var.items[#var.items + 1] = 'c'\nvar.nested.k = 2\nvar.extra = json.array()");
+    let (len2, joined2, keys2, _, encoded2): (i64, String, String, String, String) =
+        vm.eval("return kit.inspect()");
+    assert_eq!(len2, 3);
+    assert_eq!(joined2, "a,b,c");
+    assert_eq!(keys2, "extra,items,mode,nested");
+    assert_eq!(
+        encoded2,
+        r#"{"extra":[],"items":["a","b","c"],"mode":"fast","nested":{"k":2}}"#
+    );
+
+    // Nested tables obtained via pairs(var) remain strictly read-only.
+    let (ok, err): (bool, String) = vm.eval(
+        "local ok, err = pcall(kit.mutate_nested_via_pairs)\n\
+         return ok, tostring(err)",
+    );
+    assert!(!ok, "writing through pairs(var) nested value must fail");
+    assert!(
+        err.contains("var.nested is read-only inside a Pack prelude; cannot set 'k'"),
+        "unexpected refusal: {err}"
+    );
+    assert_eq!(vm.eval::<i64>("return var.nested.k"), 2);
 }
 
 #[test]

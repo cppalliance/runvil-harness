@@ -10,7 +10,9 @@ use serde_json::Value as Json;
 use crate::error::{self, Result, author_refusal, make_lua_runtime_error};
 use crate::json::{NOT_UTF8, to_stored_json};
 use crate::plain_json::json_of;
-use crate::proxy::{index_step, key_path, key_step, name_step, register_view, view_len};
+use crate::proxy::{
+    index_step, key_path, key_step, key_text, name_step, read_only_proxy, register_view, view_len,
+};
 
 /// The registry key holding the `var` proxy's hidden data table.
 ///
@@ -23,6 +25,12 @@ const VAR_DATA_REGISTRY: &str = "runvil.var_data";
 /// detect an author reassigning the global (`var = 5`), which would
 /// otherwise silently strand the hidden data table.
 const VAR_PROXY_REGISTRY: &str = "runvil.var_proxy";
+
+/// The registry key holding the live read-only root view of `var` exposed to
+/// Pack preludes, backed by the mirrored read-only data tables so `#`,
+/// `pairs`, `next`, `table.concat`, and `json.encode` work live while every
+/// depth stays read-only.
+const VAR_RO_PROXY_REGISTRY: &str = "runvil.var_ro_proxy";
 
 /// Registry map from every guarded proxy table to its hidden data table.
 /// Weak-keyed (`__mode = "k"`) so replaced or removed guarded sub-tables
@@ -144,69 +152,93 @@ fn write_refusal(
     })
 }
 
-/// `value` as guarded data: a guarded table for a list or an object, at
-/// the place that `place` gives, and any other value as it is. `place`
-/// is asked only for a table, so a value that is no table keeps no place.
+/// `value` as `(guarded, read_only)` pair: for a list or an object, a guarded
+/// writable table and its mirrored read-only view at `place`; for any scalar,
+/// the same Lua value in both slots. `place` is asked only for a table, so a
+/// scalar keeps no place.
 fn guarded_json_value(
     lua: &Lua,
     value: &Json,
     place: &dyn Fn() -> Arc<Place>,
     guarded_data: &mlua::Table,
-) -> mlua::Result<Value> {
+) -> mlua::Result<(Value, Value)> {
     match value {
         Json::Array(values) => {
             let place = place();
             let data = lua.create_table_with_capacity(values.len(), 0)?;
-            data.set_metatable(Some(lua.array_metatable()))?;
+            let ro_data = lua.create_table_with_capacity(values.len(), 0)?;
+            let marker = lua.array_metatable();
+            data.set_metatable(Some(marker.clone()))?;
+            ro_data.set_metatable(Some(marker))?;
             for (index, value) in values.iter().enumerate() {
-                data.raw_set(
-                    index + 1,
-                    guarded_json_value(
-                        lua,
-                        value,
-                        &|| place.under(index_step(index + 1)),
-                        guarded_data,
-                    )?,
+                let (writable, readonly) = guarded_json_value(
+                    lua,
+                    value,
+                    &|| place.under(index_step(index + 1)),
+                    guarded_data,
                 )?;
+                data.raw_set(index + 1, writable)?;
+                ro_data.raw_set(index + 1, readonly)?;
             }
-            guarded_table(lua, data, place, guarded_data).map(Value::Table)
+            let (proxy, ro_proxy) = guarded_table(lua, data, ro_data, place, guarded_data)?;
+            Ok((Value::Table(proxy), Value::Table(ro_proxy)))
         }
         Json::Object(values) => {
             let place = place();
             let data = lua.create_table_with_capacity(0, values.len())?;
+            let ro_data = lua.create_table_with_capacity(0, values.len())?;
             for (key, value) in values {
-                data.raw_set(
-                    key.as_str(),
-                    guarded_json_value(
-                        lua,
-                        value,
-                        &|| place.under(name_step(key.as_bytes())),
-                        guarded_data,
-                    )?,
+                let (writable, readonly) = guarded_json_value(
+                    lua,
+                    value,
+                    &|| place.under(name_step(key.as_bytes())),
+                    guarded_data,
                 )?;
+                data.raw_set(key.as_str(), writable)?;
+                ro_data.raw_set(key.as_str(), readonly)?;
             }
-            guarded_table(lua, data, place, guarded_data).map(Value::Table)
+            let (proxy, ro_proxy) = guarded_table(lua, data, ro_data, place, guarded_data)?;
+            Ok((Value::Table(proxy), Value::Table(ro_proxy)))
         }
-        _ => lua.to_value(value),
+        _ => {
+            let scalar = lua.to_value(value)?;
+            Ok((scalar.clone(), scalar))
+        }
     }
 }
 
-/// The guarded table over `data`, which sits at `place`: an empty proxy
-/// that reads `data` and checks every write to it.
+/// The guarded table over `data` beside its mirrored read-only view over
+/// `ro_data`, sitting at `place`: every validated write updates both tables
+/// so Pack prelude views stay live while keeping every nested table read-only.
 fn guarded_table(
     lua: &Lua,
     data: mlua::Table,
+    ro_data: mlua::Table,
     place: Arc<Place>,
     guarded_data: &mlua::Table,
-) -> mlua::Result<mlua::Table> {
+) -> mlua::Result<(mlua::Table, mlua::Table)> {
+    let ro_place = Arc::clone(&place);
+    let ro_proxy = read_only_proxy(
+        lua,
+        Value::Table(ro_data.clone()),
+        move |key| {
+            format!(
+                "{} is read-only inside a Pack prelude; cannot set '{}'",
+                ro_place.path(),
+                key_text(key)
+            )
+        },
+        "var is read-only",
+    )?;
     let proxy = lua.create_table()?;
     guarded_data.raw_set(proxy.clone(), data.clone())?;
     register_view(lua, &proxy, Value::Table(data.clone()))?;
     let metatable = lua.create_table()?;
     metatable.set("__index", data.clone())?;
-    metatable.set("__len", view_len(lua, &data)?)?;
+    metatable.set("__len", view_len(lua)?)?;
 
     let write_data = data;
+    let write_ro_data = ro_data;
     let nested_data = guarded_data.clone();
     let newindex = lua.create_function(
         move |lua, (_proxy, key, value): (Value, Value, Value)| -> mlua::Result<()> {
@@ -219,7 +251,8 @@ fn guarded_table(
             // A nil removes the key, where the conversion would store a
             // null under it.
             if removes {
-                return write_data.raw_set(key, value);
+                write_data.raw_set(key.clone(), Value::Nil)?;
+                return write_ro_data.raw_set(key, Value::Nil);
             }
             // The conversion reads through each view inside the value,
             // refuses what JSON data cannot hold with the path of the
@@ -231,15 +264,16 @@ fn guarded_table(
             // the path of the target only when it refuses the value.
             let target = || key_path(&place.path(), &key);
             let json = to_stored_json(lua, &target, place.level + 1, &value)?;
-            let rebuilt =
+            let (rebuilt, ro_rebuilt) =
                 guarded_json_value(lua, &json, &|| place.under(key_step(&key)), &nested_data)?;
-            write_data.raw_set(key, rebuilt)
+            write_data.raw_set(key.clone(), rebuilt)?;
+            write_ro_data.raw_set(key, ro_rebuilt)
         },
     )?;
     metatable.set("__newindex", newindex)?;
     metatable.set("__metatable", "var is guarded")?;
     proxy.set_metatable(Some(metatable))?;
-    Ok(proxy)
+    Ok((proxy, ro_proxy))
 }
 
 /// Copies a guarded value into plain tables for JSON conversion. A list's
@@ -316,8 +350,9 @@ pub(crate) fn guarded_var(lua: &Lua, initial: Option<&Json>) -> Result<mlua::Tab
     guarded_data
         .set_metatable(Some(weak_keys))
         .map_err(error::make_lua_error)?;
-    let Value::Table(proxy) = guarded_json_value(lua, &initial, &Place::root, &guarded_data)
-        .map_err(error::make_lua_error)?
+    let (Value::Table(proxy), Value::Table(ro_proxy)) =
+        guarded_json_value(lua, &initial, &Place::root, &guarded_data)
+            .map_err(error::make_lua_error)?
     else {
         return Err(error::make_internal_error(
             "guarded var root was not a table",
@@ -335,9 +370,23 @@ pub(crate) fn guarded_var(lua: &Lua, initial: Option<&Json>) -> Result<mlua::Tab
         .map_err(error::make_lua_error)?;
     lua.set_named_registry_value(VAR_PROXY_REGISTRY, proxy.clone())
         .map_err(error::make_lua_error)?;
+    lua.set_named_registry_value(VAR_RO_PROXY_REGISTRY, ro_proxy)
+        .map_err(error::make_lua_error)?;
     lua.set_named_registry_value(VAR_GUARDED_DATA_REGISTRY, guarded_data)
         .map_err(error::make_lua_error)?;
     Ok(proxy)
+}
+
+/// Returns the live read-only root view of `var` for Pack preludes, or `None`
+/// if `guarded_var` has not been installed on this VM.
+pub(crate) fn read_only_var(lua: &Lua) -> Result<Option<mlua::Table>> {
+    match lua
+        .named_registry_value::<Value>(VAR_RO_PROXY_REGISTRY)
+        .map_err(error::make_lua_error)?
+    {
+        Value::Table(ro_proxy) => Ok(Some(ro_proxy)),
+        _ => Ok(None),
+    }
 }
 
 /// Returns the hidden `var` data table as a plain deep-copied table.
