@@ -173,3 +173,64 @@ async fn dropping_the_pack_ends_every_session_and_stops_the_connection_tasks() {
     .await
     .expect("rmcp's worker ends each session when its service drops");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn same_origin_307_redirects_are_refused_without_following() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use axum::Router;
+    use axum::http::{HeaderValue, StatusCode};
+    use axum::response::IntoResponse;
+    use axum::routing::post;
+
+    let target_hits = Arc::new(AtomicUsize::new(0));
+    let hits = Arc::clone(&target_hits);
+    let app = Router::new()
+        .route(
+            "/mcp",
+            post(|| async {
+                (
+                    StatusCode::TEMPORARY_REDIRECT,
+                    [(
+                        axum::http::header::LOCATION,
+                        HeaderValue::from_static("/v2/mcp"),
+                    )],
+                )
+                    .into_response()
+            }),
+        )
+        .route(
+            "/v2/mcp",
+            post(move || {
+                let hits = Arc::clone(&hits);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    StatusCode::OK
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("binds");
+    let addr = listener.local_addr().expect("addr");
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let pack = pack_over(json!({
+        "remote": {
+            "url": format!("http://{addr}/mcp"),
+            "headers": { "Authorization": format!("Bearer {SECRET}") }
+        }
+    }));
+    let entry = settled(&pack, "remote").await;
+    assert_eq!(entry["status"], "error", "redirect must fail: {entry}");
+    assert_eq!(
+        target_hits.load(Ordering::SeqCst),
+        0,
+        "same-origin 307 redirect must never be followed"
+    );
+    drop(pack);
+    server.abort();
+}

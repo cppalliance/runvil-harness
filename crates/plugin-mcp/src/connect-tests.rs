@@ -1,6 +1,7 @@
 //! Tests for the startup deadline, driven with a short value.
 
 use std::collections::HashMap;
+use std::fmt;
 use std::time::Duration;
 
 use tokio::net::TcpListener;
@@ -194,4 +195,170 @@ fn a_handshake_cause_never_repeats_the_transport_errors_text() {
     let cause = handshake_cause(&error);
     assert!(cause.contains("send initialize request"), "{cause}");
     assert!(!cause.contains("ghp_secret"), "{cause}");
+}
+
+struct CollectingSubscriber {
+    lines: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+struct FieldCollector(String);
+
+impl tracing::field::Visit for FieldCollector {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn fmt::Debug) {
+        use std::fmt::Write as _;
+        let _ = write!(self.0, "{}={value:?} ", field.name());
+    }
+
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        use std::fmt::Write as _;
+        let _ = write!(self.0, "{}={value} ", field.name());
+    }
+}
+
+impl tracing::Subscriber for CollectingSubscriber {
+    fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+
+    fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        let mut collector = FieldCollector(String::new());
+        event.record(&mut collector);
+        self.lines.lock().expect("lock").push(collector.0);
+    }
+
+    fn enter(&self, _span: &tracing::span::Id) {}
+
+    fn exit(&self, _span: &tracing::span::Id) {}
+}
+
+#[test]
+fn rmcp_transport_error_logs_omit_url_secrets() {
+    const SECRET: &str = "ghp_secret_in_url_9911";
+    let lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let subscriber = CollectingSubscriber {
+        lines: std::sync::Arc::clone(&lines),
+    };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+
+    tracing::subscriber::with_default(subscriber, || {
+        rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("binds");
+            let port = listener.local_addr().expect("addr").port();
+            drop(listener);
+            let (state, mut watching) = watch::channel(State::Starting);
+            let entry = RemoteEntry {
+                url: format!("http://127.0.0.1:{port}/mcp?key={SECRET}"),
+                headers: HashMap::new(),
+            };
+            let task = tokio::spawn(run(
+                "secret".to_owned(),
+                entry,
+                Duration::from_secs(10),
+                state,
+            ));
+            let _ = tokio::time::timeout(
+                Duration::from_secs(10),
+                watching.wait_for(|now| matches!(now, State::Failed(_))),
+            )
+            .await
+            .expect("fails promptly");
+            task.abort();
+            let _ = task.await;
+        });
+    });
+
+    let logged = lines.lock().expect("lock");
+    assert!(
+        logged.iter().all(|line| !line.contains(SECRET)),
+        "tracing events must not leak URL secret: {logged:?}"
+    );
+}
+
+#[tokio::test]
+async fn handshake_timeout_and_abort_close_hanging_tcp_and_sse_sockets() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    for send_sse_headers in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("binds");
+        let addr = listener.local_addr().expect("addr");
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let closed = Arc::new(AtomicUsize::new(0));
+        let (acc_s, cls_s) = (Arc::clone(&accepted), Arc::clone(&closed));
+        let server = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                acc_s.fetch_add(1, Ordering::SeqCst);
+                let cls = Arc::clone(&cls_s);
+                tokio::spawn(async move {
+                    let mut buf = [0_u8; 4096];
+                    if send_sse_headers {
+                        let _ = socket.read(&mut buf).await;
+                        let _ = socket
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n",
+                            )
+                            .await;
+                    }
+                    loop {
+                        match socket.read(&mut buf).await {
+                            Ok(0) | Err(_) => {
+                                cls.fetch_add(1, Ordering::SeqCst);
+                                break;
+                            }
+                            Ok(_) => {}
+                        }
+                    }
+                });
+            }
+        });
+
+        let (state, mut watching) = watch::channel(State::Starting);
+        let entry = RemoteEntry {
+            url: format!("http://{addr}/mcp"),
+            headers: HashMap::new(),
+        };
+        let task = tokio::spawn(run(
+            "hang".to_owned(),
+            entry,
+            Duration::from_millis(200),
+            state,
+        ));
+        let _ = tokio::time::timeout(
+            Duration::from_secs(10),
+            watching.wait_for(|now| matches!(now, State::Failed(_))),
+        )
+        .await
+        .expect("deadline triggers Failed");
+        task.abort();
+        let _ = task.await;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while closed.load(Ordering::SeqCst) < accepted.load(Ordering::SeqCst)
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        server.abort();
+        assert!(
+            accepted.load(Ordering::SeqCst) >= 1,
+            "send_sse_headers={send_sse_headers}: expected at least one connection"
+        );
+        assert_eq!(
+            closed.load(Ordering::SeqCst),
+            accepted.load(Ordering::SeqCst),
+            "send_sse_headers={send_sse_headers}: timed-out handshake socket leaked open"
+        );
+    }
 }
