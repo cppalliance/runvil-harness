@@ -2671,6 +2671,10 @@ Known:
 - **`pairs` and `next` word their own argument errors.** Both are Rust functions of the Engine, as on `22a0992f`: `pairs(5)` raises `bad argument #1 to 'pairs' (table expected, got integer)`, where stock Lua's `pairs` takes any value, and `next(5)` raises `bad argument #1: error converting Lua integer to table`, in `mlua`'s words.
   `untrusted` is a Rust function too, and `pcall(untrusted)` returns `bad argument #1: error converting Lua nil to String (expected string or number)`, as on `master`, by a review's run.
   This change touches none of those texts.
+  A change tried after the merge of pull request #78 gave `next` the words of `pairs` for a value that is no table, and one nil at the end of a table, as stock Lua has it, and a review's runs had it dropped.
+  A call of `next` took 8% to 21% longer in release runs, most of it since `mlua` pushes a result of one or two values from a `MultiValue` on the heap, where it pushes a pair in place; 2% to 7% stayed with the pair returned, of a cause that the review did not find.
+  The argument error, caught and raised again, had `mlua`'s `runtime error: ` in its prose, as that of `pairs` has.
+  The guide states the two nils at the end of a table.
 - **A `__tostring` in the metatable of strings words every failure that is a string.** `mlua` makes the text of a failure with `luaL_tolstring`, which runs that `__tostring` for a string, and a block can write that metatable.
   After `getmetatable('').__tostring = function() return 'X' end`, `error('plain')` fails with the prose `X`, and with `error in error handling` when the function raises, the same in every run and on `master`, by a review's run, where the metatable of strings has no metatable with weak values; with one, the text follows the collector, as the entry on a weak table read by key tells.
   This change leaves it.
