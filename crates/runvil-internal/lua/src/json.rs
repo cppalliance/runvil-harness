@@ -14,7 +14,7 @@ mod decode;
 mod encode;
 mod keys;
 
-pub(crate) use decode::text_input;
+pub(crate) use decode::text_input_within;
 pub(crate) use encode::{NOT_UTF8, to_json, to_stored_json, too_deep};
 pub(crate) use keys::{key_type, missing_list_item};
 

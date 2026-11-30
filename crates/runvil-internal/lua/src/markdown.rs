@@ -32,7 +32,11 @@ use runvil_markdown::{Path, Pick, Selector, Writer, pick};
 use self::lookup::Match;
 use self::walk::{Walk, whole};
 use crate::error::{self, Result, author_refusal};
-use crate::json::text_input;
+use crate::json::text_input_within;
+
+/// The most bytes `markdown.parse` accepts, sized for its Rust-heap parse
+/// tree (up to ~130x input on dense heading lines).
+const MARKDOWN_INPUT_LIMIT: usize = 1_048_576;
 
 /// Installs the `markdown` table as a global.
 ///
@@ -71,7 +75,7 @@ pub(crate) fn install(lua: &Lua) -> Result<()> {
 /// `markdown.parse(text)`: the blocks of `text`, as a marked list.
 fn parse(lua: &Lua, text: Value) -> mlua::Result<Table> {
     const FUNCTION: &str = "markdown.parse";
-    let bytes = text_input(text, FUNCTION)?;
+    let bytes = text_input_within(text, FUNCTION, MARKDOWN_INPUT_LIMIT)?;
     let text = std::str::from_utf8(&bytes)
         .map_err(|_| author_refusal(format!("{FUNCTION}: text is not valid UTF-8")))?;
     blocks::list_table(lua, &runvil_markdown::parse(text))

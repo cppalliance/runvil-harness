@@ -37,6 +37,16 @@ pub(super) fn decode_lines(lua: &Lua, text: Value) -> mlua::Result<Value> {
 /// The bytes of `text`, the argument of `function`, checked before any
 /// parsing: a string of at most [`INPUT_LIMIT`] bytes.
 pub(crate) fn text_input(text: Value, function: &str) -> mlua::Result<BorrowedBytes> {
+    text_input_within(text, function, INPUT_LIMIT)
+}
+
+/// The bytes of `text`, the argument of `function`, checked before any
+/// parsing: a string of at most `limit` bytes.
+pub(crate) fn text_input_within(
+    text: Value,
+    function: &str,
+    limit: usize,
+) -> mlua::Result<BorrowedBytes> {
     let text = match text {
         Value::String(text) => text,
         other => {
@@ -47,9 +57,9 @@ pub(crate) fn text_input(text: Value, function: &str) -> mlua::Result<BorrowedBy
         }
     };
     let bytes = text.as_bytes();
-    if bytes.len() > INPUT_LIMIT {
+    if bytes.len() > limit {
         return Err(author_refusal(format!(
-            "{function}: input exceeds the {INPUT_LIMIT}-byte limit"
+            "{function}: input exceeds the {limit}-byte limit"
         )));
     }
     Ok(bytes)

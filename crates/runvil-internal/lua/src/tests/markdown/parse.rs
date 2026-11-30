@@ -231,10 +231,10 @@ fn parse_refuses_a_value_that_is_not_utf8_text_within_the_limit() {
                 "markdown.parse: text is not valid UTF-8",
             ),
             (
-                "markdown.parse(string.rep('x', 8388609))",
-                "markdown.parse: input exceeds the 8388608-byte limit",
+                "markdown.parse(string.rep('x', 1048577))",
+                "markdown.parse: input exceeds the 1048576-byte limit",
             ),
         ],
     );
-    assert_values(&vm, &[("#markdown.parse(string.rep('x', 8388608))", "1")]);
+    assert_values(&vm, &[("#markdown.parse(string.rep('x', 1048576))", "1")]);
 }

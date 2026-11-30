@@ -1707,6 +1707,7 @@ name = "runvil-markdown"
 version = "0.3.0"
 dependencies = [
  "pulldown-cmark",
+ "serde",
  "serde_json",
  "serde_yaml_ng",
 ]

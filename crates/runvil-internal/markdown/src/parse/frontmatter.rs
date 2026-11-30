@@ -1,8 +1,22 @@
 //! The frontmatter that may open a text.
 
-use serde_json::Value as Json;
+use std::fmt;
+
+use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
+use serde_json::{Map, Number, Value as Json};
 
 use super::BLANK;
+
+/// Maximum JSON values a frontmatter YAML decode may materialize, stopping
+/// YAML alias expansion bombs on untrusted external Markdown.
+const MAX_NODES: usize = 65_536;
+
+/// Maximum decoded string bytes a frontmatter YAML decode may materialize.
+const MAX_STRING_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum container nesting depth a frontmatter YAML decode accepts,
+/// matching `serde_json` and Lua `json.encode` limits.
+const MAX_DEPTH: usize = 127;
 
 /// The frontmatter split off the front of a text.
 pub(super) struct Opening {
@@ -20,10 +34,11 @@ pub(super) struct Opening {
 /// all `\n`.
 ///
 /// There is frontmatter only when the first line is `---`, a later line is
-/// `---`, and the lines between are a YAML mapping. The delimiter rule is
-/// the prompt parser's: the opening line may have spaces on either side of
-/// its dashes, and the closing line only after them. In every other case
-/// the text has no frontmatter and its first lines are ordinary Markdown.
+/// `---`, and the lines between are a YAML mapping within the decode
+/// budgets. The delimiter rule is the prompt parser's: the opening line may
+/// have spaces on either side of its dashes, and the closing line only
+/// after them. In every other case the text has no frontmatter and its
+/// first lines are ordinary Markdown.
 ///
 /// The frontmatter takes the blank lines after its closing delimiter, as
 /// every block takes the blank lines after it.
@@ -33,14 +48,15 @@ pub(super) fn split(text: &str) -> Option<Opening> {
     if first.trim() != "---" {
         return None;
     }
-    let mut end = first.len();
+    let yaml_start = first.len();
+    let mut end = yaml_start;
     let mut lines = 1;
-    let mut yaml = String::new();
     while let Some(line) = rest.next() {
+        let line_start = end;
         end += line.len();
         lines += 1;
         if line.trim_end() == "---" {
-            let data: Json = serde_yaml_ng::from_str(&yaml).ok()?;
+            let data = decode_yaml(&text[yaml_start..line_start])?;
             if !data.is_object() {
                 return None;
             }
@@ -50,9 +66,200 @@ pub(super) fn split(text: &str) -> Option<Opening> {
             }
             return Some(Opening { data, lines, end });
         }
-        yaml.push_str(line);
     }
     None
+}
+
+fn decode_yaml(yaml: &str) -> Option<Json> {
+    let mut budget = Budget::default();
+    let seed = BoundedValue {
+        budget: &mut budget,
+        depth: 0,
+    };
+    seed.deserialize(serde_yaml_ng::Deserializer::from_str(yaml))
+        .ok()
+}
+
+#[derive(Default)]
+struct Budget {
+    nodes: usize,
+    bytes: usize,
+}
+
+impl Budget {
+    fn charge_node<E: de::Error>(&mut self) -> Result<(), E> {
+        self.nodes += 1;
+        if self.nodes > MAX_NODES {
+            return Err(E::custom("frontmatter exceeds node budget"));
+        }
+        Ok(())
+    }
+
+    fn charge_bytes<E: de::Error>(&mut self, len: usize) -> Result<(), E> {
+        self.bytes = self.bytes.saturating_add(len);
+        if self.bytes > MAX_STRING_BYTES {
+            return Err(E::custom("frontmatter exceeds string byte budget"));
+        }
+        Ok(())
+    }
+}
+
+struct BoundedKey<'a> {
+    budget: &'a mut Budget,
+}
+
+impl<'de> DeserializeSeed<'de> for BoundedKey<'_> {
+    type Value = String;
+
+    fn deserialize<D: de::Deserializer<'de>>(self, deserializer: D) -> Result<String, D::Error> {
+        deserializer.deserialize_str(KeyVisitor {
+            budget: self.budget,
+        })
+    }
+}
+
+struct KeyVisitor<'a> {
+    budget: &'a mut Budget,
+}
+
+impl Visitor<'_> for KeyVisitor<'_> {
+    type Value = String;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a YAML mapping key")
+    }
+
+    fn visit_str<E: de::Error>(self, value: &str) -> Result<String, E> {
+        self.budget.charge_bytes(value.len())?;
+        Ok(value.to_owned())
+    }
+
+    fn visit_string<E: de::Error>(self, value: String) -> Result<String, E> {
+        self.budget.charge_bytes(value.len())?;
+        Ok(value)
+    }
+}
+
+struct BoundedValue<'a> {
+    budget: &'a mut Budget,
+    depth: usize,
+}
+
+impl<'de> DeserializeSeed<'de> for BoundedValue<'_> {
+    type Value = Json;
+
+    fn deserialize<D: de::Deserializer<'de>>(self, deserializer: D) -> Result<Json, D::Error> {
+        deserializer.deserialize_any(ValueVisitor {
+            budget: self.budget,
+            depth: self.depth,
+        })
+    }
+}
+
+struct ValueVisitor<'a> {
+    budget: &'a mut Budget,
+    depth: usize,
+}
+
+impl<'de> Visitor<'de> for ValueVisitor<'_> {
+    type Value = Json;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("any YAML value")
+    }
+
+    fn visit_bool<E: de::Error>(self, value: bool) -> Result<Json, E> {
+        self.budget.charge_node()?;
+        Ok(Json::Bool(value))
+    }
+
+    fn visit_i64<E: de::Error>(self, value: i64) -> Result<Json, E> {
+        self.budget.charge_node()?;
+        Ok(Json::Number(value.into()))
+    }
+
+    fn visit_u64<E: de::Error>(self, value: u64) -> Result<Json, E> {
+        self.budget.charge_node()?;
+        Ok(Json::Number(value.into()))
+    }
+
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "JSON numbers wider than 64 bits degrade to f64 instead of erasing frontmatter"
+    )]
+    fn visit_i128<E: de::Error>(self, value: i128) -> Result<Json, E> {
+        self.budget.charge_node()?;
+        Ok(Number::from_f64(value as f64).map_or(Json::Null, Json::Number))
+    }
+
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "JSON numbers wider than 64 bits degrade to f64 instead of erasing frontmatter"
+    )]
+    fn visit_u128<E: de::Error>(self, value: u128) -> Result<Json, E> {
+        self.budget.charge_node()?;
+        Ok(Number::from_f64(value as f64).map_or(Json::Null, Json::Number))
+    }
+
+    fn visit_f64<E: de::Error>(self, value: f64) -> Result<Json, E> {
+        self.budget.charge_node()?;
+        Ok(Number::from_f64(value).map_or(Json::Null, Json::Number))
+    }
+
+    fn visit_str<E: de::Error>(self, value: &str) -> Result<Json, E> {
+        self.budget.charge_node()?;
+        self.budget.charge_bytes(value.len())?;
+        Ok(Json::String(value.to_owned()))
+    }
+
+    fn visit_string<E: de::Error>(self, value: String) -> Result<Json, E> {
+        self.budget.charge_node()?;
+        self.budget.charge_bytes(value.len())?;
+        Ok(Json::String(value))
+    }
+
+    fn visit_none<E: de::Error>(self) -> Result<Json, E> {
+        self.budget.charge_node()?;
+        Ok(Json::Null)
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<Json, E> {
+        self.budget.charge_node()?;
+        Ok(Json::Null)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Json, A::Error> {
+        if self.depth >= MAX_DEPTH {
+            return Err(de::Error::custom("frontmatter exceeds depth limit"));
+        }
+        self.budget.charge_node()?;
+        let mut items = Vec::new();
+        while let Some(item) = seq.next_element_seed(BoundedValue {
+            budget: self.budget,
+            depth: self.depth + 1,
+        })? {
+            items.push(item);
+        }
+        Ok(Json::Array(items))
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Json, A::Error> {
+        if self.depth >= MAX_DEPTH {
+            return Err(de::Error::custom("frontmatter exceeds depth limit"));
+        }
+        self.budget.charge_node()?;
+        let mut entries = Map::new();
+        while let Some(key) = map.next_key_seed(BoundedKey {
+            budget: self.budget,
+        })? {
+            let value = map.next_value_seed(BoundedValue {
+                budget: self.budget,
+                depth: self.depth + 1,
+            })?;
+            entries.insert(key, value);
+        }
+        Ok(Json::Object(entries))
+    }
 }
 
 #[cfg(test)]
@@ -129,5 +336,24 @@ mod tests {
             data("a: {b: [1, 2.5, x]}"),
             json!({"a": {"b": [1, 2.5, "x"]}})
         );
+    }
+
+    #[test]
+    fn yaml_alias_expansion_past_the_node_budget_is_dropped() {
+        let anchor = vec!["0"; 500].join(", ");
+        let aliases = vec!["*a"; 500].join(", ");
+        let doc = format!("---\na: &a [{anchor}]\nb: [{aliases}]\n---\nBody.\n");
+        assert!(
+            split(&doc).is_none(),
+            "alias expansion past the node budget must be dropped as plain Markdown"
+        );
+    }
+
+    #[test]
+    fn integers_wider_than_64_bits_keep_the_frontmatter() {
+        let doc = "---\nid: 108176814619778619437\nneg: -108176814619778619437\n---\nBody.\n";
+        let opening = split(doc).expect("128-bit integer must not drop frontmatter");
+        assert!(opening.data["id"].is_f64(), "u128 reads as float");
+        assert!(opening.data["neg"].is_f64(), "i128 reads as float");
     }
 }

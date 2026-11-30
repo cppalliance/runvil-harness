@@ -695,6 +695,7 @@ The limits are fixed numbers:
 - `json.encode` and `json.decode` accept 127 levels of nesting.
 - `var` holds 127 levels of nesting, with `var` itself as the first.
 - `json.decode` accepts 8,388,608 bytes of input.
+- `markdown.parse` accepts 1,048,576 bytes of input.
 - One `json.encode` call or one write to `var` may visit as many values as one eighth of the VM's memory limit in bytes, which is 8,388,608 values at the default of 64 MiB.
 - One path of an encoded value may have 100,000 keys that are strings or tables.
 - The data that one `json.encode` call, one write to `var`, or one conversion of a table to data builds is held outside the VM's memory limit. It takes up to about 670 bytes for each value, so up to about 84 times the limit, which is 5.2 GiB at the default.
