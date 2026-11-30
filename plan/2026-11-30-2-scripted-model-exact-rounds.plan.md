@@ -4,16 +4,16 @@ overview: "The tests of runvil-runtime answer the run's model requests from a sc
 todos:
   - id: plan-copy
     content: "Commit this plan alone on branch scripted-chat-rounds, cut from upstream master"
-    status: pending
+    status: completed
   - id: support
     content: "Make ScriptedChat strict, add ScriptedChat::repeating, check unused replies in Driving::end, update the docs, and update the 43 tests, in one commit"
-    status: pending
+    status: completed
   - id: checks
     content: "Apply each script edit of the Testing Plan, confirm its test fails, revert it, and record the results here"
-    status: pending
+    status: completed
   - id: verify
     content: "Run every verification command and vibelight"
-    status: pending
+    status: completed
   - id: pr
     content: "Push the branch to the fork and open one PR against cppalliance/runvil-harness"
     status: pending
@@ -169,6 +169,13 @@ Both checks fired in the measurement: each of the 43 tests failed at one of them
 - Assumptions, risks, and notes:
   - Upstream can add tests with a spare reply before this merges. A rebase reruns the crate's tests, and any new failure is fixed the same way.
   - The measurement used a throwaway change at `79515462e`. Its two messages differ from the final ones only in a prefix that marked them as an experiment.
+  - The script edits on 2026-11-30, at the change commit on `79515462e`, each run with `cargo nextest run --locked -p runvil-runtime --all-features` and reverted. Each failed only its own test, and 1,324 of 1,325 passed:
+    - Dropping the last reply of `a_batch_names_the_tool_behind_each_wire_name_an_adhoc_one_included`: "the run asked for model round 2, and the chat script holds 1 replies".
+    - Adding `text("again")` to the same script: "the run ended with 1 scripted replies left", at the test's own line, `chat_arm.rs:167`.
+    - Putting `text("unreachable")` back into `an_empty_list_raises_before_any_round`: "the run ended with 1 scripted replies left", at `models_loop_contract.rs:138`.
+    - Scripting 9 replies in `the_ceiling_caps_a_larger_declared_cap`: "the run asked for model round 10, and the chat script holds 9 replies".
+  - Verification on 2026-11-30: `runvil-runtime` runs 1,325 tests and all pass. The workspace runs 4,101 tests, all passing, with 24 skipped, and `cargo nextest list` counts 4,101 tests on both the branch and `master`. Clippy, the format check, both doc builds, the facade surface check (both facades match their listings), `cargo test -p build-xtask` (204 passed, 21 ignored), and `node --test tools/docs-claims.mjs` (3 passed) pass. `cargo dylint` ran only in CI, because `cargo-dylint` is not installed on the machine that ran the rest.
+  - Vibelight on the 23 changed Rust files, at a checkout of `79515462e` and on the branch, reported the same kinds of lead in the same functions. Four `repeated-literal` leads on `"unreachable"` are gone. The parameter clump of `precheck_anchor.rs` now lists `run_with_max_tokens`, which takes a script from its caller. The `repeated-literal` leads on `"final answer"` in `tool_loop.rs` and on `"no round runs"` in `section_messages.rs` list one body or one literal fewer, and the `repeated-doc-text` lead on the panic docs of `Driving::finish` and `Driving::end` quotes their new wording.
 
 ### Deferred and Out of Scope
 
