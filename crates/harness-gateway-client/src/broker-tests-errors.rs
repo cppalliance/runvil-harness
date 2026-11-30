@@ -164,3 +164,29 @@ fn a_missing_gateway_url_maps_to_the_reason_and_name_facts() {
         "{error:?}"
     );
 }
+
+#[tokio::test]
+async fn duplicate_provider_tool_call_ids_never_leak_into_error_prose_or_message() {
+    let body = sse_body(&[json!({
+        "choices": [{
+            "index": 0,
+            "delta": {
+                "tool_calls": [
+                    { "index": 0, "id": "provider_secret_call_99", "type": "function", "function": { "name": "a", "arguments": "{}" } },
+                    { "index": 1, "id": "provider_secret_call_99", "type": "function", "function": { "name": "b", "arguments": "{}" } }
+                ]
+            },
+            "finish_reason": "tool_calls"
+        }]
+    })]);
+    let error = round_error(sse_app(body)).await;
+    assert_eq!(error.code, ErrorCode::MalformedResponse, "{error:?}");
+    assert!(
+        !error.prose.contains("provider_secret_call_99"),
+        "provider tool-call id leaked into prose: {error:?}"
+    );
+    assert!(
+        !error.message.contains("provider_secret_call_99"),
+        "provider tool-call id leaked into message: {error:?}"
+    );
+}

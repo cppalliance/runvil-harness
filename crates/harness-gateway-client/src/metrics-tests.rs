@@ -209,3 +209,43 @@ fn a_malformed_backend_section_degrades_with_a_warning_and_leaves_its_sibling() 
         "a malformed sibling section must not take the other down with it"
     );
 }
+
+#[test]
+fn array_payloads_for_timings_and_metrics_degrade_instead_of_deserializing() {
+    let body = serde_json::json!({
+        "model": "m",
+        "choices": reply_choice(),
+        "timings": [7, 12.5, 560.0, 3, 30.5, 98.5],
+        "metrics": [8.5, 22.5, 1.5, 7.5, 133.5]
+    });
+    let (metadata, warnings) = with_warn_count(&body);
+    assert_eq!(warnings, 2, "both array sections must degrade");
+    assert_eq!(metadata.metrics.llama, None);
+    assert_eq!(metadata.metrics.vllm, None);
+    assert_eq!(metadata.diagnostics.len(), 2);
+}
+
+#[test]
+fn huge_and_control_char_malformed_timings_diagnostics_are_bounded_and_escaped() {
+    let huge = "x".repeat(100_000);
+    let ctrl = "\u{0007}".repeat(10_000);
+    for payload in [huge, ctrl] {
+        let body = serde_json::json!({
+            "model": "m",
+            "choices": reply_choice(),
+            "timings": payload,
+        });
+        let (metadata, _warnings) = with_warn_count(&body);
+        assert_eq!(metadata.diagnostics.len(), 1);
+        let line = &metadata.diagnostics[0];
+        assert!(
+            line.chars().count() <= 2000,
+            "diagnostic too long: {} chars",
+            line.chars().count()
+        );
+        assert!(
+            !line.chars().any(char::is_control),
+            "diagnostic contains raw control chars: {line:?}"
+        );
+    }
+}
