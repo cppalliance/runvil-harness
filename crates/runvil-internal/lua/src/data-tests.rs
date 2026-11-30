@@ -49,6 +49,21 @@ fn a_list_with_a_gap_is_refused_and_names_the_missing_item_in_every_vm() {
             converted(lua, "return { 'a', extra = { [2] = 1 } }"),
             json!(["a"]),
         );
+        // A list has no gap by the order in which Lua's walk meets its
+        // items: here they are in the part of the table that holds names.
+        for (source, data) in [
+            (
+                "return { [1] = 'a', [2] = 'b', [3] = 'c' }",
+                json!(["a", "b", "c"]),
+            ),
+            (
+                "local t = { a = 1, b = 2, c = 3, d = 4 } \
+                 t[3] = 'z' t[2] = 'y' t[1] = 'x' return t",
+                json!(["x", "y", "z"]),
+            ),
+        ] {
+            assert_eq!(converted(lua, source), data, "{source}");
+        }
     });
 }
 
@@ -125,6 +140,10 @@ fn of_several_faults_the_one_under_the_first_key_is_named_in_every_vm() {
                 (
                     "return { [messages] = 1 }",
                     "value has a userdata key; object keys must be strings",
+                ),
+                (
+                    "return { [-1] = 1 }",
+                    "invalid type: integer `-1`, expected a string key",
                 ),
                 (
                     "return { [co] = 1 }",
@@ -368,8 +387,16 @@ fn what_a_list_holds_beside_its_items_is_left_out_and_not_checked() {
             "return setmetatable({ x = { [1] = 1, [3] = 3 } }, marked)",
             json!([]),
         ),
-        // The key 0 is no item of a list.
+        // The key 0 is no item of a list, and no integer below it is.
         ("return { 'a', [0] = { [2] = 1 } }", json!(["a"])),
+        ("return { 'a', [-1] = { [2] = 1 } }", json!(["a"])),
+        // A marked table that holds a view under a name is a list still.
+        (
+            "local t = setmetatable({}, marked) \
+             t.x = setmetatable({}, { __metatable = false, __index = { 1 } }) \
+             return { rows = t }",
+            json!({ "rows": [] }),
+        ),
     ] {
         assert_eq!(converted(&lua, source), data, "{source}");
     }
@@ -385,6 +412,14 @@ fn what_a_list_holds_beside_its_items_is_left_out_and_not_checked() {
     ] {
         assert_data_refused(&lua, &[(source, "unsupported value type `function`")]);
     }
+    // An item of a marked table is read as that of any list.
+    assert_data_refused(
+        &lua,
+        &[(
+            "return setmetatable({ 'a', { [1] = 1, [3] = 3 } }, marked)",
+            "value[2] is missing list item [2]",
+        )],
+    );
 }
 
 #[test]
@@ -446,6 +481,16 @@ fn a_value_past_the_budget_is_too_large_whatever_else_it_holds() {
             )],
         );
     });
+    // And so is a table with a gap that itself holds the values.
+    let lua = Lua::new();
+    lua.set_app_data(HeapCeiling(4 * 1024 * 1024));
+    assert_data_refused(
+        &lua,
+        &[(
+            "local t = { 1 }\nfor _ = 1, 19 do t = { t, t } end\nreturn { [1] = t, [3] = 1 }",
+            "the value is too large to convert",
+        )],
+    );
 }
 
 #[test]

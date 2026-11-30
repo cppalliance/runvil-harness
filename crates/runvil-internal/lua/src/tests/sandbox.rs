@@ -1579,8 +1579,9 @@ const CASES: &[&str] = &[
      table.sort('ba')",
     // A list that is no table needs each event that the function uses: a
     // sort an `__index`, a `__newindex`, and a `__len`, and a join the
-    // first and the last. The cases put the `__index` of strings back,
-    // because the comparison prints strings.
+    // first and the last. The two cases that take the `__index` of
+    // strings out put it back, because the comparison calls a method of
+    // its text.
     "getmetatable('').__len = function() return 3 end table.sort('cab')",
     "local strings = getmetatable('') \
      local index = strings.__index \
