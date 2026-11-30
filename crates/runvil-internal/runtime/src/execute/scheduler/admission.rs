@@ -8,9 +8,11 @@
 //! same limits can run, such as its descendants while it waits on them -
 //! and a chain admits at most its effective limit at once. Each chain's
 //! limit is its [`Chain::concurrency`](super::Chain::concurrency). Queue
-//! order is spawn order, with resumptions first. The task's start event
-//! fires at admission, when the task first runs, and the messages its
-//! owner sent it before then are reported right after it.
+//! order puts resumptions first, then fresh spawns deepest-first with
+//! spawn order breaking ties among equal-depth spawns, so a nested fanout
+//! finishes an outer arm's descendants before starting more outer arms. The
+//! task's start event fires at admission, when the task first runs, and the
+//! messages its owner sent it before then are reported right after it.
 //!
 //! [`Admission`] owns the admission state and enforces these rules. It
 //! reads the chain tree only through [`ChainTree`], a read-only view of
@@ -152,12 +154,14 @@ impl Admission {
     /// Plans one admission pass over every queued chain that can take a
     /// slot now: resumptions first (a task resumed from a join takes its
     /// slots back ahead of tasks that have not started, so a resume cannot
-    /// starve behind a long queue), then fresh spawns in spawn order. The
-    /// slots in use are counted once per pass, and each admission adds its
-    /// own. Every admitted chain's slot holder holds its slots from here;
-    /// the scheduler applies the rest. This is where both ordering and
-    /// counting live, which is what makes an admission count against the
-    /// next admission in the same pass.
+    /// starve behind a long queue), then fresh spawns deepest-first with
+    /// spawn order breaking ties at equal depth so nested fanouts drain
+    /// started subtrees before admitting new outer arms. The slots in use
+    /// are counted once per pass, and each admission adds its own. Every
+    /// admitted chain's slot holder holds its slots from here; the scheduler
+    /// applies the rest. This is where both ordering and counting live,
+    /// which is what makes an admission count against the next admission in
+    /// the same pass.
     ///
     /// # Errors
     /// Returns an `Internal` failure when a resumed chain's slots belong to
@@ -189,10 +193,15 @@ impl Admission {
             count_slot(&mut used, tree, holder);
             admitted.push(Admit::Resumed(id));
         }
-        let mut starts = Vec::with_capacity(self.spawned.len());
-        for &(id, _) in &self.spawned {
+        let mut order: Vec<usize> = (0..self.spawned.len()).collect();
+        order.sort_by_key(|&queue_index| {
+            let id = self.spawned[queue_index].0;
+            (std::cmp::Reverse(tree.ancestors(id).count()), queue_index)
+        });
+        let mut started_order = Vec::new();
+        for queue_index in order {
+            let id = self.spawned[queue_index].0;
             if !can_admit(&used, tree, id) {
-                starts.push(false);
                 continue;
             }
             if !matches!(tree.kind(id), ChainKind::Task) {
@@ -200,16 +209,19 @@ impl Admission {
             }
             holding.insert(id);
             count_slot(&mut used, tree, id);
-            starts.push(true);
+            started_order.push(queue_index);
         }
-        let mut spawned = VecDeque::new();
-        for ((id, record), start) in std::mem::take(&mut self.spawned).into_iter().zip(starts) {
-            if start {
+        let mut remaining: Vec<Option<(ChainIndex, SpawnRecord)>> =
+            std::mem::take(&mut self.spawned)
+                .into_iter()
+                .map(Some)
+                .collect();
+        for queue_index in started_order {
+            if let Some((id, record)) = remaining[queue_index].take() {
                 admitted.push(Admit::Started(id, record));
-            } else {
-                spawned.push_back((id, record));
             }
         }
+        let spawned: VecDeque<_> = remaining.into_iter().flatten().collect();
         self.resuming = resuming;
         self.spawned = spawned;
         self.holding = holding;

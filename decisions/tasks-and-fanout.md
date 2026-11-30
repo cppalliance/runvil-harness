@@ -104,11 +104,11 @@ One limit covers the whole run. A limit inside each fanout would multiply when f
 
 The value 8 is arbitrary, here and for `max_idle_tasks` ([The Engine](engine.md)). The value is unmeasured, and the owner did not pick it. The owner's rule is that each resource has a limit, and the value is secondary. The owner's view of the value: "8 sounds good". A value may change freely, because, in the owner's words, "this thing's not in production yet".
 
-### A spawned task starts at admission, in spawn order, after the chains that resume
+### A spawned task starts at admission, deepest-first with spawn order on ties, after the chains that resume
 
-A spawn forks the file identity, assigns the task id, and queues the chain. Admission is the moment the scheduler starts a queued chain. The chain gets its Lua VM then, and until then `tasks.status` reports `blocked` as `queued`. The scheduler runs an admission pass each time its queue of ready chains is empty. The pass admits chains that resume from a wait first, then spawned chains in spawn order.
+A spawn forks the file identity, assigns the task id, and queues the chain. Admission is the moment the scheduler starts a queued chain. The chain gets its Lua VM then, and until then `tasks.status` reports `blocked` as `queued`. The scheduler runs an admission pass each time its queue of ready chains is empty. The pass admits chains that resume from a wait first, then spawned chains deepest-first with spawn order breaking ties among chains at the same depth.
 
-A queued task costs very little, so the arms of a fanout over 500 members have at most as many Lua VMs at one time as the limit allows. The pass admits resumed chains first, which protects a resume from starving behind a long queue of spawns. Admission order affects timing only: the ids and each store's decisions on conflicts (see Determinism) are the same under every admission order. A collection may be as large as the author likes, because a large collection only takes longer, and whether that is worth it is the author's call.
+A queued task costs very little, so the arms of a fanout over 500 members have at most as many Lua VMs at one time as the limit allows. Admitting deeper spawns first keeps nested fanouts bounded as well: an outer arm that parked on its inner arms finishes those inner arms and drops its Lua VM before more outer arms start. The pass admits resumed chains first, which protects a resume from starving behind a long queue of spawns. Admission order affects timing only: the ids and each store's decisions on conflicts (see Determinism) are the same under every admission order. A collection may be as large as the author likes, because a large collection only takes longer, and whether that is worth it is the author's call.
 
 ### A task that waits on tasks or on its inbox releases its slots
 

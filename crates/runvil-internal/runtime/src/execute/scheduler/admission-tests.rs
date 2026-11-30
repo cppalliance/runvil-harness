@@ -147,7 +147,7 @@ fn a_task_holds_a_slot_at_its_owner_and_every_ancestor() {
     let grandchild = spawn(&mut admission, &mut tree, child);
     assert_eq!(
         plan(&mut admission, &tree),
-        [Admitted::Started(child), Admitted::Started(grandchild)]
+        [Admitted::Started(grandchild), Admitted::Started(child)]
     );
     let sibling = spawn(&mut admission, &mut tree, root);
     assert_eq!(
@@ -157,6 +157,32 @@ fn a_task_holds_a_slot_at_its_owner_and_every_ancestor() {
     );
     admission.release(grandchild);
     assert_eq!(plan(&mut admission, &tree), [Admitted::Started(sibling)]);
+}
+
+#[test]
+fn deepest_spawns_are_admitted_before_shallower_spawns_with_fifo_tie_break() {
+    let mut tree = Tree::new();
+    let mut admission = Admission::default();
+    let root = tree.root(1);
+    let outer1 = spawn(&mut admission, &mut tree, root);
+    let outer2 = spawn(&mut admission, &mut tree, root);
+    assert_eq!(plan(&mut admission, &tree), [Admitted::Started(outer1)]);
+    admission.park(outer1, &tree.view(), true);
+    let inner1 = spawn(&mut admission, &mut tree, outer1);
+    let inner2 = spawn(&mut admission, &mut tree, outer1);
+    assert_eq!(
+        plan(&mut admission, &tree),
+        [Admitted::Started(inner1)],
+        "deeper inner1 runs before shallower outer2"
+    );
+    admission.release(inner1);
+    assert_eq!(
+        plan(&mut admission, &tree),
+        [Admitted::Started(inner2)],
+        "equal-depth inner2 follows inner1 in FIFO order before outer2"
+    );
+    admission.release(inner2);
+    assert_eq!(plan(&mut admission, &tree), [Admitted::Started(outer2)]);
 }
 
 #[test]

@@ -188,3 +188,44 @@ fn fanout_over_a_large_collection_admits_arms_under_the_ceiling() {
          a Lua VM at once: peak {peak}"
     );
 }
+
+#[test]
+fn nested_fanout_keeps_live_section_vms_bounded_under_concurrency_one() {
+    // 10 outer arms x 2 inner arms under max_concurrency = 1. Deepest-first
+    // admission finishes one outer arm's inner arms (and drops that outer
+    // arm's Lua VM) before admitting the next outer arm, so peak live VMs
+    // stays at 3 (parent + 1 outer + 1 inner) instead of growing with N.
+    let gateway = ScriptedChat::new(vec![text("ok"); 20]);
+    let md = "---\nname: t\ndescription: d\nrunvil: 0\n---\n\n\
+        ## Parent\n\n\
+        ```lua\n\
+        local outer = {}\n\
+        for i = 1, 10 do outer[i] = tostring(i) end\n\
+        local r = tasks.fanout('Outer', outer)\n\
+        return #r .. ':' .. r[1].text .. ':' .. r[10].text\n\
+        ```\n\n\
+        ### Outer\n\n\
+        ```lua\n\
+        local inner = tasks.fanout('Inner', { 'a', 'b' })\n\
+        return item .. ':' .. inner[1].text .. inner[2].text\n\
+        ```\n\n\
+        #### Inner\n\n\
+        ```lua\n\
+        models.infer(item)\n\
+        return item\n\
+        ```\n";
+    let limits = RunLimits {
+        max_concurrency: NonZeroUsize::MIN,
+        ..RunLimits::default()
+    };
+    runvil_lua::test_support::reset_section_vm_peak();
+    let trace = scheduler_scenario(md).limits(limits).chat(&gateway).run();
+
+    assert_eq!(trace.text(), "10:1:ab:10:ab");
+    let peak = runvil_lua::test_support::section_vm_peak();
+    assert!(
+        peak <= 3,
+        "nested fanout under max_concurrency = 1 must keep peak live VMs <= 3 \
+         (parent + 1 outer + 1 inner), got {peak}"
+    );
+}
