@@ -113,7 +113,7 @@ pub(crate) enum KeyError {
     /// A number key that is NaN or infinite.
     NotFinite,
     /// A string key whose bytes are not valid UTF-8, so it has no label.
-    NotUtf8(mlua::Error),
+    NotUtf8,
     /// A key whose Lua type is not string, number, or boolean.
     Unsortable(&'static str),
 }
@@ -129,7 +129,7 @@ pub(crate) enum KeyError {
 pub(crate) fn sort_key(key: &Value) -> Result<(SortKey, String), KeyError> {
     match key {
         Value::String(s) => {
-            let label = s.to_str().map_err(KeyError::NotUtf8)?.to_owned();
+            let label = s.to_str().map_err(|_| KeyError::NotUtf8)?.to_owned();
             Ok((SortKey::Text(s.as_bytes().to_vec()), label))
         }
         Value::Integer(i) => Ok((SortKey::Integer(*i), i.to_string())),
@@ -158,7 +158,7 @@ pub(crate) fn sort_key(key: &Value) -> Result<(SortKey, String), KeyError> {
 pub(crate) fn position(key: &Value) -> Result<SortKey, &'static str> {
     match (sort_key(key), key) {
         (Ok((position, _)), _) => Ok(position),
-        (Err(KeyError::NotUtf8(_)), Value::String(text)) => {
+        (Err(KeyError::NotUtf8), Value::String(text)) => {
             Ok(SortKey::Text(text.as_bytes().to_vec()))
         }
         (Err(KeyError::NotFinite), Value::Number(number)) => Ok(SortKey::Float(*number)),

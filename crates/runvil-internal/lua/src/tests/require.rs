@@ -527,6 +527,28 @@ fn a_path_that_is_not_a_string_raises_without_reaching_the_resolver() {
 }
 
 #[test]
+fn a_path_that_is_not_utf8_raises_without_reaching_the_resolver() {
+    let (vm, calls) = require_vm(Vec::new(), &null_emitter());
+    assert_eq!(
+        returned(
+            &vm,
+            "local ok, err = pcall(require, 'a\\xff')\n\
+             return tostring(ok) .. '|' .. tostring(err)",
+        )
+        .expect("the block must return its text"),
+        "false|prompt:1: require path must be a valid UTF-8 string. The Lua code failed at \
+         runtime. Fix the code at this location."
+    );
+    assert!(
+        calls
+            .lock()
+            .expect("the calls lock must not be poisoned")
+            .is_empty(),
+        "such a path must never reach the resolver"
+    );
+}
+
+#[test]
 fn a_suspending_library_call_yields_from_the_callers_coroutine() {
     let (vm, _) = require_vm(
         vec![(

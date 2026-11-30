@@ -112,7 +112,7 @@ where
 {
     lua.create_function(move |lua, path: Value| {
         let path = match path {
-            Value::String(path) => path.to_str()?.to_owned(),
+            Value::String(path) => error::utf8_text(&path, "require path")?.to_owned(),
             other => {
                 return Err(mlua::Error::external(format!(
                     "require takes a section path such as '/helpers', got {}",

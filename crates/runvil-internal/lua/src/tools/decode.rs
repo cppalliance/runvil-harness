@@ -193,10 +193,13 @@ fn adhoc_param(
     budget
         .charge_bytes(name.as_bytes().len())
         .map_err(too_large)?;
-    if let Err(error) = name.to_str() {
-        return Ok(Err(error));
-    }
     let shown = || quoted(&name.as_bytes());
+    if name.to_str().is_err() {
+        return Ok(Err(mlua::Error::external(format!(
+            "tools.adhoc: param {:?} has a name that is not valid UTF-8",
+            shown()
+        ))));
+    }
     let (ty, description) = match declared(lua, names, budget, spec)? {
         Declared::Typed(ty, description) => (ty, description),
         Declared::Weak(weakness) => {
@@ -230,8 +233,11 @@ fn adhoc_param(
         budget
             .charge_bytes(description.as_bytes().len())
             .map_err(too_large)?;
-        if let Err(error) = description.to_str() {
-            return Ok(Err(error));
+        if description.to_str().is_err() {
+            return Ok(Err(mlua::Error::external(format!(
+                "tools.adhoc: param {:?} has a description that is not valid UTF-8",
+                shown()
+            ))));
         }
     }
     Ok(Ok(AdhocParam {

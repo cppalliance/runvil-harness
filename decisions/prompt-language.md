@@ -670,6 +670,18 @@ The table prints as its message, so code that prints a caught failure shows the 
 A failure that ends a block is text, so bytes of its message or of its traceback that are not UTF-8 read as the replacement character U+FFFD, as they do in the text a block returns.
 A traceback names a function by the name that the calling code reads it by, which can be any key, and an Engine refusal quotes a key it refuses, so either can hold such bytes: the failure then keeps its own message and line, where a refusal of the text would take their place.
 
+### A string argument that is not UTF-8 is refused in words that name it, or read as U+FFFD
+
+These raise an error for a string whose bytes are not UTF-8, and the message names the argument, as in `section target must be a valid UTF-8 string`: the section target of `jump`, of `call`, and of a call that starts a task, the path of a `prompt` read and of `require`, the id of `tools.get`, the name of `tools.packs.get`, the label of `models.get`, the text of `untrusted`, the reason of `compactors.fail` and of `compactors.clear`, a key of the collection of `tasks.fanout`, the id of a task, an argument of a `store` function, the prompt of `models.infer`, the text of `tasks.send` and of `tasks.note`, the name of `execute`, and the `args` text of `call`, of `execute`, and of a call that starts a task.
+Other functions raise a sentence of their own for such a string, as `log`, `markdown.parse`, `json.encode`, and a write to `var` do, and as `tools.adhoc` does for the name and for the description of a parameter: `tools.adhoc: param "q" has a description that is not valid UTF-8`.
+Others again read such bytes as the replacement character U+FFFD.
+A name then matches nothing, as in `tools.call`, `tools.offer`, and `models.use` for the name of a tool or of a role, in the `markdown` functions for a path or a selector, and in the `prompt` reads for a selector.
+A text keeps the character, as the description of a `tools.adhoc` tool and the text of `tasks.reply` do, and the refusal of an assignment to a tool object shows it in the name of the field.
+A string in a value that becomes data is refused by that conversion, in its words: `tasks.spawn('S', { item = 'a\xff' })` raises `item must be a JSON-representable value: deserialize error: invalid type: byte array, expected any valid JSON value`.
+
+The Engine holds text as UTF-8 and records it as JSON, which has no form for other bytes.
+A message that names the argument tells the author which string held them.
+
 ### A cancel passes through `pcall`, and a stop raises an error that `pcall` catches
 
 When the Host cancels a run, the Engine's `pcall` and `xpcall` raise a caught failure again, and `xpcall` skips the author's message handler. A Lua block may run any number of instructions, a hook reads the cancel flag every 10,000 instructions, and an Engine function that is Rust code and reads many tables in one call reads it at each table with a metatable ([The Engine](engine.md)). A cancel passes through `pcall` because cancellation is the only way to stop a runaway loop.

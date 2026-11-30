@@ -215,6 +215,15 @@ fn a_malformed_task_id_is_the_calls_error_naming_the_parse_failure() {
         }
         other => panic!("expected the task id call error, got {other:?}"),
     }
+    let table = lua_table(&lua, "{ op = 'join_any', tasks = { '0.1', '0\\xff' } }");
+    match Request::from_yield(&lua, &Value::Table(table)) {
+        YieldParse::Refused(Error {
+            code: ErrorCode::LuaRuntime,
+            message,
+            ..
+        }) => assert_eq!(message, "task must be a valid UTF-8 string"),
+        other => panic!("expected the task id call error, got {other:?}"),
+    }
 }
 
 #[test]

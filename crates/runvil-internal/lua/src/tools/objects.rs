@@ -73,7 +73,7 @@ pub(super) fn remove_tool_object(lua: &Lua, id: &str) -> mlua::Result<()> {
 pub(super) fn install_tool_get(lua: &Lua, tools: &Table) -> Result<()> {
     let get = lua
         .create_function(|lua, id: Value| match id {
-            Value::String(id) => tool_object(lua, &id.to_str()?),
+            Value::String(id) => tool_object(lua, &error::utf8_text(&id, "tools.get id")?),
             other => Err(mlua::Error::external(format!(
                 "tools.get takes a tool id, got {}",
                 other.type_name()

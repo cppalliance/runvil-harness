@@ -65,7 +65,7 @@ fn call_error(message: String) -> FieldFailure {
 fn call_text(value: &mlua::LuaString, name: &str) -> std::result::Result<String, FieldFailure> {
     match value.to_str() {
         Ok(text) => Ok(text.to_owned()),
-        Err(_) => Err(call_error(format!("{name} must be a valid UTF-8 string"))),
+        Err(_) => Err(call_error(error::not_utf8(name))),
     }
 }
 

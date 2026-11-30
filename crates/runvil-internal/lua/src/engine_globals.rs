@@ -96,12 +96,15 @@ fn is_log_line_break_or_control(character: char) -> bool {
 }
 
 /// Installs `untrusted(s)`. Every wrap the VM performs shares one owned
-/// clone of the run's nonce, and a non-string argument fails through mlua's
-/// automatic type error.
+/// clone of the run's nonce, a string that is not UTF-8 is refused in the
+/// Engine's words, and a value that is neither a string nor a number
+/// fails with the argument error that mlua gives a `String` parameter.
 pub(crate) fn install_untrusted(lua: &Lua, nonce: &GuardNonce) -> Result<()> {
     let nonce = nonce.clone();
     let untrusted = lua
-        .create_function(move |_, s: String| Ok(nonce.wrap(&s)))
+        .create_function(move |lua, text: Value| {
+            Ok(nonce.wrap(&error::text_argument(lua, text, "untrusted text")?))
+        })
         .map_err(error::make_lua_error)?;
     set_global_function(lua, "untrusted", &untrusted).map_err(error::make_lua_error)
 }

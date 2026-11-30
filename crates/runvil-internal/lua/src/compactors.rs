@@ -297,8 +297,10 @@ pub(crate) fn install_compactors(lua: &Lua, globals: &Table, list: &MessageList)
     let compactors = lua.create_table().map_err(error::make_lua_error)?;
     for (name, policy) in [("fail", Compactor::Fail), ("clear", Compactor::Clear)] {
         let list = list.clone();
+        let argument = format!("compactors.{name} reason");
         let function: Function = lua
-            .create_function(move |_lua, reason: String| {
+            .create_function(move |lua, reason: mlua::Value| {
+                let reason = error::text_argument(lua, reason, &argument)?;
                 policy.invoke(&list, &reason).map_err(mlua::Error::external)
             })
             .map_err(error::make_lua_error)?;

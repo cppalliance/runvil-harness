@@ -9,6 +9,7 @@ use runvil_types::packs::PackId;
 use runvil_types::tools::ToolCatalog;
 
 use crate::bindings::ToolSet;
+use crate::error::root_text;
 use crate::test_vm::{lua_over, offer_set, offers, raised, scoped, tool_at};
 
 /// A Lua helper joining the `name` of each Pack object in a list.
@@ -212,6 +213,27 @@ fn assigning_a_field_on_a_pack_object_is_refused() {
         "a new field is refused too: {extra}"
     );
     assert_eq!(read, "web", "the object keeps its name");
+    // A key that is not UTF-8 has a text too, and a long one is cut,
+    // where a long key of UTF-8 is whole. A key that is neither a string
+    // nor a number is named by its type, without the quotes of a field's
+    // name.
+    let whole = format!("{:?}", "a".repeat(100));
+    let cut = format!("{:?}", format!("{}... (101 bytes)", "a".repeat(64)));
+    for (key, field) in [
+        ("'a\\xff'", "\"a\u{fffd}\""),
+        ("string.rep('a', 100)", whole.as_str()),
+        ("string.rep('a', 100) .. '\\xff'", cut.as_str()),
+        ("5", "\"5\""),
+        ("5.0", "\"5.0\""),
+        ("'boolean'", "\"boolean\""),
+        ("true", "boolean"),
+    ] {
+        assert_eq!(
+            root_text(&vm.eval_err(&format!("tools.packs.get('web')[{key}] = 1"))),
+            format!("Pack objects are frozen: cannot assign field {field}"),
+            "{key}"
+        );
+    }
 }
 
 #[test]

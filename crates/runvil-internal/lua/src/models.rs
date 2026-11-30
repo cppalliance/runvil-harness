@@ -361,7 +361,8 @@ pub(crate) fn install_models(
 
     let frozen = Arc::clone(set);
     let get_fn = lua
-        .create_function(move |_, label: String| -> mlua::Result<LuaModelHandle> {
+        .create_function(move |lua, label: Value| -> mlua::Result<LuaModelHandle> {
+            let label = error::text_argument(lua, label, "models.get label")?;
             let role = find_role(&label).ok_or_else(|| not_a_role("models.get", &label))?;
             Ok(LuaModelHandle::from_binding(role_binding(&frozen, role)?))
         })

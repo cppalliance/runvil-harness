@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use mlua::{MultiValue, Value};
 
-use crate::error::{Error, Result, make_lua_runtime_error};
+use crate::error::{Error, Result, make_lua_runtime_error, utf8_text};
 use crate::program::is_ran_off;
 
 /// How a Lua block ended, when it did not fail.
@@ -74,10 +74,11 @@ pub(crate) fn scalar_return(returned: MultiValue) -> Result<Option<String>> {
 /// Reads a `call` / `jump` target: a section path, as the author wrote it.
 ///
 /// # Errors
-/// Returns a Lua error when the value is not a string.
+/// Returns a Lua error when the value is not a string, or is a string
+/// that is not UTF-8.
 pub(crate) fn resolve_section_target(value: Value) -> mlua::Result<String> {
     match value {
-        Value::String(s) => Ok(s.to_str()?.to_owned()),
+        Value::String(s) => Ok(utf8_text(&s, "section target")?.to_owned()),
         other => Err(mlua::Error::external(format!(
             "section target must be a string, got {}",
             other.type_name()

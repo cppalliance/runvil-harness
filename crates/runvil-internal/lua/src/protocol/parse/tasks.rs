@@ -13,6 +13,7 @@ use mlua::{Lua, MultiValue, Value};
 use runvil_types::ids::TaskId;
 
 use crate::data::data_of;
+use crate::error;
 use crate::protocol::{NonEmpty, Request};
 use crate::section::scalar_return;
 
@@ -137,7 +138,7 @@ pub(super) fn parse_join_any(table: &mlua::Table) -> std::result::Result<Request
             return Err(FieldFailure::Malformed);
         };
         let Ok(text) = text.to_str() else {
-            return Err(FieldFailure::Malformed);
+            return Err(call_error(error::not_utf8("task")));
         };
         tasks.push(parse_task_id(&text)?);
     }

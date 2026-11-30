@@ -11,8 +11,9 @@
 
 use std::borrow::Cow;
 use std::num::NonZeroU32;
+use std::sync::Arc;
 
-use mlua::Lua;
+use mlua::{BorrowedStr, FromLua, Lua, LuaString, Value};
 use runvil_types::error::{ErrorCode, ErrorFact, SourceLoc, make_failure_error, place, with_fact};
 use runvil_types::ids::TaskId;
 
@@ -215,6 +216,42 @@ pub fn make_internal_error(message: impl Into<Cow<'static, str>>) -> Error {
 /// failure with `message`, which `pcall` reports as kind `lua`.
 pub(crate) fn author_refusal(message: String) -> mlua::Error {
     mlua::Error::external(make_lua_runtime_error(message))
+}
+
+/// The refusal of the string argument `name` whose bytes are not UTF-8,
+/// for the Engine functions that name the argument they refuse.
+pub(crate) fn not_utf8(name: &str) -> String {
+    format!("{name} must be a valid UTF-8 string")
+}
+
+/// The text of `value`, the string argument `name`, read in place.
+///
+/// # Errors
+/// Returns the refusal of [`not_utf8`] for a string that is not UTF-8.
+pub(crate) fn utf8_text(value: &LuaString, name: &str) -> mlua::Result<BorrowedStr> {
+    value
+        .to_str()
+        .map_err(|_| mlua::Error::external(not_utf8(name)))
+}
+
+/// The text of `value`, the first argument of a function that takes a
+/// string or a number as `name`: a string by [`utf8_text`], and any other
+/// value as `mlua` converts an argument of the type `String`.
+///
+/// # Errors
+/// Returns the refusal of [`not_utf8`] for a string that is not UTF-8,
+/// and the argument error of `mlua` for a value that is neither a string
+/// nor a number.
+pub(crate) fn text_argument(lua: &Lua, value: Value, name: &str) -> mlua::Result<String> {
+    match value {
+        Value::String(text) => Ok(utf8_text(&text, name)?.to_owned()),
+        other => String::from_lua(other, lua).map_err(|cause| mlua::Error::BadArgument {
+            to: None,
+            pos: 1,
+            name: None,
+            cause: Arc::new(cause),
+        }),
+    }
 }
 
 /// Strips `mlua`'s wrapping layers (the callback frame and any context)

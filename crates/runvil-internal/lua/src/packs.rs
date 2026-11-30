@@ -159,7 +159,9 @@ pub(crate) fn install_pack_list(lua: &Lua, tools: &Table, names: PackNames) -> R
     let PackNames { all, extras } = names;
     let get = lua
         .create_function(|lua, name: Value| match name {
-            Value::String(name) => pack_object(lua, &name.to_str()?),
+            Value::String(name) => {
+                pack_object(lua, &error::utf8_text(&name, "tools.packs.get name")?)
+            }
             other => Err(mlua::Error::external(format!(
                 "tools.packs.get takes one Pack id, got {}",
                 other.type_name()
