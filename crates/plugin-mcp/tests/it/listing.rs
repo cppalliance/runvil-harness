@@ -73,7 +73,7 @@ async fn the_listing_shows_each_server_by_its_own_name_with_the_tools_it_lists()
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_script_listing_is_trusted_json_equal_to_the_models() {
+async fn a_script_listing_is_untrusted_json_equal_to_the_models() {
     let fixture = Fixture::start().await;
     let pack = pack_over(json!({ "GitHub": remote(&fixture, &json!({})) }));
     ready(&pack, "GitHub").await;
@@ -81,7 +81,7 @@ async fn a_script_listing_is_trusted_json_equal_to_the_models() {
     let output = invoke_as_script(&pack, "get_dynamic_tools", Value::Null)
         .await
         .expect("the listing answers");
-    assert_eq!(output.trust(), OutputTrust::Trusted);
+    assert_eq!(output.trust(), OutputTrust::Untrusted);
     let listing: Value = serde_json::from_str(output.text()).expect("the listing is JSON");
     assert_eq!(listing, list(&pack, json!({})).await);
 }

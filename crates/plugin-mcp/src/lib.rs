@@ -33,9 +33,11 @@
 //!   an optional object `arguments`, which defaults to `{}`, and calls that
 //!   server's tool.
 //!
-//! Both tools answer a model round with untrusted text, and the section's
-//! own script with trusted text, so the script receives the server's text
-//! without the envelope.
+//! `get_dynamic_tools` always marks its output untrusted so `describes_tools`
+//! gives scripts raw JSON while wrapping adhoc-tool returns in the untrusted
+//! envelope and recording `trusted: false`. `call_dynamic_tool` answers a
+//! model round with untrusted text and the section's own script with trusted
+//! text so the script receives the server's text without the envelope.
 //!
 //! A namespace is the server's name exactly as the configuration writes
 //! it, and a tool's name is the one its server lists. Both must match
@@ -95,9 +97,10 @@
 //!   `cargo test -p build-xtask` enforces the Plugin family's
 //!   allow-list. Only [`install`] is public.
 //! - Output to a model round is untrusted, because descriptions, schemas,
-//!   and results all come from the servers, and output to the section's
-//!   own script is trusted, so the script receives the server's text
-//!   without the envelope.
+//!   and results all come from the servers. `get_dynamic_tools` marks its
+//!   output untrusted for scripts too (relying on `describes_tools` so
+//!   scripts decode raw JSON while adhoc wrappers stay wrapped), and
+//!   `call_dynamic_tool` marks script output trusted.
 //! - No reason, log line, `Debug` output, or error names an `env` or
 //!   `headers` value. They may name keys.
 //! - It runs on the Host's runtime, whose handle `install` takes as an
@@ -146,6 +149,12 @@ const MCP: PackInfo =
 /// [`InvalidValue`](runvil_plugin::ErrorCode::InvalidValue) error with the
 /// reason `duplicate_pack` when `packs` holds `runvil/mcp` already.
 pub fn install(packs: &mut PackRegistry, servers: Value, runtime: Handle) -> Result<(), Error> {
+    if packs
+        .list()
+        .any(|info| info.fqn.split_once('/').is_some_and(|(_, id)| id == "mcp"))
+    {
+        return packs.insert_unavailable(MCP, make_tool_error(ErrorCode::ToolOther, ""));
+    }
     match Servers::start(servers, runtime) {
         Ok(servers) => packs.insert(MCP, servers),
         Err(reason) => packs.insert_unavailable(MCP, reason),

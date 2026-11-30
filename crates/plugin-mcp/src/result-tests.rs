@@ -170,3 +170,24 @@ fn an_answer_that_is_not_a_tool_result_is_a_backend_error() {
     let other = output(Ok(ServerResult::empty(()))).expect_err("not a tool result");
     assert_eq!(other.code, ErrorCode::ToolBackend);
 }
+
+#[test]
+fn blank_or_multi_empty_block_is_error_uses_fallback_message() {
+    for payload in [
+        json!({
+            "isError": true,
+            "content": [{ "type": "text", "text": "" }, { "type": "text", "text": "" }]
+        }),
+        json!({
+            "isError": true,
+            "content": [{ "type": "text", "text": "   \n\t  " }]
+        }),
+    ] {
+        let error = render(&result(payload)).expect_err("isError must fail");
+        assert_eq!(error.code, ErrorCode::ToolBackend);
+        assert!(
+            error.to_string().contains("reported an error"),
+            "expected empty-error fallback message, got: {error}"
+        );
+    }
+}

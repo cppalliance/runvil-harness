@@ -243,3 +243,44 @@ fn no_refusal_holds_a_secret_that_the_entry_supplied() {
         assert!(!refusal(&config).contains(SECRET));
     }
 }
+
+#[test]
+fn malformed_env_syntax_is_refused_without_echoing_secret_text() {
+    for raw in [
+        format!("Bearer ${{env:MISSING:-{SECRET}}}"),
+        format!(r#"{{"u":"${{env:MISSING","s":"{SECRET}"}}"#),
+        "${env:}".to_owned(),
+    ] {
+        let reason = refusal(&json!({ "url": "https://a", "headers": { "Authorization": raw } }));
+        assert!(reason.contains("malformed"), "{reason}");
+        assert!(!reason.contains(SECRET), "{reason}");
+    }
+}
+
+#[test]
+fn invalid_http_urls_are_refused_without_echoing_the_url() {
+    for bad in [
+        "https://".to_owned(),
+        "http://:8080/mcp".to_owned(),
+        "https://example.com:99999/mcp".to_owned(),
+        format!("https://bad host/{SECRET}"),
+    ] {
+        let reason = refusal(&json!({ "url": bad }));
+        assert!(reason.contains("valid URL"), "{reason}");
+        assert!(!reason.contains(SECRET), "{reason}");
+    }
+}
+
+#[test]
+fn case_colliding_header_keys_are_refused_without_echoing_values() {
+    let reason = refusal(&json!({
+        "url": "https://a",
+        "headers": {
+            "authorization": format!("Bearer {SECRET}"),
+            "Authorization": "Bearer other"
+        }
+    }));
+    assert!(reason.contains("more than once"), "{reason}");
+    assert!(!reason.contains(SECRET), "{reason}");
+    assert!(!reason.contains("other"), "{reason}");
+}
