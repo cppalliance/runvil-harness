@@ -266,7 +266,9 @@ fn refusals_are_empty_when_every_declared_pack_is_installed() {
 fn waits(host: &Packs, prompt: &Prompt) -> Option<BTreeMap<&'static str, String>> {
     let picked = host.pick(prompt);
     let made = host.make(&picked, false);
-    wait_ready(&made, &CancelHandle::new()).now_or_never()
+    wait_ready(&made, &CancelHandle::new())
+        .now_or_never()
+        .flatten()
 }
 
 #[test]
@@ -297,6 +299,7 @@ fn waited(host: &Packs, prompt: &Prompt) -> (BTreeMap<&'static str, String>, Run
     let made = host.make(&picked, false);
     let failures = wait_ready(&made, &CancelHandle::new())
         .now_or_never()
+        .flatten()
         .unwrap();
     let run = RunPacks::snapshot(made, failures.clone(), picked.unresolved);
     (failures, run)

@@ -1068,7 +1068,7 @@ fn perform_contained(access: &Access, op: &VfsOp) -> Result<VfsOutcome, VfsError
 }
 
 /// A panic payload's message, when it carries one.
-fn panic_message(payload: &(dyn Any + Send)) -> &str {
+pub(crate) fn panic_message(payload: &(dyn Any + Send)) -> &str {
     payload
         .downcast_ref::<&str>()
         .copied()

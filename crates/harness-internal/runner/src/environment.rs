@@ -6,9 +6,13 @@
 //! launcher puts its selection in each run's `RunSetup`, and the run binds
 //! the model the broker lists under that selection.
 
+use std::panic::AssertUnwindSafe;
+
+use futures_util::FutureExt as _;
 use runvil_engine::model::{ModelId, ModelInfo};
 use runvil_engine::{Error, ErrorCode, ErrorFact};
 
+use crate::effect_loop::panic_message;
 use crate::performers::InferenceBroker;
 
 /// The run's model from `broker`'s list: the one `selected` names, or the
@@ -30,10 +34,26 @@ pub(crate) async fn current_model(
     selected: Option<&str>,
     broker: &dyn InferenceBroker,
 ) -> Result<Option<ModelInfo>, Error> {
-    let catalog = broker.models().await.map_err(|mut error| {
-        error.message = format!("the model catalog could not be fetched: {}", error.message);
-        error
-    })?;
+    let listed = AssertUnwindSafe(async { broker.models().await })
+        .catch_unwind()
+        .await;
+    let catalog = match listed {
+        Ok(result) => result.map_err(|mut error| {
+            error.message = format!("the model catalog could not be fetched: {}", error.message);
+            error
+        })?,
+        Err(panic) => {
+            tracing::error!(
+                panic = panic_message(&*panic),
+                "inference broker panicked while listing models"
+            );
+            return Err(Error::new(
+                ErrorCode::Internal,
+                "the model catalog could not be fetched: the inference broker panicked",
+                ErrorCode::Internal.prose(),
+            ));
+        }
+    };
     let Some(selected) = selected else {
         return Ok(catalog.models().first().cloned());
     };

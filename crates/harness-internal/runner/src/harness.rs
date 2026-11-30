@@ -98,10 +98,35 @@ fn unrecorded(run: Option<RunId>, refusal: &Error) -> Error {
     let mut error =
         Error::new(code, "the run could not be recorded", code.prose()).with_cause(refusal);
     error.facts.clone_from(&refusal.facts);
-    if let Some(run) = run {
-        error.facts.insert(ErrorFact::Run, run.get().into());
+    match run {
+        Some(run) => {
+            error.facts.insert(ErrorFact::Run, run.get().into());
+        }
+        None => {
+            error.facts.remove(&ErrorFact::Run);
+        }
     }
     error
+}
+
+/// Closes `control`'s send queue before recording `error` as the run's
+/// result on an early exit prior to the effect loop.
+async fn finish_early(
+    recorder: &dyn crate::recorder::RunRecorder,
+    run_id: RunId,
+    control: &RunControl,
+    error: Error,
+) -> Result<RunReport, Error> {
+    let unread = control.send_queue().end();
+    recorder
+        .end_run(run_id, Err(error.clone()))
+        .await
+        .map_err(|refusal| unrecorded(Some(run_id), &refusal))?;
+    Ok(RunReport {
+        run_id,
+        result: Err(error),
+        unread,
+    })
 }
 
 impl Harness {
@@ -207,20 +232,13 @@ impl Harness {
         let model = match resolve_model(selected, &*setup.broker, cancel).await {
             Ok(model) => model,
             Err(error) => {
-                setup
-                    .recorder
-                    .end_run(run_id, Err(error.clone()))
-                    .await
-                    .map_err(recorded)?;
-                return Ok(RunReport {
-                    run_id,
-                    result: Err(error),
-                    unread: control.send_queue().end(),
-                });
+                return finish_early(&*setup.recorder, run_id, &control, error).await;
             }
         };
 
-        let (run, packs) = prepare(&host, prompt, &setup, params, model, cancel).await;
+        let Some((run, packs)) = prepare(&host, prompt, &setup, params, model, cancel).await else {
+            return finish_early(&*setup.recorder, run_id, &control, Error::canceled()).await;
+        };
 
         let (result, unread) = drive(run, &setup, Arc::new(packs), run_id, &control).await;
         let result = match result {
