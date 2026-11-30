@@ -36,6 +36,7 @@ use runvil_types::error::{Error, ErrorCode, ErrorFact, place};
 use serde_json::Value;
 
 use crate::Result;
+use crate::lua::GlobalLookup;
 
 /// Builds the failure of the placeholder that opens at byte `offset` of the
 /// prose. `detail` says what failed, with a bounded, control-escaped preview
@@ -98,10 +99,12 @@ pub(crate) struct Sources<'a> {
     pub(crate) var: &'a Value,
     /// The runtime-provided metadata: `{{ sys.key }}`.
     pub(crate) sys: &'a Value,
-    /// The bare-global lookup for `{{ name }}` resolution: `Ok(None)` when
-    /// unset, `Ok(Some(_))` with its JSON form when set, and `Err` when the
-    /// lookup fails, which a placeholder reports as `serialize`.
-    pub(crate) globals: &'a dyn Fn(&str) -> Result<Option<Value>>,
+    /// The bare-global path lookup for `{{ name }}` / `{{ name.key }}`
+    /// resolution: traverses tables hop-by-hop in Lua and converts only the
+    /// resolved leaf, reporting [`GlobalLookup::MissingGlobal`],
+    /// [`GlobalLookup::MissingKey`], [`GlobalLookup::Found`], or `Err` (which
+    /// a placeholder reports as `serialize`).
+    pub(crate) globals: &'a dyn Fn(&[&str]) -> Result<GlobalLookup>,
     /// The prompt file the prose comes from, which a failure is placed in.
     pub(crate) file: &'a str,
     /// The prompt line the prose starts on, when known.
@@ -175,38 +178,43 @@ fn placeholder_line(line: Option<NonZeroU32>, before: &str) -> Option<NonZeroU32
     line?.checked_add(newlines)
 }
 
-/// Resolves an unknown first segment as a bare global: the caller's lookup
-/// reads the section-local Lua global and converts it to JSON.
-fn bare_global_root(
-    name: &str,
+/// Resolves a bare-global dotted path: the caller's lookup walks tables
+/// hop-by-hop in Lua and converts only the leaf to JSON.
+fn bare_global(
+    segments: &[&str],
     path: &str,
     offset: usize,
-    globals: &dyn Fn(&str) -> Result<Option<Value>>,
+    globals: &dyn Fn(&[&str]) -> Result<GlobalLookup>,
 ) -> SubstResult<Value> {
-    globals(name)
-        .map_err(|error| {
-            make_failure_error(
-                "serialize",
-                offset,
-                format!(
-                    "global '{}' in {{{{ {} }}}} is not JSON data",
-                    path_preview(name),
-                    path_preview(path)
-                ),
-            )
-            .with_cause(&error)
-        })?
-        .ok_or_else(|| {
-            make_failure_error(
-                "unknown_namespace",
-                offset,
-                format!(
-                    "unknown namespace or global '{}' in {{{{ {} }}}}",
-                    path_preview(name),
-                    path_preview(path)
-                ),
-            )
-        })
+    let root = segments[0];
+    match globals(segments).map_err(|error| {
+        make_failure_error(
+            "serialize",
+            offset,
+            format!(
+                "global '{}' in {{{{ {} }}}} is not JSON data",
+                path_preview(root),
+                path_preview(path)
+            ),
+        )
+        .with_cause(&error)
+    })? {
+        GlobalLookup::Found(value) => Ok(value),
+        GlobalLookup::MissingGlobal => Err(make_failure_error(
+            "unknown_namespace",
+            offset,
+            format!(
+                "unknown namespace or global '{}' in {{{{ {} }}}}",
+                path_preview(root),
+                path_preview(path)
+            ),
+        )),
+        GlobalLookup::MissingKey => Err(make_failure_error(
+            "missing_key",
+            offset,
+            format!("missing {{{{ {} }}}}", path_preview(path)),
+        )),
+    }
 }
 
 /// Resolves a single `{{ }}` path to its rendered string.
@@ -242,7 +250,6 @@ fn resolve(path: &str, offset: usize, sources: &Sources<'_>) -> SubstResult<Stri
         None => (path, None),
     };
 
-    let global_value;
     let root = match namespace {
         "var" => sources.var,
         "sys" => sources.sys,
@@ -254,9 +261,10 @@ fn resolve(path: &str, offset: usize, sources: &Sources<'_>) -> SubstResult<Stri
                 "item takes no key path; {{ item }} renders the whole item".to_string(),
             ));
         }
-        other => {
-            global_value = bare_global_root(other, path, offset, sources.globals)?;
-            &global_value
+        _ => {
+            let segments: Vec<&str> = path.split('.').collect();
+            let value = bare_global(&segments, path, offset, sources.globals)?;
+            return render(&value, path, offset);
         }
     };
 

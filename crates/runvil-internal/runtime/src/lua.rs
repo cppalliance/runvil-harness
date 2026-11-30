@@ -17,14 +17,14 @@
 //! - The test suites, which build VM fixtures by hand.
 
 pub(crate) use runvil_lua::{
-    AdhocToolOutcome, Answer, Blocked, ChatOutcome, ChatResult, CoroStep, DiscoveryTool, Library,
-    LibraryBlock, LibraryKey, LuaBlockResult, MessageList, ModelCall, NonEmpty, OfferMode,
-    OfferedTool, OverflowReason, ProseState, RenderedTools, Request, RosterEntry, ScriptReport,
-    SectionRead, SectionText, SectionVm, TaskDelivery, TaskPhase, TaskStatus, ToolBinding,
-    ToolCallCounts, ToolCallOutcome, ToolCallRecord, ToolSet, Uninjected, UsageAnchor, YieldParse,
-    current_catalog_packs, current_dynamic_set, current_static_set, install_preludes,
-    output_reserve, precheck, prepare_dispatch, prepare_model_dispatch, project_messages,
-    render_item, reply_message, wire_name_of,
+    AdhocToolOutcome, Answer, Blocked, ChatOutcome, ChatResult, CoroStep, DiscoveryTool,
+    GlobalLookup, Library, LibraryBlock, LibraryKey, LuaBlockResult, MessageList, ModelCall,
+    NonEmpty, OfferMode, OfferedTool, OverflowReason, ProseState, RenderedTools, Request,
+    RosterEntry, ScriptReport, SectionRead, SectionText, SectionVm, TaskDelivery, TaskPhase,
+    TaskStatus, ToolBinding, ToolCallCounts, ToolCallOutcome, ToolCallRecord, ToolSet, Uninjected,
+    UsageAnchor, YieldParse, current_catalog_packs, current_dynamic_set, current_static_set,
+    install_preludes, output_reserve, precheck, prepare_dispatch, prepare_model_dispatch,
+    project_messages, render_item, reply_message, wire_name_of,
 };
 
 // The model-facing message a store failure carries.

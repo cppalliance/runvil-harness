@@ -386,3 +386,77 @@ fn sys_holds_no_execution_label() {
         "sys.execution is absent in a section: {rendered}"
     );
 }
+
+#[test]
+fn dotted_bare_global_walks_tables_without_converting_siblings_or_indexing_strings() {
+    // `cfg.name` and `math.pi` must succeed even though sibling keys hold
+    // functions.
+    let ok_source = PromptSource::new().prose(
+        "Only",
+        "
+        ```lua
+        cfg = { name = 'ok', helper = function() return 1 end }
+        ```
+
+        name={{ cfg.name }} pi={{ math.pi }}
+
+        ```lua
+        return prose
+        ```",
+    );
+    let ok_trace = Scenario::new(ok_source.build()).run();
+    let rendered = ok_trace.text();
+    assert!(
+        rendered.starts_with("name=ok pi=3.14159"),
+        "expected dotted bare-global lookup to resolve cfg.name and math.pi, got: {rendered}"
+    );
+
+    // `{{ ghost.x }}` keeps `unknown_namespace`.
+    let ghost_source = PromptSource::new().prose(
+        "Only",
+        "
+        {{ ghost.x }}
+
+        ```lua
+        return prose
+        ```",
+    );
+    let ghost_trace = Scenario::new(ghost_source.build()).run();
+    let ghost_err = ghost_trace.error();
+    assert_eq!(ghost_err.code, ErrorCode::Substitution);
+    assert_eq!(
+        ghost_err
+            .facts
+            .get(&runvil_types::error::ErrorFact::Reason)
+            .and_then(|v| v.as_str()),
+        Some("unknown_namespace"),
+        "missing root global must keep unknown_namespace: {ghost_err:?}"
+    );
+
+    // `{{ str.upper }}` must report `missing_key` instead of indexing Lua's
+    // string metatable into a function.
+    let str_source = PromptSource::new().prose(
+        "Only",
+        "
+        ```lua
+        str = 'hello'
+        ```
+
+        {{ str.upper }}
+
+        ```lua
+        return prose
+        ```",
+    );
+    let str_trace = Scenario::new(str_source.build()).run();
+    let str_err = str_trace.error();
+    assert_eq!(str_err.code, ErrorCode::Substitution);
+    assert_eq!(
+        str_err
+            .facts
+            .get(&runvil_types::error::ErrorFact::Reason)
+            .and_then(|v| v.as_str()),
+        Some("missing_key"),
+        "indexing a string global must return missing_key, not index string metatable: {str_err:?}"
+    );
+}

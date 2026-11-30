@@ -147,7 +147,7 @@ fn a_non_empty_list_parses_to_a_chat_request_holding_that_list() {
 fn a_list_or_a_record_view_is_refused_by_the_var_and_prose_guards() {
     let vm = TestVm::new().build();
     vm.install_lazy_prose(|state| {
-        let refusals = ["messages", "record"].map(|name| match (state.globals)(name) {
+        let refusals = ["messages", "record"].map(|name| match (state.globals)(&[name]) {
             Err(error) if error.code == ErrorCode::LuaRuntime => error.message,
             other => format!("{name} was not refused: {other:?}"),
         });

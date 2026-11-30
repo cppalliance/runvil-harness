@@ -299,9 +299,11 @@ fn prose_refuses_a_global_whose_read_looks_into_a_weak_table() {
     let vm = TestVm::new().args(&args).shims().build();
     let reads = |setup: &str| {
         vm.install_lazy_prose(|state| {
-            let reads = ["given", "set", "args"].map(|name| match (state.globals)(name) {
-                Ok(Some(value)) => format!("{name}={value}"),
-                Ok(None) => format!("{name} is not set"),
+            let reads = ["given", "set", "args"].map(|name| match (state.globals)(&[name]) {
+                Ok(crate::GlobalLookup::Found(value)) => format!("{name}={value}"),
+                Ok(crate::GlobalLookup::MissingGlobal | crate::GlobalLookup::MissingKey) => {
+                    format!("{name} is not set")
+                }
                 Err(error) => error.message,
             });
             Ok(reads.join("|"))

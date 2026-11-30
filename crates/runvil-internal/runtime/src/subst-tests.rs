@@ -16,8 +16,8 @@ use serde_json::json;
     clippy::unnecessary_wraps,
     reason = "the signature must match the globals-lookup callback type"
 )]
-fn no_globals(_: &str) -> Result<Option<Value>> {
-    Ok(None)
+fn no_globals(_: &[&str]) -> Result<GlobalLookup> {
+    Ok(GlobalLookup::MissingGlobal)
 }
 
 /// The prompt line the stock sources' prose starts on.
@@ -328,7 +328,13 @@ fn a_failure_is_a_substitution_error_that_lua_reads_as_lua() {
 fn bare_global_resolves_a_scalar() {
     let var = json!({});
     let sys = json!({});
-    let globals = |name: &str| Ok((name == "answer").then(|| json!(42)));
+    let globals = |segments: &[&str]| {
+        Ok(if segments == ["answer"] {
+            GlobalLookup::Found(json!(42))
+        } else {
+            GlobalLookup::MissingGlobal
+        })
+    };
     let sources = Sources {
         globals: &globals,
         ..test_sources(&var, &sys)
@@ -341,7 +347,13 @@ fn bare_global_resolves_a_scalar() {
 fn bare_global_dotted_path_indexes_the_json() {
     let var = json!({});
     let sys = json!({});
-    let globals = |name: &str| Ok((name == "row").then(|| json!({ "a": { "b": 2 } })));
+    let globals = |segments: &[&str]| {
+        Ok(if segments == ["row", "a", "b"] {
+            GlobalLookup::Found(json!(2))
+        } else {
+            GlobalLookup::MissingGlobal
+        })
+    };
     let sources = Sources {
         globals: &globals,
         ..test_sources(&var, &sys)
@@ -354,7 +366,13 @@ fn bare_global_dotted_path_indexes_the_json() {
 fn bare_global_table_renders_as_json() {
     let var = json!({});
     let sys = json!({});
-    let globals = |name: &str| Ok((name == "row").then(|| json!({ "a": 1 })));
+    let globals = |segments: &[&str]| {
+        Ok(if segments == ["row"] {
+            GlobalLookup::Found(json!({ "a": 1 }))
+        } else {
+            GlobalLookup::MissingGlobal
+        })
+    };
     let sources = Sources {
         globals: &globals,
         ..test_sources(&var, &sys)
@@ -374,8 +392,8 @@ fn missing_bare_global_is_unknown_namespace() {
 fn non_json_bare_global_is_an_error() {
     let var = json!({});
     let sys = json!({});
-    let globals = |name: &str| {
-        assert_eq!(name, "f");
+    let globals = |segments: &[&str]| {
+        assert_eq!(segments, ["f"]);
         Err(crate::error::make_lua_runtime_error(
             "global `f` is a function",
         ))

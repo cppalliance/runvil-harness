@@ -35,21 +35,37 @@ use crate::var::var_to_json;
 pub(crate) const ASSIGNMENT_REFUSAL: &str =
     "prose is read-only: assign to `var` or a section global instead";
 
+/// The outcome of looking up a bare-global dotted path in a section VM.
+#[derive(Debug, Clone, PartialEq)]
+pub enum GlobalLookup {
+    /// The leading global name is unset (`nil`).
+    MissingGlobal,
+    /// The leading global exists, but a dotted key along the path is absent or
+    /// steps through a non-table scalar.
+    MissingKey,
+    /// The resolved leaf converted to JSON data.
+    Found(Json),
+}
+
 /// The section state a `prose` render snapshots at the first read.
 ///
 /// The Engine's render callback receives the section's `var` table and the
-/// live `sys` JSON as read at render time, plus a bare-global lookup for
-/// `{{ name }}` resolution. The lookup reads the section VM's globals:
-/// `Ok(None)` when unset, the JSON form when set, and an error for a
-/// function, userdata, or thread - or for `prose` itself, which is
+/// live `sys` JSON as read at render time, plus a bare-global path lookup for
+/// `{{ name }}` / `{{ name.key }}` resolution. The lookup walks tables in the
+/// section VM's globals hop-by-hop and converts only the resolved leaf to
+/// JSON: [`GlobalLookup::MissingGlobal`] when the leading global is unset,
+/// [`GlobalLookup::MissingKey`] when a dotted key is absent or steps through a
+/// scalar, [`GlobalLookup::Found`] when the leaf converts to JSON, and an
+/// error for a function, userdata, or thread - or for `prose` itself, which is
 /// rejected as recursive.
 pub struct ProseState<'a> {
     /// The section's `var` table read back at the first read.
     pub var: Json,
     /// The live `sys` JSON at the first read.
     pub sys: Json,
-    /// The bare-global lookup for `{{ name }}` resolution.
-    pub globals: &'a dyn Fn(&str) -> Result<Option<Json>>,
+    /// The bare-global path lookup for `{{ name }}` / `{{ name.key }}`
+    /// resolution.
+    pub globals: &'a dyn Fn(&[&str]) -> Result<GlobalLookup>,
 }
 
 impl fmt::Debug for ProseState<'_> {
@@ -111,24 +127,51 @@ where
             .lock()
             .map_err(|_| mlua::Error::external(error::make_internal_error(SYS_LIVE_POISONED)))?
             .clone();
-        let globals_lookup = |name: &str| -> Result<Option<Json>> {
-            if name == "prose" {
+        let globals_lookup = |segments: &[&str]| -> Result<GlobalLookup> {
+            let Some((&root, tail)) = segments.split_first() else {
+                return Ok(GlobalLookup::MissingGlobal);
+            };
+            if root == "prose" {
                 return Err(make_lua_runtime_error(
                     "recursive {{ prose }}: prose cannot reference itself".to_owned(),
                 ));
             }
-            let value: Value = lua.globals().get(name).map_err(error::make_lua_error)?;
-            match value {
-                Value::Nil => Ok(None),
+            let mut current: Value = lua.globals().get(root).map_err(error::make_lua_error)?;
+            if matches!(current, Value::Nil) {
+                return Ok(GlobalLookup::MissingGlobal);
+            }
+            for (hop_index, &key) in tail.iter().enumerate() {
+                match current {
+                    Value::Table(table) => {
+                        current = table.get::<Value>(key).map_err(error::make_lua_error)?;
+                        if matches!(current, Value::Nil) {
+                            return Ok(GlobalLookup::MissingKey);
+                        }
+                    }
+                    Value::Function(_) | Value::UserData(_) | Value::Thread(_) => {
+                        let prefix = segments[..=hop_index].join(".");
+                        return Err(make_lua_runtime_error(format!(
+                            "global `{prefix}` is a {}; bare globals in prose must be JSON data",
+                            current.type_name()
+                        )));
+                    }
+                    // Scalars (including strings and `json.null`) have no
+                    // table fields; never index Lua's string metatable.
+                    _ => return Ok(GlobalLookup::MissingKey),
+                }
+            }
+            match current {
                 Value::Function(_) | Value::UserData(_) | Value::Thread(_) => {
+                    let full = segments.join(".");
                     Err(make_lua_runtime_error(format!(
-                        "global `{name}` is a {}; bare globals in prose must be JSON data",
-                        value.type_name()
+                        "global `{full}` is a {}; bare globals in prose must be JSON data",
+                        current.type_name()
                     )))
                 }
-                // A view the global holds is read as the table it stands
-                // for.
-                other => Ok(Some(data_of(lua, other).map_err(error::make_lua_error)?)),
+                // A view the leaf holds is read as the table it stands for.
+                other => Ok(GlobalLookup::Found(
+                    data_of(lua, other).map_err(error::make_lua_error)?,
+                )),
             }
         };
         let rendered = render(ProseState {
@@ -158,7 +201,7 @@ mod tests {
     fn a_global_with_a_gap_in_a_list_is_refused_for_the_missing_item() {
         let vm = TestVm::new().build();
         vm.install_lazy_prose(|state| {
-            Ok(match (state.globals)("rows") {
+            Ok(match (state.globals)(&["rows"]) {
                 Err(error) => error.message,
                 Ok(found) => format!("rows was not refused: {found:?}"),
             })
