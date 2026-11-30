@@ -184,7 +184,11 @@ fn each_round_outcome_is_judged_overflow_calls_reply_or_empty() {
         (finished(ChatOutcome::Reply("text".to_owned())), "arrivals"),
         (
             finished(ChatOutcome::Reply(String::new())),
-            "new empty_model_reply|empty model reply|stop",
+            "new empty_model_reply|the model replied with no text and no tool calls|stop",
+        ),
+        (
+            finished(ChatOutcome::Reply("  \n\t".to_owned())),
+            "new empty_model_reply|the model replied with no text and no tool calls|stop",
         ),
         (
             finished(ChatOutcome::Empty(Some("nothing".to_owned()))),
@@ -274,7 +278,7 @@ fn the_clean_exit_counts_answered_calls_across_batches_and_resets_per_call() {
     let mut fresh = chatting(4, &list);
     assert_eq!(
         show(&fresh.step(stop())),
-        "new empty_model_reply|empty model reply|stop",
+        "new empty_model_reply|the model replied with no text and no tool calls|stop",
         "a new call starts its count at zero"
     );
 }
@@ -307,7 +311,7 @@ fn an_empty_reply_raises_its_detail_or_the_fallback() {
     let mut machine = chatting(2, &MessageList::default());
     assert_eq!(
         show(&machine.step(answered(round()))),
-        "new empty_model_reply|empty model reply"
+        "new empty_model_reply|the model replied with no text and no tool calls"
     );
 }
 

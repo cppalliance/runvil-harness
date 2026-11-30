@@ -28,7 +28,7 @@
 //! the loop returns its reply and a late message stays queued for the
 //! chain's next read.
 
-use runvil_model_client::model::make_completion_error;
+use runvil_model_client::model::{make_completion_error, make_empty_reply_error};
 use runvil_types::error::{ErrorCode, ErrorFact};
 use runvil_types::metrics::ToolCallEvent;
 
@@ -39,10 +39,6 @@ use crate::projection::project_messages;
 use crate::protocol::{
     ChatOutcome, ChatResult, MessageContent, MessageRecord, RecordRole, ToolCallRecord,
 };
-
-/// The message the empty-reply rule raises when the answer names no
-/// empty detail.
-const EMPTY_MODEL_REPLY: &str = "empty model reply";
 
 /// The invariant an input the machine's phase does not await breaks.
 const UNEXPECTED_INPUT: &str = "the models.loop step received an input its phase does not await";
@@ -312,7 +308,7 @@ impl<V: Clone> Machine<V> {
                 self.results.clear();
                 return self.next_call();
             }
-            ChatOutcome::Reply(reply) if !reply.is_empty() => {
+            ChatOutcome::Reply(reply) if !reply.trim().is_empty() => {
                 let record = text_record(RecordRole::Assistant, reply);
                 return self.push(vec![record], Self::check);
             }
@@ -323,10 +319,10 @@ impl<V: Clone> Machine<V> {
             let record = text_record(RecordRole::Assistant, String::new());
             return self.push(vec![record], Self::check);
         }
-        let mut empty = make_completion_error(
-            ErrorCode::EmptyReply,
-            detail.unwrap_or_else(|| EMPTY_MODEL_REPLY.to_owned()),
-        );
+        let mut empty = match detail {
+            Some(detail) => make_completion_error(ErrorCode::EmptyReply, detail),
+            None => make_empty_reply_error(false),
+        };
         if let Some(reason) = round.finish_reason {
             empty.facts.insert(ErrorFact::FinishReason, reason.into());
         }
