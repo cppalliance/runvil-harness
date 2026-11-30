@@ -73,7 +73,8 @@ pub(crate) fn setup(
     recorder: Arc<dyn RunRecorder>,
     broker: impl InferenceBroker + 'static,
 ) -> RunSetup {
-    RunSetup::new(recorder, broker, PendingTimer::default()).selected_model(MODEL)
+    RunSetup::new(recorder, broker, PendingTimer::default())
+        .selected_model(runvil_engine::model::ModelId::gateway(MODEL).expect("valid model id"))
 }
 
 /// A Harness running `source` with `setup` on `host`.

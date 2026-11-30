@@ -195,7 +195,7 @@ async fn a_pack_whose_render_fails_fails_the_whole_render_with_an_error_that_nam
         .render("0.1".to_owned(), model(), offered)
         .await
         .expect_err("a failing render fails the whole render");
-    let shown = crate::display_chain(&error);
+    let shown = error.to_string();
     assert!(
         shown.contains("the two Pack could not render its tools"),
         "the error names the Pack: {shown}"

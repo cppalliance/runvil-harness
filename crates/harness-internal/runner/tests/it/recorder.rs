@@ -6,7 +6,6 @@ use std::error::Error;
 use std::fmt;
 use std::sync::Arc;
 
-use harness_runner::display_chain;
 use harness_runner::recorder::{
     MemoryRecorder, Record, RecordKind, RunId, RunMeta, RunRecorder, make_recorder_error,
 };
@@ -189,7 +188,7 @@ async fn an_append_to_an_unknown_run_fails() {
         .expect_err("run 99 was never begun");
 
     assert_refused(&error, 99, "unknown_run");
-    let text = display_chain(&error);
+    let text = error.to_string();
     assert!(
         text.contains("unknown run 99"),
         "the failure names the unknown run: {text}"
@@ -206,7 +205,7 @@ async fn ending_an_unknown_run_fails() {
         .expect_err("run 5 was never begun");
 
     assert_refused(&error, 5, "unknown_run");
-    let text = display_chain(&error);
+    let text = error.to_string();
     assert!(
         text.contains("unknown run 5"),
         "the failure names the unknown run: {text}"
@@ -229,7 +228,7 @@ async fn an_append_after_end_run_fails_and_changes_nothing() {
         .expect_err("an ended run accepts no more records");
 
     assert_refused(&error, 1, "run_ended");
-    let text = display_chain(&error);
+    let text = error.to_string();
     assert!(
         text.contains("run 1 has ended"),
         "the failure says the run ended: {text}"
@@ -255,7 +254,7 @@ async fn a_second_end_run_fails_and_keeps_the_first_result() {
         .expect_err("a run ends exactly once");
 
     assert_refused(&error, 1, "run_ended");
-    let text = display_chain(&error);
+    let text = error.to_string();
     assert!(
         text.contains("run 1 has ended"),
         "the failure says the run ended: {text}"
@@ -307,7 +306,7 @@ fn a_recorder_error_keeps_its_cause_in_the_message_only() {
 
     assert_eq!(error.code, ErrorCode::RecorderFailed);
     assert_eq!(
-        display_chain(&error),
+        error.to_string(),
         "the run recorder failed: the disk is full",
         "the rendered chain shows the recorder's cause"
     );
@@ -319,7 +318,7 @@ fn a_recorder_error_takes_a_plain_message() {
     let error = make_recorder_error("the store is read-only");
 
     assert_eq!(
-        display_chain(&error),
+        error.to_string(),
         "the run recorder failed: the store is read-only"
     );
 }

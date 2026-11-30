@@ -9,7 +9,6 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use harness_runner::display_chain;
 use harness_runner::effect_loop::drive_run;
 use harness_runner::recorder::{MemoryRecorder, Record, RecordKind, RunId, RunMeta, RunRecorder};
 use runvil_engine::cancel::CancelHandle;
@@ -66,9 +65,8 @@ async fn a_recorder_that_refuses_its_nth_call_ends_the_drive_with_a_recorder_err
             "call {call} of {total}: a refusal, not the run's result"
         );
         assert!(
-            display_chain(&error).contains(&format!("refuses call {call}")),
-            "call {call} of {total}: {}",
-            display_chain(&error)
+            error.to_string().contains(&format!("refuses call {call}")),
+            "call {call} of {total}: {error}"
         );
         assert_eq!(
             recorder.calls(),
@@ -171,9 +169,10 @@ async fn a_recorder_that_refuses_an_answer_aborts_the_performers_still_out() {
         "a refusal: {error:?}"
     );
     assert!(
-        display_chain(&error).contains(&format!("refuses call {}", first_answer + 1)),
-        "the chain names the recorder's reason: {}",
-        display_chain(&error)
+        error
+            .to_string()
+            .contains(&format!("refuses call {}", first_answer + 1)),
+        "the chain names the recorder's reason: {error}"
     );
     assert!(
         answers(&recorder.inner().records(run_id)).is_empty(),

@@ -102,7 +102,6 @@
 //!   run's future: a prompt the run executes with `execute` is one that
 //!   parse linked.
 
-mod display_chain;
 pub mod effect_loop;
 mod environment;
 mod harness;
@@ -118,11 +117,7 @@ mod recorder_memory;
 mod setup;
 mod tool_files;
 
-pub use display_chain::display_chain;
 pub use harness::{Harness, RunControl, RunReport};
 pub use host::{Host, HostBuilder};
 pub use prompt_finders::{FindFilePrompt, FindTextPrompt, PromptSet};
-pub use recorder::{
-    MemoryRecorder, Record, RecordKind, RunId, RunMeta, RunRecorder, make_recorder_error,
-};
 pub use setup::{HostSink, IntoShared, RunSetup};

@@ -382,15 +382,16 @@ fn a_setup_built_in_one_chain_holds_each_value_its_methods_set() {
     let mut limits = RunLimits::default();
     limits.tool_iterations_ceiling = NonZeroU32::new(2).expect("2 is non-zero");
     let cap = NonZeroUsize::new(3).expect("3 is non-zero");
+    let picked = runvil_engine::model::ModelId::gateway("picked").expect("valid model id");
     let setup = setup_over(&recorder())
         .vfs(vfs.clone())
-        .selected_model("picked")
+        .selected_model(picked.clone())
         .args(r#"{"name":"Ada"}"#)
         .limits(limits)
         .max_tool_calls_in_flight(cap)
         .has_user(true);
 
-    assert_eq!(setup.selected_model.as_deref(), Some("picked"));
+    assert_eq!(setup.selected_model, Some(picked));
     assert_eq!(setup.args, r#"{"name":"Ada"}"#);
     assert_eq!(setup.limits, limits);
     assert_eq!(setup.max_tool_calls_in_flight, cap);

@@ -24,7 +24,7 @@ use std::task::{Context, Poll};
 use futures_util::future::{Either, select};
 use futures_util::task::AtomicWaker;
 use runvil_engine::cancel::CancelHandle;
-use runvil_engine::model::ModelInfo;
+use runvil_engine::model::{ModelId, ModelInfo};
 use runvil_engine::{Error, ErrorCode, ErrorFact, Prompt};
 
 use crate::effect_loop::drive;
@@ -228,7 +228,7 @@ impl Harness {
             .map_err(|refusal| unrecorded(None, &refusal))?;
         let recorded = |refusal: Error| unrecorded(Some(run_id), &refusal);
 
-        let selected = setup.selected_model.as_deref();
+        let selected = setup.selected_model.as_ref();
         let model = match resolve_model(selected, &*setup.broker, cancel).await {
             Ok(model) => model,
             Err(error) => {
@@ -511,7 +511,7 @@ impl StopSignal {
 /// `cancel` fires first, and the lookup's failure when the broker's list
 /// cannot be fetched or lacks the selection.
 async fn resolve_model(
-    selected: Option<&str>,
+    selected: Option<&ModelId>,
     broker: &dyn InferenceBroker,
     cancel: &CancelHandle,
 ) -> Result<Option<ModelInfo>, Error> {

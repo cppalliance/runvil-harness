@@ -13,7 +13,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use harness_runner::display_chain;
 use harness_runner::effect_loop::drive_run;
 use harness_runner::recorder::{MemoryRecorder, Record, RecordKind, RunId, RunMeta, RunRecorder};
 use runvil_engine::Step;
@@ -307,9 +306,10 @@ async fn a_refused_recorder_write_returns_the_recorder_error_and_aborts_the_park
         "a refusal: {error:?}"
     );
     assert!(
-        display_chain(&error).contains(&format!("run {run_id} has ended")),
-        "the chain names the recorder's reason: {}",
-        display_chain(&error)
+        error
+            .to_string()
+            .contains(&format!("run {run_id} has ended")),
+        "the chain names the recorder's reason: {error}"
     );
 
     let records = recorder.records(run_id);
@@ -357,9 +357,10 @@ async fn an_ended_run_refuses_the_first_write_before_any_performer_starts() {
         "a refusal: {error:?}"
     );
     assert!(
-        display_chain(&error).contains(&format!("run {run_id} has ended")),
-        "the chain names the recorder's reason: {}",
-        display_chain(&error)
+        error
+            .to_string()
+            .contains(&format!("run {run_id} has ended")),
+        "the chain names the recorder's reason: {error}"
     );
     assert!(recorder.records(run_id).is_empty());
 }

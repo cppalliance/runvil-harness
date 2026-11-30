@@ -16,7 +16,7 @@ use std::task::Poll;
 
 use harness_runner::performers::{Delta, OfflineBroker};
 use harness_runner::recorder::{MemoryRecorder, RunId};
-use harness_runner::{Harness, RunReport, RunSetup, display_chain};
+use harness_runner::{Harness, RunReport, RunSetup};
 use runvil_engine::model::{Completion, phrase};
 use runvil_engine::{Error, ErrorCode, ErrorFact};
 
@@ -109,7 +109,8 @@ async fn a_model_list_the_broker_cannot_fetch_ends_the_recorded_run_with_the_bro
 #[tokio::test]
 async fn a_selection_absent_from_the_model_list_ends_the_recorded_run_as_an_unmet_requirement() {
     let recorder = Arc::new(FailingRecorder::never_failing());
-    let setup = setup(recorder.clone(), ScriptedBroker::replying()).selected_model("absent");
+    let absent = runvil_engine::model::ModelId::gateway("absent").expect("valid model id");
+    let setup = setup(recorder.clone(), ScriptedBroker::replying()).selected_model(absent);
 
     let report = harness_with(PLAIN, setup)
         .run()
@@ -119,7 +120,7 @@ async fn a_selection_absent_from_the_model_list_ends_the_recorded_run_as_an_unme
     assert_eq!(error.code, ErrorCode::RequirementsUnmet);
     assert_eq!(
         error.located_message(),
-        "the selected model `absent` is absent from the fetched catalog"
+        "the selected model `gateway/absent` is absent from the fetched catalog"
     );
     assert_ended_before_it_started(&recorder, &report);
 }
@@ -233,9 +234,8 @@ async fn a_recorder_failure_returns_the_recorder_error_holding_the_issued_run_id
             "call {call} of {total}: the error holds the issued run id"
         );
         assert!(
-            display_chain(&error).contains(&format!("refuses call {call}")),
-            "call {call} of {total}: {}",
-            display_chain(&error)
+            error.to_string().contains(&format!("refuses call {call}")),
+            "call {call} of {total}: {error}"
         );
         assert_eq!(recorder.calls(), call, "nothing is sent after the refusal");
     }

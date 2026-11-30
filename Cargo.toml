@@ -63,7 +63,6 @@ reqwest = { version = "0.13", default-features = false, features = ["json", "que
 rand = "0.9"
 url = "2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "time", "sync"] }
-thiserror = "2"
 # Dev-only: the mock servers that the Gateway client's and the mcp
 # Plugin's tests send real requests to.
 axum = "0.8"
