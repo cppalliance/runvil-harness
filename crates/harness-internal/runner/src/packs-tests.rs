@@ -789,6 +789,11 @@ async fn a_call_to_a_pack_the_run_cannot_use_fails_naming_the_tool() {
     let error = call(&run, "backed/use")
         .await
         .expect_err("the Pack's factory refused the run");
+    assert_eq!(
+        error.code,
+        ErrorCode::Internal,
+        "calling a tool of an unusable Pack is an Internal error, got: {error:?}"
+    );
     assert!(error.to_string().contains("backed/use"), "{error}");
 }
 

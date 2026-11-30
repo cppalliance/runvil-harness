@@ -15,10 +15,10 @@ use runvil_types::event_lifecycle;
 use runvil_types::tools::{OutputTrust, ToolOutput};
 use runvil_types::untrusted::GuardNonce;
 
-use crate::bindings::ToolBinding;
+use crate::bindings::{ToolBinding, ToolOutputKind};
 use crate::error::{Result, tool};
 use crate::error_value::{ErrorKind, error_kind};
-use crate::protocol::ModelCall;
+use crate::protocol::{ModelCall, ToolCallOutcome};
 
 /// The run coordinates a script-initiated dispatch reports under.
 ///
@@ -43,6 +43,7 @@ pub struct ScriptReport {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolDispatch {
     content: String,
+    structured: Option<serde_json::Value>,
     trust: OutputTrust,
     listing: bool,
 }
@@ -77,6 +78,15 @@ impl ToolDispatch {
     #[must_use]
     pub fn into_content(self) -> String {
         self.content
+    }
+
+    /// Dissolves the dispatch result into its classified [`ToolCallOutcome`].
+    #[must_use]
+    pub fn into_outcome(self) -> ToolCallOutcome {
+        match self.structured {
+            Some(json) => ToolCallOutcome::Structured(json),
+            None => ToolCallOutcome::Plain(self.content),
+        }
     }
 }
 
@@ -132,15 +142,13 @@ pub(crate) fn dispatch_body(
     section: &str,
     script: Option<ScriptReport>,
 ) -> Result<ToolDispatch> {
-    emitter.report(
-        section,
-        if call_result.is_ok() {
-            event_lifecycle::TOOL_CALL_SUCCEEDED
-        } else {
-            event_lifecycle::TOOL_CALL_FAILED
-        },
-    );
-    let output = call_result.map_err(tool)?;
+    let output = match call_result {
+        Ok(output) => output,
+        Err(error) => {
+            emitter.report(section, event_lifecycle::TOOL_CALL_FAILED);
+            return Err(tool(error));
+        }
+    };
     // Trust travels with the output: an untrusted result is nonce-wrapped
     // before it can reach the next model turn or the calling script, except
     // a listing a script reads, which passes verbatim. Its `listing` flag
@@ -161,6 +169,26 @@ pub(crate) fn dispatch_body(
         // as untrusted.
         _ => (nonce.wrap(output.text()), OutputTrust::Untrusted, false),
     };
+    // For script calls to structured tools, validate and parse the output as
+    // JSON before emitting `TOOL_CALL_SUCCEEDED` so invalid or untrusted
+    // output reports `TOOL_CALL_FAILED` instead of succeeding first.
+    let structured = if script.is_some() && binding.output_kind() == ToolOutputKind::Structured {
+        match ToolCallOutcome::from_dispatch(
+            ToolOutputKind::Structured,
+            binding.alias(),
+            content.clone(),
+        ) {
+            Ok(ToolCallOutcome::Structured(json)) => Some(json),
+            Ok(ToolCallOutcome::Plain(_) | ToolCallOutcome::Adhoc { .. }) => None,
+            Err(error) => {
+                emitter.report(section, event_lifecycle::TOOL_CALL_FAILED);
+                return Err(error);
+            }
+        }
+    } else {
+        None
+    };
+    emitter.report(section, event_lifecycle::TOOL_CALL_SUCCEEDED);
     if let Some(report) = script {
         emitter.tool_result(
             section,
@@ -175,6 +203,7 @@ pub(crate) fn dispatch_body(
     }
     Ok(ToolDispatch {
         content,
+        structured,
         trust,
         listing,
     })
@@ -207,6 +236,7 @@ pub fn prepare_model_dispatch(
         Ok(outcome) => outcome,
         Err(failure) if error_kind(&failure) == ErrorKind::Tool => ToolDispatch {
             content: nonce.wrap(&failure.prose),
+            structured: None,
             trust: OutputTrust::Untrusted,
             listing: false,
         },

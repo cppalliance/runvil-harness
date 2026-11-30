@@ -326,11 +326,7 @@ impl ChainOps<'_> {
                     if outcome.listing() {
                         chain.frame_mut()?.mark_listing();
                     }
-                    ToolCallOutcome::from_dispatch(
-                        call.binding.output_kind(),
-                        call.binding.alias(),
-                        outcome.into_content(),
-                    )
+                    Ok(outcome.into_outcome())
                 }
                 Err(failure) => Err(failure),
             },

@@ -93,6 +93,35 @@ fn a_tool_failure_outside_the_tool_codes_is_tool_other() {
 }
 
 #[test]
+fn tool_preserves_causes_and_passes_canceled_and_internal_through_untouched() {
+    let io_err = std::io::Error::new(std::io::ErrorKind::ConnectionReset, "connection reset");
+    let with_cause =
+        make_tool_error(ErrorCode::ToolBackend, "the backend refused").with_cause(&io_err);
+    let wrapped = tool(with_cause);
+    assert_eq!(wrapped.code, ErrorCode::ToolBackend);
+    assert_eq!(wrapped.prose, "the backend refused");
+    assert!(
+        wrapped.message.contains("connection reset"),
+        "tool() must preserve Error::with_cause in message: {}",
+        wrapped.message
+    );
+
+    let canceled = tool(Error::canceled());
+    assert_eq!(
+        canceled.code,
+        ErrorCode::Canceled,
+        "tool() must pass Canceled through untouched: {canceled:?}"
+    );
+
+    let internal = make_internal_error("unusable pack");
+    let kept = tool(internal.clone());
+    assert_eq!(
+        kept, internal,
+        "tool() must pass Internal through untouched"
+    );
+}
+
+#[test]
 fn author_prose_names_what_failed_and_the_line_becomes_the_location() {
     let located = authored_at(
         make_lua_runtime_error("the message"),

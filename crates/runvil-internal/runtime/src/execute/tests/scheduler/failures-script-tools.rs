@@ -243,6 +243,24 @@ fn invalid_json_from_a_structured_tool_is_a_tool_error() {
         error.message.contains("returned invalid JSON"),
         "the tool error names the invalid JSON, got: {error}"
     );
+    let saw_succeeded = trace
+        .events()
+        .iter()
+        .any(|event| matches!(event, runvil_types::event::Event::ToolCallSucceeded { .. }));
+    let saw_failed = trace
+        .events()
+        .iter()
+        .any(|event| matches!(event, runvil_types::event::Event::ToolCallFailed { .. }));
+    assert!(
+        !saw_succeeded,
+        "invalid JSON from a structured tool must not emit ToolCallSucceeded: {:?}",
+        trace.events()
+    );
+    assert!(
+        saw_failed,
+        "invalid JSON from a structured tool must emit ToolCallFailed: {:?}",
+        trace.events()
+    );
 }
 
 #[test]

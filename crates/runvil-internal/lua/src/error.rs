@@ -187,10 +187,15 @@ pub(crate) fn make_lua_compile_error(region: &str, source_line: u32, diagnostic:
 }
 
 /// A dispatched tool's own failure, `error`, under a message that names
-/// the tool call and its model-safe prose; the prose, location, and facts
-/// stay the tool's. A code outside the tool codes is `ToolOther`, so a
-/// tool's failure always classifies as one.
+/// the tool call while preserving any operator-facing cause attached to
+/// `error.message`; the prose, location, and facts stay the tool's.
+/// `Canceled` and `Internal` pass through untouched so they never downgrade
+/// to a model-recoverable tool error; any other code outside the tool codes
+/// becomes `ToolOther`.
 pub(crate) fn tool(mut error: Error) -> Error {
+    if matches!(error.code, ErrorCode::Canceled | ErrorCode::Internal) {
+        return error;
+    }
     if !matches!(
         error.code,
         ErrorCode::ToolInvalidArguments
@@ -200,7 +205,12 @@ pub(crate) fn tool(mut error: Error) -> Error {
     ) {
         error.code = ErrorCode::ToolOther;
     }
-    error.message = format!("tool call failure: {}", error.prose);
+    let detail = if error.message.is_empty() {
+        error.prose.as_str()
+    } else {
+        error.message.as_str()
+    };
+    error.message = format!("tool call failure: {detail}");
     error
 }
 

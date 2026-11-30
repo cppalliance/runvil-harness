@@ -648,9 +648,10 @@ impl ToolPerformer for RunPacks {
                     alias = %alias,
                     "a ToolCall names a tool of no usable Pack of the run"
                 );
-                return Err(make_tool_error(
-                    ErrorCode::ToolOther,
+                return Err(Error::new(
+                    ErrorCode::Internal,
                     format!("tool `{alias}` ({tool}) belongs to no usable Pack of this run"),
+                    ErrorCode::Internal.prose(),
                 ));
             };
             let cx = ToolContext::new(&tool, &origin, files.as_ref());
