@@ -124,7 +124,7 @@ use futures_util::stream::{FuturesUnordered, StreamExt as _};
 use runvil_engine::cancel::CancelHandle;
 use runvil_engine::effect::{Effect, EffectAnswer, EffectId, IssuedEffect, VfsAsker, VfsReceipt};
 use runvil_engine::event::{Event, ReplyOrigin};
-use runvil_engine::ids::{Provenance, TaskId};
+use runvil_engine::ids::{ChainId, Provenance, TaskId};
 use runvil_engine::vfs::{Access, VfsError, VfsOp, VfsOutcome, perform_vfs_op};
 use runvil_engine::{BoxFuture, Error, ErrorCode};
 use runvil_engine::{Run, Step};
@@ -213,11 +213,31 @@ pub(crate) async fn drive(
         asked: Arc::new(Asked::default()),
         cancel: control.cancel_handle().clone(),
         stop: Arc::clone(control.stop_signal()),
-        sends: Arc::clone(control.send_queue()),
-        unread: Vec::new(),
+        inbox: InboxState {
+            sends: Arc::clone(control.send_queue()),
+            unread: Vec::new(),
+            pending_sends: Vec::new(),
+            rendered_tasks: Vec::new(),
+        },
     };
     let result = Box::pin(driver.drive(setup.streaming.as_ref())).await;
-    (result, driver.unread)
+    (result, driver.inbox.unread)
+}
+
+/// Host message queue, deferred sends, unread messages, and tasks whose
+/// `Render` answer synchronously queued a `Chat` round inside `Run`.
+struct InboxState {
+    /// The messages the Host sent that the loop has not delivered yet.
+    sends: Arc<SendQueue>,
+    /// The messages the run never read, once it ends: `Done`'s, then any
+    /// deferred sends, then the ones the loop never popped.
+    unread: Vec<String>,
+    /// Messages popped from `sends` waiting on one `step()` (when a main
+    /// `Render` landed beside `Woken::Sent`) or saved for `unread` on cancel.
+    pending_sends: Vec<String>,
+    /// Tasks whose `EffectAnswer::Render(Ok(_))` resumed `Run` since the
+    /// previous step completed.
+    rendered_tasks: Vec<TaskId>,
 }
 
 /// One run being driven.
@@ -240,11 +260,17 @@ struct Driver {
     asked: Arc<Asked>,
     cancel: CancelHandle,
     stop: Arc<StopSignal>,
-    /// The messages the Host sent that the loop has not delivered yet.
-    sends: Arc<SendQueue>,
-    /// The messages the run never read, once it ends: `Done`'s, then the
-    /// ones the loop never delivered.
-    unread: Vec<String>,
+    inbox: InboxState,
+}
+
+/// What the loop does after processing a `Step::Pending`.
+enum StepFlow {
+    /// Step the run again without waiting.
+    Continue,
+    /// Await the next control signal or effect answer.
+    Wait,
+    /// End the run immediately with this result.
+    Finish(Result<String, Error>),
 }
 
 /// What ended the loop's wait.
@@ -273,23 +299,37 @@ impl Driver {
     /// Drives the run to its end. `streaming` is the setup's callback for
     /// live pieces, which the setup owns for the whole drive.
     async fn drive(&mut self, streaming: Option<&HostSink>) -> Result<String, Error> {
-        let early = self.sends.take();
-        self.deliver(early).await?;
+        let early = self.inbox.sends.take();
+        if self.cancel.is_canceled() {
+            self.inbox.pending_sends = early;
+        } else {
+            self.deliver(early).await?;
+        }
         loop {
-            // A stop raised while the loop recorded answers or delivered a
-            // message drops the round in flight here, so the step applies
-            // the drop before the message instead of reissuing the round.
-            if self.stop.is_raised() {
-                self.act_on_stop().await?;
-            }
+            // Reconcile control signals in `cancel > stop` order before
+            // stepping, so a cancel never lets `act_on_stop` launch waiting
+            // stop-surviving tool calls, and a stop raised after a `Render`
+            // landed still reaches the `Chat` round queued inside `Run`.
+            let pre_step_stopped = if self.cancel.is_canceled() {
+                self.inbox.rendered_tasks.clear();
+                Vec::new()
+            } else if self.stop.is_raised() {
+                self.act_on_stop(Reach::AllButSurvivors).await?;
+                std::mem::take(&mut self.inbox.rendered_tasks)
+            } else {
+                Vec::new()
+            };
             match self.run.step() {
                 Step::Done {
                     result,
                     events,
                     unread,
                 } => {
-                    self.unread = unread;
-                    self.unread.extend(self.sends.end());
+                    self.inbox.unread = unread;
+                    self.inbox
+                        .unread
+                        .extend(std::mem::take(&mut self.inbox.pending_sends));
+                    self.inbox.unread.extend(self.inbox.sends.end());
                     self.commit_events(events).await?;
                     // `Done` is returned only once every effect is
                     // answered, so nothing is in flight.
@@ -301,87 +341,139 @@ impl Driver {
                     withdrawn,
                     waiting_for_input,
                 } => {
-                    // The run reads this same flag, so its next step tears
-                    // every chain down.
-                    let canceled = self.cancel.is_canceled();
-                    self.commit_events(events).await?;
-                    if canceled {
-                        // Every effect issued in this step is moot before
-                        // it is performed, and every effect in flight is
-                        // moot too. Record each effect and answer it
-                        // `Dropped` so the next step reaches `Done`.
-                        for issued in effects {
-                            self.commit_effect(&issued).await?;
-                            self.drop_effect(issued.id, &issued.provenance).await?;
-                        }
-                        self.drop_in_flight(Reach::All).await?;
-                        continue;
+                    match self
+                        .handle_pending(
+                            effects,
+                            events,
+                            withdrawn,
+                            waiting_for_input,
+                            pre_step_stopped,
+                            streaming,
+                        )
+                        .await?
+                    {
+                        StepFlow::Continue => {}
+                        StepFlow::Wait => self.await_answer().await?,
+                        StepFlow::Finish(result) => return result,
                     }
-                    let mut answered = false;
-                    // The tasks whose round in flight this step withdrew
-                    // for a message, when the stop is first seen here: the
-                    // round the step reissued for each is the request the
-                    // stop meant.
-                    let mut stopped = Vec::new();
-                    if self.stop.is_raised() {
-                        stopped = self.flights.round_tasks(&withdrawn);
-                        answered = self.act_on_stop().await?;
-                    }
-                    for issued in effects {
-                        self.commit_effect(&issued).await?;
-                        let (id, provenance) = (issued.id, &issued.provenance);
-                        // The run's own word, not a scan of its events: the
-                        // events are a report, not a control channel. A
-                        // withdrawn effect is moot before it is performed,
-                        // a Vfs effect included, and so is a stopped task's
-                        // reissued round.
-                        let reissued = matches!(issued.effect, Effect::Chat { .. })
-                            && stopped.contains(&provenance.task);
-                        if reissued || withdrawn.binary_search(&id).is_ok() {
-                            self.drop_effect(id, provenance).await?;
-                            answered = true;
-                            continue;
-                        }
-                        // A Vfs effect comes back from `perform` and is
-                        // answered here; every other kind goes in flight.
-                        // The run is not stepped between inline answers:
-                        // the whole batch is resumed, then stepped once.
-                        if let Some(vfs) = self.perform(id, provenance, issued.effect, streaming) {
-                            self.answer_vfs(id, provenance, vfs).await?;
-                            answered = true;
-                        }
-                    }
-                    if !withdrawn.is_empty() {
-                        self.drop_in_flight(Reach::Withdrawn(&withdrawn)).await?;
-                        answered = true;
-                    }
-                    if answered {
-                        // Stepping again, not awaiting: the answers just
-                        // resumed, a stop's drops as well as the inline
-                        // ones, may have made chains ready, and a step
-                        // whose every effect was a Vfs effect has nothing
-                        // in flight to await.
-                        continue;
-                    }
-                    if self.flights.is_empty() && !waiting_for_input {
-                        // Nothing is owed an answer, but the set may still
-                        // hold aborted futures it has not polled.
-                        self.flights.clear();
-                        self.unread = self.sends.end();
-                        return self
-                            .end(Err(Error::new(
-                                ErrorCode::Internal,
-                                STALLED,
-                                ErrorCode::Internal.prose(),
-                            )))
-                            .await;
-                    }
-                    // A main chain waiting for input with nothing in
-                    // flight leaves only a send or a cancel to wait for.
-                    self.await_answer().await?;
                 }
             }
         }
+    }
+
+    /// Commits a pending step's events, reconciles `cancel > withdrawn > stop`,
+    /// starts or drops each issued effect, and flushes any deferred sends.
+    async fn handle_pending(
+        &mut self,
+        effects: Vec<IssuedEffect>,
+        events: Vec<Event>,
+        withdrawn: Vec<EffectId>,
+        waiting_for_input: bool,
+        mut stopped: Vec<TaskId>,
+        streaming: Option<&HostSink>,
+    ) -> Result<StepFlow, Error> {
+        self.commit_events(events).await?;
+        if self.cancel.is_canceled() {
+            self.drop_step_effects(effects).await?;
+            return Ok(StepFlow::Continue);
+        }
+        let mut answered = self
+            .reconcile_step(&effects, &withdrawn, &mut stopped)
+            .await?;
+        if self.cancel.is_canceled() {
+            self.drop_step_effects(effects).await?;
+            return Ok(StepFlow::Continue);
+        }
+        for issued in effects {
+            self.commit_effect(&issued).await?;
+            let (id, provenance) = (issued.id, &issued.provenance);
+            let reissued = matches!(issued.effect, Effect::Chat { round, .. } if round.origin == ReplyOrigin::Chat)
+                && stopped.contains(&provenance.task);
+            if reissued || withdrawn.binary_search(&id).is_ok() {
+                self.drop_effect(id, provenance).await?;
+                answered = true;
+                continue;
+            }
+            if let Some(vfs) = self.perform(id, provenance, issued.effect, streaming) {
+                self.answer_vfs(id, provenance, vfs).await?;
+                answered = true;
+            }
+        }
+        if !self.inbox.pending_sends.is_empty() {
+            if self.cancel.is_canceled() {
+                self.drop_in_flight(Reach::All).await?;
+                return Ok(StepFlow::Continue);
+            }
+            if self.stop.is_raised() {
+                self.act_on_stop(Reach::AllButSurvivors).await?;
+            }
+            let texts = std::mem::take(&mut self.inbox.pending_sends);
+            self.deliver(texts).await?;
+            return Ok(StepFlow::Continue);
+        }
+        if answered {
+            return Ok(StepFlow::Continue);
+        }
+        if self.flights.is_empty() && !waiting_for_input {
+            self.flights.clear();
+            self.inbox
+                .unread
+                .extend(std::mem::take(&mut self.inbox.pending_sends));
+            self.inbox.unread.extend(self.inbox.sends.end());
+            let result = self
+                .end(Err(Error::new(
+                    ErrorCode::Internal,
+                    STALLED,
+                    ErrorCode::Internal.prose(),
+                )))
+                .await;
+            return Ok(StepFlow::Finish(result));
+        }
+        Ok(StepFlow::Wait)
+    }
+
+    /// Reconciles `withdrawn` and any raised `stop` in one pass before
+    /// `Flights::fill` launches waiting calls or new step effects start.
+    async fn reconcile_step(
+        &mut self,
+        effects: &[IssuedEffect],
+        withdrawn: &[EffectId],
+        stopped: &mut Vec<TaskId>,
+    ) -> Result<bool, Error> {
+        if self.stop.is_raised() {
+            stopped.extend(self.flights.round_tasks(withdrawn));
+            for issued in effects {
+                if matches!(issued.effect, Effect::Chat { round, .. } if round.origin == ReplyOrigin::Chat)
+                    && withdrawn.binary_search(&issued.id).is_ok()
+                {
+                    stopped.push(issued.provenance.task.clone());
+                }
+            }
+            stopped.append(&mut self.inbox.rendered_tasks);
+            let reach = if withdrawn.is_empty() {
+                Reach::AllButSurvivors
+            } else {
+                Reach::StopOrWithdrawn(withdrawn)
+            };
+            return self.act_on_stop(reach).await;
+        }
+        self.inbox.rendered_tasks.clear();
+        if !withdrawn.is_empty() {
+            self.drop_in_flight(Reach::Withdrawn(withdrawn)).await?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Commits and answers `Dropped` for every effect of a canceled step,
+    /// then drops everything still in flight.
+    async fn drop_step_effects(&mut self, effects: Vec<IssuedEffect>) -> Result<(), Error> {
+        self.inbox.rendered_tasks.clear();
+        for issued in effects {
+            self.commit_effect(&issued).await?;
+            self.drop_effect(issued.id, &issued.provenance).await?;
+        }
+        self.drop_in_flight(Reach::All).await
     }
 
     /// Ends the run at the recorder with `result` and returns it.
@@ -407,12 +499,35 @@ impl Driver {
     async fn await_answer(&mut self) -> Result<(), Error> {
         match self.wake().await {
             Woken::Cancel => self.drop_in_flight(Reach::All).await,
-            Woken::Stop => self.act_on_stop().await.map(drop),
+            Woken::Stop => {
+                if self.cancel.is_canceled() {
+                    self.drop_in_flight(Reach::All).await
+                } else {
+                    self.act_on_stop(Reach::AllButSurvivors).await.map(drop)
+                }
+            }
             Woken::Sent(texts) => {
+                if self.cancel.is_canceled() {
+                    self.inbox.pending_sends.extend(texts);
+                    return self.drop_in_flight(Reach::All).await;
+                }
                 if self.stop.is_raised() {
-                    self.act_on_stop().await?;
+                    self.act_on_stop(Reach::AllButSurvivors).await?;
+                }
+                if self.cancel.is_canceled() {
+                    self.inbox.pending_sends.extend(texts);
+                    return self.drop_in_flight(Reach::All).await;
                 }
                 self.answer_landed().await?;
+                if self.cancel.is_canceled() {
+                    self.inbox.pending_sends.extend(texts);
+                    return self.drop_in_flight(Reach::All).await;
+                }
+                let root = TaskId::from(ChainId::root());
+                if self.inbox.rendered_tasks.contains(&root) {
+                    self.inbox.pending_sends.extend(texts);
+                    return Ok(());
+                }
                 self.deliver(texts).await
             }
             Woken::Asked(call) => {
@@ -486,13 +601,12 @@ impl Driver {
         Ok(())
     }
 
-    /// Acts on a raised stop: drops whatever is in flight but the tool
-    /// calls that survive stops, which may be nothing, then lowers the
-    /// stop. Returns whether it answered any effect, since each answer
-    /// resumes a chain the run must step.
-    async fn act_on_stop(&mut self) -> Result<bool, Error> {
+    /// Acts on a raised stop: drops whatever is in flight that `reach` takes,
+    /// which may be nothing, then lowers the stop. Returns whether it answered
+    /// any effect, since each answer resumes a chain the run must step.
+    async fn act_on_stop(&mut self, reach: Reach<'_>) -> Result<bool, Error> {
         let owed = self.flights.len();
-        self.drop_in_flight(Reach::AllButSurvivors).await?;
+        self.drop_in_flight(reach).await?;
         self.stop.lower();
         Ok(self.flights.len() < owed)
     }
@@ -508,7 +622,7 @@ impl Driver {
     async fn wake(&mut self) -> Woken {
         let mut canceled = self.cancel.canceled();
         let stop = &self.stop;
-        let sends = &self.sends;
+        let sends = &self.inbox.sends;
         let asked = &self.asked;
         let flights = &mut self.flights;
         poll_fn(|cx| {
@@ -564,8 +678,12 @@ impl Driver {
         provenance: &Provenance,
         answer: EffectAnswer,
     ) -> Result<(), Error> {
+        let rendered = matches!(answer, EffectAnswer::Render(_));
         self.commit_answer(id, provenance, &answer).await?;
         self.run.resume(id, answer);
+        if rendered {
+            self.inbox.rendered_tasks.push(provenance.task.clone());
+        }
         Ok(())
     }
 
@@ -750,6 +868,9 @@ enum Reach<'a> {
     /// The listed effects, waiting or in flight: the effects a step
     /// withdrew, in effect order.
     Withdrawn(&'a [EffectId]),
+    /// Every effect a stop drops plus every effect a step withdrew, taken
+    /// together before `Flights::fill` frees slots for waiting calls.
+    StopOrWithdrawn(&'a [EffectId]),
 }
 
 impl Reach<'_> {
@@ -760,6 +881,7 @@ impl Reach<'_> {
             Reach::All => true,
             Reach::AllButSurvivors => !survives_stop,
             Reach::Withdrawn(ids) => ids.binary_search(&id).is_ok(),
+            Reach::StopOrWithdrawn(ids) => !survives_stop || ids.binary_search(&id).is_ok(),
         }
     }
 }

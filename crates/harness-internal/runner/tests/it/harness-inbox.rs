@@ -774,3 +774,253 @@ async fn a_run_that_ends_with_messages_it_never_read_reports_them_unread_oldest_
         "only the delivered messages are recorded"
     );
 }
+
+/// A Pack whose `render` waits on `gate` before passing offered tools through.
+struct GatedRenderPack {
+    id: runvil_plugin::PackId,
+    gate: Arc<Notify>,
+    entered: Arc<Notify>,
+}
+
+impl runvil_plugin::Pack for GatedRenderPack {
+    fn tools(&self) -> Vec<runvil_plugin::ToolInfo> {
+        let tool_id = runvil_plugin::ToolId::parse(&format!("{}/ping", self.id)).unwrap();
+        vec![runvil_plugin::ToolInfo::new(
+            tool_id,
+            "ping",
+            json!({"type": "object"}),
+        )]
+    }
+
+    fn render<'a>(
+        &'a self,
+        _cx: runvil_plugin::RenderContext<'a>,
+        offered: Vec<runvil_plugin::ToolInfo>,
+    ) -> runvil_engine::BoxFuture<'a, Result<Vec<runvil_plugin::ToolInfo>, runvil_engine::Error>>
+    {
+        let gate = Arc::clone(&self.gate);
+        let entered = Arc::clone(&self.entered);
+        Box::pin(async move {
+            entered.notify_one();
+            gate.notified().await;
+            Ok(offered)
+        })
+    }
+
+    fn call<'a>(
+        &'a self,
+        _cx: runvil_plugin::ToolContext<'a>,
+        _args: serde_json::Value,
+    ) -> runvil_engine::BoxFuture<'a, Result<runvil_plugin::ToolOutput, runvil_engine::Error>> {
+        Box::pin(async { Ok(runvil_plugin::ToolOutput::trusted("ok")) })
+    }
+}
+
+fn gated_render_host(gate: &Arc<Notify>, entered: &Arc<Notify>) -> Arc<harness_runner::Host> {
+    let gate = Arc::clone(gate);
+    let entered = Arc::clone(entered);
+    harness_runner::Host::builder(harness_runner::FindTextPrompt::new("unused", ""))
+        .with_rust_plugin(move |packs| {
+            packs.insert(
+                runvil_plugin::PackInfo::new("tests/render"),
+                move |id: &runvil_plugin::PackId| {
+                    Ok(Arc::new(GatedRenderPack {
+                        id: id.clone(),
+                        gate: Arc::clone(&gate),
+                        entered: Arc::clone(&entered),
+                    }) as Arc<dyn runvil_plugin::Pack>)
+                },
+            )
+        })
+        .build()
+}
+
+#[tokio::test]
+async fn a_stop_after_same_step_chat_issue_and_withdraw_drops_the_reissue() {
+    let prompt = "---\nname: same-step-reissue\ndescription: d\nrunvil: 0\n---\n\n\
+        ## Main\n\n```lua\n\
+        local child = tasks.spawn('../Child')\n\
+        models.infer('main_gate')\n\
+        tasks.send(child, 'steer')\n\
+        local _t, _ok, res = tasks.join_any({ child })\n\
+        return res\n```\n\n\
+        ## Child\n\n```lua\n\
+        models.infer('child_gate')\n\
+        messages:user('go')\n\
+        local ok, err = pcall(models.loop)\n\
+        return ok and 'ok' or ('false:' .. err.kind)\n```\n";
+
+    let child_gate = Arc::new(Notify::new());
+    let main_gate = Arc::new(Notify::new());
+    let arrived = Arc::new(AtomicUsize::new(0));
+    let loop_calls = Arc::new(AtomicUsize::new(0));
+    let (cg_b, mg_b, arrived_b, loop_b) = (
+        Arc::clone(&child_gate),
+        Arc::clone(&main_gate),
+        Arc::clone(&arrived),
+        Arc::clone(&loop_calls),
+    );
+    let broker = ScriptedBroker::new(move |round, messages| {
+        if round.origin == runvil_engine::event::ReplyOrigin::Chat {
+            loop_b.fetch_add(1, Ordering::SeqCst);
+            return Box::pin(async { reply("unwanted") });
+        }
+        let is_child = messages
+            .last()
+            .is_some_and(|message| message.content().contains("child_gate"));
+        let gate = if is_child {
+            Arc::clone(&cg_b)
+        } else {
+            Arc::clone(&mg_b)
+        };
+        let arrived = Arc::clone(&arrived_b);
+        Box::pin(async move {
+            arrived.fetch_add(1, Ordering::SeqCst);
+            gate.notified().await;
+            reply(if is_child { "child-ok" } else { "main-ok" })
+        })
+    });
+
+    let records = Arc::new(MemoryRecorder::new());
+    let mg_hook = Arc::clone(&main_gate);
+    let (recorder, slot) = hooked_recorder(&records, move |record, control| {
+        if record.kind == RecordKind::Answer && record.payload["Chat"]["Ok"]["reply"] == "child-ok"
+        {
+            mg_hook.notify_one();
+        }
+        if is_event(record, "inbox_message") && record.task_id == "0.0" {
+            control.stop_round();
+        }
+    });
+    let harness = launch(bare_host(), prompt, setup(recorder, broker));
+    slot.set(harness.control()).unwrap();
+
+    let report = run_beside(harness, |_control| async move {
+        until("both infer gates are in flight", || {
+            arrived.load(Ordering::SeqCst) == 2
+        })
+        .await;
+        child_gate.notify_one();
+    })
+    .await
+    .expect("the run is reported");
+
+    assert_eq!(report.result, Ok("false:canceled".to_owned()));
+    assert_eq!(
+        loop_calls.load(Ordering::SeqCst),
+        0,
+        "reissued Chat round withdrawn in the same step must be dropped unstarted"
+    );
+}
+
+#[tokio::test]
+async fn a_stop_during_deliver_after_render_lands_drops_the_chat_and_keeps_the_message() {
+    let prompt = "---\nname: render-deliver-stop\ndescription: d\nrunvil: 0\n\
+        uses:\n  - tests/render\n---\n\n\
+        ## Only\n\n```lua\n\
+        tools.offer('render/ping')\n\
+        messages:user('hi')\n\
+        local ok, err = pcall(models.loop)\n\
+        local status = ok and 'ok' or ('false:' .. err.kind)\n\
+        return status .. '|' .. (ok and 'none' or tasks.receive())\n```\n";
+
+    let gate = Arc::new(Notify::new());
+    let entered = Arc::new(Notify::new());
+    let broker = ScriptedBroker::replying();
+    let rounds = broker.rounds();
+    let records = Arc::new(MemoryRecorder::new());
+    let (recorder, slot) = hooked_recorder(&records, |record, control| {
+        if is_event(record, "inbox_message") {
+            control.stop_round();
+        }
+    });
+    let harness = launch(
+        gated_render_host(&gate, &entered),
+        prompt,
+        setup(recorder, broker),
+    );
+    slot.set(harness.control()).unwrap();
+
+    let report = run_beside(harness, |control| async move {
+        entered.notified().await;
+        gate.notify_one();
+        assert!(control.send("msg".to_owned()));
+    })
+    .await
+    .expect("the run is reported");
+
+    assert_eq!(report.result, Ok("false:canceled|msg".to_owned()));
+    assert_eq!(
+        rounds.lock().unwrap().len(),
+        0,
+        "stop raised on InboxMessage after Render landed must drop the Chat round unstarted"
+    );
+}
+
+#[tokio::test]
+async fn a_stop_during_sibling_answer_after_render_lands_drops_the_chat() {
+    let prompt = "---\nname: render-sibling-stop\ndescription: d\nrunvil: 0\n\
+        uses:\n  - tests/render\n---\n\n\
+        ## Main\n\n```lua\n\
+        local child = tasks.spawn('../Child')\n\
+        models.infer('ping')\n\
+        local _t, _ok, res = tasks.join_any({ child })\n\
+        return res\n```\n\n\
+        ## Child\n\n```lua\n\
+        tools.offer('render/ping')\n\
+        messages:user('hi')\n\
+        local ok, err = pcall(models.loop)\n\
+        return ok and 'ok' or ('false:' .. err.kind)\n```\n";
+
+    let render_gate = Arc::new(Notify::new());
+    let render_entered = Arc::new(Notify::new());
+    let ping_gate = Arc::new(Notify::new());
+    let ping_entered = Arc::new(Notify::new());
+    let loop_calls = Arc::new(AtomicUsize::new(0));
+    let (pg, pe, lc) = (
+        Arc::clone(&ping_gate),
+        Arc::clone(&ping_entered),
+        Arc::clone(&loop_calls),
+    );
+    let broker = ScriptedBroker::new(move |round, _messages| {
+        if round.origin == runvil_engine::event::ReplyOrigin::Chat {
+            lc.fetch_add(1, Ordering::SeqCst);
+            return Box::pin(async { reply("unwanted") });
+        }
+        let pg = Arc::clone(&pg);
+        let pe = Arc::clone(&pe);
+        Box::pin(async move {
+            pe.notify_one();
+            pg.notified().await;
+            reply("pong")
+        })
+    });
+
+    let records = Arc::new(MemoryRecorder::new());
+    let (recorder, slot) = hooked_recorder(&records, |record, control| {
+        if record.kind == RecordKind::Answer && record.payload.get("Chat").is_some() {
+            control.stop_round();
+        }
+    });
+    let harness = launch(
+        gated_render_host(&render_gate, &render_entered),
+        prompt,
+        setup(recorder, broker),
+    );
+    slot.set(harness.control()).unwrap();
+
+    let report = run_beside(harness, |_control| async move {
+        tokio::join!(render_entered.notified(), ping_entered.notified());
+        render_gate.notify_one();
+        ping_gate.notify_one();
+    })
+    .await
+    .expect("the run is reported");
+
+    assert_eq!(report.result, Ok("false:canceled".to_owned()));
+    assert_eq!(
+        loop_calls.load(Ordering::SeqCst),
+        0,
+        "stop raised while recording sibling answer after Render landed must drop Chat unstarted"
+    );
+}

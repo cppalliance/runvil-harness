@@ -224,3 +224,102 @@ async fn canceling_a_task_drops_its_call_that_survives_stops() {
         "the call that survives stops was answered Dropped"
     );
 }
+
+#[tokio::test]
+async fn a_cancel_beside_a_stop_at_cap_never_starts_a_waiting_surviving_call() {
+    use std::num::NonZeroUsize;
+    let held = Arc::new(Held::default());
+    let kept = Arc::new(Held::default());
+    let records = Arc::new(MemoryRecorder::new());
+    let (recorder, slot) = super::hooked_recorder(&records, |record, control| {
+        if super::is_event(record, "inbox_message") {
+            control.stop_round();
+            control.cancel();
+        }
+    });
+    let harness = launch(
+        keeping_hold_host(&held, &kept),
+        &loops_offering(&[HOLD_TOOL, KEEP_TOOL]),
+        setup(recorder, calls_once(vec!["harness_hold", "keep_hold"]))
+            .max_tool_calls_in_flight(NonZeroUsize::new(1).unwrap()),
+    );
+    slot.set(harness.control()).unwrap();
+    let watched = Arc::clone(&held);
+
+    let report = run_beside(harness, |control| async move {
+        until("one hold is in flight", || watched.started() >= 1).await;
+        settle().await;
+        assert!(control.send("poke".to_owned()));
+    })
+    .await
+    .expect("the run is reported");
+
+    assert_canceled(&report.result);
+    assert_eq!(
+        kept.started(),
+        0,
+        "a cancel beside a stop must never start a waiting stop-surviving call"
+    );
+    let recs = records.records(report.run_id);
+    assert_eq!(
+        answers_where(&recs, "ToolCall", calls(KEEP_TOOL)),
+        vec![json!("Dropped")]
+    );
+}
+
+#[tokio::test]
+async fn a_stop_during_commit_events_on_withdrawn_survivor_never_starts_it() {
+    use std::num::NonZeroUsize;
+    let prompt = "---\nname: withdraw-survivor\ndescription: d\nrunvil: 0\n\
+        uses:\n  - tests/harness\n  - tests/keep\n---\n\n\
+        ## Main\n\n```lua\n\
+        local a = tasks.spawn('../HoldA')\n\
+        models.infer('wait_a')\n\
+        local b = tasks.spawn('../KeepB')\n\
+        models.infer('wait_b')\n\
+        log('withdraw')\n\
+        tasks.cancel(b)\n\
+        models.infer('after')\n\
+        tasks.cancel(a)\n\
+        return 'done'\n```\n\n\
+        ## HoldA\n\n```lua\nlocal _ok = pcall(tools.call, 'harness/hold')\nreturn 'a'\n```\n\n\
+        ## KeepB\n\n```lua\nreturn tools.call('keep/hold')\n```\n";
+
+    let held = Arc::new(Held::default());
+    let kept = Arc::new(Held::default());
+    let records = Arc::new(MemoryRecorder::new());
+    let (recorder, slot) = super::hooked_recorder(&records, |record, control| {
+        if super::is_event(record, "lua") {
+            control.stop_round();
+        }
+    });
+    let watched = Arc::clone(&held);
+    let broker = ScriptedBroker::new(move |round, _messages| {
+        let watched = Arc::clone(&watched);
+        Box::pin(async move {
+            if round.id.get() == 0 {
+                until("HoldA is in flight", || watched.started() >= 1).await;
+            } else if round.id.get() == 1 {
+                settle().await;
+            }
+            reply("go")
+        })
+    });
+    let harness = launch(
+        keeping_hold_host(&held, &kept),
+        prompt,
+        setup(recorder, broker).max_tool_calls_in_flight(NonZeroUsize::new(1).unwrap()),
+    );
+    slot.set(harness.control()).unwrap();
+
+    let report = run_beside(harness, |_control| async {})
+        .await
+        .expect("the run is reported");
+
+    assert_eq!(
+        kept.started(),
+        0,
+        "a stop on the step withdrawing a waiting surviving call must not launch it"
+    );
+    assert_eq!(report.result, Ok("done".to_owned()));
+}
