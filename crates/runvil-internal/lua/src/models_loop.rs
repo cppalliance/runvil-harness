@@ -24,8 +24,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use mlua::{
-    AnyUserData, Function, Lua, LuaSerdeExt, MetaMethod, MultiValue, Table, UserData,
-    UserDataMethods, Value,
+    AnyUserData, Function, Lua, MetaMethod, MultiValue, Table, UserData, UserDataMethods, Value,
 };
 use runvil_types::metrics::ToolCallEvent;
 
@@ -456,12 +455,23 @@ fn act(lua: &Lua, then: Then<Value>) -> mlua::Result<MultiValue> {
     Ok(action)
 }
 
+/// Opaque wrapper carrying a model tool call's raw JSON arguments across the
+/// Lua trampoline without round-tripping through Lua values (preserving `u64`
+/// values above `i64::MAX` and non-object JSON arguments for Rust tool
+/// validation).
+pub(crate) struct ModelToolArgs(pub(crate) serde_json::Value);
+
+impl UserData for ModelToolArgs {}
+
 /// A requested call's `alias`, `args`, and `call_id` fields, as both the
 /// `tool_calls` entries and the `tool_call` request carry them.
 fn call_fields(lua: &Lua, call: &ToolCallEvent) -> mlua::Result<[(&'static str, Value); 3]> {
     Ok([
         ("alias", Value::String(lua.create_string(&call.name)?)),
-        ("args", lua.to_value(&call.arguments)?),
+        (
+            "args",
+            Value::UserData(lua.create_userdata(ModelToolArgs(call.arguments.clone()))?),
+        ),
         ("call_id", Value::String(lua.create_string(&call.id)?)),
     ])
 }

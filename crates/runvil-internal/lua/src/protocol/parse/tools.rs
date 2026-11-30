@@ -73,6 +73,14 @@ fn read_tool_call(
     };
     let args = match table.raw_get::<Value>("args") {
         Ok(Value::Nil) => serde_json::Value::Object(serde_json::Map::new()),
+        Ok(Value::UserData(userdata)) if call_id.is_some() => {
+            match userdata.take::<crate::models_loop::ModelToolArgs>() {
+                Ok(crate::models_loop::ModelToolArgs(args)) => args,
+                Err(_) => {
+                    return Err(call_error("args must be a table, got userdata".to_owned()));
+                }
+            }
+        }
         Ok(value @ Value::Table(_)) => match data_of(lua, value) {
             Ok(args) => args,
             Err(error) => {

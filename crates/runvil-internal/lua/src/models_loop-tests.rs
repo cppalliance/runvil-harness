@@ -461,3 +461,37 @@ fn act_names_each_call_return_and_raise_with_its_values() {
         assert_eq!(read(field_name), field);
     }
 }
+
+#[test]
+fn model_tool_call_args_preserve_u64_above_i64_max_and_non_object_values() {
+    let lua = Lua::new();
+    let big: u64 = 9_223_372_036_854_775_809;
+    let big_call = ToolCallEvent::new("c_big", "echo", json!({ "big": big }));
+    let Request::ToolCall { args, .. } = parsed(
+        &lua,
+        Then::ToolCall {
+            call: Box::new(big_call.clone()),
+            turn: 1,
+        },
+    ) else {
+        panic!("expected ToolCall");
+    };
+    assert_eq!(
+        args["big"].as_u64(),
+        Some(big),
+        "u64 above i64::MAX must survive the trampoline without float rounding: {args}"
+    );
+
+    let non_object_call = ToolCallEvent::new("c_arr", "echo", json!([1, 2]));
+    let Request::ToolCalls { calls, .. } = parsed(
+        &lua,
+        Then::ToolCalls {
+            calls: vec![big_call, non_object_call],
+            turn: 2,
+        },
+    ) else {
+        panic!("expected ToolCalls");
+    };
+    assert_eq!(calls[0].arguments["big"].as_u64(), Some(big));
+    assert_eq!(calls[1].arguments, json!([1, 2]));
+}
