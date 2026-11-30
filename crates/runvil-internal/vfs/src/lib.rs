@@ -138,7 +138,7 @@ impl ModeHandle {
 }
 
 /// Poison-safe lock on the shared mode cell.
-fn lock(mode: &Arc<Mutex<Mode>>) -> MutexGuard<'_, Mode> {
+fn lock(mode: &Mutex<Mode>) -> MutexGuard<'_, Mode> {
     mode.lock().unwrap_or_else(PoisonError::into_inner)
 }
 

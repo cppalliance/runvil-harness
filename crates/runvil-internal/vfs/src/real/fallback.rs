@@ -4,7 +4,7 @@
 //! kept.
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use crate::stat::FileType;
 
@@ -13,8 +13,8 @@ use crate::stat::FileType;
 pub(super) const FOLDS_CASE: bool = false;
 
 /// Translates an identity-mode virtual path to a real path.
-pub(super) fn identity_to_real(virtual_path: &str) -> PathBuf {
-    PathBuf::from(virtual_path)
+pub(super) fn identity_to_real(virtual_path: &str) -> &Path {
+    Path::new(virtual_path)
 }
 
 /// Maps a real file's type to the named POSIX kinds that `std` tells
@@ -47,4 +47,13 @@ pub(super) fn mode_of(_: &fs::Metadata) -> Option<u32> {
 )]
 pub(super) fn copy_permissions(_dest: &Path, _file: &fs::File) -> std::io::Result<()> {
     Ok(())
+}
+
+/// Renames `from` to `to`. Returns `(blame_dest, error)` on failure.
+pub(super) fn rename(
+    from: &Path,
+    to: &Path,
+    _replace_empty_dir: bool,
+) -> Result<(), (bool, std::io::Error)> {
+    fs::rename(from, to).map_err(|err| (false, err))
 }

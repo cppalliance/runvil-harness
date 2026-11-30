@@ -31,16 +31,16 @@ mod platform;
 #[path = "real/fallback.rs"]
 mod platform;
 
+use std::borrow::Cow;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use crate::error::{PathReason, VfsError};
 use crate::glob::validate_glob_pattern;
 use crate::path::{VfsPath, canonicalize_absolute};
 use crate::stat::{Entry, Stat};
 use crate::traits::{AcquireContext, ExecId, Vfs, VfsAccess};
-
 use files::{
     GlobFilter, atomic_write, create_parent, rollback_dirs, stat_of, utf8_name, walk_glob,
     walk_root,
@@ -125,10 +125,15 @@ impl RealBackend {
     /// # Errors
     ///
     /// Returns [`VfsError::NotUtf8`] when `dir` is not UTF-8,
-    /// [`VfsError::NotFound`] when `dir` is absent, or
-    /// [`VfsError::NotADirectory`] when it is not a directory.
+    /// [`VfsError::NotFound`] when `dir` is absent,
+    /// [`VfsError::NotADirectory`] when it is not a directory, or
+    /// [`VfsError::Io`] on another operating-system failure (such as
+    /// permission denied while canonicalizing `dir`).
     pub fn rooted(dir: impl AsRef<Path>) -> Result<RealBackend, VfsError> {
-        let dir = dir.as_ref();
+        Self::rooted_path(dir.as_ref())
+    }
+
+    fn rooted_path(dir: &Path) -> Result<RealBackend, VfsError> {
         let bytes = dir.as_os_str().as_encoded_bytes();
         let display = std::str::from_utf8(bytes).map_err(|err| VfsError::NotUtf8 {
             // The bytes before `valid_up_to` are UTF-8 by the error's own
@@ -211,12 +216,12 @@ struct RealAccess {
 impl RealAccess {
     /// Resolves a canonical virtual path to its real path, applying
     /// containment in rooted mode.
-    fn resolve(&self, path: &VfsPath) -> Result<PathBuf, VfsError> {
+    fn resolve<'a>(&self, path: &'a VfsPath) -> Result<Cow<'a, Path>, VfsError> {
         match &self.root {
-            RealRoot::Identity => Ok(platform::identity_to_real(path.as_str())),
+            RealRoot::Identity => Ok(Cow::Borrowed(platform::identity_to_real(path.as_str()))),
             RealRoot::Rooted(root) => {
                 let candidate = join_virtual(root, path.as_str(), path)?;
-                contain(root, &candidate, path)
+                contain(root, &candidate, path).map(Cow::Owned)
             }
         }
     }
@@ -224,12 +229,12 @@ impl RealAccess {
     /// Resolves a canonical virtual path to its real path without
     /// following a final-component link, applying containment to the
     /// parent in rooted mode.
-    fn resolve_no_follow(&self, path: &VfsPath) -> Result<PathBuf, VfsError> {
+    fn resolve_no_follow<'a>(&self, path: &'a VfsPath) -> Result<Cow<'a, Path>, VfsError> {
         match &self.root {
-            RealRoot::Identity => Ok(platform::identity_to_real(path.as_str())),
+            RealRoot::Identity => Ok(Cow::Borrowed(platform::identity_to_real(path.as_str()))),
             RealRoot::Rooted(root) => {
                 let candidate = join_virtual(root, path.as_str(), path)?;
-                contain_no_follow(root, &candidate, path)
+                contain_no_follow(root, &candidate, path).map(Cow::Owned)
             }
         }
     }
@@ -401,7 +406,7 @@ impl VfsAccess for RealAccess {
                 .map_err(|err| map_io(path.as_str(), &err))?;
             result.push(Entry::new(name, stat_of(&metadata)));
         }
-        result.sort_by(|a, b| a.name.cmp(&b.name));
+        result.sort_unstable_by(|a, b| a.name.cmp(&b.name));
         Ok(result)
     }
 
@@ -453,7 +458,11 @@ impl VfsAccess for RealAccess {
                 path: to.to_string(),
             });
         }
-        if to.as_str().starts_with(&format!("{}/", from.as_str())) {
+        if to
+            .as_str()
+            .strip_prefix(from.as_str())
+            .is_some_and(|rest| rest.starts_with('/'))
+        {
             return Err(VfsError::InvalidPath {
                 path: from.to_string(),
                 reason: PathReason::IntoDescendant,
@@ -486,32 +495,19 @@ impl VfsAccess for RealAccess {
             RenameDest::ReplaceEmptyDir => true,
         };
         let created = create_parent(&real_to, to)?;
-        #[cfg(windows)]
-        let removed_empty_dest = if replace_empty_dir {
-            fs::remove_dir(&real_to).map_err(|err| {
-                rollback_dirs(&created);
-                map_io(to.as_str(), &err)
-            })?;
-            true
-        } else {
-            false
-        };
-        #[cfg(not(windows))]
-        let _ = replace_empty_dir;
-
-        match fs::rename(&real_from, &real_to) {
+        match platform::rename(&real_from, &real_to, replace_empty_dir) {
             Ok(()) => Ok(()),
-            Err(err) => {
-                #[cfg(windows)]
-                if removed_empty_dest {
-                    let _ = fs::create_dir(&real_to);
-                }
+            Err((blame_dest, err)) => {
                 rollback_dirs(&created);
-                let blame = match err.kind() {
-                    std::io::ErrorKind::IsADirectory
-                    | std::io::ErrorKind::NotADirectory
-                    | std::io::ErrorKind::DirectoryNotEmpty => to.as_str(),
-                    _ => from.as_str(),
+                let blame = if blame_dest {
+                    to.as_str()
+                } else {
+                    match err.kind() {
+                        std::io::ErrorKind::IsADirectory
+                        | std::io::ErrorKind::NotADirectory
+                        | std::io::ErrorKind::DirectoryNotEmpty => to.as_str(),
+                        _ => from.as_str(),
+                    }
                 };
                 Err(map_io(blame, &err))
             }
@@ -576,7 +572,8 @@ fn check_rename_dest(
                     return Ok(RenameDest::SameDir);
                 }
                 let mut entries = fs::read_dir(real_to).map_err(|err| map_io(to.as_str(), &err))?;
-                if entries.next().is_some() {
+                if let Some(entry) = entries.next() {
+                    entry.map_err(|err| map_io(to.as_str(), &err))?;
                     return Err(VfsError::DirectoryNotEmpty {
                         path: to.to_string(),
                     });

@@ -60,7 +60,7 @@ fn create_temp_file(
     parent: &Path,
     path: &VfsPath,
     failed: &impl Fn(std::io::Error) -> VfsError,
-) -> Result<(std::path::PathBuf, fs::File), VfsError> {
+) -> Result<(PathBuf, fs::File), VfsError> {
     let pid = std::process::id();
     for _ in 0..TEMP_ATTEMPTS {
         let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -83,7 +83,7 @@ fn create_temp_file(
 /// An existing non-directory ancestor fails with [`VfsError::NotADirectory`]
 /// naming that ancestor's virtual path.
 pub(super) fn create_parent(real: &Path, path: &VfsPath) -> Result<Vec<PathBuf>, VfsError> {
-    let mut pairs: Vec<(String, PathBuf)> = Vec::new();
+    let mut pairs: Vec<(&str, &Path)> = Vec::new();
     let mut v_cur = path.as_str();
     let mut r_cur = real;
     while let Some((v_parent, _)) = v_cur.rsplit_once('/') {
@@ -93,38 +93,39 @@ pub(super) fn create_parent(real: &Path, path: &VfsPath) -> Result<Vec<PathBuf>,
         if v_parent.is_empty() {
             break;
         }
-        pairs.push((v_parent.to_owned(), r_parent.to_path_buf()));
+        pairs.push((v_parent, r_parent));
         v_cur = v_parent;
         r_cur = r_parent;
     }
-    pairs.reverse();
 
     let mut created = Vec::new();
-    for (v_anc, r_anc) in pairs {
-        match fs::metadata(&r_anc) {
+    for (v_anc, r_anc) in pairs.into_iter().rev() {
+        match fs::metadata(r_anc) {
             Ok(meta) if meta.is_dir() => {}
             Ok(_) => {
                 rollback_dirs(&created);
-                return Err(VfsError::NotADirectory { path: v_anc });
+                return Err(VfsError::NotADirectory {
+                    path: v_anc.to_owned(),
+                });
             }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                match fs::create_dir(&r_anc) {
-                    Ok(()) => created.push(r_anc),
-                    Err(create_err) if create_err.kind() == std::io::ErrorKind::AlreadyExists => {
-                        if !fs::metadata(&r_anc).is_ok_and(|meta| meta.is_dir()) {
-                            rollback_dirs(&created);
-                            return Err(VfsError::NotADirectory { path: v_anc });
-                        }
-                    }
-                    Err(create_err) => {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => match fs::create_dir(r_anc) {
+                Ok(()) => created.push(r_anc.to_path_buf()),
+                Err(create_err) if create_err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if !fs::metadata(r_anc).is_ok_and(|meta| meta.is_dir()) {
                         rollback_dirs(&created);
-                        return Err(map_io(&v_anc, &create_err));
+                        return Err(VfsError::NotADirectory {
+                            path: v_anc.to_owned(),
+                        });
                     }
                 }
-            }
+                Err(create_err) => {
+                    rollback_dirs(&created);
+                    return Err(map_io(v_anc, &create_err));
+                }
+            },
             Err(err) => {
                 rollback_dirs(&created);
-                return Err(map_io(&v_anc, &err));
+                return Err(map_io(v_anc, &err));
             }
         }
     }
@@ -184,7 +185,145 @@ struct WalkFrame {
     real_dir: PathBuf,
     virtual_dir: String,
     reachable: Vec<bool>,
-    ancestors: Vec<PathBuf>,
+    is_canonical: bool,
+}
+
+enum WalkStep {
+    Enter(WalkFrame),
+    PopAncestor,
+}
+
+/// Stateful iterative glob walker maintaining one shared ancestor stack and
+/// one reusable reachability scratch buffer across the entire traversal.
+struct GlobWalker<'a> {
+    rem: Vec<PatSeg>,
+    rooted_base: Option<&'a Path>,
+    filter: GlobFilter,
+    matches: Vec<String>,
+    stack: Vec<WalkStep>,
+    active_ancestors: Vec<PathBuf>,
+    next_reachable: Vec<bool>,
+}
+
+impl GlobWalker<'_> {
+    fn run(&mut self) -> Result<(), VfsError> {
+        while let Some(step) = self.stack.pop() {
+            let frame = match step {
+                WalkStep::PopAncestor => {
+                    self.active_ancestors.pop();
+                    continue;
+                }
+                WalkStep::Enter(frame) => frame,
+            };
+            let failed = |err: std::io::Error| map_io(&frame.virtual_dir, &err);
+            let entries = fs::read_dir(&frame.real_dir).map_err(failed)?;
+            // Push this directory's canonical path onto the shared DFS ancestor
+            // stack and schedule a pop after all descendants finish.
+            let canon = if frame.is_canonical {
+                Some(frame.real_dir)
+            } else {
+                fs::canonicalize(&frame.real_dir).ok()
+            };
+            if let Some(canon) = canon {
+                self.active_ancestors.push(canon);
+                self.stack.push(WalkStep::PopAncestor);
+            }
+            for entry in entries {
+                let entry = entry.map_err(failed)?;
+                let file_name = entry.file_name();
+                let name = utf8_name(&file_name, &frame.virtual_dir)?;
+                step_reachable(
+                    &self.rem,
+                    &frame.reachable,
+                    name.as_bytes(),
+                    &mut self.next_reachable,
+                );
+                let is_match = self.next_reachable[self.rem.len()];
+                let should_descend = self.next_reachable[..self.rem.len()].iter().any(|&b| b);
+                if !is_match && !should_descend {
+                    continue;
+                }
+                let file_type = entry.file_type().map_err(failed)?;
+                if file_type.is_symlink() {
+                    let child_virtual = format_child(&frame.virtual_dir, name);
+                    self.visit_symlink(&entry.path(), child_virtual, is_match, should_descend);
+                } else if file_type.is_dir() {
+                    let record =
+                        is_match && matches!(self.filter, GlobFilter::Any | GlobFilter::DirsOnly);
+                    if record && !should_descend {
+                        self.matches.push(format_child(&frame.virtual_dir, name));
+                    } else if should_descend {
+                        let child_virtual = format_child(&frame.virtual_dir, name);
+                        if record {
+                            self.matches.push(child_virtual.clone());
+                        }
+                        self.stack.push(WalkStep::Enter(WalkFrame {
+                            real_dir: entry.path(),
+                            virtual_dir: child_virtual,
+                            reachable: self.next_reachable.clone(),
+                            is_canonical: false,
+                        }));
+                    }
+                } else if file_type.is_file()
+                    && is_match
+                    && matches!(self.filter, GlobFilter::Any | GlobFilter::FilesOnly)
+                {
+                    self.matches.push(format_child(&frame.virtual_dir, name));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn visit_symlink(
+        &mut self,
+        link_path: &Path,
+        child_virtual: String,
+        is_match: bool,
+        should_descend: bool,
+    ) {
+        let Ok(canonical) = fs::canonicalize(link_path) else {
+            return;
+        };
+        if let Some(root) = self.rooted_base
+            && !canonical.starts_with(root)
+        {
+            return;
+        }
+        let Ok(meta) = fs::metadata(&canonical) else {
+            return;
+        };
+        if meta.is_dir() {
+            let record = is_match && matches!(self.filter, GlobFilter::Any | GlobFilter::DirsOnly);
+            let descend = should_descend && !self.active_ancestors.contains(&canonical);
+            if record && !descend {
+                self.matches.push(child_virtual);
+            } else if descend {
+                if record {
+                    self.matches.push(child_virtual.clone());
+                }
+                self.stack.push(WalkStep::Enter(WalkFrame {
+                    real_dir: canonical,
+                    virtual_dir: child_virtual,
+                    reachable: self.next_reachable.clone(),
+                    is_canonical: true,
+                }));
+            }
+        } else if meta.is_file()
+            && is_match
+            && matches!(self.filter, GlobFilter::Any | GlobFilter::FilesOnly)
+        {
+            self.matches.push(child_virtual);
+        }
+    }
+}
+
+fn format_child(parent: &str, name: &str) -> String {
+    if parent == "/" {
+        format!("/{name}")
+    } else {
+        format!("{parent}/{name}")
+    }
 }
 
 /// Iteratively walks `root_dir` (virtual path `virtual_root`) matching the
@@ -199,14 +338,10 @@ pub(super) fn walk_glob(
     rooted_base: Option<&Path>,
     filter: GlobFilter,
 ) -> Result<Vec<String>, VfsError> {
-    let pat_segs: Vec<&str> = split_segments(pattern);
-    let base_depth = split_segments(virtual_root).len();
-    if pat_segs.len() <= base_depth {
-        return Ok(Vec::new());
-    }
-    let rem: Vec<PatSeg> = pat_segs[base_depth..]
-        .iter()
-        .map(|&seg| {
+    let base_depth = split_segments(virtual_root).count();
+    let rem: Vec<PatSeg> = split_segments(pattern)
+        .skip(base_depth)
+        .map(|seg| {
             if seg == "**" {
                 PatSeg::DoubleStar
             } else {
@@ -214,138 +349,39 @@ pub(super) fn walk_glob(
             }
         })
         .collect();
-    let mut init = vec![false; rem.len() + 1];
+    if rem.is_empty() {
+        return Ok(Vec::new());
+    }
+    let state_len = rem.len() + 1;
+    let mut init = vec![false; state_len];
     init[0] = true;
     propagate_double_stars(&rem, &mut init);
-    let mut ancestors = Vec::new();
-    if let Ok(canon) = fs::canonicalize(root_dir) {
-        ancestors.push(canon);
-    }
 
-    let mut matches = Vec::new();
-    let mut stack = vec![WalkFrame {
-        real_dir: root_dir.to_path_buf(),
-        virtual_dir: virtual_root.to_owned(),
-        reachable: init,
-        ancestors,
-    }];
-
-    while let Some(frame) = stack.pop() {
-        let failed = |err: std::io::Error| map_io(&frame.virtual_dir, &err);
-        for entry in fs::read_dir(&frame.real_dir).map_err(failed)? {
-            let entry = entry.map_err(failed)?;
-            let file_name = entry.file_name();
-            let name = utf8_name(&file_name, &frame.virtual_dir)?;
-            let child_reachable = step_reachable(&rem, &frame.reachable, name.as_bytes());
-            let is_match = child_reachable[rem.len()];
-            let should_descend = child_reachable[..rem.len()].iter().any(|&b| b);
-            if !is_match && !should_descend {
-                continue;
-            }
-            let child_virtual = if frame.virtual_dir == "/" {
-                format!("/{name}")
-            } else {
-                format!("{}/{name}", frame.virtual_dir)
-            };
-            let file_type = entry.file_type().map_err(failed)?;
-            if file_type.is_symlink() {
-                visit_symlink(
-                    &entry.path(),
-                    child_virtual,
-                    is_match,
-                    should_descend,
-                    child_reachable,
-                    &frame.ancestors,
-                    rooted_base,
-                    filter,
-                    &mut matches,
-                    &mut stack,
-                );
-            } else if file_type.is_dir() {
-                if is_match && matches!(filter, GlobFilter::Any | GlobFilter::DirsOnly) {
-                    matches.push(child_virtual.clone());
-                }
-                if should_descend {
-                    let real_dir = entry.path();
-                    let mut next_ancestors = frame.ancestors.clone();
-                    if let Ok(canon) = fs::canonicalize(&real_dir) {
-                        next_ancestors.push(canon);
-                    }
-                    stack.push(WalkFrame {
-                        real_dir,
-                        virtual_dir: child_virtual,
-                        reachable: child_reachable,
-                        ancestors: next_ancestors,
-                    });
-                }
-            } else if file_type.is_file()
-                && is_match
-                && matches!(filter, GlobFilter::Any | GlobFilter::FilesOnly)
-            {
-                matches.push(child_virtual);
-            }
-        }
-    }
-    matches.sort_unstable();
-    Ok(matches)
+    let mut walker = GlobWalker {
+        rem,
+        rooted_base,
+        filter,
+        matches: Vec::new(),
+        stack: vec![WalkStep::Enter(WalkFrame {
+            real_dir: root_dir.to_path_buf(),
+            virtual_dir: virtual_root.to_owned(),
+            reachable: init,
+            is_canonical: false,
+        })],
+        active_ancestors: Vec::new(),
+        next_reachable: vec![false; state_len],
+    };
+    walker.run()?;
+    walker.matches.sort_unstable();
+    Ok(walker.matches)
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "private helper sharing the iterative walk state cleanly"
-)]
-fn visit_symlink(
-    link_path: &Path,
-    child_virtual: String,
-    is_match: bool,
-    should_descend: bool,
-    child_reachable: Vec<bool>,
-    ancestors: &[PathBuf],
-    rooted_base: Option<&Path>,
-    filter: GlobFilter,
-    matches: &mut Vec<String>,
-    stack: &mut Vec<WalkFrame>,
-) {
-    let Ok(canonical) = fs::canonicalize(link_path) else {
-        return;
-    };
-    if let Some(root) = rooted_base
-        && !canonical.starts_with(root)
-    {
-        return;
-    }
-    let Ok(meta) = fs::metadata(&canonical) else {
-        return;
-    };
-    if meta.is_dir() {
-        if is_match && matches!(filter, GlobFilter::Any | GlobFilter::DirsOnly) {
-            matches.push(child_virtual.clone());
-        }
-        if should_descend && !ancestors.contains(&canonical) {
-            let mut next_ancestors = ancestors.to_vec();
-            next_ancestors.push(canonical.clone());
-            stack.push(WalkFrame {
-                real_dir: canonical,
-                virtual_dir: child_virtual,
-                reachable: child_reachable,
-                ancestors: next_ancestors,
-            });
-        }
-    } else if meta.is_file()
-        && is_match
-        && matches!(filter, GlobFilter::Any | GlobFilter::FilesOnly)
-    {
-        matches.push(child_virtual);
-    }
-}
-
-fn split_segments(path: &str) -> Vec<&str> {
+fn split_segments(path: &str) -> impl Iterator<Item = &str> {
     let trimmed = path.trim_start_matches('/');
-    if trimmed.is_empty() {
-        Vec::new()
-    } else {
-        trimmed.split('/').collect()
-    }
+    (!trimmed.is_empty())
+        .then(|| trimmed.split('/'))
+        .into_iter()
+        .flatten()
 }
 
 fn propagate_double_stars(rem: &[PatSeg], state: &mut [bool]) {
@@ -356,8 +392,8 @@ fn propagate_double_stars(rem: &[PatSeg], state: &mut [bool]) {
     }
 }
 
-fn step_reachable(rem: &[PatSeg], current: &[bool], name: &[u8]) -> Vec<bool> {
-    let mut next = vec![false; rem.len() + 1];
+fn step_reachable(rem: &[PatSeg], current: &[bool], name: &[u8], next: &mut [bool]) {
+    next.fill(false);
     for i in 0..rem.len() {
         if !current[i] {
             continue;
@@ -374,8 +410,7 @@ fn step_reachable(rem: &[PatSeg], current: &[bool], name: &[u8]) -> Vec<bool> {
             }
         }
     }
-    propagate_double_stars(rem, &mut next);
-    next
+    propagate_double_stars(rem, next);
 }
 
 /// Builds metadata from only the fields the operating system tracks.

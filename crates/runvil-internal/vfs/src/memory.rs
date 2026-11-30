@@ -42,18 +42,29 @@ impl Default for Tree {
 
 /// The ancestor directories of `path`, rootward: `/a/b/c` yields `/a`
 /// then `/a/b`. The root itself is always present, so it is never yielded.
-fn ancestors(path: &str) -> Vec<&str> {
-    let mut result = Vec::new();
-    let mut rest = path;
-    while let Some(pos) = rest.rfind('/') {
-        if pos == 0 {
-            break;
-        }
-        result.push(&path[..pos]);
-        rest = &path[..pos];
+fn ancestors(path: &str) -> impl Iterator<Item = &str> {
+    path.match_indices('/').skip(1).map(|(pos, _)| &path[..pos])
+}
+
+/// Returns whether `candidate` is a strict descendant of `dir`.
+fn is_descendant(candidate: &str, dir: &str) -> bool {
+    if dir == "/" {
+        candidate.len() > 1
+    } else {
+        candidate
+            .strip_prefix(dir)
+            .is_some_and(|rest| rest.starts_with('/'))
     }
-    result.reverse();
-    result
+}
+
+/// Returns the immediate child name of `candidate` under `dir`, if any.
+fn direct_child<'a>(candidate: &'a str, dir: &str) -> Option<&'a str> {
+    let rest = if dir == "/" {
+        candidate.strip_prefix('/')?
+    } else {
+        candidate.strip_prefix(dir)?.strip_prefix('/')?
+    };
+    (!rest.is_empty() && !rest.contains('/')).then_some(rest)
 }
 
 impl Tree {
@@ -64,28 +75,8 @@ impl Tree {
 
     /// Whether `path` has any descendants.
     fn has_children(&self, path: &str) -> bool {
-        let prefix = format!("{path}/");
-        self.files.keys().any(|key| key.starts_with(&prefix))
-            || self.dirs.iter().any(|key| key.starts_with(&prefix))
-    }
-
-    /// The immediate child names of the directory at `path`, sorted.
-    fn children(&self, path: &str) -> Vec<String> {
-        let prefix = if path == "/" {
-            "/".to_owned()
-        } else {
-            format!("{path}/")
-        };
-        let mut names = BTreeSet::new();
-        for key in self.files.keys().chain(self.dirs.iter()) {
-            if let Some(rest) = key.strip_prefix(prefix.as_str())
-                && !rest.is_empty()
-                && !rest.contains('/')
-            {
-                names.insert(rest.to_owned());
-            }
-        }
-        names.into_iter().collect()
+        self.files.keys().any(|key| is_descendant(key, path))
+            || self.dirs.iter().any(|key| is_descendant(key, path))
     }
 
     /// Metadata for a path known to exist, or `None`. Times and mode are
@@ -110,9 +101,7 @@ impl Tree {
                 path: path.to_owned(),
             });
         }
-        if let Some(ancestor) = ancestors(path)
-            .into_iter()
-            .find(|ancestor| self.files.contains_key(*ancestor))
+        if let Some(ancestor) = ancestors(path).find(|ancestor| self.files.contains_key(*ancestor))
         {
             return Err(VfsError::NotADirectory {
                 path: ancestor.to_owned(),
@@ -124,7 +113,9 @@ impl Tree {
     /// Inserts every missing ancestor directory of `path`.
     fn create_ancestors(&mut self, path: &str) {
         for ancestor in ancestors(path) {
-            self.dirs.insert(ancestor.to_owned());
+            if !self.dirs.contains(ancestor) {
+                self.dirs.insert(ancestor.to_owned());
+            }
         }
     }
 }
@@ -197,6 +188,11 @@ impl VfsAccess for MemoryAccess {
 
     fn write(&mut self, path: &VfsPath, contents: &[u8]) -> Result<(), VfsError> {
         let mut tree = self.tree();
+        if let Some(existing) = tree.files.get_mut(path.as_str()) {
+            existing.clear();
+            existing.extend_from_slice(contents);
+            return Ok(());
+        }
         tree.check_file_destination(path.as_str())?;
         tree.create_ancestors(path.as_str());
         tree.files.insert(path.to_string(), contents.to_vec());
@@ -239,15 +235,23 @@ impl VfsAccess for MemoryAccess {
             path: path.to_string(),
             valid_up_to: err.valid_up_to(),
         })?;
-        let count = text.matches(old).count();
-        if count != 1 {
+        let mut matches = text.match_indices(old);
+        let Some((start, _)) = matches.next() else {
             return Err(VfsError::Anchor {
                 path: path.to_string(),
                 anchor: old.to_owned(),
-                count,
+                count: 0,
+            });
+        };
+        let extra = matches.count();
+        if extra > 0 {
+            return Err(VfsError::Anchor {
+                path: path.to_string(),
+                anchor: old.to_owned(),
+                count: 1 + extra,
             });
         }
-        *bytes = text.replacen(old, new, 1).into_bytes();
+        bytes.splice(start..start + old.len(), new.bytes());
         Ok(())
     }
 
@@ -272,9 +276,8 @@ impl VfsAccess for MemoryAccess {
                 path: path.to_string(),
             });
         }
-        let prefix = format!("{key}/");
-        tree.files.retain(|file, _| !file.starts_with(&prefix));
-        tree.dirs.retain(|dir| !dir.starts_with(&prefix));
+        tree.files.retain(|file, _| !is_descendant(file, key));
+        tree.dirs.retain(|dir| !is_descendant(dir, key));
         tree.dirs.remove(key);
         Ok(())
     }
@@ -323,17 +326,23 @@ impl VfsAccess for MemoryAccess {
             });
         }
         let mut entries = Vec::new();
-        for name in tree.children(key) {
-            let full = if key == "/" {
-                format!("/{name}")
-            } else {
-                format!("{key}/{name}")
-            };
-            let Some(stat) = tree.stat_of(&full) else {
-                continue; // unreachable: children() only yields existing paths
-            };
-            entries.push(Entry::new(name, stat));
+        for (file_path, bytes) in &tree.files {
+            if let Some(name) = direct_child(file_path, key) {
+                entries.push(Entry::new(
+                    name.to_owned(),
+                    Stat::new(FileType::File, bytes.len() as u64),
+                ));
+            }
         }
+        for dir_path in &tree.dirs {
+            if let Some(name) = direct_child(dir_path, key) {
+                entries.push(Entry::new(
+                    name.to_owned(),
+                    Stat::new(FileType::Directory, 0),
+                ));
+            }
+        }
+        entries.sort_unstable_by(|a, b| a.name.cmp(&b.name));
         Ok(entries)
     }
 
@@ -353,19 +362,12 @@ impl VfsAccess for MemoryAccess {
                 path: path.to_string(),
             });
         }
-        if let Some(file) = ancestors(key)
-            .into_iter()
-            .find(|ancestor| tree.files.contains_key(*ancestor))
-        {
+        if let Some(file) = ancestors(key).find(|ancestor| tree.files.contains_key(*ancestor)) {
             return Err(VfsError::NotADirectory {
                 path: file.to_owned(),
             });
         }
-        let missing_ancestors: Vec<&str> = ancestors(key)
-            .into_iter()
-            .filter(|ancestor| !tree.dirs.contains(*ancestor))
-            .collect();
-        if !recursive && !missing_ancestors.is_empty() {
+        if !recursive && ancestors(key).any(|ancestor| !tree.dirs.contains(ancestor)) {
             // The field names the path that did not resolve, as the
             // real-filesystem backend reports it: the target the call
             // addressed, not a sentence about its parent.
@@ -387,17 +389,21 @@ impl VfsAccess for MemoryAccess {
                 path: source.to_owned(),
             });
         }
-        if dest.starts_with(&format!("{source}/")) {
+        if is_descendant(dest, source) {
             return Err(VfsError::InvalidPath {
                 path: source.to_owned(),
                 reason: PathReason::IntoDescendant,
             });
         }
-        if let Some(bytes) = tree.files.get(source).cloned() {
+        if tree.files.contains_key(source) {
             tree.check_file_destination(dest)?;
+            if source == dest {
+                return Ok(());
+            }
             tree.create_ancestors(dest);
-            tree.files.remove(source);
-            tree.files.insert(dest.to_owned(), bytes);
+            if let Some(bytes) = tree.files.remove(source) {
+                tree.files.insert(dest.to_owned(), bytes);
+            }
             return Ok(());
         }
         if !tree.dirs.contains(source) {
@@ -422,35 +428,25 @@ impl VfsAccess for MemoryAccess {
                 path: to.to_string(),
             });
         }
-        if let Some(ancestor) = ancestors(dest)
-            .into_iter()
-            .find(|ancestor| tree.files.contains_key(*ancestor))
+        if let Some(ancestor) = ancestors(dest).find(|ancestor| tree.files.contains_key(*ancestor))
         {
             return Err(VfsError::NotADirectory {
                 path: ancestor.to_owned(),
             });
         }
-        let prefix = format!("{source}/");
-        let moved_files: Vec<String> = tree
+        let moved_files: Vec<(String, Vec<u8>)> = tree
             .files
-            .keys()
-            .filter(|key| key.starts_with(&prefix))
-            .cloned()
+            .extract_if(.., |key, _| is_descendant(key, source))
             .collect();
         let moved_dirs: Vec<String> = tree
             .dirs
-            .iter()
-            .filter(|key| key.starts_with(&prefix))
-            .cloned()
+            .extract_if(.., |key| is_descendant(key, source))
             .collect();
-        for key in moved_files {
-            if let Some(bytes) = tree.files.remove(&key) {
-                tree.files
-                    .insert(format!("{dest}{}", &key[source.len()..]), bytes);
-            }
+        for (key, bytes) in moved_files {
+            tree.files
+                .insert(format!("{dest}{}", &key[source.len()..]), bytes);
         }
         for key in moved_dirs {
-            tree.dirs.remove(&key);
             tree.dirs.insert(format!("{dest}{}", &key[source.len()..]));
         }
         tree.dirs.remove(source);
@@ -462,7 +458,7 @@ impl VfsAccess for MemoryAccess {
 
     fn copy(&mut self, from: &VfsPath, to: &VfsPath) -> Result<(), VfsError> {
         let mut tree = self.tree();
-        let Some(bytes) = tree.files.get(from.as_str()).cloned() else {
+        if !tree.files.contains_key(from.as_str()) {
             if tree.dirs.contains(from.as_str()) {
                 return Err(VfsError::IsADirectory {
                     path: from.to_string(),
@@ -471,10 +467,15 @@ impl VfsAccess for MemoryAccess {
             return Err(VfsError::NotFound {
                 path: from.to_string(),
             });
-        };
+        }
         tree.check_file_destination(to.as_str())?;
+        if from == to {
+            return Ok(());
+        }
         tree.create_ancestors(to.as_str());
-        tree.files.insert(to.to_string(), bytes);
+        if let Some(bytes) = tree.files.get(from.as_str()).cloned() {
+            tree.files.insert(to.to_string(), bytes);
+        }
         Ok(())
     }
 }

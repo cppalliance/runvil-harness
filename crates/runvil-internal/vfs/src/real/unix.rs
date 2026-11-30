@@ -4,7 +4,7 @@
 
 use std::fs;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use crate::stat::FileType;
 
@@ -13,8 +13,8 @@ use crate::stat::FileType;
 pub(super) const FOLDS_CASE: bool = cfg!(target_os = "macos");
 
 /// Translates an identity-mode virtual path to a real path.
-pub(super) fn identity_to_real(virtual_path: &str) -> PathBuf {
-    PathBuf::from(virtual_path)
+pub(super) fn identity_to_real(virtual_path: &str) -> &Path {
+    Path::new(virtual_path)
 }
 
 /// Maps a real file's type to the named POSIX kinds.
@@ -65,4 +65,14 @@ pub(super) fn copy_permissions(dest: &Path, file: &fs::File) -> std::io::Result<
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(err) => Err(err),
     }
+}
+
+/// Renames `from` to `to` on Unix (atomic over an empty target directory).
+/// Returns `(blame_dest, error)` on failure.
+pub(super) fn rename(
+    from: &Path,
+    to: &Path,
+    _replace_empty_dir: bool,
+) -> Result<(), (bool, std::io::Error)> {
+    fs::rename(from, to).map_err(|err| (false, err))
 }

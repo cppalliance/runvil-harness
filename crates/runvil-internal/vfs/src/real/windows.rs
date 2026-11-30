@@ -4,7 +4,7 @@
 
 use std::fs;
 use std::os::windows::fs::FileTypeExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use crate::stat::FileType;
 
@@ -15,12 +15,12 @@ pub(super) const FOLDS_CASE: bool = true;
 /// Translates an identity-mode virtual path to a real path. The virtual
 /// spelling of `C:\Users\x` is `/C:/Users/x`: a leading slash before a
 /// drive letter is stripped.
-pub(super) fn identity_to_real(virtual_path: &str) -> PathBuf {
+pub(super) fn identity_to_real(virtual_path: &str) -> &Path {
     let bytes = virtual_path.as_bytes();
     if bytes.len() >= 3 && bytes[0] == b'/' && bytes[1].is_ascii_alphabetic() && bytes[2] == b':' {
-        return PathBuf::from(&virtual_path[1..]);
+        return Path::new(&virtual_path[1..]);
     }
-    PathBuf::from(virtual_path)
+    Path::new(virtual_path)
 }
 
 /// Maps a real file's type to the named POSIX kinds. Windows distinguishes
@@ -54,4 +54,26 @@ pub(super) fn mode_of(_: &fs::Metadata) -> Option<u32> {
 )]
 pub(super) fn copy_permissions(_dest: &Path, _file: &fs::File) -> std::io::Result<()> {
     Ok(())
+}
+
+/// Renames `from` to `to` on Windows, removing an empty target directory first
+/// and restoring it if `fs::rename` fails. Returns `(blame_dest, error)` on
+/// failure.
+pub(super) fn rename(
+    from: &Path,
+    to: &Path,
+    replace_empty_dir: bool,
+) -> Result<(), (bool, std::io::Error)> {
+    if replace_empty_dir {
+        fs::remove_dir(to).map_err(|err| (true, err))?;
+    }
+    match fs::rename(from, to) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            if replace_empty_dir {
+                let _ = fs::create_dir(to);
+            }
+            Err((false, err))
+        }
+    }
 }
