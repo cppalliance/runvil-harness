@@ -155,7 +155,7 @@ fn library_code_reads_args_and_cannot_assign_it() {
         "the read serves the installed value and the write is refused, got {value}"
     );
     assert!(
-        value.contains(crate::args::ASSIGNMENT_REFUSAL),
+        value.contains(crate::globals::ARGS_ASSIGNMENT_REFUSAL),
         "the refusal is the guard's own, got {value}"
     );
 }

@@ -28,13 +28,12 @@ fn openai_options() -> Options {
 /// Runs one round on a mock gateway that streams `payloads`, and converts the
 /// reply the client returns.
 async fn round_of(payloads: &[Value]) -> Completion {
-    sse_client(sse_body(payloads))
+    let reply = sse_client(sse_body(payloads))
         .await
         .complete(&[Message::user("hi")], None, &openai_options(), |_| {})
         .await
-        .expect("a complete turn finishes")
-        .try_into_engine()
-        .expect("the reply converts")
+        .expect("a complete turn finishes");
+    into_engine_reply(&reply).expect("the reply converts")
 }
 
 fn text_and_stop() -> [Value; 2] {
@@ -85,14 +84,13 @@ async fn streamed_text_usage_timings_and_client_timing_accumulate() {
     ]))
     .await;
     let seen = std::sync::Mutex::new(Vec::new());
-    let completion = client
+    let reply = client
         .complete(&[Message::user("hi")], None, &openai_options(), |delta| {
             seen.lock().expect("delta log").push(delta);
         })
         .await
-        .expect("a streamed text turn completes")
-        .try_into_engine()
-        .expect("the reply converts");
+        .expect("a streamed text turn completes");
+    let completion = into_engine_reply(&reply).expect("the reply converts");
     match completion.result() {
         CompletionResult::Text(text) => assert_eq!(text, "Hello!"),
         other => panic!("expected text, got {other:?}"),

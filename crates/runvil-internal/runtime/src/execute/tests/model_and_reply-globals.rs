@@ -155,7 +155,7 @@ fn fanout_item_substitution_renders_a_table_member_as_compact_json() {
     let user_content = body
         .messages
         .first()
-        .map(crate::model::Message::content)
+        .map(runvil_model_client::client::Message::content)
         .expect("first message must hold substituted prose");
     assert!(
         user_content.contains("Item: [7,\"x\"]."),

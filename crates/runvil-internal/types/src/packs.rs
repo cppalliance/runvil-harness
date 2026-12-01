@@ -8,7 +8,7 @@
 //! sits under that id, such as `web/fetch`. The Engine knows Packs by
 //! identity alone: a prompt declares them under `uses:`, each entry a
 //! [`PackRef`], which makes each one required and runs its prelude, and a
-//! tool names its Pack through its [`ToolId`] prefix. Which Packs a run
+//! tool names its Pack through its [`ToolId`](crate::tools::ToolId) prefix. Which Packs a run
 //! holds, and so which tools its catalog offers, is the caller's choice.
 //! The Plugin contract - the `PackInfo`, the `Pack` trait, and the
 //! registry a Plugin inserts its Packs into - is in `runvil-plugin`, and
@@ -18,7 +18,6 @@ use std::str::FromStr;
 
 use crate::error::Error;
 use crate::names::{GlobalName, make_invalid_id_error};
-use crate::tools::ToolId;
 
 /// The Pack ids the Engine holds tools under itself, which no Pack of any
 /// vendor may take: `adhoc`, which holds a section's own tools, and
@@ -36,7 +35,7 @@ pub const RESERVED_PACK_IDS: &[&str] = &["adhoc", "dynamic"];
 /// marker in the id is a parse error.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[non_exhaustive]
-pub struct PackId(GlobalName);
+pub struct PackId(pub(crate) Box<str>);
 
 impl PackId {
     /// Parses a Pack identity, requiring exactly one segment.
@@ -56,10 +55,10 @@ impl PackId {
     /// it is invalid.
     fn validate(name: &str) -> Result<PackId, &'static str> {
         let name = GlobalName::validate(name)?;
-        if name.segments().len() != 1 {
+        let [segment] = name.segments() else {
             return Err("a Pack id is one segment, such as `web`, with no '/'");
-        }
-        Ok(PackId(name))
+        };
+        Ok(PackId(segment.as_str().into()))
     }
 
     /// Builds an identity from one segment of an already validated name.
@@ -67,25 +66,14 @@ impl PackId {
     /// The segment came from a name that passed validation, so it is already
     /// a valid Pack id.
     pub(crate) fn from_segment(segment: &str) -> PackId {
-        PackId(GlobalName::from_validated_segment(segment))
-    }
-
-    /// Returns whether `tool` belongs to this Pack.
-    ///
-    /// A tool belongs to a Pack when the tool id's first segment is the
-    /// Pack's id, so `web/fetch` belongs to `web`. Every tool a Pack
-    /// contributes belongs to it. The caller must check this when it
-    /// assembles the run's catalog.
-    #[must_use]
-    pub fn contains(&self, tool: &ToolId) -> bool {
-        tool.pack_segment() == self.0.first()
+        PackId(segment.into())
     }
 
     /// Returns whether this id is reserved, such as `adhoc`: the Engine
     /// holds the tools under it itself, so no Pack may take it.
     #[must_use]
     pub fn is_reserved(&self) -> bool {
-        RESERVED_PACK_IDS.contains(&self.0.first())
+        RESERVED_PACK_IDS.contains(&&*self.0)
     }
 }
 
@@ -100,14 +88,14 @@ impl FromStr for PackId {
 impl std::fmt::Display for PackId {
     /// The one-segment string form, such as `web`.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.0.fmt(f)
+        f.write_str(&self.0)
     }
 }
 
 impl serde::Serialize for PackId {
     /// Serializes the id as its one-segment string.
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_str(&self.0)
+        serializer.serialize_str(&self.0)
     }
 }
 

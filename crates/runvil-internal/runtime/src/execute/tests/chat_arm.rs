@@ -226,7 +226,7 @@ fn an_out_of_scope_tool_name_fails_the_round_with_out_of_scope_tool() {
     assert_eq!(
         trace.error(),
         &placed(
-            crate::error::make_out_of_scope_tool_error("rogue", false, &["echo".to_owned()], false),
+            crate::error::make_out_of_scope_tool_error("rogue", false, &["echo"], false),
             12
         )
     );

@@ -12,7 +12,7 @@ use runvil_types::error::ErrorCode;
 use runvil_types::ids::ChainId;
 use runvil_vfs::{Origin, VfsRef};
 
-use super::super::chain_record::{Chain, ChainArena, ChainIndex, ChainKind};
+use super::super::chain::{Chain, ChainArena, ChainIndex, ChainKind};
 use super::super::tasks::{TaskArena, TaskBacking};
 use super::{Admission, Admit, ChainTree, SpawnRecord};
 

@@ -1,5 +1,5 @@
 //! The Gateway's inference broker: one model round per `Chat` effect on
-//! the Gateway client, and the Gateway's model list.
+//! the Gateway client, and the Gateway's model list as the Engine's catalog.
 //!
 //! The broker streams. It hands each live piece of a round's reply to the
 //! `on_piece` callback of [`InferenceBroker::chat`] as the piece arrives,
@@ -10,18 +10,22 @@
 //! that routes a round to another model sees that model on its reply.
 
 use std::fmt;
+use std::num::NonZeroU32;
 
-use gateway_client::{GatewayChat, StreamDelta, Tool, fetch_models};
+use gateway_client::{GatewayChat, Model, StreamDelta, Tool, fetch_models};
 use runvil::effect::Round;
 use runvil::harness::{InferenceBroker, PieceSink};
 use runvil::model::{
-    Completion, CompletionOptions, Message, ModelBinding, ModelCatalog, ToolSchema,
+    Completion, CompletionOptions, Message, ModelBinding, ModelCatalog, ModelId, ModelInfo,
+    ToolSchema,
 };
 use runvil::{BoxFuture, Error};
 
-use crate::catalog::catalog_from;
-use crate::config::{GatewayEndpoint, SecretString};
-use crate::convert::{IntoEngine, IntoWire, TryIntoEngine, TryIntoWire};
+use crate::convert::{
+    into_delta, into_engine_reply, into_error, into_thinking_mode, into_wire_options,
+    into_wire_schema, make_malformed_error, malformed_detail,
+};
+use crate::{GatewayEndpoint, SecretString};
 
 /// A model broker that sends the Harness's model rounds to the Runvil
 /// Gateway and lists the Gateway's models.
@@ -66,55 +70,21 @@ impl GatewayBroker {
     /// path. Model rounds and model-list requests both go to it.
     #[must_use]
     pub fn new(endpoint: GatewayEndpoint, key: SecretString) -> GatewayBroker {
-        let client = GatewayChat::new(endpoint.clone().into_inner(), key.clone().into_inner());
+        let client = GatewayChat::new(endpoint.0.clone(), key.0.clone());
         GatewayBroker {
             client,
             endpoint,
             key,
         }
     }
-
-    /// One round on the client. Each live piece goes to `on_piece`, as the
-    /// Harness's [`Delta`], when the round has one.
-    fn round(
-        &self,
-        messages: Vec<Message>,
-        tools: Vec<ToolSchema>,
-        options: CompletionOptions,
-        on_piece: Option<PieceSink>,
-    ) -> BoxFuture<'static, Result<Box<Completion>, Error>> {
-        let client = self.client.clone();
-        Box::pin(async move {
-            let tools = tools
-                .iter()
-                .map(TryIntoWire::try_into_wire)
-                .collect::<Result<Vec<Tool>, Error>>()?;
-            // An empty advertisement sends no `tools` field at all, the
-            // plain chat-completions shape.
-            let tools = (!tools.is_empty()).then_some(tools.as_slice());
-            let options = (&options).into_wire();
-            let on_delta = move |delta: StreamDelta| {
-                if let Some(sink) = on_piece.as_ref() {
-                    sink(delta.into_engine());
-                }
-            };
-            let reply = client
-                .complete(&messages, tools, &options, on_delta)
-                .await
-                .map_err(IntoEngine::into_engine)?;
-            reply.try_into_engine().map(Box::new)
-        })
-    }
 }
 
 impl InferenceBroker for GatewayBroker {
     fn models(&self) -> BoxFuture<'static, Result<ModelCatalog, Error>> {
         let api_root = self.endpoint.url().to_owned();
-        let key = self.key.clone();
+        let key = self.key.0.clone();
         Box::pin(async move {
-            let models = fetch_models(&api_root, key.inner())
-                .await
-                .map_err(IntoEngine::into_engine)?;
+            let models = fetch_models(&api_root, &key).await.map_err(into_error)?;
             catalog_from(models)
         })
     }
@@ -132,8 +102,72 @@ impl InferenceBroker for GatewayBroker {
         _round: Round,
         on_piece: Option<PieceSink>,
     ) -> BoxFuture<'static, Result<Box<Completion>, Error>> {
-        self.round(messages, tools, options, on_piece)
+        let client = self.client.clone();
+        Box::pin(async move {
+            let tools = tools
+                .iter()
+                .map(into_wire_schema)
+                .collect::<Result<Vec<Tool>, Error>>()?;
+            // An empty advertisement sends no `tools` field at all, the
+            // plain chat-completions shape.
+            let tools = (!tools.is_empty()).then_some(tools.as_slice());
+            let options = into_wire_options(&options);
+            let on_delta = move |delta: StreamDelta| {
+                if let Some(sink) = on_piece.as_ref() {
+                    sink(into_delta(delta));
+                }
+            };
+            let reply = client
+                .complete(&messages, tools, &options, on_delta)
+                .await
+                .map_err(into_error)?;
+            into_engine_reply(&reply).map(Box::new)
+        })
     }
+}
+
+/// Builds the Engine's catalog from the list the client fetched.
+///
+/// Three rules decide an entry. An entry with no context window is skipped,
+/// because it is not an inference model. A zero window is refused. An entry
+/// that has a window and no thinking mode is refused.
+///
+/// # Errors
+/// Returns a `MalformedResponse` error for an entry the rules refuse, for an
+/// id the Engine refuses, and for a list the Engine's catalog refuses.
+fn catalog_from(models: Vec<Model>) -> Result<ModelCatalog, Error> {
+    let mut infos = Vec::with_capacity(models.len());
+    for entry in models {
+        // An entry with no context window is not an inference model (the
+        // gateway lists its transcription models here too): it gets no
+        // model info and must not fail the catalog.
+        let Some(context) = entry.context else {
+            continue;
+        };
+        let id = ModelId::gateway(entry.id).map_err(|error| {
+            make_malformed_error(format!("model catalog entry has an invalid id: {error}"))
+        })?;
+        let context = NonZeroU32::new(context).ok_or_else(|| {
+            malformed_detail("a model declares a zero-token context window", id.name())
+        })?;
+        let thinking = entry.thinking.map(into_thinking_mode).ok_or_else(|| {
+            malformed_detail(
+                "a model declares a context window but no thinking mode",
+                id.name(),
+            )
+        })?;
+        let info = ModelInfo::new(id, entry.description, context, thinking);
+        infos.push(match entry.provider {
+            Some(provider) => info.with_provider(provider),
+            None => info,
+        });
+    }
+    ModelCatalog::new(infos).map_err(|error| {
+        malformed_detail(
+            "gateway returned an inconsistent model catalog",
+            &error.to_string(),
+        )
+    })
 }
 
 #[cfg(test)]
@@ -147,3 +181,7 @@ mod request_tests;
 #[cfg(test)]
 #[path = "broker-tests-errors.rs"]
 mod error_tests;
+
+#[cfg(test)]
+#[path = "broker-tests-catalog.rs"]
+mod catalog_tests;

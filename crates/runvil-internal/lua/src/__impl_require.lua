@@ -44,7 +44,7 @@ local function LOADING() end
 local loading = {}
 
 local function raise(message)
-  error(error_value("lua", { message = message }), 0)
+  error(error_value(message), 0)
 end
 
 -- The cycle a require of `identity` closes, from that library's own load

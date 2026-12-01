@@ -1,7 +1,7 @@
 //! Splits a prompt's YAML frontmatter from its body and models what it declares.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::num::NonZeroU32;
 use std::sync::Arc;
@@ -9,15 +9,125 @@ use std::sync::Arc;
 use runvil_types::error::ErrorCode;
 use runvil_types::models::ModelRole;
 use runvil_types::packs::PackRef;
+use serde::Deserialize;
 
-use crate::contract::{RoleMap, check_alias};
-use crate::{Annotations, ArgsSchema, Result, RoleRequirements, error};
+use crate::args::{check_alias, deserialize_contract_map};
+use crate::{ArgsSchema, Result, error};
+
+/// The frontmatter key that lists a prompt's prompts.
+pub(crate) const PROMPTS_KEY: &str = "prompts";
+
+/// The behavior hints a prompt declares under `annotations:`, for
+/// publishing the prompt as a tool. The Engine never reads them.
+///
+/// Deserialization accepts a map of the four camelCase hint keys, each
+/// a boolean or `null`, and rejects unknown or duplicate keys. All hint
+/// combinations are preserved; write hints have no meaning when
+/// `readOnlyHint` is true.
+///
+/// No default is filled in, because MCP's defaults differ between hints
+/// (`destructiveHint` and `openWorldHint` default to true): a hint the
+/// prompt left out stays unset, so the published tool carries only what
+/// the prompt said.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, expecting = "a map of behavior hints")]
+pub struct Annotations {
+    /// The `readOnlyHint` the prompt wrote.
+    #[serde(rename = "readOnlyHint")]
+    read_only: Option<bool>,
+    /// The `destructiveHint` the prompt wrote.
+    #[serde(rename = "destructiveHint")]
+    destructive: Option<bool>,
+    /// The `idempotentHint` the prompt wrote.
+    #[serde(rename = "idempotentHint")]
+    idempotent: Option<bool>,
+    /// The `openWorldHint` the prompt wrote.
+    #[serde(rename = "openWorldHint")]
+    open_world: Option<bool>,
+}
+
+impl Annotations {
+    /// Returns `readOnlyHint`: when true, the prompt does not modify its
+    /// environment. `None` means the prompt left it unset.
+    #[must_use]
+    pub fn read_only_hint(&self) -> Option<bool> {
+        self.read_only
+    }
+
+    /// Returns `destructiveHint`: when true, the prompt may perform
+    /// destructive updates, and when false, it only adds. It applies only
+    /// to a prompt that is not read-only. `None` means the prompt left it
+    /// unset.
+    #[must_use]
+    pub fn destructive_hint(&self) -> Option<bool> {
+        self.destructive
+    }
+
+    /// Returns `idempotentHint`: when true, running the prompt again with
+    /// the same arguments has no further effect on its environment. It
+    /// applies only to a prompt that is not read-only. `None` means the
+    /// prompt left it unset.
+    #[must_use]
+    pub fn idempotent_hint(&self) -> Option<bool> {
+        self.idempotent
+    }
+
+    /// Returns `openWorldHint`: when true, the prompt may interact with an
+    /// open world of external entities, and when false, its domain is
+    /// closed. `None` means the prompt left it unset.
+    #[must_use]
+    pub fn open_world_hint(&self) -> Option<bool> {
+        self.open_world
+    }
+}
+
+/// The requirements a prompt puts on one model role.
+///
+/// `min_context` is the smallest context window, in tokens, the model that
+/// fills the role may have. `thinking: true` requires a model that can think
+/// and turns thinking on for the role's requests, and `thinking: false`
+/// requires a model that can run without thinking and turns it off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoleRequirements {
+    /// The minimum context window in tokens.
+    #[serde(default)]
+    min_context: Option<NonZeroU32>,
+    /// The thinking requirement.
+    #[serde(default)]
+    thinking: Option<bool>,
+}
+
+impl RoleRequirements {
+    /// Returns the minimum context window in tokens, when declared.
+    #[must_use]
+    pub fn min_context(&self) -> Option<NonZeroU32> {
+        self.min_context
+    }
+
+    /// Returns the thinking requirement, when declared: `Some(true)` for a
+    /// model that can think, `Some(false)` for one that can run without
+    /// thinking.
+    #[must_use]
+    pub fn thinking(&self) -> Option<bool> {
+        self.thinking
+    }
+}
+
+fn deserialize_models<'de, D>(
+    deserializer: D,
+) -> std::result::Result<BTreeMap<ModelRole, RoleRequirements>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    deserialize_contract_map(deserializer, "model role")
+}
 
 /// The parsed frontmatter of a prompt file.
 ///
 /// Parsing accepts only the keys this schema defines. Any other key, such as
 /// a misspelled or extra one, is a prompt authoring error and fails the parse.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Frontmatter {
     /// The prompt's identifier, from the `name:` key, in the grammar
@@ -55,8 +165,8 @@ pub struct Frontmatter {
     #[serde(default)]
     args: ArgsSchema,
     /// The requirements declared per model role.
-    #[serde(default)]
-    models: RoleMap,
+    #[serde(default, deserialize_with = "deserialize_models")]
+    models: BTreeMap<ModelRole, RoleRequirements>,
     /// The prompts the prompt lists, which are the ones its Lua may run
     /// with `execute`, each by the name a
     /// [`PromptFinder`](crate::PromptFinder) finds it under, in
@@ -160,8 +270,7 @@ fn annotations<'de, D>(deserializer: D) -> std::result::Result<Annotations, D::E
 where
     D: serde::Deserializer<'de>,
 {
-    <Option<Annotations> as serde::Deserialize>::deserialize(deserializer)
-        .map(Option::unwrap_or_default)
+    <Option<Annotations> as Deserialize>::deserialize(deserializer).map(Option::unwrap_or_default)
 }
 
 /// The largest explicit `max_tool_iterations` a prompt may declare.
@@ -177,7 +286,7 @@ fn max_tool_iterations<'de, D>(deserializer: D) -> std::result::Result<Option<No
 where
     D: serde::Deserializer<'de>,
 {
-    let Some(raw) = <Option<i64> as serde::Deserialize>::deserialize(deserializer)? else {
+    let Some(raw) = <Option<i64> as Deserialize>::deserialize(deserializer)? else {
         return Ok(None);
     };
     if raw <= 0 {
@@ -263,7 +372,7 @@ impl Frontmatter {
     /// when it does not name the role.
     #[must_use]
     pub fn role_requirements(&self, role: ModelRole) -> Option<&RoleRequirements> {
-        self.models.get(role)
+        self.models.get(&role)
     }
 
     /// Returns the `prompts:` entries, in declaration order: the name of
@@ -287,9 +396,9 @@ impl Frontmatter {
 
 /// A prompt file split at its frontmatter by [`split_frontmatter`].
 #[derive(Debug)]
-pub(crate) struct SplitSource {
+pub(crate) struct SplitSource<'a> {
     /// The YAML text between the two `---` delimiters.
-    pub(crate) yaml: String,
+    pub(crate) yaml: Cow<'a, str>,
     /// The markdown body after the closing `---` line.
     pub(crate) body: Arc<str>,
     /// The number of lines consumed by the frontmatter block (both `---`
@@ -300,29 +409,24 @@ pub(crate) struct SplitSource {
     pub(crate) key_lines: BTreeMap<String, NonZeroU32>,
 }
 
+/// Splits a file into its YAML frontmatter and its markdown body, decodes
+/// [`Frontmatter`], and checks its `uses:` and `prompts:` lists.
+pub(crate) fn parse_frontmatter(input: &str) -> Result<(Frontmatter, SplitSource<'_>)> {
+    let split = split_frontmatter(input)?;
+    let frontmatter: Frontmatter = serde_yaml_ng::from_str(&split.yaml)
+        .map_err(|cause| error::make_frontmatter_decode_error(&cause))?;
+    check_distinct_packs(frontmatter.uses())
+        .and_then(|()| check_no_reserved_pack(frontmatter.uses()))
+        .map_err(|refusal| error::on_line(refusal, split.key_lines.get("uses").copied()))?;
+    check_listed_prompts(frontmatter.prompts())
+        .map_err(|refusal| error::on_line(refusal, split.key_lines.get(PROMPTS_KEY).copied()))?;
+    Ok((frontmatter, split))
+}
+
 /// Splits a file into its YAML frontmatter and its markdown body, and finds
 /// the line of each top-level key.
-///
-/// The file must open with a `---` line and close the frontmatter with another
-/// `---` line starting at column 0; an indented `---` is YAML block scalar
-/// text. `\r\n` and bare `\r` line endings are normalized to `\n` before
-/// splitting. Whitespace before or after the dashes of the opening line is
-/// ignored.
-///
-/// A YAML line declares a key when it starts at column 0 with the key, plain
-/// or in double or single quotes, then optional spaces or tabs, a colon, and
-/// the end of the line, a space, or a tab. A plain key runs to the first such
-/// colon and never starts with whitespace or a YAML indicator such as `#` or
-/// `-`, so a comment, an indented line, block scalar text, and a sequence
-/// entry declare none. A key two lines declare has no line.
-///
-/// # Errors
-/// Returns a `FrontmatterInvalid` failure on line 1, the opening delimiter,
-/// when the file does not open with `---` or the frontmatter is never closed.
-pub(crate) fn split_frontmatter(input: &str) -> Result<SplitSource> {
-    let stripped = input.strip_prefix('\u{feff}').unwrap_or(input); // drop BOM
-    // Normalize CRLF and bare CR to LF in a single pass so splitting,
-    // `fence.rs`, and CommonMark (`pulldown-cmark`) agree on every line break.
+pub(crate) fn split_frontmatter(input: &str) -> Result<SplitSource<'_>> {
+    let stripped = input.strip_prefix('\u{feff}').unwrap_or(input);
     let normalized: Cow<'_, str> = if stripped.contains('\r') {
         let mut out = String::with_capacity(stripped.len());
         let mut rest = stripped;
@@ -356,7 +460,7 @@ pub(crate) fn split_frontmatter(input: &str) -> Result<SplitSource> {
     let mut end = yaml_start;
     let mut yaml_end = yaml_start;
     let mut closed = false;
-    let mut line_count: u32 = 1; // opening ---
+    let mut line_count: u32 = 1;
     let mut declared: BTreeMap<&str, Option<NonZeroU32>> = BTreeMap::new();
     for raw_line in lines {
         let line_start = end;
@@ -384,22 +488,29 @@ pub(crate) fn split_frontmatter(input: &str) -> Result<SplitSource> {
             Some(NonZeroU32::MIN),
         ));
     }
-    let yaml = normalized[yaml_start..yaml_end].to_owned();
-    let raw_body = &normalized[end..];
-    let body = raw_body.strip_suffix('\n').unwrap_or(raw_body);
-    let key_lines = declared
+    let key_lines: BTreeMap<String, NonZeroU32> = declared
         .into_iter()
         .filter_map(|(key, line)| Some((key.to_owned(), line?)))
         .collect();
+    let raw_body = &normalized[end..];
+    let body: Arc<str> = Arc::from(raw_body.strip_suffix('\n').unwrap_or(raw_body));
+    let yaml = match normalized {
+        Cow::Borrowed(s) => Cow::Borrowed(&s[yaml_start..yaml_end]),
+        Cow::Owned(mut s) => {
+            s.truncate(yaml_end);
+            s.drain(..yaml_start);
+            Cow::Owned(s)
+        }
+    };
     Ok(SplitSource {
         yaml,
-        body: Arc::from(body),
+        body,
         frontmatter_lines: line_count,
         key_lines,
     })
 }
 
-/// Returns the top-level key `line` declares, as [`split_frontmatter`] reads
+/// Returns the top-level key `line` declares, as [`parse_frontmatter`] reads
 /// a declaration.
 fn declared_key(line: &str) -> Option<&str> {
     let ends = |rest: &str| rest.is_empty() || rest.starts_with([' ', '\t']);
@@ -417,3 +528,67 @@ fn declared_key(line: &str) -> Option<&str> {
     let rest = rest.trim_start_matches([' ', '\t']).strip_prefix(':')?;
     ends(rest).then_some(key)
 }
+
+/// Refuses a `uses:` list that names one Pack id twice, whatever the
+/// vendors, because a run holds one Pack per Pack id.
+fn check_distinct_packs(packs: &[PackRef]) -> Result<()> {
+    let mut seen = BTreeSet::new();
+    match packs.iter().find(|pack| !seen.insert(pack.id())) {
+        Some(pack) => Err(error::make_pack_refusal_error(
+            "pack_duplicate",
+            pack.id(),
+            format!(
+                "invalid frontmatter: Pack id {} is declared more than once under uses",
+                pack.id()
+            ),
+        )),
+        None => Ok(()),
+    }
+}
+
+/// Refuses a `uses:` list that names a reserved Pack id, such as `adhoc`,
+/// whatever the vendor, because the Engine holds the tools under it.
+fn check_no_reserved_pack(packs: &[PackRef]) -> Result<()> {
+    match packs.iter().find(|pack| pack.id().is_reserved()) {
+        Some(pack) => Err(error::make_pack_refusal_error(
+            "pack_reserved",
+            pack.id(),
+            format!(
+                "invalid frontmatter: Pack id {} is reserved by the Engine and is never declared \
+                 under uses",
+                pack.id()
+            ),
+        )),
+        None => Ok(()),
+    }
+}
+
+/// Refuses a `prompts:` list that holds an empty entry or names one prompt
+/// twice, because each entry is the one name a finder finds a prompt
+/// under.
+fn check_listed_prompts(names: &[String]) -> Result<()> {
+    let mut seen = BTreeSet::new();
+    for name in names {
+        if name.is_empty() {
+            return Err(error::make_prompts_refusal_error(
+                "prompt_empty",
+                None,
+                "invalid frontmatter: a prompts entry must not be empty".to_owned(),
+            ));
+        }
+        if !seen.insert(name) {
+            return Err(error::make_prompts_refusal_error(
+                "prompt_duplicate",
+                Some(name),
+                format!(
+                    "invalid frontmatter: prompt {name} is listed more than once under prompts"
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "frontmatter-tests.rs"]
+mod tests;

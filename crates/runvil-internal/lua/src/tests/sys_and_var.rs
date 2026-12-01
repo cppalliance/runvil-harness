@@ -202,13 +202,12 @@ fn assigning_nil_to_a_var_field_removes_it_from_var_and_its_snapshot() {
         .eval()
         .expect("assigning nil passes the guard");
     assert!(reads_nil, "var.k must read as nil after `var.k = nil`");
-    let snapshot = var_snapshot_table(&lua).expect("the snapshot reads back");
-    let keys = snapshot
-        .pairs::<String, Value>()
-        .map(|pair| pair.map(|(key, _)| key))
-        .collect::<mlua::Result<Vec<_>>>()
-        .expect("the snapshot iterates");
-    assert_eq!(keys, ["kept"], "the snapshot must drop the removed key");
+    let snapshot = crate::var::var_snapshot(&lua).expect("the snapshot reads back");
+    assert_eq!(
+        *snapshot.0,
+        json!({ "kept": "yes" }),
+        "the snapshot must drop the removed key"
+    );
     assert_eq!(
         var_to_json(&lua).expect("var reads back"),
         json!({ "kept": "yes" })

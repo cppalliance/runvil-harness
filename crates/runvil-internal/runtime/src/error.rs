@@ -17,6 +17,7 @@
 use std::borrow::Cow;
 use std::fmt::Write as _;
 
+use runvil_lua::{DiscoveryTool, OfferMode};
 pub(crate) use runvil_lua::{
     make_internal_error, make_lua_runtime_error, make_task_canceled_error,
     make_task_consumed_error, make_task_not_found_error, make_task_not_owned_error,
@@ -24,15 +25,11 @@ pub(crate) use runvil_lua::{
 pub(crate) use runvil_types::error::Error;
 use runvil_types::error::{ErrorCode, ErrorFact, make_failure_error, with_fact};
 use runvil_types::ids::TaskId;
+use runvil_types::tools::ToolId;
 
 #[cfg(test)]
+#[path = "error-tests.rs"]
 mod tests;
-mod tools;
-
-pub(crate) use tools::{
-    make_bind_schema_error, make_model_only_tool_error, make_out_of_scope_tool_error,
-    make_tool_sets_error, make_unbound_tool_error, tool_in_set,
-};
 
 /// Crate-internal result alias over [`Error`].
 pub(crate) type Result<T> = std::result::Result<T, Error>;
@@ -60,8 +57,8 @@ pub(crate) fn make_unsupported_version_error(version: u32) -> Error {
 
 /// The environment's refusal of the prompt: `notice`, the model-readable
 /// refusal with one line per gap, is both the message and the prose.
-pub(crate) fn make_requirements_unmet_error(notice: &str) -> Error {
-    Error::new(ErrorCode::RequirementsUnmet, notice, notice)
+pub(crate) fn make_requirements_unmet_error(notice: String) -> Error {
+    Error::new(ErrorCode::RequirementsUnmet, notice.clone(), notice)
 }
 
 /// A `models.infer` or `models.loop` round that found no current model,
@@ -113,7 +110,7 @@ pub(crate) fn make_prompt_not_listed_error(name: &str, file: &str, listed: &[Str
 /// An `execute` of the prompt `name`, which the calling chain's prompt
 /// `file` lists and the run does not hold. A parse links every prompt its
 /// lists reach to the prompt it returns, so only a run built over another
-/// prompt, such as one read from [`Prompt::linked`](crate::prompt::Prompt::linked),
+/// prompt, such as one read from [`Prompt::linked`](runvil_prompt::Prompt::linked),
 /// lacks one: the caller's mistake, reported as an internal failure.
 #[track_caller]
 pub(crate) fn make_prompt_not_held_error(name: &str, file: &str) -> Error {
@@ -123,20 +120,25 @@ pub(crate) fn make_prompt_not_held_error(name: &str, file: &str) -> Error {
     ))
 }
 
+fn make_tasks_fact_error(
+    code: ErrorCode,
+    tasks: &[TaskId],
+    format_msg: impl FnOnce(&str) -> String,
+) -> Error {
+    let ids: Vec<String> = tasks.iter().map(ToString::to_string).collect();
+    let message = format_msg(&ids.join(", "));
+    with_fact(make_failure_error(code, message), ErrorFact::Tasks, ids)
+}
+
 /// A chain that ended while the tasks it owned were still live, which it
 /// names in spawn order. The `Tasks` fact holds their ids.
 pub(crate) fn make_tasks_live_error(tasks: &[TaskId]) -> Error {
-    let ids: Vec<String> = tasks.iter().map(ToString::to_string).collect();
-    let message = format!(
-        "chain ended with tasks still live: {}; wait on or cancel every task a chain spawns \
-         before it ends",
-        ids.join(", ")
-    );
-    with_fact(
-        make_failure_error(ErrorCode::TasksLive, message),
-        ErrorFact::Tasks,
-        ids,
-    )
+    make_tasks_fact_error(ErrorCode::TasksLive, tasks, |joined| {
+        format!(
+            "chain ended with tasks still live: {joined}; wait on or cancel every task a chain \
+             spawns before it ends"
+        )
+    })
 }
 
 /// A run that stalled: no chain can move, the main chain does not wait on
@@ -146,16 +148,11 @@ pub(crate) fn make_tasks_live_error(tasks: &[TaskId]) -> Error {
 /// no such task is the scheduler's own fault and ends the run with an
 /// internal error instead.
 pub(crate) fn make_stalled_error(waiting: &[TaskId]) -> Error {
-    let ids: Vec<String> = waiting.iter().map(ToString::to_string).collect();
-    let message = format!(
-        "the run stalled: no chain can move, and these tasks wait on their inboxes: {}",
-        ids.join(", ")
-    );
-    with_fact(
-        make_failure_error(ErrorCode::Stalled, message),
-        ErrorFact::Tasks,
-        ids,
-    )
+    make_tasks_fact_error(ErrorCode::Stalled, waiting, |joined| {
+        format!(
+            "the run stalled: no chain can move, and these tasks wait on their inboxes: {joined}"
+        )
+    })
 }
 
 /// A store failure with no operation to render: a store view the run's
@@ -177,7 +174,7 @@ pub(crate) fn make_files_error(cause: &runvil_vfs::VfsError) -> Error {
 pub(crate) fn make_store_op_kind_error(is_glob: bool, cause: &runvil_vfs::VfsError) -> Error {
     runvil_lua::make_store_failure_error(
         cause,
-        crate::lua::store_error_message_for_glob(is_glob, cause),
+        runvil_lua::store_error_message_for_glob(is_glob, cause),
     )
 }
 
@@ -195,5 +192,118 @@ pub(crate) fn make_determinism_error(detail: &str) -> Error {
     make_failure_error(
         ErrorCode::Determinism,
         format!("store determinism violation: {detail}"),
+    )
+}
+
+/// A failure with `code` whose text, `text`, is written for the model, so
+/// it is both the message and the prose, about the tool name `name`.
+fn make_refusal_error(code: ErrorCode, text: String, name: &str) -> Error {
+    with_fact(Error::new(code, text.clone(), text), ErrorFact::Name, name)
+}
+
+/// A model-facing schema that did not build for the bound tool `alias`:
+/// the `Name` fact is the alias, the `Reason` fact is the schema refusal's
+/// own, and the message ends with the refusal's text. Constructed only by
+/// the tool-scope preparation.
+pub(crate) fn make_bind_schema_error(alias: &str, cause: &Error) -> Error {
+    let mut error = with_fact(
+        make_failure_error(
+            ErrorCode::ToolSchemaInvalid,
+            format!("model-facing schema build failure for tool alias {alias:?}"),
+        ),
+        ErrorFact::Name,
+        alias,
+    );
+    if let Some(reason) = cause.facts.get(&ErrorFact::Reason) {
+        error.facts.insert(ErrorFact::Reason, reason.clone());
+    }
+    error.with_cause(cause)
+}
+
+/// A section entry's frozen sets, or the render answer they are merged
+/// from, that broke a rule of the merge that builds them, which fails the
+/// entry's first loop round. `message` names what broke the rule and what
+/// the rule requires.
+pub(crate) fn make_tool_sets_error(message: String) -> Error {
+    make_failure_error(ErrorCode::ToolSetsInvalid, message)
+}
+
+/// The tool `id` in `set`, as a broken merge rule's message names it, such
+/// as `web/fetch of the web Pack in the Static Set`.
+pub(crate) fn tool_in_set(id: &ToolId, set: OfferMode) -> String {
+    format!("{id} of the {} Pack in the {set}", id.pack())
+}
+
+/// The model called `name`, outside both of the section entry's frozen
+/// sets. The text names the Static Set's wire names, `static_aliases`, as
+/// what they are; the offered-but-unscoped hint when `global_exists` says
+/// the name is a catalog tool's wire name; and where a Dynamic Set tool is
+/// reached from when `has_dynamic_set` says the section's Dynamic Set holds
+/// a tool, which the caller reads from the frozen sets rather than from
+/// `static_aliases`, since a catalog tool may take a discovery tool's wire
+/// name while no Dynamic Set holds a tool.
+///
+/// This is the model tool loop's refusal alone: a script `tools.call`
+/// resolves against the run's whole catalog and fails with
+/// [`make_unbound_tool_error`] instead.
+pub(crate) fn make_out_of_scope_tool_error(
+    name: &str,
+    global_exists: bool,
+    static_aliases: &[&str],
+    has_dynamic_set: bool,
+) -> Error {
+    let hint = if global_exists {
+        " (a catalog tool that was not offered in this section)"
+    } else {
+        ""
+    };
+    // A section whose Dynamic Set holds nothing freezes no discovery tool,
+    // so naming one would point the model at a tool it cannot call.
+    let dynamic_set = if has_dynamic_set {
+        format!(
+            "; a Dynamic Set tool is reached through {} and {}",
+            DiscoveryTool::Search.wire_name(),
+            DiscoveryTool::Call.wire_name()
+        )
+    } else {
+        String::new()
+    };
+    make_refusal_error(
+        ErrorCode::OutOfScopeTool,
+        format!(
+            "tool {name:?} is not in this section's scope; aliases this section offers: \
+             {static_aliases:?}{hint}{dynamic_set}"
+        ),
+        name,
+    )
+}
+
+/// A `tools.call` that named `name`, which is no adhoc tool and no tool in
+/// the run's catalog, whose tool ids, in id order, are `ids`.
+///
+/// Script-initiated dispatch resolves a canonical id against the run's
+/// whole catalog, not the section's frozen sets - the sets shape what the
+/// model is offered, and the author's own code is not the model - so this
+/// means the name is no catalog tool's id at all; a wire name is the
+/// model's, never a script's.
+pub(crate) fn make_unbound_tool_error(name: &str, ids: &[&str]) -> Error {
+    make_refusal_error(
+        ErrorCode::UnboundTool,
+        format!("tool {name:?} is not a tool in this run; catalog tools: {ids:?}"),
+        name,
+    )
+}
+
+/// A `tools.call` that named `name`, the catalog tool `id`, which only a
+/// model may call: a Pack marks a tool model-only when a script has no
+/// business making its calls.
+pub(crate) fn make_model_only_tool_error(name: &str, id: &str) -> Error {
+    make_refusal_error(
+        ErrorCode::ModelOnlyTool,
+        format!(
+            "tool {name:?} ({id}) is model-only: only a model may call it, so a script cannot; \
+             offer it with tools.offer and let the model call it"
+        ),
+        name,
     )
 }

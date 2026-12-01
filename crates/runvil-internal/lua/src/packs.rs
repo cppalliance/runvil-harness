@@ -17,14 +17,15 @@
 //! keys, `#`, and `pairs` walk the Pack objects in name order, `get` and
 //! `extras` are its only other members, and every write raises.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::sync::{Arc, LazyLock};
 
 use mlua::{AnyUserData, Lua, MultiValue, Table, UserData, UserDataFields, UserDataMethods, Value};
 use runvil_types::packs::PackId;
 use runvil_types::tools::ToolId;
 
-use crate::adhoc::AdhocTools;
-use crate::bindings::{RosterEntry, ToolSet};
+use crate::bindings::{AdhocTools, RosterEntry, ToolSet};
 use crate::error::{self, Result};
 use crate::proxy::{add_frozen_guard, read_only_walk, registry_object};
 use crate::tools::tool_object;
@@ -37,7 +38,9 @@ const PACK_OBJECTS_REGISTRY: &str = "runvil.packs.objects";
 
 /// Whether `pack` is the adhoc Pack.
 pub(crate) fn is_adhoc(pack: &PackId) -> bool {
-    pack.to_string() == ADHOC_PACK
+    static ADHOC_ID: LazyLock<PackId> =
+        LazyLock::new(|| PackId::parse(ADHOC_PACK).unwrap_or_else(|_| unreachable!()));
+    pack == &*ADHOC_ID
 }
 
 /// Where a Pack object's `tools` come from.
@@ -72,17 +75,19 @@ impl UserData for LuaPackHandle {
         fields.add_field_method_get("name", |_, this| Ok(this.name.to_string()));
         fields.add_field_method_get("required", |_, this| Ok(this.required));
         fields.add_field_method_get("tools", |lua, this| {
-            let ids = match &this.tools {
-                PackTools::Catalog(ids) => ids.clone(),
-                PackTools::Adhoc(adhoc) => adhoc
-                    .bindings()
-                    .map_err(mlua::Error::external)?
-                    .iter()
-                    .map(|binding| binding.id().to_string())
-                    .collect(),
+            let ids: Cow<'_, [String]> = match &this.tools {
+                PackTools::Catalog(ids) => Cow::Borrowed(ids),
+                PackTools::Adhoc(adhoc) => Cow::Owned(
+                    adhoc
+                        .bindings()
+                        .map_err(mlua::Error::external)?
+                        .iter()
+                        .map(|binding| binding.id().to_string())
+                        .collect(),
+                ),
             };
             let objects = lua.create_table()?;
-            for id in &ids {
+            for id in ids.iter() {
                 if let Some(object) = tool_object(lua, id)? {
                     objects.raw_push(object)?;
                 }
@@ -132,7 +137,6 @@ pub(crate) fn install_pack_objects(
         if !required && !matches!(tools, PackTools::Adhoc(_)) {
             names.extras.push(key.clone());
         }
-        names.all.push(key.clone());
         let object = lua
             .create_userdata(LuaPackHandle {
                 name,
@@ -141,8 +145,9 @@ pub(crate) fn install_pack_objects(
             })
             .map_err(error::make_lua_error)?;
         objects
-            .raw_set(key, object)
+            .raw_set(key.as_str(), object)
             .map_err(error::make_lua_error)?;
+        names.all.push(key);
     }
     lua.set_named_registry_value(PACK_OBJECTS_REGISTRY, objects)
         .map_err(error::make_lua_error)?;
@@ -157,6 +162,7 @@ pub(crate) fn install_pack_objects(
 /// back without the metatable `__len` is set on.
 pub(crate) fn install_pack_list(lua: &Lua, tools: &Table, names: PackNames) -> Result<()> {
     let PackNames { all, extras } = names;
+    let all: Arc<[String]> = all.into();
     let get = lua
         .create_function(|lua, name: Value| match name {
             Value::String(name) => pack_object(lua, &name.to_str()?),
@@ -170,7 +176,7 @@ pub(crate) fn install_pack_list(lua: &Lua, tools: &Table, names: PackNames) -> R
         .create_function(move |lua, ()| pack_array(lua, &extras))
         .map_err(error::make_lua_error)?;
 
-    let indexed = all.clone();
+    let indexed = Arc::clone(&all);
     let index = lua
         .create_function(move |lua, (_, key): (Table, Value)| match key {
             Value::String(name) if name == "get" => Ok(Value::Function(get.clone())),

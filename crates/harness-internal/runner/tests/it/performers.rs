@@ -7,20 +7,20 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use harness_runner::effect_loop::drive_run;
-use harness_runner::performers::{Timer, ToolPerformer};
+use harness_runner::performers::Timer;
 use harness_runner::recorder::{MemoryRecorder, Record, RecordKind, RunId, RunMeta, RunRecorder};
 use runvil_engine::Error;
-use runvil_engine::cancel::CancelHandle;
-use runvil_engine::effect::ToolCallOrigin;
-use runvil_engine::{BoxFuture, Timestamp, ToolId, ToolOutput};
-use runvil_plugin::ToolFiles;
+use runvil_engine::{BoxFuture, ToolInfo, ToolOutput};
+use runvil_plugin::{Pack, ToolContext};
 use serde_json::{Value, json};
 
 use crate::support::{
-    PendingTool, RaiseOnDrop, TEST_SEED, TIMED_MAIN, Unused, WAITS, assert_canceled, loop_setup,
-    run, run_with_child, run_with_child_and_cancel, timed_loop_setup,
+    PendingTool, RaiseOnDrop, TIMED_MAIN, Unused, WAITS, assert_canceled, drive_canceling,
+    drive_prompt, loop_setup, prompt_of, prompt_with_child, timed_loop_setup, wait_tool,
 };
+
+/// The id the first run on a fresh `MemoryRecorder` receives.
+const FIRST_RUN: RunId = RunId::from_raw(1);
 
 /// A Host's timer: sleeps on the test runtime's clock for the effect's
 /// duration, and raises `dropped` when a sleep is torn down unfinished.
@@ -37,22 +37,6 @@ impl Timer for SleepTimer {
             std::mem::forget(raise);
         })
     }
-}
-
-/// A run's opening metadata.
-fn meta() -> RunMeta {
-    RunMeta {
-        seed: TEST_SEED,
-        flags: 0,
-        started_at: Timestamp::UNIX_EPOCH,
-    }
-}
-
-/// An in-memory recorder with one run begun in it.
-async fn begun_log() -> (Arc<MemoryRecorder>, RunId) {
-    let recorder = Arc::new(MemoryRecorder::new());
-    let run_id = recorder.begin_run(meta()).await.unwrap();
-    (recorder, run_id)
 }
 
 /// A memory recorder that notes when each append arrived, so a test can
@@ -105,15 +89,16 @@ struct DelayedTool {
     text: &'static str,
 }
 
-impl ToolPerformer for DelayedTool {
-    fn call(
-        &self,
-        _tool: ToolId,
-        _alias: String,
-        _origin: ToolCallOrigin,
+impl Pack for DelayedTool {
+    fn tools(&self) -> Vec<ToolInfo> {
+        vec![wait_tool()]
+    }
+
+    fn call<'a>(
+        &'a self,
+        _cx: ToolContext<'a>,
         _args: Value,
-        _files: Arc<dyn ToolFiles>,
-    ) -> BoxFuture<'static, Result<ToolOutput, Error>> {
+    ) -> BoxFuture<'a, Result<ToolOutput, Error>> {
         let delay = self.delay;
         let text = self.text;
         Box::pin(async move {
@@ -131,11 +116,11 @@ fn completed(result: Result<String, Error>) -> String {
 #[tokio::test]
 async fn a_timer_effect_is_answered_after_its_duration() {
     let recorder = Arc::new(StampedRecorder::new());
-    let run_id = recorder.begin_run(meta()).await.unwrap();
-    let tool = Arc::new(DelayedTool {
+    let run_id = FIRST_RUN;
+    let tool = DelayedTool {
         delay: Duration::from_millis(400),
         text: "late",
-    });
+    };
 
     // The first wait times out at 50ms while the child is still parked on
     // its 400ms tool call; the second wait, without a timer, delivers it.
@@ -143,12 +128,10 @@ async fn a_timer_effect_is_answered_after_its_duration() {
         local first = tasks.join_any({ t }, { timeout = 0.05 })\n\
         local _task, ok, result = tasks.join_any({ t })\n\
         return tostring(first == nil) .. '|' .. tostring(ok) .. '|' .. result";
-    let result = drive_run(
-        run_with_child(main, WAITS),
-        &timed_loop_setup(recorder.clone(), Arc::new(SleepTimer::default())),
+    let result = drive_prompt(
+        prompt_with_child(main, WAITS),
+        timed_loop_setup(recorder.clone(), Arc::new(SleepTimer::default())),
         tool,
-        run_id,
-        CancelHandle::new(),
     )
     .await;
     assert_eq!(
@@ -191,25 +174,19 @@ async fn a_timer_effect_is_answered_after_its_duration() {
 
 #[tokio::test]
 async fn a_pending_timer_is_torn_down_by_a_cancel() {
-    let (recorder, run_id) = begun_log().await;
+    let recorder = Arc::new(MemoryRecorder::new());
+    let run_id = FIRST_RUN;
     let timer = SleepTimer::default();
     let dropped = Arc::clone(&timer.dropped);
-    let cancel = CancelHandle::new();
-    let trigger = cancel.clone();
-    std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(50));
-        trigger.cancel();
-    });
 
     // The main section's 30-second timer is out when the cancel lands; the
     // run must end at the cancel, not when the timer would have fired.
     let started = Instant::now();
-    let result = drive_run(
-        run_with_child_and_cancel(TIMED_MAIN, WAITS, &cancel),
-        &timed_loop_setup(recorder.clone(), Arc::new(timer)),
-        Arc::new(PendingTool),
-        run_id,
-        cancel,
+    let result = drive_canceling(
+        prompt_with_child(TIMED_MAIN, WAITS),
+        timed_loop_setup(recorder.clone(), Arc::new(timer)),
+        PendingTool,
+        Duration::from_millis(50),
     )
     .await;
     assert_canceled(&result);
@@ -235,17 +212,17 @@ async fn a_pending_timer_is_torn_down_by_a_cancel() {
 
 #[tokio::test]
 async fn an_inline_vfs_answer_performs_the_operation_the_effect_names() {
-    let (recorder, run_id) = begun_log().await;
+    let recorder = Arc::new(MemoryRecorder::new());
 
-    let result = drive_run(
-        run("store.write('notes.md', 'kept')\n\
+    let result = drive_prompt(
+        prompt_of(
+            "store.write('notes.md', 'kept')\n\
              store.append('notes.md', ' and more')\n\
              local ok, err = pcall(store.read, 'missing.md')\n\
-             return store.read('notes.md') .. '|' .. tostring(ok) .. '|' .. tostring(store.exists('notes.md'))"),
-        &loop_setup(recorder.clone()),
-        Arc::new(Unused),
-        run_id,
-        CancelHandle::new(),
+             return store.read('notes.md') .. '|' .. tostring(ok) .. '|' .. tostring(store.exists('notes.md'))",
+        ),
+        loop_setup(recorder),
+        Unused,
     )
     .await;
     assert_eq!(

@@ -31,7 +31,7 @@ fn texts(list: &MessageList) -> Vec<(Role, String)> {
     list.to_records()
         .into_iter()
         .map(|record| match record.content {
-            MessageContent::Text(content) => (record.role.kind(), content),
+            MessageContent::Text(content) => (record.role, content),
             MessageContent::Parts(_) => panic!("these tests build text records only"),
         })
         .collect()

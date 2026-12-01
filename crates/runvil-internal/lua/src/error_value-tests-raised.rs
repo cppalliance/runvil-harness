@@ -1,18 +1,12 @@
 //! Tests for error tables in both directions: every table's `code`, a
-//! table read back as the universal error it stands for, the code a
-//! shim-built table and a table without a code get from their kind, and
-//! the error a rendered table keeps beside it.
+//! table read back as the universal error it stands for via
+//! `retained_error`, and `lua_error_table` retaining `LuaRuntime`.
 
-use std::cell::RefCell;
-use std::collections::BTreeMap;
-
-use mlua::{Function, Lua, Table, Value};
+use mlua::{Lua, Table, Value};
 use runvil_types::error::{Error, ErrorCode, ErrorFact};
 use runvil_types::ids::TaskId;
 
-use super::super::{
-    error_table, field_facts, install_error_value, normalized, raised_from, retained_error,
-};
+use super::super::{error_table, lua_error_table, normalized, retained_error};
 use super::every_store_failure;
 use crate::error::{
     QuotaResource, make_context_exhausted_error, make_internal_error, make_lua_quota_error,
@@ -72,25 +66,9 @@ fn field(table: &Table, name: &str) -> Option<String> {
     table.raw_get(name).expect("the field reads")
 }
 
-/// The shim's `error_value(kind, fields)` capture on `lua`.
-fn error_value(lua: &Lua) -> Function {
-    install_error_value(lua).expect("the capture builds")
-}
-
-/// The table `error_value(kind, fields)` builds, with `fields` as strings.
-fn shim_table(lua: &Lua, kind: &str, fields: &[(&str, &str)]) -> Table {
-    let given = lua.create_table().expect("the fields build");
-    for (name, value) in fields {
-        given.raw_set(*name, *value).expect("a field sets");
-    }
-    error_value(lua)
-        .call((kind, given))
-        .expect("the shim builds the table")
-}
-
 /// What `table` reads back as.
 fn read_back(lua: &Lua, table: &Table) -> Error {
-    raised_from(lua, &Value::Table(table.clone()))
+    retained_error(lua, &Value::Table(table.clone()))
         .expect("the table reads")
         .expect("the table is an error table")
 }
@@ -132,12 +110,12 @@ fn a_table_read_back_keeps_its_code_prose_and_facts() {
             (error.code, &error.prose, &error.facts),
             "{error:?}"
         );
-        assert_eq!(back.message, error.prose, "the message is the table's");
+        assert_eq!(back.message, error.message);
     }
 }
 
 #[test]
-fn a_rendered_table_keeps_its_error_whole_and_a_shim_table_none() {
+fn a_rendered_table_and_a_lua_error_table_keep_their_errors_whole() {
     let lua = Lua::new();
     let error = make_context_exhausted_error("precheck");
     let table = Value::Table(error_table(&lua, &error).expect("the table renders"));
@@ -145,158 +123,19 @@ fn a_rendered_table_keeps_its_error_whole_and_a_shim_table_none() {
         retained_error(&lua, &table).expect("the table reads"),
         Some(error)
     );
-    let shim = Value::Table(shim_table(&lua, "lua", &[("message", "x")]));
-    assert_eq!(retained_error(&lua, &shim).expect("the table reads"), None);
+    let shim = lua_error_table(&lua, "the shim's own text").expect("the table builds");
+    assert_eq!(field(&shim, "kind").as_deref(), Some("lua"));
+    assert_eq!(
+        field(&shim, "code").as_deref(),
+        Some(ErrorCode::LuaRuntime.tag())
+    );
+    let back = read_back(&lua, &shim);
+    assert_eq!(back.code, ErrorCode::LuaRuntime);
+    assert_eq!(back.message, "the shim's own text");
     assert_eq!(
         retained_error(&lua, &Value::Integer(1)).expect("a value reads"),
         None
     );
-}
-
-#[test]
-fn a_shim_built_table_gets_the_code_its_kind_gives_unless_its_fields_name_one() {
-    let lua = Lua::new();
-    for (kind, fields, code) in [
-        ("lua", vec![("message", "x")], ErrorCode::LuaRuntime),
-        ("store", vec![("reason", "not_found")], ErrorCode::NotFound),
-        ("canceled", vec![("task", "0.1")], ErrorCode::TaskCanceled),
-        ("canceled", vec![], ErrorCode::Canceled),
-        ("tool_loop_exhausted", vec![], ErrorCode::ToolLoopExhausted),
-        ("lua", vec![("code", "lua_quota")], ErrorCode::LuaQuota),
-    ] {
-        let table = shim_table(&lua, kind, &fields);
-        assert_eq!(
-            field(&table, "code").as_deref(),
-            Some(code.tag()),
-            "{kind} {fields:?}"
-        );
-        assert_eq!(read_back(&lua, &table).code, code, "{kind} {fields:?}");
-    }
-    let table = shim_table(&lua, "lua", &[("message", "the shim's own text")]);
-    let back = read_back(&lua, &table);
-    assert_eq!(
-        (back.message.as_str(), back.prose.as_str()),
-        ("the shim's own text", "the shim's own text")
-    );
-}
-
-#[test]
-fn a_table_with_no_usable_code_reads_back_as_the_failure_its_kind_names() {
-    let lua = Lua::new();
-    for (kind, fields, code) in [
-        (
-            "context_exhausted",
-            vec![("reason", "manual")],
-            ErrorCode::ContextExhausted,
-        ),
-        ("context_exhausted", vec![], ErrorCode::LuaRuntime),
-        (
-            "canceled",
-            vec![("task", "not a task")],
-            ErrorCode::Canceled,
-        ),
-        (
-            "task_consumed",
-            vec![("task", "0.4")],
-            ErrorCode::TaskConsumed,
-        ),
-        ("task_consumed", vec![], ErrorCode::LuaRuntime),
-        ("empty_model_reply", vec![], ErrorCode::EmptyReply),
-        ("model_required", vec![], ErrorCode::ModelRequired),
-        ("tool", vec![], ErrorCode::ToolOther),
-        ("store", vec![("reason", "determinism")], ErrorCode::Backend),
-        ("store", vec![], ErrorCode::Backend),
-        ("model_failure", vec![], ErrorCode::LuaRuntime),
-        ("internal", vec![], ErrorCode::LuaRuntime),
-    ] {
-        let table = shim_table(&lua, kind, &fields);
-        table
-            .raw_set("code", "no such code")
-            .expect("the code field sets");
-        assert_eq!(read_back(&lua, &table).code, code, "{kind} {fields:?}");
-    }
-    let table = shim_table(&lua, "canceled", &[("task", "0.1"), ("message", "gone")]);
-    table
-        .raw_set("code", Value::Nil)
-        .expect("the code field clears");
-    let back = read_back(&lua, &table);
-    assert_eq!(back.code, ErrorCode::TaskCanceled);
-    assert_eq!(back.facts.get(&ErrorFact::Task), Some(&"0.1".into()));
-    assert_eq!(back.message, "gone");
-}
-
-#[test]
-fn the_read_of_a_table_asks_for_the_fields_of_its_code_and_no_other() {
-    // A table can hold any number of entries of any size beside its
-    // fields, and the read copies what it asks for.
-    for (code, names) in [
-        (ErrorCode::TasksLive, vec!["tasks"]),
-        (ErrorCode::ContextExhausted, vec!["reason"]),
-        (
-            ErrorCode::NotFound,
-            vec!["path", "valid_up_to", "rule", "anchor", "count"],
-        ),
-        (ErrorCode::LuaRuntime, Vec::new()),
-    ] {
-        let asked = RefCell::new(Vec::new());
-        let facts = field_facts(code, |name| {
-            asked.borrow_mut().push(name.to_owned());
-            Ok(None)
-        })
-        .expect("the fields read");
-        assert_eq!(facts, BTreeMap::new(), "{code:?}");
-        assert_eq!(asked.into_inner(), names, "{code:?}");
-    }
-}
-
-#[test]
-fn entries_that_are_no_fields_are_passed_over_in_every_vm() {
-    // The read asks for the fields of the table's code by name, so an
-    // entry it cannot take never fails it, in whatever order a VM walks
-    // the table.
-    for state in 0..16 {
-        let lua = Lua::new();
-        let table = shim_table(&lua, "canceled", &[("task", "0.1"), ("message", "gone")]);
-        let bytes = lua.create_string([0xff]).expect("the string builds");
-        table.raw_set(true, 1).expect("a key sets");
-        table
-            .raw_set(lua.create_table().expect("the key builds"), 1)
-            .expect("a key sets");
-        table.raw_set(bytes.clone(), "x").expect("a key sets");
-        table.raw_set("raw", bytes.clone()).expect("a field sets");
-        let back = read_back(&lua, &table);
-        assert_eq!(back.code, ErrorCode::TaskCanceled, "state {state}");
-        assert_eq!(back.message, "gone", "state {state}");
-        assert_eq!(
-            back.facts,
-            BTreeMap::from([(ErrorFact::Task, serde_json::Value::from("0.1"))]),
-            "state {state}"
-        );
-        // A field whose text is not UTF-8 holds no fact.
-        table.raw_set("task", bytes.clone()).expect("a field sets");
-        let back = read_back(&lua, &table);
-        assert_eq!(back.message, "gone", "state {state}");
-        assert_eq!(back.facts, BTreeMap::new(), "state {state}");
-        // A `message` reads with U+FFFD for a part that is not UTF-8, and
-        // a `kind` that is not UTF-8 is the kind of no error.
-        table
-            .raw_set(
-                "message",
-                lua.create_string(b"go\xffne").expect("the string builds"),
-            )
-            .expect("a field sets");
-        assert_eq!(
-            read_back(&lua, &table).message,
-            "go\u{fffd}ne",
-            "state {state}"
-        );
-        table.raw_set("kind", bytes).expect("a field sets");
-        assert_eq!(
-            raised_from(&lua, &Value::Table(table)).expect("the table reads"),
-            None,
-            "state {state}"
-        );
-    }
 }
 
 #[test]
@@ -323,7 +162,7 @@ fn an_authors_own_table_is_no_error_table() {
     let own = lua.create_table().expect("the table builds");
     own.raw_set("kind", "lua").expect("a field sets");
     assert_eq!(
-        raised_from(&lua, &Value::Table(own)).expect("the table reads"),
+        retained_error(&lua, &Value::Table(own)).expect("the table reads"),
         None
     );
 }

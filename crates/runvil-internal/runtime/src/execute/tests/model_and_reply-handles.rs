@@ -5,8 +5,8 @@
 //! the catalog's.
 
 use super::*;
-use crate::model::ModelRole;
 use crate::test_support::scenario::test_model;
+use runvil_types::models::ModelRole;
 
 /// A run of `source` whose caller maps the `default` role to `main-model` and
 /// the `strong` role to `strong-model`: the two-model shape a one-model

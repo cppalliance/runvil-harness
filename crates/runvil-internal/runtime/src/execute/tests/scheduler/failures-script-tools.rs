@@ -54,7 +54,7 @@ fn a_script_tools_call_with_an_unbound_name_lists_the_offered_ids() {
     assert_eq!(
         trace.error(),
         &crate::test_support::placed(
-            crate::error::make_unbound_tool_error("tools/missing", &["tools/echo".to_owned()]),
+            crate::error::make_unbound_tool_error("tools/missing", &["tools/echo"]),
             11
         )
     );

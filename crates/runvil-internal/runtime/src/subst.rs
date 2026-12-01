@@ -33,11 +33,11 @@
 use std::fmt::Write as _;
 use std::num::NonZeroU32;
 
+use runvil_lua::{GlobalLookup, render_item};
 use runvil_types::error::{Error, ErrorCode, ErrorFact, place};
 use serde_json::Value;
 
 use crate::Result;
-use crate::lua::GlobalLookup;
 
 /// Builds the failure of the placeholder that opens at byte `offset` of the
 /// prose. `detail` says what failed, with a bounded, control-escaped preview
@@ -84,35 +84,7 @@ fn make_failure_error(reason: &str, offset: usize, detail: String) -> Error {
 
 type SubstResult<T> = std::result::Result<T, Error>;
 
-/// The value sources `{{ }}` placeholders resolve against.
-///
-/// `args`, `var`, and `sys` are JSON objects.
-pub(crate) struct Sources<'a> {
-    /// The chain's arguments: `{{ args }}`, which renders the whole
-    /// object, and dotted paths.
-    pub(crate) args: &'a Value,
-    /// The item seeded into this section on a fanout arm's or a
-    /// `tasks.spawn` task's first entry, rendered per
-    /// [`render_item`](crate::lua::render_item): `{{ item }}`. `None` on
-    /// every other entry.
-    pub(crate) item: Option<&'a Value>,
-    /// The section's `var` table, read back from its Lua.
-    pub(crate) var: &'a Value,
-    /// The runtime-provided metadata: `{{ sys.key }}`.
-    pub(crate) sys: &'a Value,
-    /// The bare-global path lookup for `{{ name }}` / `{{ name.key }}`
-    /// resolution: traverses tables hop-by-hop in Lua and converts only the
-    /// resolved leaf, reporting [`GlobalLookup::MissingGlobal`],
-    /// [`GlobalLookup::MissingKey`], [`GlobalLookup::Found`], or `Err` (which
-    /// a placeholder reports as `serialize`).
-    pub(crate) globals: &'a dyn Fn(&[&str]) -> Result<GlobalLookup>,
-    /// The prompt file the prose comes from, which a failure is placed in.
-    pub(crate) file: &'a str,
-    /// The prompt line the prose starts on, when known.
-    pub(crate) line: Option<NonZeroU32>,
-}
-
-/// Resolves every `{{ path }}` in `prose` against the [`Sources`].
+/// Resolves every `{{ path }}` in `prose` against the given sources.
 ///
 /// This function receives prose only; the compiled Lua phases are
 /// untouched.
@@ -123,9 +95,18 @@ pub(crate) struct Sources<'a> {
 /// a placeholder can fail with. Its message names the reason and the byte
 /// offset of the offending placeholder after a detail with its bounded,
 /// control-escaped path preview, and a `serialize` message then holds the
-/// lookup failure. It is placed in the sources' file on the offending
-/// placeholder's line, when the line the prose starts on is known.
-pub(crate) fn substitute(prose: &str, sources: &Sources<'_>) -> Result<String> {
+/// lookup failure. It is placed in `file` on the offending
+/// placeholder's line, when `line` is known.
+pub(crate) fn substitute(
+    prose: &str,
+    args: &Value,
+    item: Option<&Value>,
+    var: &Value,
+    sys: &Value,
+    globals: &dyn Fn(&[&str]) -> Result<GlobalLookup>,
+    file: &str,
+    line: Option<NonZeroU32>,
+) -> Result<String> {
     let mut out = String::with_capacity(prose.len());
     let bytes = prose.as_bytes();
     let mut i = 0;
@@ -142,13 +123,7 @@ pub(crate) fn substitute(prose: &str, sources: &Sources<'_>) -> Result<String> {
         }
         if bytes[i] == b'{' && i + 1 < prose.len() && bytes[i + 1] == b'{' {
             let start = i;
-            let placed = |error| {
-                place(
-                    error,
-                    sources.file,
-                    placeholder_line(sources.line, &prose[..start]),
-                )
-            };
+            let placed = |error| place(error, file, placeholder_line(line, &prose[..start]));
             let after = &prose[i + 2..];
             let end = after.find("}}").ok_or_else(|| {
                 placed(make_failure_error(
@@ -158,7 +133,7 @@ pub(crate) fn substitute(prose: &str, sources: &Sources<'_>) -> Result<String> {
                 ))
             })?;
             let path = after[..end].trim();
-            out.push_str(&resolve(path, start, sources).map_err(placed)?);
+            out.push_str(&resolve(path, start, args, item, var, sys, globals).map_err(placed)?);
             i += 2 + end + 2;
             continue;
         }
@@ -219,9 +194,17 @@ fn bare_global(
 }
 
 /// Resolves a single `{{ }}` path to its rendered string.
-fn resolve(path: &str, offset: usize, sources: &Sources<'_>) -> SubstResult<String> {
+fn resolve(
+    path: &str,
+    offset: usize,
+    args: &Value,
+    item: Option<&Value>,
+    var: &Value,
+    sys: &Value,
+    globals: &dyn Fn(&[&str]) -> Result<GlobalLookup>,
+) -> SubstResult<String> {
     if path == "item" {
-        return sources.item.map(crate::lua::render_item).ok_or_else(|| {
+        return item.map(render_item).ok_or_else(|| {
             make_failure_error(
                 "nil_item",
                 offset,
@@ -252,9 +235,9 @@ fn resolve(path: &str, offset: usize, sources: &Sources<'_>) -> SubstResult<Stri
     };
 
     let root = match namespace {
-        "var" => sources.var,
-        "sys" => sources.sys,
-        "args" => sources.args,
+        "var" => var,
+        "sys" => sys,
+        "args" => args,
         "item" => {
             return Err(make_failure_error(
                 "not_a_table",
@@ -264,10 +247,10 @@ fn resolve(path: &str, offset: usize, sources: &Sources<'_>) -> SubstResult<Stri
         }
         _ => {
             let value = if keys.is_none() {
-                bare_global(&[namespace], path, offset, sources.globals)?
+                bare_global(&[namespace], path, offset, globals)?
             } else {
                 let segments: Vec<&str> = path.split('.').collect();
-                bare_global(&segments, path, offset, sources.globals)?
+                bare_global(&segments, path, offset, globals)?
             };
             return render(&value, path, offset);
         }
@@ -327,7 +310,7 @@ fn path_preview(path: &str) -> String {
 }
 
 /// Renders a resolved JSON value as its substituted string, per
-/// [`render_item`](crate::lua::render_item); a null is an error.
+/// [`render_item`]; a null is an error.
 fn render(value: &Value, path: &str, offset: usize) -> SubstResult<String> {
     if value.is_null() {
         return Err(make_failure_error(
@@ -336,7 +319,7 @@ fn render(value: &Value, path: &str, offset: usize) -> SubstResult<String> {
             format!("missing {{{{ {} }}}}", path_preview(path)),
         ));
     }
-    Ok(crate::lua::render_item(value))
+    Ok(render_item(value))
 }
 
 #[cfg(test)]

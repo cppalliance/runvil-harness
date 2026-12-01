@@ -147,7 +147,7 @@ fn models_loop_repeats_model_tool_rounds_and_appends_each_exchange() {
         .messages
         .iter()
         .filter(|message| message.role() == Role::Tool)
-        .map(crate::model::Message::content)
+        .map(runvil_model_client::client::Message::content)
         .collect();
     assert_eq!(
         tool_turns,

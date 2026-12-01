@@ -42,7 +42,7 @@ impl RunSeed {
 
 impl fmt::Display for RunSeed {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write_hex(f, &self.0)
+        self.0.iter().try_for_each(|byte| write!(f, "{byte:02x}"))
     }
 }
 
@@ -131,11 +131,6 @@ pub(crate) fn derive(domain: &[u8], seed: &RunSeed) -> [u8; 32] {
 /// `math.random` seeds never equals a SHA-256 of the same seed bytes taken
 /// for any other purpose.
 const LUA_RANDOM_DOMAIN: &[u8] = b"runvil.lua-random.v1";
-
-/// Writes `bytes` as lowercase hex.
-fn write_hex(f: &mut fmt::Formatter<'_>, bytes: &[u8; 32]) -> fmt::Result {
-    bytes.iter().try_for_each(|byte| write!(f, "{byte:02x}"))
-}
 
 /// The 32 bytes `text` spells in 64 lowercase hex characters, or a refusal
 /// naming the first character outside that form or the actual length.

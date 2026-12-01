@@ -1,39 +1,279 @@
-//! The per-run Harness: one object per run of a parsed prompt, which
-//! drives that one run as a single future.
-//!
-//! A launcher builds a [`Harness`] from the Host it shares behind an
-//! `Arc`, the prompt `Host::parse` returned, which every run of that
-//! prompt shares behind an `Arc` too, and the run's own
-//! [`RunSetup`], takes the run's [`RunControl`], and awaits
-//! [`Harness::run`] on whatever executor it likes. The run begins its
-//! record, resolves the run's model through the setup's broker, prepares
-//! the prompt, and drives the run through the effect loop. Every performer
-//! future is polled inside that one future, and every store operation runs
-//! inline in it, so the Harness starts no task and names no runtime. The
-//! stop and
-//! the cancel a [`RunControl`] raises are plain flags any thread can set,
-//! the messages it sends wait in a queue any thread can fill, and the
-//! run's effect loop is their one waiter.
+//! The per-run Harness ([`Harness`], [`RunReport`]) and per-run setup
+//! ([`RunSetup`], [`IntoShared`], [`HostSink`]), plus model resolution
+//! and Engine `Run` preparation.
 
 use std::fmt;
+use std::num::NonZeroUsize;
+use std::panic::AssertUnwindSafe;
 use std::pin::pin;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::task::{Context, Poll};
+use std::sync::Arc;
 
+use futures_util::FutureExt as _;
 use futures_util::future::{Either, select};
-use futures_util::task::AtomicWaker;
 use runvil_engine::cancel::CancelHandle;
-use runvil_engine::model::{ModelId, ModelInfo};
-use runvil_engine::{Error, ErrorCode, ErrorFact, Prompt};
+use runvil_engine::effect::Round;
+use runvil_engine::model::{ModelId, ModelInfo, ModelRole};
+use runvil_engine::vfs::VfsRef;
+use runvil_engine::{Error, ErrorCode, ErrorFact, Prompt, Run, RunLimits, RunParams, RunSeed};
 
-use crate::effect_loop::drive;
-use crate::environment::current_model;
+use crate::effect_loop::{RunControl, SendQueue, drive, finish_run};
 use crate::host::Host;
-use crate::performers::InferenceBroker;
-use crate::prepare::{begin, prepare};
-use crate::recorder::{RunId, is_refusal};
-use crate::setup::RunSetup;
+use crate::packs::RunPacks;
+use crate::performers::{Delta, InferenceBroker, Timer, panic_message};
+use crate::recorder::{RunId, RunMeta, RunRecorder};
+
+/// The tool calls a run has in flight at once unless its setup says
+/// otherwise.
+const DEFAULT_MAX_TOOL_CALLS_IN_FLIGHT: NonZeroUsize = NonZeroUsize::MIN.saturating_add(9);
+
+/// A value that becomes a service that a run shares: the service itself,
+/// an `Arc` of it, or an `Arc<dyn ..>` of its trait.
+///
+/// `D` is the trait of the service as a trait object: `dyn RunRecorder`,
+/// `dyn InferenceBroker`, or `dyn Timer`. [`RunSetup::new`] takes each
+/// service through this trait, so a Host passes a service in the form in
+/// which it holds it:
+///
+/// - The service itself, such as `MemoryRecorder::new()`. It goes into a
+///   new `Arc`.
+/// - An `Arc` of the service, such as a clone of the handle that a Host
+///   keeps to read its recorder after the run. That `Arc` is kept as it
+///   is, so the Host and the run hold the same object.
+/// - An `Arc<dyn ..>`, such as the broker that a function of the Host
+///   picks at run time. That `Arc` is kept as it is.
+///
+/// A function of a Host takes a service in the same forms through a
+/// parameter such as `impl IntoShared<dyn RunRecorder>`.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` cannot be handed over as a shared `{D}`",
+    label = "this is not a service of that kind",
+    note = "pass a value that implements the trait of the service, an `Arc` of one, or an `Arc<dyn ..>` of that trait"
+)]
+pub trait IntoShared<D: ?Sized> {
+    /// Returns the service inside the `Arc` through which a run shares
+    /// it.
+    fn into_shared(self) -> Arc<D>;
+}
+
+impl<T: RunRecorder + 'static> IntoShared<dyn RunRecorder> for T {
+    fn into_shared(self) -> Arc<dyn RunRecorder> {
+        Arc::new(self)
+    }
+}
+
+impl<T: RunRecorder + 'static> IntoShared<dyn RunRecorder> for Arc<T> {
+    fn into_shared(self) -> Arc<dyn RunRecorder> {
+        self
+    }
+}
+
+impl IntoShared<dyn RunRecorder> for Arc<dyn RunRecorder> {
+    fn into_shared(self) -> Arc<dyn RunRecorder> {
+        self
+    }
+}
+
+impl<T: InferenceBroker + 'static> IntoShared<dyn InferenceBroker> for T {
+    fn into_shared(self) -> Arc<dyn InferenceBroker> {
+        Arc::new(self)
+    }
+}
+
+impl<T: InferenceBroker + 'static> IntoShared<dyn InferenceBroker> for Arc<T> {
+    fn into_shared(self) -> Arc<dyn InferenceBroker> {
+        self
+    }
+}
+
+impl IntoShared<dyn InferenceBroker> for Arc<dyn InferenceBroker> {
+    fn into_shared(self) -> Arc<dyn InferenceBroker> {
+        self
+    }
+}
+
+impl<T: Timer + 'static> IntoShared<dyn Timer> for T {
+    fn into_shared(self) -> Arc<dyn Timer> {
+        Arc::new(self)
+    }
+}
+
+impl<T: Timer + 'static> IntoShared<dyn Timer> for Arc<T> {
+    fn into_shared(self) -> Arc<dyn Timer> {
+        self
+    }
+}
+
+impl IntoShared<dyn Timer> for Arc<dyn Timer> {
+    fn into_shared(self) -> Arc<dyn Timer> {
+        self
+    }
+}
+
+/// A Host's callback for the live pieces of a section's own model rounds.
+///
+/// The Harness calls it with each piece and the round the piece belongs
+/// to, in the order the broker produces the pieces, one call at a time,
+/// from inside the future that drives the run. It passes every piece on,
+/// and it neither buffers nor skips one. These rules bind the callback:
+///
+/// - **It returns at once.** It never waits, sleeps, or blocks.
+/// - **It never calls into the Harness.** The Harness is not reentrant.
+///   The callback must not call [`RunControl::send`],
+///   [`RunControl::stop_round`], or
+///   [`RunControl::cancel`], and it must not
+///   start, poll, or drop a run. The Harness promises nothing about the
+///   result of such a call.
+/// - **A Host that reacts to a piece does so from its own code.** The
+///   callback hands the piece to a channel, a flag, or a broadcast and
+///   returns. The Host's own task then stops the round or cancels the
+///   run, from outside the callback.
+///
+/// A Host that lags decides for itself what to do with the pieces it
+/// gets: keep them, stop taking them, or ignore them. The finished reply,
+/// which the recorder receives, is whole either way. A callback that
+/// panics ends its round as a panic in a broker does: the Harness answers
+/// the round `Dropped`.
+pub type HostSink = Arc<dyn Fn(Round, Delta) + Send + Sync>;
+
+/// Everything one run gets on top of its Host. The launcher builds one
+/// per run, and the Harness reads each field once and keeps it for the
+/// run.
+pub struct RunSetup {
+    /// Where the run's history is written.
+    pub recorder: Arc<dyn RunRecorder>,
+    /// Lists the models and performs model rounds.
+    pub broker: Arc<dyn InferenceBroker>,
+    /// Stamps the run's start and performs the run's `Timer` effects.
+    pub timer: Arc<dyn Timer>,
+    /// The filesystem the run's tool calls work in. No store of the run is
+    /// part of it: the Engine makes each run an empty store of its own,
+    /// and one more for each prompt the run executes, which no setup fills
+    /// and no report hands back.
+    pub vfs: VfsRef,
+    /// The model id the user selected, if any.
+    pub selected_model: Option<ModelId>,
+    /// The run's arguments: the text of one JSON object, which the run's
+    /// first step checks against the prompt's `args` declaration.
+    pub args: String,
+    /// The run's resource limits.
+    pub limits: RunLimits,
+    /// The most tool calls in flight at once; the
+    /// rest wait and start oldest first.
+    pub max_tool_calls_in_flight: NonZeroUsize,
+    /// A user answers the main chain's inbox, so the
+    /// run holds `runvil/user`, which is unavailable
+    /// otherwise.
+    pub has_user: bool,
+    /// The Host's callback for the live pieces of a section's own model
+    /// rounds, when streaming is on for the run. It returns at once and
+    /// never calls into the Harness: not `RunControl::send`, `stop_round`,
+    /// or `cancel`, and not a call that starts, polls, or drops a run. A
+    /// Host that reacts to a piece does so from its own code, outside the
+    /// callback.
+    pub streaming: Option<HostSink>,
+}
+
+impl RunSetup {
+    /// A setup over `recorder`, `broker`, and `timer`, the three services
+    /// a run waits on. Every other field starts
+    /// empty or at its default: an empty memory filesystem, no selection,
+    /// the empty object `{}` as its args, `RunLimits::default()`, at most
+    /// 10 tool calls in flight, no user, and no streaming. Each of those
+    /// fields has a method of its name that sets it and returns the
+    /// setup.
+    ///
+    /// Each service is taken in the form in which the Host holds it, as
+    /// [`IntoShared`] lists them: the service itself, which goes into a
+    /// new `Arc`, or an `Arc` of it, which is kept as it is. So a Host
+    /// that reads its recorder after the run keeps a handle and passes a
+    /// clone of it, and the Host and the run hold the same recorder.
+    #[must_use]
+    pub fn new(
+        recorder: impl IntoShared<dyn RunRecorder>,
+        broker: impl IntoShared<dyn InferenceBroker>,
+        timer: impl IntoShared<dyn Timer>,
+    ) -> RunSetup {
+        RunSetup {
+            recorder: recorder.into_shared(),
+            broker: broker.into_shared(),
+            timer: timer.into_shared(),
+            vfs: VfsRef::default(),
+            selected_model: None,
+            args: "{}".to_owned(),
+            limits: RunLimits::default(),
+            max_tool_calls_in_flight: DEFAULT_MAX_TOOL_CALLS_IN_FLIGHT,
+            has_user: false,
+            streaming: None,
+        }
+    }
+
+    /// Sets the filesystem the run's tool calls work in.
+    #[must_use]
+    pub fn vfs(mut self, vfs: VfsRef) -> RunSetup {
+        self.vfs = vfs;
+        self
+    }
+
+    /// Sets the model id the user selected.
+    #[must_use]
+    pub fn selected_model(mut self, model: ModelId) -> RunSetup {
+        self.selected_model = Some(model);
+        self
+    }
+
+    /// Sets the run's arguments: the text of one JSON object.
+    #[must_use]
+    pub fn args(mut self, args: impl Into<String>) -> RunSetup {
+        self.args = args.into();
+        self
+    }
+
+    /// Sets the run's resource limits.
+    #[must_use]
+    pub fn limits(mut self, limits: RunLimits) -> RunSetup {
+        self.limits = limits;
+        self
+    }
+
+    /// Sets the most tool calls in flight at once.
+    #[must_use]
+    pub fn max_tool_calls_in_flight(mut self, max: NonZeroUsize) -> RunSetup {
+        self.max_tool_calls_in_flight = max;
+        self
+    }
+
+    /// Sets whether a user answers the main chain's inbox (`true`), so the
+    /// run holds `runvil/user`, or the run has no user (`false`).
+    #[must_use]
+    pub fn has_user(mut self, has_user: bool) -> RunSetup {
+        self.has_user = has_user;
+        self
+    }
+
+    /// Turns streaming on for the run: `sink` receives each live piece of
+    /// a section's own model rounds, with its round.
+    #[must_use]
+    pub fn streaming(mut self, sink: impl Fn(Round, Delta) + Send + Sync + 'static) -> RunSetup {
+        self.streaming = Some(Arc::new(sink));
+        self
+    }
+}
+
+impl fmt::Debug for RunSetup {
+    /// Shows every field but the recorder, the broker, and the timer. The
+    /// streaming callback shows as whether it is set.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RunSetup")
+            .field("vfs", &self.vfs)
+            .field("selected_model", &self.selected_model)
+            .field("args", &self.args)
+            .field("limits", &self.limits)
+            .field("max_tool_calls_in_flight", &self.max_tool_calls_in_flight)
+            .field("has_user", &self.has_user)
+            .field("streaming", &self.streaming.is_some())
+            .finish_non_exhaustive()
+    }
+}
 
 /// Drives one run of a prompt for a Host.
 ///
@@ -109,26 +349,6 @@ fn unrecorded(run: Option<RunId>, refusal: &Error) -> Error {
     error
 }
 
-/// Closes `control`'s send queue before recording `error` as the run's
-/// result on an early exit prior to the effect loop.
-async fn finish_early(
-    recorder: &dyn crate::recorder::RunRecorder,
-    run_id: RunId,
-    control: &RunControl,
-    error: Error,
-) -> Result<RunReport, Error> {
-    let unread = control.send_queue().end();
-    recorder
-        .end_run(run_id, Err(error.clone()))
-        .await
-        .map_err(|refusal| unrecorded(Some(run_id), &refusal))?;
-    Ok(RunReport {
-        run_id,
-        result: Err(error),
-        unread,
-    })
-}
-
 impl Harness {
     /// A Harness for one run of `prompt` on `host`, with `setup` as the
     /// run's own inputs.
@@ -154,7 +374,7 @@ impl Harness {
             host,
             prompt,
             setup,
-            ended: EndOnDrop(Arc::clone(control.send_queue())),
+            ended: EndOnDrop(Arc::clone(&control.sends)),
             control,
         }
     }
@@ -170,38 +390,6 @@ impl Harness {
 
     /// Runs the prompt to its end and reports how it ended; the only error
     /// is `RecorderFailed`.
-    ///
-    /// It begins the run's record, resolves the run's model through the
-    /// setup's broker, makes the run's Packs and waits for them to be
-    /// ready, and drives the run. The run's Pack instances drop before it
-    /// returns.
-    /// The returned future is `Send`. Its only runtime needs are those of
-    /// the Host's performers and Packs.
-    ///
-    /// Every run gets a record and ends with its result, which the report
-    /// carries beside the run's id: the final text, or the error that
-    /// ended the run, where a cancel is the error whose code is
-    /// `canceled`. The record begins before anything else, so a run that
-    /// ends before it starts is recorded too. A cancel raised before
-    /// calling `run`, or while the broker lists its models, ends the run
-    /// canceled. A model list the broker fails to fetch ends it with the
-    /// broker's failure, and a list that omits the selected model with a
-    /// `RequirementsUnmet` failure. An environment that falls short of
-    /// the prompt's requirements, which the run's first step finds, ends
-    /// it with a `RequirementsUnmet` failure too. An environment that
-    /// falls short after a cancel is raised, as when the cancel cuts
-    /// short the wait for a Pack that is still starting, ends the run
-    /// canceled instead. A run that is pending with nothing to
-    /// await, which means the Harness lost track of an effect, ends with
-    /// an `Internal` error. A run whose main chain waits on its inbox with
-    /// nothing else to run is not stalled: it waits for a
-    /// [`RunControl::send`] or a cancel.
-    ///
-    /// The report's `unread` holds the messages sent to the main chain
-    /// that the run never read, oldest first: the ones still in its inbox
-    /// when it ended, then the ones the Harness accepted and never
-    /// delivered, which for a run that ended before it started is every
-    /// message sent to it.
     ///
     /// # Errors
     /// Returns `RecorderFailed` when the recorder refuses a write. That is
@@ -221,35 +409,52 @@ impl Harness {
             control,
             ended: _ended,
         } = self;
-        let cancel = control.cancel_handle();
 
-        let (run_id, params) = begin(&setup)
+        let seed = RunSeed::from_bytes(rand::random());
+        let started_at = setup.timer.now();
+        let run_id = setup
+            .recorder
+            .begin_run(RunMeta {
+                seed,
+                flags: 0,
+                started_at,
+            })
             .await
             .map_err(|refusal| unrecorded(None, &refusal))?;
+        let params = RunParams::new(seed, started_at);
         let recorded = |refusal: Error| unrecorded(Some(run_id), &refusal);
 
         let selected = setup.selected_model.as_ref();
-        let model = match resolve_model(selected, &*setup.broker, cancel).await {
+        let resolving = pin!(current_model(selected, &*setup.broker));
+        let model = match select(control.cancel.canceled(), resolving).await {
+            Either::Left(((), _)) => Err(Error::canceled()),
+            Either::Right((resolved, _)) => resolved,
+        };
+        let model = match model {
             Ok(model) => model,
             Err(error) => {
-                return finish_early(&*setup.recorder, run_id, &control, error).await;
+                return finish_run(&*setup.recorder, run_id, control.sends.end(), Err(error))
+                    .await
+                    .map_err(recorded);
             }
         };
 
-        let Some((run, packs)) = prepare(&host, prompt, &setup, params, model, cancel).await else {
-            return finish_early(&*setup.recorder, run_id, &control, Error::canceled()).await;
+        let Some((run, packs)) =
+            prepare(&host, prompt, &setup, params, model, &control.cancel).await
+        else {
+            return finish_run(
+                &*setup.recorder,
+                run_id,
+                control.sends.end(),
+                Err(Error::canceled()),
+            )
+            .await
+            .map_err(recorded);
         };
 
-        let (result, unread) = drive(run, &setup, Arc::new(packs), run_id, &control).await;
-        let result = match result {
-            Err(refusal) if is_refusal(&refusal) => return Err(recorded(refusal)),
-            result => result,
-        };
-        Ok(RunReport {
-            run_id,
-            result,
-            unread,
-        })
+        drive(run, &setup, packs, run_id, &control)
+            .await
+            .map_err(recorded)
     }
 }
 
@@ -263,263 +468,86 @@ impl Drop for EndOnDrop {
     }
 }
 
-/// A handle that sends a run's main chain a message, drops the run's
-/// in-flight round, or cancels the run, from outside the future that
-/// drives it.
+/// The run's model from `broker`'s list: the one `selected` names, or the
+/// first listed when `selected` is `None`.
 ///
-/// [`send`](Self::send) hands the main chain a message and
-/// [`stop_round`](Self::stop_round) drops the work in flight, and the run
-/// goes on. [`cancel`](Self::cancel) ends the run.
-///
-/// The streaming callback of
-/// [`RunSetup::streaming`](crate::RunSetup::streaming) runs inside that
-/// future, so the callback must not call `send`, `stop_round`, or
-/// `cancel`. A Host calls them from its own code, outside the callback.
-///
-/// Cloning is cheap, and every clone controls the same run. Take one from
-/// [`Harness::control`](crate::Harness::control) before you call
-/// [`Harness::run`](crate::Harness::run), because `run` consumes the
-/// Harness.
-#[derive(Clone)]
-pub struct RunControl {
-    cancel: CancelHandle,
-    stop: Arc<StopSignal>,
-    sends: Arc<SendQueue>,
-}
-
-impl RunControl {
-    /// The control over a run whose Engine cancel flag is `cancel`, with
-    /// no stop raised and no message sent.
-    pub(crate) fn new(cancel: CancelHandle) -> Self {
-        Self {
-            cancel,
-            stop: Arc::default(),
-            sends: Arc::default(),
-        }
-    }
-
-    /// Sends `text` to the run's main-chain inbox and returns true, or
-    /// returns false, dropping the text, once the run has ended or its
-    /// Harness, or the future `Harness::run` returned, has been dropped.
-    /// Text sent before the run starts is delivered before its first step.
-    /// True means accepted, not read: text the run never reads comes back
-    /// on `RunReport::unread`.
-    ///
-    /// Once the run has started, the loop that drives it delivers each
-    /// message the next time it waits, oldest first, and it handles a stop
-    /// raised before a send first. So a Host that stops and then sends
-    /// always gets the stop: the round in flight is dropped, and the
-    /// message waits for the run's next read of its inbox instead of
-    /// steering that round.
-    #[must_use]
-    pub fn send(&self, text: String) -> bool {
-        self.sends.push(text)
-    }
-
-    /// Drops the effects in flight, except tool calls that survive stops,
-    /// and lets the run go on.
-    ///
-    /// A call survives a stop when its tool's info sets
-    /// `survives_stop`; for a tool only the model sees, that is the info
-    /// its section's render gave it. A chain waiting on its inbox has
-    /// nothing in flight, so a stop never reaches its wait.
-    /// Every other effect in flight is aborted and answered `Dropped`. The
-    /// run's cancel flag stays clear.
-    /// A `pcall` around a dropped call catches its canceled error.
-    /// Otherwise, the error ends the run canceled.
-    ///
-    /// A stop also drops the tool calls waiting for a slot, unstarted,
-    /// except those that survive stops, which start once a slot frees.
-    ///
-    /// A stop reaches only the effects in flight or waiting when the loop
-    /// that drives the run sees it. The loop looks for a stop while it
-    /// waits for an answer, before each step, and before it starts a
-    /// step's effects. It drops the effects the stop reaches, if any, then
-    /// lowers the stop.
-    ///
-    /// A message that arrives while a model round has no answer withdraws
-    /// the round, and the run reissues it with the message appended. A
-    /// stop the loop first sees after the step that reissued the round,
-    /// before the reissued round starts, drops that round too, unstarted:
-    /// it is the request the stop meant.
-    pub fn stop_round(&self) {
-        self.stop.raise();
-    }
-
-    /// Cancels the run.
-    ///
-    /// Every effect in flight, tool calls that survive stops included, is
-    /// answered `Dropped`, and the run ends canceled. Every tool call
-    /// waiting for a slot is answered `Dropped` too, unstarted. A cancel
-    /// raised before the run begins still gives the run a record, which
-    /// ends canceled before the run starts. Calling `cancel` more
-    /// than once is the same as calling it once.
-    pub fn cancel(&self) {
-        self.cancel.cancel();
-    }
-
-    /// The run's Engine cancel flag.
-    pub(crate) fn cancel_handle(&self) -> &CancelHandle {
-        &self.cancel
-    }
-
-    /// The run's stop signal.
-    pub(crate) fn stop_signal(&self) -> &Arc<StopSignal> {
-        &self.stop
-    }
-
-    /// The messages sent to the run that its effect loop has not
-    /// delivered yet.
-    pub(crate) fn send_queue(&self) -> &Arc<SendQueue> {
-        &self.sends
-    }
-}
-
-impl fmt::Debug for RunControl {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("RunControl")
-            .field("canceled", &self.cancel.is_canceled())
-            .field("stop_raised", &self.stop.raised.load(Ordering::SeqCst))
-            .field("sends", &self.sends)
-            .finish()
-    }
-}
-
-/// The messages a Host sent through [`RunControl::send`] that the run's
-/// effect loop has not delivered yet, oldest first, and whether the run
-/// has ended. Any thread can send, and the effect loop is the one taker.
-#[derive(Default)]
-pub(crate) struct SendQueue {
-    sends: Mutex<Sends>,
-    waker: AtomicWaker,
-}
-
-/// What a [`SendQueue`] guards.
-#[derive(Default)]
-struct Sends {
-    /// The messages accepted and not yet delivered, oldest first.
-    queued: Vec<String>,
-    /// The run has ended, so every send is refused.
-    ended: bool,
-}
-
-impl SendQueue {
-    /// Queues `text` and wakes the loop waiting on the queue, or refuses it
-    /// once the run has ended.
-    fn push(&self, text: String) -> bool {
-        {
-            let mut sends = self.lock();
-            if sends.ended {
-                return false;
-            }
-            sends.queued.push(text);
-        }
-        self.waker.wake();
-        true
-    }
-
-    /// Takes every queued message, oldest first, without waiting.
-    pub(crate) fn take(&self) -> Vec<String> {
-        std::mem::take(&mut self.lock().queued)
-    }
-
-    /// Ready with every queued message, oldest first, or registers `cx` to
-    /// be woken by the next send. The queue is read after the
-    /// registration, so a message sent between the two is never lost.
-    pub(crate) fn poll_sent(&self, cx: &mut Context<'_>) -> Poll<Vec<String>> {
-        self.waker.register(cx.waker());
-        let sent = self.take();
-        if sent.is_empty() {
-            Poll::Pending
-        } else {
-            Poll::Ready(sent)
-        }
-    }
-
-    /// Ends the queue as the run ends, so every later send is refused, and
-    /// returns the messages it accepted and never delivered, oldest first.
-    pub(crate) fn end(&self) -> Vec<String> {
-        let mut sends = self.lock();
-        sends.ended = true;
-        std::mem::take(&mut sends.queued)
-    }
-
-    fn lock(&self) -> MutexGuard<'_, Sends> {
-        // Every writer leaves the queue whole between its pushes and takes,
-        // so a poisoned lock still holds a usable value.
-        self.sends.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-}
-
-impl fmt::Debug for SendQueue {
-    /// Shows how many messages wait and whether the run has ended, never
-    /// their text.
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let sends = self.lock();
-        f.debug_struct("SendQueue")
-            .field("queued", &sends.queued.len())
-            .field("ended", &sends.ended)
-            .finish()
-    }
-}
-
-/// A stop raised from any thread and lowered by the run's effect loop once
-/// it has dropped what the stop reached.
-#[derive(Default)]
-pub(crate) struct StopSignal {
-    raised: AtomicBool,
-    waker: AtomicWaker,
-}
-
-impl StopSignal {
-    /// Raises the stop and wakes the loop waiting on it.
-    fn raise(&self) {
-        self.raised.store(true, Ordering::SeqCst);
-        self.waker.wake();
-    }
-
-    /// Whether a stop is raised.
-    pub(crate) fn is_raised(&self) -> bool {
-        self.raised.load(Ordering::SeqCst)
-    }
-
-    /// Ready while a stop is raised, or registers `cx` to be woken by the
-    /// next one. The flag is checked again after the registration, so a
-    /// stop raised between the two is never lost.
-    pub(crate) fn poll_raised(&self, cx: &mut Context<'_>) -> Poll<()> {
-        if self.is_raised() {
-            return Poll::Ready(());
-        }
-        self.waker.register(cx.waker());
-        if self.is_raised() {
-            Poll::Ready(())
-        } else {
-            Poll::Pending
-        }
-    }
-
-    /// Lowers the stop. A stop raised while the loop was dropping what an
-    /// earlier one reached is lowered with it, since nothing it could
-    /// reach is left in flight.
-    pub(crate) fn lower(&self) {
-        self.raised.store(false, Ordering::SeqCst);
-    }
-}
-
-/// Resolves the run's model, the one `selected` names, through `broker`,
-/// or returns the error that ends the run instead: the cancel when
-/// `cancel` fires first, and the lookup's failure when the broker's list
-/// cannot be fetched or lacks the selection.
-async fn resolve_model(
+/// The model is `None` only when there is no selection and the broker
+/// lists no model; the prompt's declared roles then stay unbound. A failed
+/// listing or a selection absent from the list is a reported failure, never
+/// a fabricated fallback model info.
+pub(crate) async fn current_model(
     selected: Option<&ModelId>,
     broker: &dyn InferenceBroker,
-    cancel: &CancelHandle,
 ) -> Result<Option<ModelInfo>, Error> {
-    let resolving = pin!(current_model(selected, broker));
-    // The cancel arm is polled first, so a cancel raised before the run,
-    // or before a listing that is ready at once, wins.
-    match select(cancel.canceled(), resolving).await {
-        Either::Left(((), _)) => Err(Error::canceled()),
-        Either::Right((resolved, _)) => resolved,
-    }
+    let listed = AssertUnwindSafe(async { broker.models().await })
+        .catch_unwind()
+        .await;
+    let catalog = match listed {
+        Ok(result) => result.map_err(|mut error| {
+            error.message = format!("the model catalog could not be fetched: {}", error.message);
+            error
+        })?,
+        Err(panic) => {
+            tracing::error!(
+                panic = panic_message(&*panic),
+                "inference broker panicked while listing models"
+            );
+            return Err(Error::new(
+                ErrorCode::Internal,
+                "the model catalog could not be fetched: the inference broker panicked",
+                ErrorCode::Internal.prose(),
+            ));
+        }
+    };
+    let Some(selected) = selected else {
+        return Ok(catalog.models().first().cloned());
+    };
+    catalog.get(selected).cloned().map(Some).ok_or_else(|| {
+        let label = format!("{}/{}", selected.server(), selected.name());
+        let code = ErrorCode::RequirementsUnmet;
+        let mut error = Error::new(
+            code,
+            format!("the selected model `{label}` is absent from the fetched catalog"),
+            code.prose(),
+        );
+        error.facts.insert(ErrorFact::Name, label.into());
+        error.facts.insert(ErrorFact::Reason, "model_absent".into());
+        error
+    })
 }
+
+/// Makes the run's Packs from `host.packs` and snapshots them once each
+/// is ready, and builds the `Run` over `params` under `setup.limits`.
+///
+/// Returns `None` when `cancel` fires before or during the ready wait so
+/// the Harness ends the run canceled before starting the Engine.
+async fn prepare(
+    host: &Host,
+    prompt: Arc<Prompt>,
+    setup: &RunSetup,
+    params: RunParams,
+    model: Option<ModelInfo>,
+    cancel: &CancelHandle,
+) -> Option<(Run, RunPacks)> {
+    let mut packs = host.packs.snapshot(&prompt, setup.has_user, cancel).await?;
+    let params = params
+        .with_cancel(cancel.clone())
+        .with_limits(setup.limits)
+        .with_vfs(setup.vfs.clone())
+        .with_tools(std::mem::take(&mut packs.catalog))
+        .with_packs(std::mem::take(&mut packs.roster))
+        .with_preludes(std::mem::take(&mut packs.preludes))
+        .with_models(
+            model
+                .into_iter()
+                .map(|model| (ModelRole::Default, model))
+                .collect(),
+        );
+
+    let run = Run::new(prompt, &setup.args, params);
+    Some((run, packs))
+}
+
+#[cfg(test)]
+#[path = "harness-tests.rs"]
+mod tests;

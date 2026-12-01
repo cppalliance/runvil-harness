@@ -111,7 +111,7 @@ fn the_summarizing_compactor_lets_the_retried_round_succeed_under_a_cap_of_one()
         .messages
         .iter()
         .filter(|message| message.role() == Role::User)
-        .map(crate::model::Message::content)
+        .map(runvil_model_client::client::Message::content)
         .collect();
     assert_eq!(
         users,

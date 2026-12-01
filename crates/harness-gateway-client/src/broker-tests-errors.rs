@@ -6,7 +6,7 @@
 
 use std::num::NonZeroU32;
 
-use crate::config::{GatewayEndpoint, SecretString};
+use crate::{GatewayEndpoint, SecretString};
 use axum::http::StatusCode;
 use axum::routing::post;
 use gateway_client::Gateway;
@@ -19,7 +19,7 @@ use runvil::{Error, ErrorCode, ErrorFact};
 use serde_json::{Value, json};
 
 use super::GatewayBroker;
-use crate::convert::IntoEngine;
+use crate::convert::into_error;
 use crate::test_support::{content_chunk, serve, sse_app, sse_body};
 
 /// A binding for the round; the broker runs the round under the effect's
@@ -152,7 +152,7 @@ fn a_missing_gateway_url_maps_to_the_reason_and_name_facts() {
         "HARNESS_TEST_UNSET_GATEWAY_KEY",
     )
     .expect_err("the variable is not set");
-    let error = wire.into_engine();
+    let error = into_error(wire);
     assert_eq!(error.code, ErrorCode::InvalidValue, "{error:?}");
     assert_eq!(
         error.facts.get(&ErrorFact::Reason),

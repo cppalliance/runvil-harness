@@ -12,9 +12,9 @@ use runvil_types::packs::PackId;
 
 use super::*;
 use crate::execute::tests::preludes::prelude;
-use crate::lua::RosterEntry;
-use crate::model::{ModelRole, ThinkingMode};
 use crate::test_support::scenario::test_model_with;
+use runvil_lua::RosterEntry;
+use runvil_types::models::{ModelRole, ThinkingMode};
 
 /// Lua that returns which of the globals `x_loaded`, `y_loaded`, and
 /// `both_loaded` the section has, each as its value or `nil`.

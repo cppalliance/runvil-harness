@@ -65,31 +65,19 @@ impl GlobalName {
     /// reason it is invalid, so each id type built on a name can name
     /// itself in its own error.
     pub(crate) fn validate(s: &str) -> Result<GlobalName, &'static str> {
-        let segments: Vec<&str> = s.split('/').collect();
-        for segment in &segments {
-            validate_segment(segment)?;
-        }
-        Ok(GlobalName {
-            segments: segments.iter().map(|s| (*s).to_owned()).collect(),
-        })
-    }
-
-    /// Builds a one-segment name from a segment already validated as part
-    /// of another name.
-    pub(crate) fn from_validated_segment(segment: &str) -> GlobalName {
-        GlobalName {
-            segments: vec![segment.to_owned()],
-        }
+        let segments = s
+            .split('/')
+            .map(|segment| {
+                validate_segment(segment)?;
+                Ok(segment.to_owned())
+            })
+            .collect::<Result<Vec<String>, &'static str>>()?;
+        Ok(GlobalName { segments })
     }
 
     /// Returns the segments (one or more by construction).
     pub(crate) fn segments(&self) -> &[String] {
         &self.segments
-    }
-
-    /// Returns the first segment, which every name has.
-    pub(crate) fn first(&self) -> &str {
-        &self.segments[0]
     }
 }
 

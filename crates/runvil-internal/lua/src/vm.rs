@@ -1,45 +1,46 @@
-//! The per-section Lua VM: its construction, the typestate that orders
-//! Engine injection before every later step, and the section's one
-//! `messages` list it creates. Injection is in `inject`, the later
-//! installs in `install`, block coroutines in `run`, and state reads in
-//! `state`.
-
-mod inject;
-mod install;
-mod run;
-mod state;
+//! The per-section Lua VM: its construction, Engine injection, global and
+//! shim installation, block coroutines, and state reads.
 
 use std::num::NonZeroU32;
-use std::sync::atomic::{AtomicBool, AtomicU32};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
-use mlua::{Function, Lua, LuaOptions, StdLib, Table};
+use mlua::thread::ThreadStatus;
+use mlua::{Function, Lua, LuaOptions, LuaSerdeExt, MultiValue, StdLib, Table, Thread, Value};
 use runvil_model_client::model::{ModelBinding, ModelSet};
 use runvil_types::emitter::Emitter;
+use runvil_types::error::{ErrorCode, place};
 use runvil_types::event_lifecycle;
+use runvil_types::packs::PackId;
+use runvil_types::tools::{ToolId, ToolInfo};
 use runvil_types::untrusted::GuardNonce;
 use serde_json::Value as Json;
 
-use crate::adhoc::AdhocTools;
-use crate::bindings::ToolSet;
-use crate::engine_globals::install_untrusted;
-use crate::error::{self, Error, Result};
-use crate::hardening::{CancelHook, harden, install_cancel_hook};
-use crate::messages::MessageList;
-use crate::program::LuaProgram;
-use crate::scope::Offers;
+use crate::bindings::{
+    AdhocTools, OFFERS_POISONED, OfferMode, OfferTarget, OfferedTool, Offers, ToolBinding,
+    ToolCallCounts, ToolSet,
+};
+use crate::compactors::install_compactors;
+use crate::coro::{StashedFailure, block_guard, install_shims, take_failure};
+use crate::error::{self, Error, Result, authored_at, prompt_file, set_call_line};
+use crate::globals::{
+    SYS_LIVE_POISONED, check_sys_object, install_args, install_log, install_untrusted, seal_sys,
+};
+use crate::hardening::{CancelHook, harden, install_cancel_hook, set_global_function};
+use crate::messages::{MessageList, install_messages};
+use crate::models::{SELECTION_POISONED, install_models};
+use crate::packs::is_adhoc;
+use crate::program::{LuaProgram, ran_off_marker};
+use crate::prose::ProseState;
+use crate::protocol::{Answer, Request, Retained, YieldParse, render_envelope};
+use crate::section::{
+    Library, LibraryKey, LuaBlockResult, SectionRead, block_result, resolve_section_target,
+};
+use crate::tools::{install_tool_call_counts as install_tool_call_counts_impl, install_tools};
+use crate::var::{guarded_var, var_to_json};
 use crate::walk_budget::{DEFAULT_LUA_MEMORY_BYTES, HeapCeiling};
 
-pub use inject::InjectFailure;
-pub use run::CoroStep;
-pub use state::{current_catalog_packs, current_dynamic_set, current_static_set};
-
-/// How many Lua values a new VM holds at once and then lets go of. That
-/// takes the stack `mlua` keeps such values in from 17 slots to 68. The
-/// build of a VM holds 32 at once, and one more for each table inside
-/// `args` and `var`. A Pack prelude holds more: one for each table it
-/// makes a global, one for its environment while that lives, and what
-/// its code holds while it loads.
+/// How many Lua values a new VM holds at once and then lets go of.
 const HELD_AT_ONCE: usize = 64;
 
 /// A `jump` the running chunk recorded: the target's section path, and the
@@ -66,88 +67,64 @@ pub struct Injected {
     selection: Arc<Mutex<Option<ModelBinding>>>,
 }
 
+/// A refused Engine injection: the error, beside the uninjected VM it was
+/// refused on, which the caller tears down at its own boundary.
+#[derive(Debug)]
+pub struct InjectFailure {
+    vm: Box<SectionVm<Uninjected>>,
+    error: Box<Error>,
+}
+
+impl InjectFailure {
+    /// Why the injection failed.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn error(&self) -> &Error {
+        &self.error
+    }
+
+    /// Tears the refused VM down under `section` and returns why the
+    /// injection failed.
+    #[must_use]
+    pub fn teardown(self, emitter: &Emitter, section: &str) -> Error {
+        self.vm.teardown(emitter, section);
+        *self.error
+    }
+}
+
+/// One step of a Lua block running on a coroutine.
+#[derive(Debug)]
+pub enum CoroStep {
+    /// The coroutine suspended on a shim yield; the yielded values are
+    /// the request table.
+    Yielded(Thread, MultiValue),
+    /// The coroutine ended without failing: the block ran off its end,
+    /// executed a `return`, or jumped. A recorded jump wins over the
+    /// chunk's own error.
+    Done(LuaBlockResult),
+}
+
 /// One hardened, isolated Lua VM for a section's complete lifecycle.
-///
-/// The VM owns one Lua environment from construction until drop. Construction
-/// hardens the sandbox and installs `untrusted`, giving a
-/// [`SectionVm<Uninjected>`]; the caller applies the run's limits and then
-/// injects the Engine values, which consumes it and gives the injected VM.
-/// Only an injected VM installs the persistent Engine globals, the control
-/// globals, and `require`, and walks the section's blocks with
-/// [`start_block_coro`](Self::start_block_coro), so no step runs before
-/// injection and injection runs once. A single instruction hook covers every
-/// program run by this VM, on the main state and on every block coroutine,
-/// so cancellation reaches any chunk.
-///
-/// The underlying [`Lua`] is reachable through `lua`, on the injected VM
-/// only, for the section setup's installers and the driver's yield
-/// parsing; hardening, Engine injection, the cancel hook, and
-/// report delivery stay on the VM's own path. Each section must receive a
-/// new instance; dropping it destroys all Lua memory belonging to that
-/// section. Once Lua allocation succeeds, construction failures cross the
-/// same explicit observed teardown boundary as later lifecycle failures.
 #[derive(Debug)]
 pub struct SectionVm<S = Injected> {
     lua: Lua,
-    /// The tool set of the prompt the chain runs: the Packs that prompt
-    /// declares, the run's roster, and the run catalog. Shared by that
-    /// prompt's section VMs, not snapshotted; nothing writes it during a run.
     pub(crate) tool_set: Arc<ToolSet>,
-    /// The model set of the prompt the chain runs: the five filled roles,
-    /// built once for that prompt and never written during the run.
     pub(crate) bound_models: Arc<ModelSet>,
-    /// The section's offers, read by the executor's scope path.
     offers: Arc<Mutex<Offers>>,
-    /// Set by Lua `jump` before it aborts the current chunk.
     jump_slot: Arc<Mutex<Option<Jump>>>,
-    /// How many adhoc tool handlers are running on this VM; `jump` refuses
-    /// while it is above zero.
     adhoc_handler_depth: Arc<AtomicU32>,
-    /// Set while a `models.loop` call runs on this VM.
     loop_running: Arc<AtomicBool>,
-    /// How many libraries `require` is loading on this VM; `jump` refuses
-    /// while it is above zero.
     library_load_depth: Arc<AtomicU32>,
-    /// The blocks of every library `require` loaded into this VM: a block
-    /// failure maps through them as well as through the started block, so
-    /// library code reports its own location and prompt line.
     library_programs: Arc<Mutex<Vec<LuaProgram>>>,
-    /// The section blocks started on this VM so a failure raised inside a
-    /// helper defined in an earlier block of the same section still maps to
-    /// that earlier block's location and prompt line.
     block_programs: Mutex<Vec<LuaProgram>>,
-    /// The adhoc tools `tools.adhoc` defined.
     adhoc_tools: AdhocTools,
-    /// The VM's cancellation hook, shared with every block coroutine's hook
-    /// (hooks are per-coroutine in PUC Lua).
     cancel_hook: CancelHook,
-    /// The section's one conversation, served as the `messages` global.
     messages: MessageList,
-    /// The lifecycle stage: [`Uninjected`] or [`Injected`].
     state: S,
 }
 
 impl SectionVm<Uninjected> {
     /// Creates a hardened section VM.
-    ///
-    /// Construction installs only the sandbox (the `_G` guard included),
-    /// the deterministic `pairs`/`next` walk, the default resource
-    /// ceilings, the instruction hook, and `untrusted` (wrapping under the
-    /// run's `nonce`). Everything else - the run's
-    /// limits, the Engine values, the persistent Engine globals, the control
-    /// globals, and `require` - is a separate explicit step the caller
-    /// drives in that order (see the type-level docs). Construction and
-    /// teardown report through the emitter the caller hands each step; the
-    /// persistent globals that `install_engine_globals` and
-    /// `install_require` install keep clones of theirs.
-    ///
-    /// The VM shares an empty tool and model set, so the validating
-    /// `tools.offer` installed by
-    /// [`inject_values`](Self::inject_values) refuses
-    /// every id.
-    ///
-    /// # Errors
-    /// Returns a `LuaRuntime` failure if the VM cannot be built or hardened.
     pub(crate) fn new(nonce: &GuardNonce, emitter: &Emitter, section: &str) -> Result<Self> {
         let lua = Lua::new_with(
             StdLib::STRING | StdLib::TABLE | StdLib::MATH | StdLib::UTF8,
@@ -156,17 +133,9 @@ impl SectionVm<Uninjected> {
         .map_err(error::make_lua_error)?;
         #[cfg(any(test, feature = "test-support"))]
         crate::test_support::count_live_vm(&lua);
-        // Bound the VM heap by default; `apply_lua_limits` may tighten or relax
-        // it to the caller's `RunLimits`. The default covers construction
-        // and any VM that never applies limits.
         lua.set_memory_limit(DEFAULT_LUA_MEMORY_BYTES)
             .map_err(error::make_lua_error)?;
         lua.set_app_data(HeapCeiling(DEFAULT_LUA_MEMORY_BYTES));
-        // `mlua` 0.12.0 keeps each Lua value that Rust holds in a slot of a
-        // stack of its own, and panics when the memory limit refuses the
-        // growth of that stack: https://github.com/mlua-rs/mlua/issues/733.
-        // The stack keeps the size it grew to, so it grows here, while the
-        // VM is far below its limit.
         drop((0..HELD_AT_ONCE).map(|_| lua.globals()).collect::<Vec<_>>());
         let mut vm = Self {
             lua,
@@ -184,26 +153,22 @@ impl SectionVm<Uninjected> {
             messages: MessageList::default(),
             state: Uninjected,
         };
-        if let Err(error) = harden(&vm.lua) {
-            return vm.construction_failed(error, emitter, section);
-        }
-        if let Err(error) = install_untrusted(&vm.lua, nonce) {
-            return vm.construction_failed(error, emitter, section);
+        if let Err(error) = harden(&vm.lua).and_then(|()| install_untrusted(&vm.lua, nonce)) {
+            vm.teardown(emitter, section);
+            return Err(error);
         }
         match install_cancel_hook(&vm.lua) {
             Ok(hook) => vm.cancel_hook = hook,
-            Err(error) => return vm.construction_failed(error, emitter, section),
+            Err(error) => {
+                vm.teardown(emitter, section);
+                return Err(error);
+            }
         }
         Ok(vm)
     }
 
     /// Creates a section VM sharing the tool set and the model set of the
     /// prompt the chain runs.
-    ///
-    /// The sets are that prompt's own handles, not snapshots: the run catalog
-    /// and the filled roles back the validating `tools`/`models` tables that
-    /// [`inject_values`](Self::inject_values) installs.
-    /// Nothing writes either set during a run.
     ///
     /// # Errors
     /// Returns a `LuaRuntime` failure if the VM cannot be built or hardened.
@@ -229,12 +194,6 @@ impl SectionVm<Uninjected> {
 
     /// Applies the run's Lua resource limits to this VM.
     ///
-    /// Sets the heap ceiling (`lua_memory_bytes`) and records it for the
-    /// conversion walk budget. Called by the executor right after
-    /// construction, ahead of the Pack preludes and every block, so they
-    /// spend the run's limit rather than the default `SectionVm::new`
-    /// installs.
-    ///
     /// # Errors
     /// Returns a `LuaRuntime` failure if the underlying VM rejects the memory
     /// limit.
@@ -249,11 +208,6 @@ impl SectionVm<Uninjected> {
     /// Seeds this VM's `math.random` generator with `seed`, the two
     /// integers `math.randomseed` takes.
     ///
-    /// A VM is built with a fixed seed, so its draws repeat from one VM to
-    /// the next until this gives it its own. The executor calls it right
-    /// after construction with the seed derived from the run's seed and
-    /// the section entry's id, ahead of the Pack preludes and every block.
-    ///
     /// # Errors
     /// Returns a `LuaRuntime` failure if the VM rejects the seed.
     pub fn seed_random(&self, [n1, n2]: [i64; 2]) -> Result<()> {
@@ -265,9 +219,89 @@ impl SectionVm<Uninjected> {
             .map_err(error::make_lua_error)
     }
 
-    fn construction_failed(self, error: Error, emitter: &Emitter, section: &str) -> Result<Self> {
-        self.teardown(emitter, section);
-        Err(error)
+    /// Installs Engine values while seeding `var` from an earlier VM, and
+    /// gives back the injected VM.
+    ///
+    /// # Errors
+    /// Returns the [`InjectFailure`] holding the bridging failure if Engine
+    /// values cannot be bridged, or holding an `Internal` failure if `args`,
+    /// `sys`, or the `var` seed is not a JSON object.
+    pub fn inject_values(
+        self,
+        args: &Json,
+        sys: &Json,
+        initial_var: Option<&Json>,
+        selection: &Arc<Mutex<Option<ModelBinding>>>,
+    ) -> std::result::Result<SectionVm, InjectFailure> {
+        let sys_live = Arc::new(Mutex::new(sys.clone()));
+        let installed = (|| -> Result<()> {
+            let globals = self.lua.globals();
+            install_args(&self.lua, args)?;
+            let sys_table = seal_sys(&self.lua, &sys_live)?;
+            globals
+                .raw_set("sys", sys_table)
+                .map_err(error::make_lua_error)?;
+            let var = guarded_var(&self.lua, initial_var)?;
+            globals.raw_set("var", var).map_err(error::make_lua_error)?;
+            install_tools(
+                &self.lua,
+                &globals,
+                &self.tool_set,
+                &self.offers,
+                &self.adhoc_tools,
+                &self.messages,
+            )?;
+            install_models(
+                &self.lua,
+                &globals,
+                &self.bound_models,
+                selection,
+                &sys_live,
+            )?;
+            install_messages(&self.lua, &self.messages)?;
+            install_compactors(&self.lua, &globals, &self.messages)
+        })();
+        if let Err(error) = installed {
+            return Err(InjectFailure {
+                vm: Box::new(self),
+                error: Box::new(error),
+            });
+        }
+        let SectionVm {
+            lua,
+            tool_set,
+            bound_models,
+            offers,
+            jump_slot,
+            adhoc_handler_depth,
+            loop_running,
+            library_load_depth,
+            library_programs,
+            block_programs,
+            adhoc_tools,
+            cancel_hook,
+            messages,
+            state: Uninjected,
+        } = self;
+        Ok(SectionVm {
+            lua,
+            tool_set,
+            bound_models,
+            offers,
+            jump_slot,
+            adhoc_handler_depth,
+            loop_running,
+            library_load_depth,
+            library_programs,
+            block_programs,
+            adhoc_tools,
+            cancel_hook,
+            messages,
+            state: Injected {
+                sys_live,
+                selection: Arc::clone(selection),
+            },
+        })
     }
 
     /// Borrows the inner Lua state before injection, for the test that
@@ -334,6 +368,622 @@ impl SectionVm {
     pub fn call_line(&self) -> Option<NonZeroU32> {
         crate::error::call_line(&self.lua)
     }
+
+    /// Installs `log`, `json`, and `markdown` as persistent globals for the
+    /// section's whole lifecycle.
+    ///
+    /// # Errors
+    /// Returns a `LuaRuntime` failure if the globals cannot be installed.
+    pub fn install_engine_globals(&self, emitter: &Emitter, section: &str) -> Result<()> {
+        install_log(&self.lua, emitter, section)?;
+        crate::json::install(&self.lua)?;
+        crate::markdown::install(&self.lua)
+    }
+
+    /// Installs `call`, `jump`, and the `prompt` reads (`prompt.section`
+    /// and `prompt.section_or`) as persistent globals for the section's
+    /// whole lifecycle.
+    #[cfg(test)]
+    pub(crate) fn install_test_control_globals<E, R>(&self, call_callback: E, read: R) -> Result<()>
+    where
+        E: Fn(Value, Value, Json) -> std::result::Result<String, Error> + Send + 'static,
+        R: Fn(String, Option<LibraryKey>) -> std::result::Result<SectionRead, Error>
+            + Send
+            + Sync
+            + 'static,
+    {
+        let globals = self.lua.globals();
+        let call_fn = self
+            .lua
+            .create_function(move |lua, (target, args): (Value, Value)| {
+                let var = var_to_json(lua).map_err(mlua::Error::external)?;
+                call_callback(target, args, var).map_err(mlua::Error::external)
+            })
+            .map_err(error::make_lua_error)?;
+        set_global_function(&self.lua, "call", &call_fn).map_err(error::make_lua_error)?;
+        self.install_jump_global()?;
+        crate::markdown::install_prompt_reads(&self.lua, &globals, read)
+    }
+
+    /// Installs the control surface: `jump` and the `prompt` reads as Rust
+    /// callbacks (none suspends).
+    ///
+    /// # Errors
+    /// Returns a `LuaRuntime` failure if any global cannot be installed.
+    pub fn install_control_globals<R, E>(&self, read: R) -> Result<()>
+    where
+        R: Fn(String, Option<LibraryKey>) -> std::result::Result<SectionRead, E>
+            + Send
+            + Sync
+            + 'static,
+        E: std::error::Error + Send + Sync + 'static,
+    {
+        self.install_jump_global()?;
+        crate::markdown::install_prompt_reads(&self.lua, &self.lua.globals(), read)
+    }
+
+    /// Installs the coroutine yield shims.
+    ///
+    /// # Errors
+    /// Returns a `LuaRuntime` failure if the shim install fails.
+    pub fn install_coro_shims(&mut self, max_tool_iterations: usize) -> Result<()> {
+        install_shims(
+            &self.lua,
+            max_tool_iterations,
+            &self.state.selection,
+            &self.adhoc_handler_depth,
+            &self.loop_running,
+            &self.cancel_hook,
+        )
+    }
+
+    /// Installs Runvil's `require` as a persistent global.
+    ///
+    /// # Errors
+    /// Returns a `LuaRuntime` failure if the loader cannot install.
+    pub fn install_require<R, L, E, P>(
+        &self,
+        resolver: R,
+        loader: L,
+        render: P,
+        emitter: &Emitter,
+        section: &str,
+    ) -> Result<()>
+    where
+        R: Fn(String) -> std::result::Result<(LibraryKey, String), E> + Send + Sync + 'static,
+        L: Fn(&LibraryKey) -> std::result::Result<Library, E> + Send + Sync + 'static,
+        E: std::error::Error + Send + Sync + 'static,
+        P: Fn(&str, Option<NonZeroU32>, ProseState<'_>) -> mlua::Result<String>
+            + Send
+            + Sync
+            + 'static,
+    {
+        crate::require::install(
+            &self.lua,
+            resolver,
+            loader,
+            render,
+            emitter,
+            section,
+            &self.library_load_depth,
+            &self.state.sys_live,
+            &self.library_programs,
+        )
+    }
+
+    fn install_jump_global(&self) -> Result<()> {
+        let jump_slot = Arc::clone(&self.jump_slot);
+        let adhoc_handler_depth = Arc::clone(&self.adhoc_handler_depth);
+        let library_load_depth = Arc::clone(&self.library_load_depth);
+        let jump_fn = self
+            .lua
+            .create_function(move |lua, target: Value| -> mlua::Result<()> {
+                if adhoc_handler_depth.load(Ordering::Relaxed) > 0 {
+                    return Err(mlua::Error::external(
+                        "jump is unavailable inside an adhoc tool handler: return a value from \
+                         the handler and call jump from the block after the tool call returns",
+                    ));
+                }
+                if library_load_depth.load(Ordering::Relaxed) > 0 {
+                    return Err(mlua::Error::external(
+                        "jump is unavailable while a library loads: return a value from the \
+                         library and call jump from the section after require returns",
+                    ));
+                }
+                let path = resolve_section_target(target)?;
+                let line = error::author_line(lua);
+                let mut slot = jump_slot.lock().map_err(|_| {
+                    mlua::Error::external(error::make_internal_error(JUMP_SLOT_POISONED))
+                })?;
+                *slot = Some((path, line));
+                Err(mlua::Error::external("jump transfer"))
+            })
+            .map_err(error::make_lua_error)?;
+        set_global_function(&self.lua, "jump", &jump_fn).map_err(error::make_lua_error)
+    }
+
+    /// Updates the live `sys` metadata in place at the section entry's first
+    /// tool call, exposing `sys.model` through the existing `_G.sys` proxy.
+    ///
+    /// # Errors
+    /// Returns an `Internal` failure if `sys` is not a JSON object or the live
+    /// slot is poisoned.
+    pub fn re_seal_sys(&self, sys: &Json) -> Result<()> {
+        check_sys_object(sys)?;
+        let mut live = self
+            .state
+            .sys_live
+            .lock()
+            .map_err(|_| error::make_internal_error(SYS_LIVE_POISONED))?;
+        *live = sys.clone();
+        Ok(())
+    }
+
+    /// Installs the pending Markdown buffer as this VM's fresh read-only
+    /// lazy `prose` global, replacing any previous pair's render.
+    ///
+    /// # Errors
+    /// Returns a `LuaRuntime` failure if the read cannot be built or the `_G` guard
+    /// cannot record it.
+    pub fn install_lazy_prose<F>(&self, render: F) -> Result<()>
+    where
+        F: Fn(ProseState<'_>) -> mlua::Result<String> + Send + Sync + 'static,
+    {
+        crate::prose::swap(&self.lua, &self.state.sys_live, render).map(drop)
+    }
+
+    /// Takes any recorded jump: its target and the prompt line of the
+    /// `jump` call, propagating a poisoned jump-slot lock.
+    pub(crate) fn take_jump(&self) -> Result<Option<Jump>> {
+        let mut slot = self
+            .jump_slot
+            .lock()
+            .map_err(|_| error::make_internal_error(JUMP_SLOT_POISONED))?;
+        Ok(slot.take())
+    }
+
+    /// Starts one Lua block as a coroutine on this VM and resumes it to its
+    /// first yield or its end.
+    ///
+    /// # Errors
+    /// Returns an `Internal` failure if the jump slot is poisoned, or a
+    /// `LuaRuntime` failure if the program cannot load, the shim install
+    /// never ran on this VM, or the thread cannot be created or hooked; a
+    /// block failure returns the mapped runtime error.
+    pub fn start_block_coro(&self, program: &LuaProgram) -> Result<CoroStep> {
+        error::catch_lua_panic(|| {
+            let _ = self.take_jump()?;
+            set_call_line(&self.lua, None);
+            {
+                let mut started = self.block_programs.lock().map_err(|_| {
+                    error::make_internal_error("started section block programs were poisoned")
+                })?;
+                if !started
+                    .iter()
+                    .any(|existing| existing.source_line() == program.source_line())
+                {
+                    started.push(program.clone());
+                }
+            }
+            let function = program.load(&self.lua)?;
+            let guard = block_guard(&self.lua)?;
+            let thread = self
+                .lua
+                .create_thread(guard)
+                .map_err(error::make_lua_error)?;
+            self.cancel_hook.install_on_thread(&thread)?;
+            let result = thread.resume::<MultiValue>((function, ran_off_marker()));
+            match self.step_block_coro(program, thread, result)? {
+                Ok(step) => Ok(step),
+                Err(error) => {
+                    let stashed = take_failure(&self.lua)?;
+                    let mapped =
+                        self.map_chunk_failure(program, &stashed.restore_traceback(&error));
+                    Err(kept_failure(stashed, mapped))
+                }
+            }
+        })
+    }
+
+    /// Resumes a suspended block coroutine with the driver's answer values.
+    ///
+    /// # Errors
+    /// Same contract as [`start_block_coro`](Self::start_block_coro).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn resume_block_coro(
+        &self,
+        program: &LuaProgram,
+        thread: &Thread,
+        args: impl mlua::IntoLuaMulti,
+    ) -> Result<CoroStep> {
+        error::catch_lua_panic(|| {
+            let result = thread.resume::<MultiValue>(args);
+            match self.step_block_coro(program, thread.clone(), result)? {
+                Ok(step) => Ok(step),
+                Err(error) => {
+                    let stashed = take_failure(&self.lua)?;
+                    let mapped =
+                        self.map_chunk_failure(program, &stashed.restore_traceback(&error));
+                    Err(kept_failure(stashed, mapped))
+                }
+            }
+        })
+    }
+
+    /// Validates a suspended block coroutine's yielded values into the
+    /// boundary outcome.
+    #[must_use]
+    pub fn request_from_yield(&self, values: &MultiValue) -> YieldParse {
+        Request::from_yield(&self.lua, values.iter().next().unwrap_or(&Value::Nil))
+    }
+
+    /// Resumes a suspended block coroutine with the driver's answer.
+    ///
+    /// # Errors
+    /// Same contract as [`start_block_coro`](Self::start_block_coro), plus
+    /// a `LuaRuntime` failure if the envelope cannot be rendered on this VM.
+    pub fn resume_block_coro_answer(
+        &self,
+        program: &LuaProgram,
+        thread: &Thread,
+        answer: std::result::Result<Answer, Error>,
+    ) -> Result<CoroStep> {
+        error::catch_lua_panic(|| {
+            let (envelope, retained) =
+                render_envelope(&self.lua, answer).map_err(error::make_lua_error)?;
+            let result = thread.resume::<MultiValue>(envelope);
+            match self.step_block_coro(program, thread.clone(), result)? {
+                Ok(step) => Ok(step),
+                Err(error) => Err(self.answered_block_failure(program, &error, retained)),
+            }
+        })
+    }
+
+    fn step_block_coro(
+        &self,
+        program: &LuaProgram,
+        thread: Thread,
+        result: mlua::Result<MultiValue>,
+    ) -> Result<std::result::Result<CoroStep, mlua::Error>> {
+        match result {
+            Ok(values) if thread.status() == ThreadStatus::Resumable => {
+                Ok(Ok(CoroStep::Yielded(thread, values)))
+            }
+            result => {
+                if let Some((path, line)) = self.take_jump()? {
+                    return Ok(Ok(CoroStep::Done(LuaBlockResult::Jump(path, line))));
+                }
+                match result {
+                    Ok(returned) => match block_result(returned) {
+                        Ok(done) => Ok(Ok(CoroStep::Done(done))),
+                        Err(error) => Err(authored_at(
+                            error,
+                            &prompt_file(&self.lua),
+                            Some(program.source_line()),
+                            None,
+                        )),
+                    },
+                    Err(error) => Ok(Err(error)),
+                }
+            }
+        }
+    }
+
+    fn answered_block_failure(
+        &self,
+        program: &LuaProgram,
+        error: &mlua::Error,
+        retained: Option<Retained>,
+    ) -> Error {
+        let stashed = match take_failure(&self.lua) {
+            Ok(stashed) => stashed,
+            Err(failure) => return failure,
+        };
+        let mapped = self.map_chunk_failure(program, &stashed.restore_traceback(error));
+        if !is_fatal(&mapped)
+            && let Some(retained) = retained
+            && stashed.raised_table_is(&retained.table)
+        {
+            return placed_like(retained.error, &mapped);
+        }
+        kept_failure(stashed, mapped)
+    }
+
+    /// Maps one chunk's Lua failure to its typed outcome.
+    pub(crate) fn map_chunk_failure(&self, program: &LuaProgram, error: &mlua::Error) -> Error {
+        if self.cancel_hook.is_canceled() {
+            return Error::canceled();
+        }
+        let Ok(blocks) = self.block_programs.lock() else {
+            return error::make_internal_error("started section block programs were poisoned");
+        };
+        let Ok(libraries) = self.library_programs.lock() else {
+            return error::make_internal_error("require's loaded library programs were poisoned");
+        };
+        program.map_runtime_error_among(error, &[&blocks, &libraries], &prompt_file(&self.lua))
+    }
+
+    /// Returns the current `var` table as JSON, read from the hidden data
+    /// table behind the guarded proxy.
+    ///
+    /// # Errors
+    /// Returns a `LuaRuntime` failure if the author reassigned the `var`
+    /// global, or if `var` cannot be represented as JSON.
+    pub fn var(&self) -> Result<Json> {
+        var_to_json(&self.lua)
+    }
+
+    /// Sets a global in the VM to the Lua form of a JSON value, overwriting
+    /// any existing value.
+    ///
+    /// # Errors
+    /// Returns a `LuaRuntime` failure if the value cannot convert or the global
+    /// cannot be set.
+    pub fn set_global_json(&self, name: &str, value: &Json) -> Result<()> {
+        let value = self.lua.to_value(value).map_err(error::make_lua_error)?;
+        self.lua
+            .globals()
+            .raw_set(name, value)
+            .map_err(error::make_lua_error)
+    }
+
+    /// Installs `tools.stats`, the read-only Lua view of a fresh
+    /// [`ToolCallCounts`] seeded with `ids`.
+    ///
+    /// # Errors
+    /// Returns a `LuaRuntime` failure when installing `tools.stats` fails.
+    pub fn install_tool_call_counts(&self, ids: &[ToolId]) -> Result<ToolCallCounts> {
+        install_tool_call_counts_impl(&self.lua, &self.tool_set, &self.adhoc_tools, ids)
+    }
+
+    /// Returns the binding the section's frozen sets hold under
+    /// `wire_name`, with the set that holds it, or `None` when the section
+    /// has not frozen its sets or neither set holds that name.
+    #[must_use]
+    pub fn rendered_target(&self, wire_name: &str) -> Option<(ToolBinding, OfferMode)> {
+        self.messages.rendered_target(wire_name)
+    }
+
+    /// Returns the ids of both frozen sets' tools, the Static Set's first,
+    /// or `None` when the section has not frozen its sets.
+    #[must_use]
+    pub fn rendered_ids(&self) -> Option<Vec<ToolId>> {
+        let rendered = self.messages.rendered_tools()?;
+        Some(
+            rendered
+                .static_set
+                .iter()
+                .chain(&rendered.dynamic_set)
+                .map(|binding| binding.id().clone())
+                .collect(),
+        )
+    }
+
+    /// Returns the section's current model.
+    ///
+    /// # Errors
+    /// Returns an `Internal` failure if the selection's mutex is poisoned.
+    pub fn current_model(&self) -> Result<Option<ModelBinding>> {
+        self.state
+            .selection
+            .lock()
+            .map(|selection| selection.clone())
+            .map_err(|_| error::make_internal_error(SELECTION_POISONED))
+    }
+
+    /// Reads the tools the section's static offers name without mutating the
+    /// offers.
+    ///
+    /// # Errors
+    /// Returns an `Internal` failure if the offers' mutex or the adhoc
+    /// tools are poisoned, or an offered id names no tool.
+    pub fn current_static_set(&self) -> Result<Vec<OfferedTool>> {
+        current_static_set(&self.tool_set, &self.offers, &self.adhoc_tools)
+    }
+
+    /// Reads the tools the section's dynamic offers name without mutating
+    /// the offers.
+    ///
+    /// # Errors
+    /// Returns an `Internal` failure if the offers' mutex or the adhoc
+    /// tools are poisoned, or an offered id names no tool.
+    pub fn current_dynamic_set(&self, static_tools: &[OfferedTool]) -> Result<Vec<OfferedTool>> {
+        current_dynamic_set(
+            &self.tool_set,
+            &self.offers,
+            &self.adhoc_tools,
+            static_tools,
+        )
+    }
+
+    /// Reads the catalog Packs the section's offers name without mutating
+    /// the offers.
+    ///
+    /// # Errors
+    /// Returns an `Internal` failure if the offers' mutex or the adhoc
+    /// tools are poisoned, or an offered id names no tool.
+    pub fn current_catalog_packs(&self) -> Result<Vec<PackId>> {
+        current_catalog_packs(&self.tool_set, &self.offers, &self.adhoc_tools)
+    }
+}
+
+/// Whether `mapped` is a cancellation or an exhausted Engine quota.
+fn is_fatal(mapped: &Error) -> bool {
+    matches!(mapped.code, ErrorCode::Canceled | ErrorCode::LuaQuota)
+}
+
+/// The failure a block keeps, given what the guard `stashed` and the
+/// failure `mapped` to its prompt line.
+fn kept_failure(stashed: StashedFailure, mapped: Error) -> Error {
+    if is_fatal(&mapped) {
+        return mapped;
+    }
+    match stashed.raised {
+        Some(raised)
+            if raised.code != ErrorCode::LuaRuntime
+                || (raised.at.is_some() && raised.at != mapped.at) =>
+        {
+            placed_like(raised, &mapped)
+        }
+        _ => mapped,
+    }
+}
+
+/// `error` placed on the prompt line `mapped` was located on, when the
+/// mapping found one.
+fn placed_like(error: Error, mapped: &Error) -> Error {
+    match &mapped.at {
+        Some(at) if mapped.code != ErrorCode::Internal => {
+            place(error, &at.file, Some(at.start_line))
+        }
+        _ => error,
+    }
+}
+
+/// Reads the tools the section's static offers name without mutating the
+/// offers.
+///
+/// # Errors
+/// Returns an `Internal` failure if the offers' mutex or the adhoc
+/// tools are poisoned, or an offered id names no tool.
+pub fn current_static_set(
+    set: &ToolSet,
+    offers: &Mutex<Offers>,
+    adhoc: &AdhocTools,
+) -> Result<Vec<OfferedTool>> {
+    let mut tools: Vec<OfferedTool> = Vec::new();
+    for tool in expanded(set, offers, adhoc, Some(OfferMode::Static))? {
+        if !tools.iter().any(|held| held.id() == tool.id()) {
+            tools.push(tool);
+        }
+    }
+    Ok(tools)
+}
+
+/// Reads the tools the section's dynamic offers name without mutating
+/// the offers.
+///
+/// # Errors
+/// Returns an `Internal` failure if the offers' mutex or the adhoc
+/// tools are poisoned, or an offered id names no tool.
+pub fn current_dynamic_set(
+    set: &ToolSet,
+    offers: &Mutex<Offers>,
+    adhoc: &AdhocTools,
+    static_tools: &[OfferedTool],
+) -> Result<Vec<OfferedTool>> {
+    let mut tools: Vec<OfferedTool> = Vec::new();
+    for tool in expanded(set, offers, adhoc, Some(OfferMode::Dynamic))? {
+        let held = static_tools
+            .iter()
+            .chain(&tools)
+            .any(|held| held.id() == tool.id());
+        if !held {
+            tools.push(tool);
+        }
+    }
+    Ok(tools)
+}
+
+/// Reads the catalog Packs the section's offers name without mutating
+/// the offers: each Pack once, in the order the section first
+/// offered one of its tools, into either set, without cloning `ToolInfo`
+/// schemas or `AdhocTools` bindings.
+///
+/// # Errors
+/// Returns an `Internal` failure if the offers' mutex or the adhoc
+/// tools are poisoned, or an offered id names no tool.
+pub fn current_catalog_packs(
+    set: &ToolSet,
+    offers: &Mutex<Offers>,
+    adhoc: &AdhocTools,
+) -> Result<Vec<PackId>> {
+    let offers = offers
+        .lock()
+        .map_err(|_| error::make_internal_error(OFFERS_POISONED))?;
+    let mut packs: Vec<PackId> = Vec::new();
+    for (target, _) in &offers.offers {
+        match target {
+            OfferTarget::Tool(id) => {
+                if is_adhoc(&id.pack()) {
+                    if !adhoc.contains_id(id)? {
+                        return Err(error::make_internal_error(format!(
+                            "offered tool {id} names no tool"
+                        )));
+                    }
+                } else {
+                    let info = set.catalog().get(id).ok_or_else(|| {
+                        error::make_internal_error(format!("offered tool {id} names no tool"))
+                    })?;
+                    let pack = info.id.pack();
+                    if !packs.contains(&pack) {
+                        packs.push(pack);
+                    }
+                }
+            }
+            OfferTarget::Pack(pack) if is_adhoc(pack) => {
+                adhoc.check_live()?;
+            }
+            OfferTarget::Pack(pack) => {
+                if set
+                    .catalog()
+                    .tools()
+                    .iter()
+                    .any(|info| info.id.pack() == *pack)
+                    && !packs.contains(pack)
+                {
+                    packs.push(pack.clone());
+                }
+            }
+        }
+    }
+    Ok(packs)
+}
+
+/// Every tool the offers of `mode` name, or every offer's tools when
+/// `mode` is `None`, in call order, with repeats.
+fn expanded(
+    set: &ToolSet,
+    offers: &Mutex<Offers>,
+    adhoc: &AdhocTools,
+    mode: Option<OfferMode>,
+) -> Result<Vec<OfferedTool>> {
+    let offers = offers
+        .lock()
+        .map_err(|_| error::make_internal_error(OFFERS_POISONED))?;
+    let mut tools = Vec::with_capacity(offers.offers.len());
+    let held = offers
+        .offers
+        .iter()
+        .filter(|(_, offer_mode)| mode.is_none_or(|wanted| *offer_mode == wanted));
+    for (target, _) in held {
+        match target {
+            OfferTarget::Tool(id) => {
+                let tool = if is_adhoc(&id.pack()) {
+                    adhoc.by_id(id)?.map(OfferedTool::Adhoc)
+                } else {
+                    set.catalog().get(id).cloned().map(OfferedTool::Catalog)
+                };
+                tools.push(tool.ok_or_else(|| {
+                    error::make_internal_error(format!("offered tool {id} names no tool"))
+                })?);
+            }
+            OfferTarget::Pack(pack) if is_adhoc(pack) => {
+                tools.extend(adhoc.bindings()?.into_iter().map(OfferedTool::Adhoc));
+            }
+            OfferTarget::Pack(pack) => {
+                let mut infos: Vec<&ToolInfo> = set
+                    .catalog()
+                    .tools()
+                    .iter()
+                    .filter(|info| info.id.pack() == *pack)
+                    .collect();
+                infos.sort_unstable_by(|left, right| left.id.cmp(&right.id));
+                tools.extend(infos.into_iter().cloned().map(OfferedTool::Catalog));
+            }
+        }
+    }
+    Ok(tools)
 }
 
 #[cfg(test)]

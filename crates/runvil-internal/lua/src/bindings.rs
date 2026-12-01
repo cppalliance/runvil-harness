@@ -1,13 +1,16 @@
 //! Tool bindings, the per-binding output kind, the run's roster entries
-//! and shared tool set, the Engine's discovery tools, and the wire name a
-//! model calls a tool by.
+//! and shared tool set, the Engine's discovery tools, the wire name a
+//! model calls a tool by, adhoc tools, call counts, and section offers.
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 
 use runvil_types::packs::PackId;
 use runvil_types::tools::{ToolCatalog, ToolId, ToolInfo};
 use serde_json::Value as Json;
+
+use crate::error::{self, Result};
 
 /// How a bound tool's output resumes into Lua at the `tools.call` boundary.
 ///
@@ -35,58 +38,21 @@ pub enum ToolOutputKind {
 /// binding alone; a call is issued as an effect naming the identity, and
 /// performing it is the Harness's job.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "the four flags are the tool info's own, and each answers a different question about one tool"
-)]
 pub struct ToolBinding {
     /// The name the call reaches the tool by: its wire name in a section's
     /// frozen sets, or the full id of a catalog tool a script calls.
     alias: String,
-    /// The tool's own catalog description.
-    description: String,
-    /// The tool's id.
-    id: ToolId,
-    /// The JSON-Schema `object` the tool's arguments must match, advertised
-    /// under the alias.
-    schema: Json,
-    /// How a script-initiated `tools.call` resumes this binding's output;
-    /// the model tool loop ignores it.
-    output_kind: ToolOutputKind,
-    /// Whether the tool's output lists tools, which a script's call
-    /// receives as plain text.
-    describes_tools: bool,
-    /// Whether only a model may call the tool, so a script's `tools.call`
-    /// refuses it.
-    model_only_call: bool,
-    /// Whether a stop leaves a call to the tool in flight.
-    survives_stop: bool,
-    /// Whether a call to the tool changes files, so the calls of one
-    /// model reply run it alone.
-    changes_files: bool,
+    /// The tool's catalog info.
+    info: ToolInfo,
 }
 
 impl ToolBinding {
-    /// Binds `alias` to the tool `info` describes: the description is the
-    /// tool's own, the output kind follows the tool info's
-    /// structured-output flag, and the listing, model-only, stop, and
-    /// file-change flags are the tool info's.
+    /// Binds `alias` to the tool `info` describes.
     #[must_use]
     pub fn from_info(alias: &str, info: &ToolInfo) -> Self {
         Self {
             alias: alias.to_owned(),
-            description: info.description.clone(),
-            id: info.id.clone(),
-            schema: info.parameters_schema.clone(),
-            output_kind: if info.structured_output {
-                ToolOutputKind::Structured
-            } else {
-                ToolOutputKind::Plain
-            },
-            describes_tools: info.describes_tools,
-            model_only_call: info.model_only_call,
-            survives_stop: info.survives_stop,
-            changes_files: info.changes_files,
+            info: info.clone(),
         }
     }
 
@@ -96,54 +62,64 @@ impl ToolBinding {
         &self.alias
     }
 
+    /// Returns the underlying [`ToolInfo`].
+    #[must_use]
+    pub(crate) fn info(&self) -> &ToolInfo {
+        &self.info
+    }
+
     /// Returns the tool's catalog description.
     #[must_use]
     pub fn description(&self) -> &str {
-        &self.description
+        &self.info.description
     }
 
     /// Returns the tool's id.
     #[must_use]
     pub fn id(&self) -> &ToolId {
-        &self.id
+        &self.info.id
     }
 
     /// Returns the JSON-Schema `object` the tool's arguments must match.
     #[must_use]
     pub fn schema(&self) -> &Json {
-        &self.schema
+        &self.info.parameters_schema
     }
 
     /// Returns how a script-initiated `tools.call` resumes this binding's
     /// output.
     #[must_use]
     pub fn output_kind(&self) -> ToolOutputKind {
-        self.output_kind
+        if self.info.structured_output {
+            ToolOutputKind::Structured
+        } else {
+            ToolOutputKind::Plain
+        }
     }
 
     /// Returns whether the tool's output lists tools.
     #[must_use]
     pub fn describes_tools(&self) -> bool {
-        self.describes_tools
+        self.info.describes_tools
     }
 
     /// Returns whether only a model may call the tool, so a script's
     /// `tools.call` refuses it.
     #[must_use]
     pub fn model_only_call(&self) -> bool {
-        self.model_only_call
+        self.info.model_only_call
     }
 
     /// Returns whether a stop leaves a call to the tool in flight.
     #[must_use]
     pub fn survives_stop(&self) -> bool {
-        self.survives_stop
+        self.info.survives_stop
     }
 
     /// Returns whether a call to the tool changes files.
     #[must_use]
     pub fn changes_files(&self) -> bool {
-        self.changes_files
+        self.info.changes_files
     }
 }
 
@@ -294,8 +270,263 @@ impl DiscoveryTool {
     /// The discovery tool whose id is `id`, if it is one.
     #[must_use]
     pub fn of(id: &ToolId) -> Option<DiscoveryTool> {
-        let id = id.to_string();
-        DiscoveryTool::ALL.into_iter().find(|tool| tool.id() == id)
+        static SEARCH_ID: LazyLock<ToolId> =
+            LazyLock::new(|| ToolId::parse("dynamic/search").unwrap_or_else(|_| unreachable!()));
+        static CALL_ID: LazyLock<ToolId> =
+            LazyLock::new(|| ToolId::parse("dynamic/call").unwrap_or_else(|_| unreachable!()));
+        if id == &*SEARCH_ID {
+            Some(DiscoveryTool::Search)
+        } else if id == &*CALL_ID {
+            Some(DiscoveryTool::Call)
+        } else {
+            None
+        }
+    }
+}
+
+/// The adhoc tools `tools.adhoc` defined on a section VM, in definition
+/// order.
+#[derive(Debug, Default, Clone)]
+pub struct AdhocTools {
+    entries: Arc<Mutex<Vec<ToolBinding>>>,
+}
+
+impl AdhocTools {
+    fn lock(&self) -> Result<MutexGuard<'_, Vec<ToolBinding>>> {
+        self.entries
+            .lock()
+            .map_err(|_| error::make_internal_error("adhoc tools registry was poisoned"))
+    }
+
+    /// Registers the adhoc tool `binding` binds.
+    pub(crate) fn register(&self, binding: ToolBinding) -> Result<()> {
+        self.lock()?.push(binding);
+        Ok(())
+    }
+
+    /// Returns whether the adhoc tools mutex is not poisoned.
+    pub(crate) fn check_live(&self) -> Result<()> {
+        self.lock().map(drop)
+    }
+
+    /// Returns whether an adhoc tool with `id` is registered.
+    pub(crate) fn contains_id(&self, id: &ToolId) -> Result<bool> {
+        Ok(self.lock()?.iter().any(|binding| binding.id() == id))
+    }
+
+    /// Returns the binding of the adhoc tool whose id is `id`.
+    ///
+    /// # Errors
+    /// Returns an `Internal` failure if the entries lock was poisoned.
+    pub fn by_id(&self, id: &ToolId) -> Result<Option<ToolBinding>> {
+        Ok(self
+            .lock()?
+            .iter()
+            .find(|binding| binding.id() == id)
+            .cloned())
+    }
+
+    /// Returns the binding of the adhoc tool whose wire name is `name`.
+    ///
+    /// # Errors
+    /// Returns an `Internal` failure if the entries lock was poisoned.
+    pub fn by_wire_name(&self, name: &str) -> Result<Option<ToolBinding>> {
+        Ok(self
+            .lock()?
+            .iter()
+            .find(|binding| binding.alias() == name)
+            .cloned())
+    }
+
+    /// Calls `visit` with each registered adhoc tool's id without cloning full
+    /// bindings or schemas.
+    pub(crate) fn for_each_id(&self, mut visit: impl FnMut(&ToolId) -> Result<()>) -> Result<()> {
+        let entries = self.lock()?;
+        for binding in entries.iter() {
+            visit(binding.id())?;
+        }
+        Ok(())
+    }
+
+    /// Returns every adhoc tool's binding, in id order.
+    pub(crate) fn bindings(&self) -> Result<Vec<ToolBinding>> {
+        let mut bindings = self.lock()?.clone();
+        bindings.sort_unstable_by(|left, right| left.id().cmp(right.id()));
+        Ok(bindings)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn entries_handle(&self) -> Arc<Mutex<Vec<ToolBinding>>> {
+        Arc::clone(&self.entries)
+    }
+}
+
+/// Shared per-VM tool-call counts, keyed by tool id and seeded at 0 for
+/// every id the installer was given.
+#[derive(Debug, Clone, Default)]
+pub struct ToolCallCounts {
+    inner: Arc<Mutex<BTreeMap<String, u64>>>,
+}
+
+impl ToolCallCounts {
+    /// Creates a counts map pre-seeded with 0 for every id.
+    #[must_use]
+    pub(crate) fn new(ids: impl IntoIterator<Item = String>) -> Self {
+        let map: BTreeMap<String, u64> = ids.into_iter().map(|id| (id, 0)).collect();
+        Self {
+            inner: Arc::new(Mutex::new(map)),
+        }
+    }
+
+    fn lock(&self) -> Result<MutexGuard<'_, BTreeMap<String, u64>>> {
+        self.inner
+            .lock()
+            .map_err(|_| error::make_internal_error("tool call counts mutex was poisoned"))
+    }
+
+    /// Ensures `id` is present in the map, seeding it at 0 when new.
+    ///
+    /// # Errors
+    /// Returns an `Internal` failure if the mutex is poisoned.
+    pub fn ensure(&self, id: &str) -> Result<()> {
+        let mut map = self.lock()?;
+        map.entry(id.to_owned()).or_insert(0);
+        Ok(())
+    }
+
+    /// Increments the count for `id`, seeding it at 0 first when new.
+    ///
+    /// # Errors
+    /// Returns an `Internal` failure if the mutex is poisoned.
+    pub fn increment(&self, id: &str) -> Result<()> {
+        let mut map = self.lock()?;
+        *map.entry(id.to_owned()).or_insert(0) += 1;
+        Ok(())
+    }
+
+    /// Returns the sum of all recorded tool-call counts without cloning the map.
+    pub(crate) fn total(&self) -> Result<u64> {
+        Ok(self.lock()?.values().sum())
+    }
+
+    /// Runs `f` over the locked counts map without cloning it.
+    pub(crate) fn with_lock<R>(
+        &self,
+        f: impl FnOnce(&BTreeMap<String, u64>) -> Result<R>,
+    ) -> Result<R> {
+        let guard = self.lock()?;
+        f(&guard)
+    }
+}
+
+/// What one offer names: a tool by id, or a Pack, whose tools the render
+/// expands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum OfferTarget {
+    /// One tool, by id.
+    Tool(ToolId),
+    /// Every tool of a Pack, read when the section renders.
+    Pack(PackId),
+}
+
+/// Which of a section's two sets an offer feeds, or a frozen binding sits
+/// in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OfferMode {
+    /// The Static Set, which every round of the section sends.
+    Static,
+    /// The Dynamic Set, frozen beside the Static Set.
+    Dynamic,
+}
+
+impl std::fmt::Display for OfferMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            OfferMode::Static => "Static Set",
+            OfferMode::Dynamic => "Dynamic Set",
+        })
+    }
+}
+
+/// One tool a section's offers name, as the merge takes it: a catalog
+/// tool as the run catalog describes it, or an adhoc tool under its
+/// binding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OfferedTool {
+    /// A catalog tool, as the run catalog describes it.
+    Catalog(ToolInfo),
+    /// An adhoc tool, bound under its name.
+    Adhoc(ToolBinding),
+}
+
+impl OfferedTool {
+    /// Returns the tool's id.
+    #[must_use]
+    pub fn id(&self) -> &ToolId {
+        match self {
+            OfferedTool::Catalog(info) => &info.id,
+            OfferedTool::Adhoc(binding) => binding.id(),
+        }
+    }
+}
+
+/// The failure of a poisoned section offers lock.
+pub(crate) const OFFERS_POISONED: &str = "section offers lock was poisoned";
+
+/// The offers one section VM made, in call order.
+#[derive(Debug, Default)]
+pub struct Offers {
+    /// Every offer, in call order, each held once.
+    pub(crate) offers: Vec<(OfferTarget, OfferMode)>,
+}
+
+impl Offers {
+    /// Remembers an offer of the tool `id` under `mode`, unless an equal
+    /// offer is already held.
+    pub fn add_tool(&mut self, id: ToolId, mode: OfferMode) {
+        let entry = (OfferTarget::Tool(id), mode);
+        if !self.offers.contains(&entry) {
+            self.offers.push(entry);
+        }
+    }
+
+    /// Remembers an offer of the Pack `pack` under `mode`, unless an equal
+    /// offer is already held.
+    pub fn add_pack(&mut self, pack: PackId, mode: OfferMode) {
+        let entry = (OfferTarget::Pack(pack), mode);
+        if !self.offers.contains(&entry) {
+            self.offers.push(entry);
+        }
+    }
+}
+
+/// The two sets a section entry froze at its first loop round
+/// (`models.loop`): the one record of what its model
+/// was shown.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RenderedTools {
+    /// The Static Set: the tools every round of the section advertises.
+    pub static_set: Vec<ToolBinding>,
+    /// The Dynamic Set: the tools the section offered dynamically, which
+    /// no round advertises.
+    pub dynamic_set: Vec<ToolBinding>,
+}
+
+impl RenderedTools {
+    /// Returns the binding either set holds under `wire_name`, with the set
+    /// that holds it.
+    #[must_use]
+    pub fn binding(&self, wire_name: &str) -> Option<(&ToolBinding, OfferMode)> {
+        [
+            (&self.static_set, OfferMode::Static),
+            (&self.dynamic_set, OfferMode::Dynamic),
+        ]
+        .into_iter()
+        .find_map(|(set, mode)| {
+            set.iter()
+                .find(|binding| binding.alias() == wire_name)
+                .map(|binding| (binding, mode))
+        })
     }
 }
 
@@ -315,7 +546,22 @@ mod tests {
     use runvil_types::tools::{ToolCatalog, ToolId, ToolInfo};
     use serde_json::json;
 
-    use super::{DiscoveryTool, RosterEntry, ToolBinding, ToolOutputKind, ToolSet, wire_name_of};
+    use super::{
+        DiscoveryTool, RosterEntry, ToolBinding, ToolCallCounts, ToolOutputKind, ToolSet,
+        wire_name_of,
+    };
+
+    #[test]
+    fn increment_seeds_a_missing_id_and_counts_it() {
+        let counts = ToolCallCounts::default();
+        counts
+            .increment("std/read")
+            .expect("increment seeds an id it was never given");
+        let seen = counts
+            .with_lock(|map| Ok(map.get("std/read").copied()))
+            .expect("the counts mutex is not poisoned");
+        assert_eq!(seen, Some(1));
+    }
 
     /// A tool info for `tools/fetch`.
     fn tool_info(structured: bool) -> ToolInfo {

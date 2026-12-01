@@ -14,7 +14,7 @@ use runvil_plugin::{
 use serde_json::{Map, Value, json};
 use tokio::runtime::Handle;
 
-use crate::server::{self, Ready, Server, State};
+use crate::server::{self, Server, State};
 
 /// The listing tool's name under the Pack id.
 const GET: &str = "get_dynamic_tools";
@@ -30,38 +30,6 @@ const CALL_DESCRIPTION: &str = "Call a tool of a configured MCP server by namesp
      toolName, with arguments as a JSON object that matches the tool's input schema. List the \
      servers' tools first to see it.";
 
-/// One configured server.
-#[derive(Debug)]
-pub(crate) enum Namespace {
-    /// An entry that failed to parse, with the reason. It never connects.
-    Refused(String),
-    /// A parsed entry's connection.
-    Server(Server),
-}
-
-/// A namespace's status now, borrowed from its state.
-#[derive(Clone, Copy)]
-enum Status<'a> {
-    Ready(&'a Ready),
-    Loading,
-    Error(&'a str),
-}
-
-impl Namespace {
-    /// Runs `f` on the namespace's status now. The server's state stays
-    /// borrowed only while `f` runs.
-    fn with_status<R>(&self, f: impl FnOnce(Status<'_>) -> R) -> R {
-        match self {
-            Namespace::Refused(reason) => f(Status::Error(reason)),
-            Namespace::Server(server) => match &*server.state() {
-                State::Starting => f(Status::Loading),
-                State::Ready(ready) => f(Status::Ready(ready)),
-                State::Failed(reason) => f(Status::Error(reason)),
-            },
-        }
-    }
-}
-
 /// One run's instance: its two tools, every configured server under its
 /// name, which every instance shares, and the Host's runtime its calls
 /// are spawned on.
@@ -69,18 +37,8 @@ impl Namespace {
 pub(crate) struct Mcp {
     get: ToolInfo,
     call: ToolInfo,
-    namespaces: Arc<BTreeMap<String, Namespace>>,
+    namespaces: Arc<BTreeMap<String, Server>>,
     runtime: Handle,
-}
-
-/// Marks `call_dynamic_tool` output by who called: the section's own script
-/// receives it trusted, and every other caller, a model round included,
-/// untrusted, because the text comes from the servers.
-fn marked(caller: ToolCaller, text: String) -> ToolOutput {
-    match caller {
-        ToolCaller::Script => ToolOutput::trusted(text),
-        _ => ToolOutput::untrusted(text),
-    }
 }
 
 fn make_invalid_error(text: impl Into<String>) -> Error {
@@ -106,13 +64,15 @@ fn string<'a>(members: &'a Map<String, Value>, key: &str) -> Result<Option<&'a s
     }
 }
 
-/// A non-ready namespace as the listing shows it: its status, and the reason
-/// when it is `error`.
-fn status_entry(name: &str, status: Status<'_>) -> Value {
-    match status {
-        Status::Ready(ready) => ready.summary.clone(),
-        Status::Loading => json!({ "namespace": name, "status": "loading" }),
-        Status::Error(reason) => json!({ "namespace": name, "status": "error", "reason": reason }),
+/// A namespace as the listing shows it: its summary when ready, or its status
+/// and the reason when it is `error`.
+fn status_entry(name: &str, state: &State) -> Value {
+    match state {
+        State::Ready(ready) => ready.summary.clone(),
+        State::Starting => json!({ "namespace": name, "status": "loading" }),
+        State::Failed(reason) => {
+            json!({ "namespace": name, "status": "error", "reason": reason })
+        }
     }
 }
 
@@ -122,7 +82,7 @@ impl Mcp {
     /// `name`. Fails when `name` yields no valid tool ids.
     pub(crate) fn new(
         name: &PackId,
-        namespaces: Arc<BTreeMap<String, Namespace>>,
+        namespaces: Arc<BTreeMap<String, Server>>,
         runtime: Handle,
     ) -> Result<Mcp, Error> {
         let id = |tool: &str| {
@@ -180,7 +140,7 @@ impl Mcp {
     }
 
     /// The server under `name`, or an error that says how to list them.
-    fn namespace(&self, name: &str) -> Result<&Namespace, Error> {
+    fn namespace(&self, name: &str) -> Result<&Server, Error> {
         self.namespaces.get(name).ok_or_else(|| {
             make_invalid_error(format!(
                 "no configured MCP server has the namespace `{name}`; call {} with no arguments \
@@ -213,55 +173,55 @@ impl Mcp {
                 let namespaces: Vec<Value> = self
                     .namespaces
                     .iter()
-                    .map(|(name, namespace)| {
-                        namespace.with_status(|status| status_entry(name, status))
-                    })
+                    .map(|(name, server)| status_entry(name, &server.state.borrow()))
                     .collect();
                 Ok(json!({ "namespaces": namespaces }).to_string())
             }
             (None, Some(_)) => Err(make_invalid_error(
                 "`toolName` names a tool of one server, so it needs `namespace` too",
             )),
-            (Some(name), None) => Ok(self.namespace(name)?.with_status(|status| match status {
-                Status::Ready(ready) => ready.full_json.clone(),
-                other => status_entry(name, other).to_string(),
-            })),
-            (Some(name), Some(tool)) => self.namespace(name)?.with_status(|status| {
-                let Status::Ready(ready) = status else {
-                    return Ok(status_entry(name, status).to_string());
+            (Some(name), None) => {
+                let state = self.namespace(name)?.state.borrow();
+                Ok(match &*state {
+                    State::Ready(ready) => ready.full_json.clone(),
+                    other => status_entry(name, other).to_string(),
+                })
+            }
+            (Some(name), Some(tool)) => {
+                let state = self.namespace(name)?.state.borrow();
+                let State::Ready(ready) = &*state else {
+                    return Ok(status_entry(name, &state).to_string());
                 };
-                let listed = ready
+                ready
                     .tools
-                    .iter()
-                    .find(|listed| listed.name == tool)
-                    .ok_or_else(|| self.make_unknown_tool_error(name, tool))?;
-                Ok(listed.single_json.clone())
-            }),
+                    .get(tool)
+                    .cloned()
+                    .ok_or_else(|| self.make_unknown_tool_error(name, tool))
+            }
         }
     }
 
     /// The peer and tool name a `call_dynamic_tool` goes to, or why it
     /// cannot go out.
     fn target(&self, namespace: &str, tool: &str) -> Result<(Peer<RoleClient>, String), Error> {
-        self.namespace(namespace)?.with_status(|status| match status {
-            Status::Ready(ready) => ready
+        match &*self.namespace(namespace)?.state.borrow() {
+            State::Ready(ready) => ready
                 .tools
-                .iter()
-                .find(|listed| listed.name == tool)
-                .map(|listed| (ready.peer.clone(), listed.name.clone()))
+                .get_key_value(tool)
+                .map(|(name, _)| (ready.peer.clone(), name.clone()))
                 .ok_or_else(|| self.make_unknown_tool_error(namespace, tool)),
-            Status::Loading => Err(make_tool_error(
+            State::Starting => Err(make_tool_error(
                 ErrorCode::ToolOther,
                 format!(
                     "the MCP server `{namespace}` is still loading; call {} later to see when it is ready",
                     self.get.id
                 ),
             )),
-            Status::Error(reason) => Err(make_tool_error(
+            State::Failed(reason) => Err(make_tool_error(
                 ErrorCode::ToolOther,
                 format!("the MCP server `{namespace}` is unavailable: {reason}"),
             )),
-        })
+        }
     }
 
     /// Performs `call_dynamic_tool` and returns the result's text. Every
@@ -310,7 +270,11 @@ impl Pack for Mcp {
             if *tool == self.get.id {
                 self.list(args).map(ToolOutput::untrusted)
             } else if *tool == self.call.id {
-                self.call_tool(args).await.map(|text| marked(caller, text))
+                let text = self.call_tool(args).await?;
+                Ok(match caller {
+                    ToolCaller::Script => ToolOutput::trusted(text),
+                    _ => ToolOutput::untrusted(text),
+                })
             } else {
                 Err(make_tool_error(
                     ErrorCode::ToolOther,

@@ -7,7 +7,7 @@ use std::num::NonZeroU32;
 use runvil_lua::LuaProgram;
 use runvil_types::error::{Error, ErrorCode, ErrorFact, SourceLoc};
 
-use super::{make_internal_error, make_lua_error, with_prompt_context};
+use super::{make_internal_error, with_prompt_context};
 use crate::tests::location;
 use crate::{Frontmatter, Prompt};
 
@@ -291,14 +291,4 @@ fn an_internal_failure_keeps_its_rust_location_in_the_prompt_context() {
     );
     assert_eq!(error.facts, BTreeMap::new());
     assert_eq!(error.prose, ErrorCode::Internal.prose());
-}
-
-#[test]
-fn a_lua_compiler_that_cannot_start_is_internal() {
-    let message = mlua::Error::MemoryError("not enough memory".to_owned()).to_string();
-    let code = ErrorCode::Internal;
-    let error = make_lua_error(Error::new(code, message.clone(), code.prose()));
-    assert_eq!(error.code, ErrorCode::Internal);
-    assert_eq!(error.message, message);
-    assert_eq!(error.at, None);
 }

@@ -2,109 +2,50 @@
 //! script-initiated (`tools.call`) or model-issued (the loop shim, with the
 //! model's `call_id`), plus the `adhoc_tool_done` arm that closes an adhoc
 //! tool call.
-//!
-//! Each call resolves to its binding once, by `tool_route`, on the driver
-//! thread before any leaf work, from the call's `CallSite`, which names who
-//! asked. A model call's wire name resolves in the frozen sets of the
-//! current frame's section, and a script call's id among the section's
-//! adhoc tools or in the run catalog, under the id itself. An adhoc tool
-//! is answered with its handler; a discovery tool, or a Dynamic Set tool
-//! the model names directly, by the discovery route; any other tool has
-//! its attempt counted and is issued as a `ToolCall` effect under the
-//! binding its route holds. The call gets an identity forked from the
-//! chain's access, which its continuation keeps, and the driver applies
-//! its answer through the shared dispatch body.
-//! A model-issued call, alone or batched, always resumes a bound tool with
-//! content - a tool's own failure becomes untrusted failure text - and
-//! `ToolResult` fires under the id and the turn of the round that requested
-//! the call; a script call keeps the raise-at-call-site behavior, and its
-//! `ToolResult` fires under no id and the turn at dispatch.
-//!
-//! The loop sends a round's unanswered calls together as one
-//! `tool_calls` request. The arm walks them in the model's order and
-//! issues each catalog call at once into a slot of the chain's batch,
-//! stopping at the first call whose route is not the catalog, or whose
-//! tool changes files. A call that
-//! fails to route or to prepare fills its slot with the error and stops
-//! the batch too. Each landed answer fills its call's slot, and the
-//! chain is answered once no slot is open: every text in call order, or
-//! the first failure in call order. Fewer texts than calls tells the
-//! loop where the batch stopped, and the loop sends that call alone as
-//! an ordinary `tool_call`. The calls in flight run concurrently, each
-//! under its own forked identity. A call to a tool that changes files is
-//! therefore issued once every call listed before it has its answer, and
-//! the calls listed after it once it has its own, so the changes of one
-//! round apply one at a time, in the model's order.
-//!
-//! An adhoc tool call is a two-yield handshake. The `tool_call` answer is
-//! [`ToolCallOutcome::Adhoc`], which hands the shim the handler, and the
-//! frame opens an [`AdhocCall`] for it. The shim runs the handler inside
-//! the chain's block coroutine, so the handler's own suspending calls are
-//! ordinary requests of this chain, then yields `adhoc_tool_done`, which
-//! closes the innermost open call and reports it. An adhoc call never
-//! issues leaf work of its own.
-//!
-//! While a bound call is open, its tool asks for file operations through
-//! the caller, which reports each request to the run. The run-level
-//! `request_file` issues the operation as a `Vfs` effect whose asker is
-//! the call, under the chain that awaits the call and with the call's own
-//! access, which the call's continuation keeps, so the operation runs
-//! under the call's identity. The chain stays parked on the call: the
-//! answer to such an effect resumes nothing.
-//!
-//! A discovery call is decided in full before any preparer runs (the
-//! freeze-before-preparer guarantee). A direct call to a Dynamic Set tool,
-//! and every malformed discovery call, is answered with refusal text that
-//! says what to do next, so the loop goes on. A listing is untrusted,
-//! because its descriptions come from the catalog Packs, so it is wrapped
-//! with the run's nonce; a refusal is Engine text and passes verbatim. A
-//! `GetDynamicTools` call counts under `dynamic/search` whatever its
-//! outcome, and any other refused call under `dynamic/call`.
 
 use std::borrow::Cow;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use regex::{Regex, RegexBuilder};
+use runvil_lua::{
+    AdhocToolOutcome, Answer, DiscoveryTool, ModelCall, OfferMode, RenderedTools, ScriptReport,
+    ToolBinding, ToolCallCounts, ToolCallOutcome, ToolCallRecord, ToolSet, current_dynamic_set,
+    current_static_set, prepare_dispatch, prepare_model_dispatch,
+};
+use runvil_prompt::Section;
 use runvil_types::event_lifecycle;
-use runvil_types::tools::{OutputTrust, ToolId};
+use runvil_types::tools::{OutputTrust, ToolId, ToolOutput};
 use serde::Serialize;
 use serde_json::{Map, Value};
 
 use crate::execute::run::{Effect, ToolCallOrigin, ToolCaller};
 use crate::execute::scope::PATTERN_LIMIT;
 use crate::execute::section_context::AdhocCall;
-use crate::lua::{
-    AdhocToolOutcome, Answer, DiscoveryTool, ModelCall, OfferMode, RenderedTools, ScriptReport,
-    ToolBinding, ToolCallCounts, ToolCallOutcome, ToolCallRecord, ToolSet, current_dynamic_set,
-    current_static_set,
-};
 use crate::{Error, Result, error};
 
-use super::chain_record::Parked;
-use super::dispatch::Dispatched;
-use super::{CallSite, ChainOps, Continuation, ToolCallContinuation, prompt_origin};
+use super::chain::{Chain, Parked};
+use super::{CallSite, ChainIndex, Continuation, Scheduler, ToolCallContinuation, prompt_origin};
 
 /// The error for a name that resolves to no tool in the run: the name and
-/// the id of every catalog tool, in id order, so the message reads
-/// required versus actual. The `tool_call` arm's answer for an unresolved
-/// name.
+/// the id of every catalog tool, in id order.
 fn make_unbound_tool_call_error(tool_set: &ToolSet, name: &str) -> Error {
-    let mut ids: Vec<_> = tool_set
+    let mut ids: Vec<&ToolId> = tool_set
         .catalog()
         .tools()
         .iter()
         .map(|info| &info.id)
         .collect();
     ids.sort_unstable();
-    let ids: Vec<String> = ids.into_iter().map(ToString::to_string).collect();
-    error::make_unbound_tool_error(name, &ids)
+    let owned: Vec<String> = ids.into_iter().map(ToString::to_string).collect();
+    let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
+    error::make_unbound_tool_error(name, &refs)
 }
 
 /// Where one tool call is answered, with the binding it resolved to, so a
 /// lone call and a batched one route alike.
 #[derive(Debug)]
-enum ToolRoute {
+pub(super) enum ToolRoute {
     /// An adhoc tool of the chain's section VM, answered with its
     /// handler.
     Adhoc(ToolBinding),
@@ -135,146 +76,15 @@ enum Discovered {
 struct Listed<'a> {
     tool: &'a str,
     description: Cow<'a, str>,
-    /// The tool's input schema, sent only by the `toolName` branch: a
-    /// search result leaves it out, so a listing stays small.
     #[serde(rename = "inputSchema", skip_serializing_if = "Option::is_none")]
     input_schema: Option<&'a Value>,
 }
 
-impl ChainOps<'_> {
-    /// Dispatches a `tool_call` request. An issued bound call parks the
-    /// chain in the effect table; an adhoc tool's handler resumes the
-    /// chain on the spot. Its preparation fails on an unbound alias or the
-    /// counts install.
-    pub(super) fn dispatch_tool_call(
-        &mut self,
-        alias: &str,
-        args: serde_json::Value,
-        model: Option<ModelCall>,
-    ) -> Result<()> {
-        let site = model.map_or(CallSite::Script, |ModelCall { call_id, turn }| {
-            CallSite::Model { call_id, turn }
-        });
-        match self.prepare_tool_call(alias, args, site) {
-            // An issued call is parked on the effect table.
-            Ok(Dispatched::Issued) => Ok(()),
-            Ok(Dispatched::Answered(answer)) => self.answer(Ok(answer)),
-            Err(error) => self.answer(Err(error)),
-        }
-    }
-
-    /// Dispatches a `tool_calls` request, the unanswered calls of one
-    /// model round, under the batch rule in the module doc: each catalog
-    /// call is issued as a `CallSite::Batch` under the round's `turn` and
-    /// its own slot, and the slots park on the chain. A call to a tool
-    /// that changes files stops the batch before it, as an adhoc call
-    /// does, so the loop sends it alone.
-    pub(super) fn dispatch_tool_calls(
-        &mut self,
-        calls: Vec<ToolCallRecord>,
-        turn: u32,
-    ) -> Result<()> {
-        let mut batch = Vec::with_capacity(calls.len());
-        for (slot, call) in calls.into_iter().enumerate() {
-            let site = CallSite::Batch {
-                call_id: call.id,
-                turn,
-                slot,
-            };
-            let issued = match self.tool_route(&call.name, &site) {
-                Ok(ToolRoute::Adhoc(_) | ToolRoute::Discovery(_)) => break,
-                Ok(ToolRoute::Catalog(binding)) if binding.changes_files() => break,
-                Ok(ToolRoute::Catalog(binding)) => {
-                    self.prepare_catalog_call(binding, call.arguments, site)
-                }
-                Err(error) => Err(error),
-            };
-            match issued {
-                Ok(()) => batch.push(None),
-                Err(error) => {
-                    batch.push(Some(Err(error)));
-                    break;
-                }
-            }
-        }
-        self.chain.parked = Some(Parked::Batch(batch));
-        self.answer_full_batch()
-    }
-
-    /// Dispatches an `adhoc_tool_done` request: closes the chain's
-    /// innermost open adhoc tool call and answers it. A returned text
-    /// reports `TOOL_CALL_SUCCEEDED` and a trusted `ToolResult` - the
-    /// prompt author wrote the handler, so its output passes verbatim -
-    /// under the tool's id, no vendor, the call id (or none for a script
-    /// call), and the turn recorded at dispatch, then resumes as the text.
-    /// A call marked as having fetched a listing while it was open instead
-    /// returns its text wrapped with the run's nonce and reports it
-    /// untrusted. A rejected return reports `TOOL_CALL_FAILED` and resumes
-    /// as its error. A raise reports `TOOL_CALL_FAILED` and resumes empty:
-    /// the shim raises the handler's own value in its place.
-    ///
-    /// # Errors
-    /// Returns an `Internal` failure when the chain has no frame or no open
-    /// adhoc call, or no suspended block to take the answer.
-    pub(in crate::execute::scheduler) fn dispatch_adhoc_tool_done(
-        &mut self,
-        outcome: AdhocToolOutcome,
-    ) -> Result<()> {
-        let call = self.chain.frame_mut()?.pop_adhoc_call().ok_or_else(|| {
-            error::make_internal_error("an adhoc tool's completion closes the call that opened it")
-        })?;
-        let chain = &*self.chain;
-        let emitter = chain.ctx.emitter();
-        let section = chain.section_name();
-        let answer = match outcome {
-            AdhocToolOutcome::Returned(text) => {
-                emitter.report(section, event_lifecycle::TOOL_CALL_SUCCEEDED);
-                let (text, trust) = if call.listing {
-                    (chain.ctx.nonce().wrap(&text), OutputTrust::Untrusted)
-                } else {
-                    (text, OutputTrust::Trusted)
-                };
-                emitter.tool_result(
-                    section,
-                    call.report.turn,
-                    call.call_id.as_deref().unwrap_or(""),
-                    &call.alias,
-                    &call.tool,
-                    None,
-                    &text,
-                    trust,
-                );
-                Ok(ToolCallOutcome::Plain(text))
-            }
-            AdhocToolOutcome::BadReturn(failure) => {
-                emitter.report(section, event_lifecycle::TOOL_CALL_FAILED);
-                Err(failure)
-            }
-            AdhocToolOutcome::Raised => {
-                emitter.report(section, event_lifecycle::TOOL_CALL_FAILED);
-                Ok(ToolCallOutcome::Plain(String::new()))
-            }
-        };
-        self.answer(answer.map(Answer::ToolCallResult))
-    }
-
-    /// Resolves the call at `site` naming `name` to its binding and route,
-    /// the one lookup a lone call and a batch share. A model reaches only
-    /// the wire names the frozen sets of the current frame's section hold:
-    /// a discovery tool or a Dynamic Set name goes to the discovery route.
-    /// A script names a tool by id: an adhoc tool, else any catalog tool,
-    /// bound under its id, because the sets shape what the model is
-    /// offered and the author's own script is not the model. Either goes
-    /// to the adhoc tool the id names, when it is one.
-    ///
-    /// # Errors
-    /// Returns an `UnboundTool` failure for a name that resolves to no
-    /// tool, and a `ModelOnlyTool` failure for a script's call of a
-    /// catalog tool marked model-only.
-    fn tool_route(&self, name: &str, site: &CallSite) -> Result<ToolRoute> {
-        let chain = &*self.chain;
-        let vm = chain.frame()?.vm();
-        let tool_set = chain.ctx.tool_set();
+impl Chain {
+    /// Resolves the call at `site` naming `name` to its binding and route.
+    pub(super) fn tool_route(&self, name: &str, site: &CallSite) -> Result<ToolRoute> {
+        let vm = self.frame()?.vm();
+        let tool_set = self.ctx.tool_set();
         if site.call_id().is_some() {
             let (binding, set) = vm
                 .rendered_target(name)
@@ -294,43 +104,30 @@ impl ChainOps<'_> {
         let Some(info) = tool.and_then(|tool| tool_set.catalog().get(&tool)) else {
             return Err(make_unbound_tool_call_error(tool_set, name));
         };
-        // A model-only tool refuses a script's call while the catalog keeps
-        // naming it.
+        let id_text = info.id.to_string();
         if info.model_only_call {
-            return Err(error::make_model_only_tool_error(
-                name,
-                &info.id.to_string(),
-            ));
+            return Err(error::make_model_only_tool_error(name, &id_text));
         }
-        Ok(ToolRoute::Catalog(ToolBinding::from_info(
-            &info.id.to_string(),
-            info,
-        )))
+        Ok(ToolRoute::Catalog(ToolBinding::from_info(&id_text, info)))
     }
 
-    /// The turn every report of a call at `site` carries: the requesting
-    /// round's turn for a model-issued call, else the chain's turn
-    /// counter at dispatch.
-    fn call_turn(&self, site: &CallSite) -> u32 {
+    /// The turn every report of a call at `site` carries.
+    pub(super) fn call_turn(&self, site: &CallSite) -> u32 {
         site.turn()
-            .unwrap_or_else(|| self.chain.ctx.turns().load(Ordering::Relaxed))
+            .unwrap_or_else(|| self.ctx.turns().load(Ordering::Relaxed))
     }
 
     /// The chain's section's tool-call counts, which the section's first
-    /// call installs, seeded with the ids Lua can see in the section's two
-    /// sets, a run catalog tool's or an adhoc tool's: from its frozen sets
-    /// once the section froze them, with both discovery tools' ids when
-    /// they are rendered, and from its live offers of both kinds before.
-    fn section_call_counts(&mut self) -> Result<&ToolCallCounts> {
-        let chain = &mut *self.chain;
-        if chain.frame()?.frozen_counts().is_some() {
-            return chain
+    /// call installs.
+    pub(super) fn section_call_counts(&mut self) -> Result<&ToolCallCounts> {
+        if self.frame()?.frozen_counts().is_some() {
+            return self
                 .frame()?
                 .frozen_counts()
                 .ok_or_else(|| error::make_internal_error("frozen tool counts were just checked"));
         }
-        let vm = chain.frame()?.vm();
-        let tool_set = chain.ctx.tool_set();
+        let vm = self.frame()?.vm();
+        let tool_set = self.ctx.tool_set();
         let (ids, frozen) = if let Some(frozen) = vm.rendered_ids() {
             let mut ids = Vec::with_capacity(frozen.len());
             for tool in frozen {
@@ -353,50 +150,182 @@ impl ChainOps<'_> {
                 .collect();
             (ids, false)
         };
-        chain.frame_mut()?.tool_call_counts(&ids, frozen)
+        self.frame_mut()?.tool_call_counts(&ids, frozen)
+    }
+}
+
+impl Scheduler {
+    /// Dispatches a `tool_call` request.
+    pub(super) fn dispatch_tool_call(
+        &mut self,
+        id: ChainIndex,
+        alias: &str,
+        args: serde_json::Value,
+        model: Option<ModelCall>,
+    ) -> Result<()> {
+        let site = model.map_or(CallSite::Script, |ModelCall { call_id, turn }| {
+            CallSite::Model { call_id, turn }
+        });
+        match self.prepare_tool_call(id, alias, args, site) {
+            Ok(None) => Ok(()),
+            Ok(Some(answer)) => self.answer_inline(id, Ok(answer)),
+            Err(error) => self.answer_inline(id, Err(error)),
+        }
+    }
+
+    /// Dispatches a `tool_calls` request, the unanswered calls of one
+    /// model round.
+    pub(super) fn dispatch_tool_calls(
+        &mut self,
+        id: ChainIndex,
+        calls: Vec<ToolCallRecord>,
+        turn: u32,
+    ) -> Result<()> {
+        let mut batch = Vec::with_capacity(calls.len());
+        for (slot, call) in calls.into_iter().enumerate() {
+            let site = CallSite::Batch {
+                call_id: call.id,
+                turn,
+                slot,
+            };
+            let issued = match self.chains[id].tool_route(&call.name, &site) {
+                Ok(ToolRoute::Adhoc(_) | ToolRoute::Discovery(_)) => break,
+                Ok(ToolRoute::Catalog(binding)) if binding.changes_files() => break,
+                Ok(ToolRoute::Catalog(binding)) => {
+                    self.prepare_catalog_call(id, binding, call.arguments, site)
+                }
+                Err(error) => Err(error),
+            };
+            match issued {
+                Ok(()) => batch.push(None),
+                Err(error) => {
+                    batch.push(Some(Err(error)));
+                    break;
+                }
+            }
+        }
+        self.chains[id].parked = Some(Parked::Batch(batch));
+        self.answer_full_batch(id)
+    }
+
+    /// Dispatches an `adhoc_tool_done` request: closes the chain's
+    /// innermost open adhoc tool call and answers it.
+    pub(in crate::execute::scheduler) fn dispatch_adhoc_tool_done(
+        &mut self,
+        id: ChainIndex,
+        outcome: AdhocToolOutcome,
+    ) -> Result<()> {
+        let call = self.chains[id]
+            .frame_mut()?
+            .pop_adhoc_call()
+            .ok_or_else(|| {
+                error::make_internal_error(
+                    "an adhoc tool's completion closes the call that opened it",
+                )
+            })?;
+        let answer = {
+            let chain = &self.chains[id];
+            let emitter = chain.ctx.emitter();
+            let section = chain.section_name();
+            match outcome {
+                AdhocToolOutcome::Returned(text) => {
+                    emitter.report(section, event_lifecycle::TOOL_CALL_SUCCEEDED);
+                    let (text, trust) = if call.listing {
+                        (chain.ctx.nonce().wrap(&text), OutputTrust::Untrusted)
+                    } else {
+                        (text, OutputTrust::Trusted)
+                    };
+                    emitter.tool_result(
+                        section,
+                        call.report.turn,
+                        call.call_id.as_deref().unwrap_or(""),
+                        &call.alias,
+                        &call.tool,
+                        None,
+                        &text,
+                        trust,
+                    );
+                    Ok(ToolCallOutcome::Plain(text))
+                }
+                AdhocToolOutcome::BadReturn(failure) => {
+                    emitter.report(section, event_lifecycle::TOOL_CALL_FAILED);
+                    Err(failure)
+                }
+                AdhocToolOutcome::Raised => {
+                    emitter.report(section, event_lifecycle::TOOL_CALL_FAILED);
+                    Ok(ToolCallOutcome::Plain(String::new()))
+                }
+            }
+        };
+        self.answer_inline(id, answer.map(Answer::ToolCallResult))
+    }
+
+    /// Applies a bound tool call's own answer through the shared dispatch
+    /// body.
+    pub(super) fn accept_tool_call(
+        &mut self,
+        id: ChainIndex,
+        call: ToolCallContinuation,
+        result: std::result::Result<ToolOutput, runvil_types::error::Error>,
+    ) -> Result<ToolCallOutcome> {
+        let chain = &mut self.chains[id];
+        let emitter = chain.ctx.emitter();
+        let section = chain.section_name();
+        let nonce = chain.ctx.nonce();
+        let vendor = chain.ctx.tool_set().vendor_for(call.binding.id());
+        match call.site {
+            CallSite::Model { call_id, .. } | CallSite::Batch { call_id, .. } => {
+                let report = ModelCall {
+                    call_id,
+                    turn: call.report.turn,
+                };
+                prepare_model_dispatch(
+                    &call.binding,
+                    vendor,
+                    result,
+                    nonce,
+                    emitter,
+                    section,
+                    &report,
+                )
+                .map(|outcome| ToolCallOutcome::Plain(outcome.into_content()))
+            }
+            CallSite::Script => match prepare_dispatch(
+                &call.binding,
+                vendor,
+                result,
+                nonce,
+                emitter,
+                section,
+                call.report,
+            ) {
+                Ok(outcome) => {
+                    if outcome.listing() {
+                        chain.frame_mut()?.mark_listing();
+                    }
+                    Ok(outcome.into_outcome())
+                }
+                Err(failure) => Err(failure),
+            },
+        }
     }
 
     /// Fills `slot` of the batch the chain is parked on with a landed
-    /// call's answer: a plain text as the text, a failure as the failure,
-    /// and any other outcome, which a model-issued call never resumes
-    /// with, as an internal error. Once no slot is open the chain is
-    /// answered.
-    ///
-    /// # Errors
-    /// Returns an `Internal` failure when the chain holds no such slot,
-    /// which only an answer the scheduler should have orphaned produces,
-    /// or when the full batch finds no suspended block to answer.
-    pub(super) fn fill_batch_slot(&mut self, slot: usize, answer: Result<Answer>) -> Result<()> {
+    /// call's answer.
+    pub(super) fn fill_batch_slot(
+        &mut self,
+        id: ChainIndex,
+        slot: usize,
+        answer: Result<Answer>,
+    ) -> Result<()> {
         let landed = match answer {
             Ok(Answer::ToolCallResult(ToolCallOutcome::Plain(text))) => Ok(text),
             Err(error) => Err(error),
-            Ok(
-                Answer::ToolCallResult(
-                    ToolCallOutcome::Structured(_) | ToolCallOutcome::Adhoc { .. },
-                )
-                | Answer::Infer(_)
-                | Answer::Call(_)
-                | Answer::Spawn(_)
-                | Answer::Timer(_)
-                | Answer::JoinAny(_)
-                | Answer::Ready(_)
-                | Answer::Status(_)
-                | Answer::Pending(_)
-                | Answer::Concurrency(_)
-                | Answer::Note
-                | Answer::Receive(_)
-                | Answer::Send(_)
-                | Answer::Reply(_)
-                | Answer::Arrivals(_)
-                | Answer::Cancel
-                | Answer::Chat(_)
-                | Answer::ToolCallsResult(_)
-                | Answer::Store(_),
-            ) => Err(error::make_internal_error(
+            Ok(_) => Err(error::make_internal_error(
                 "a batched call lands as plain text or a failure",
             )),
         };
-        let open = match &mut self.chain.parked {
+        let open = match &mut self.chains[id].parked {
             Some(Parked::Batch(batch)) => batch.get_mut(slot).filter(|open| open.is_none()),
             _ => None,
         }
@@ -406,13 +335,12 @@ impl ChainOps<'_> {
             )
         })?;
         *open = Some(landed);
-        self.answer_full_batch()
+        self.answer_full_batch(id)
     }
 
-    /// Answers the chain parked on a batch once no slot is open: every
-    /// text in call order, or the first failure in call order.
-    fn answer_full_batch(&mut self) -> Result<()> {
-        let Some(Parked::Batch(batch)) = &mut self.chain.parked else {
+    /// Answers the chain parked on a batch once no slot is open.
+    fn answer_full_batch(&mut self, id: ChainIndex) -> Result<()> {
+        let Some(Parked::Batch(batch)) = &mut self.chains[id].parked else {
             return Ok(());
         };
         if batch.iter().any(Option::is_none) {
@@ -422,92 +350,70 @@ impl ChainOps<'_> {
             .into_iter()
             .flatten()
             .collect::<Result<Vec<String>>>();
-        self.answer(answer.map(Answer::ToolCallsResult))
+        self.answer_inline(id, answer.map(Answer::ToolCallsResult))
     }
 
-    /// The fallible half of tool-call dispatch, by the call's route: an
-    /// adhoc tool (the one-time counts install, the attempt counted, then
-    /// the handler's answer, settled on the driver thread), the discovery
-    /// route, or any other tool, which `prepare_catalog_call` issues as an
-    /// effect.
-    ///
-    /// Every report the call makes carries the turn of the model round
-    /// that requested it, so an adhoc handler earlier in the same batch
-    /// that runs model rounds cannot shift it. A script call reports the
-    /// counter's value at dispatch.
+    /// The fallible half of tool-call dispatch. Returns `Ok(None)` when
+    /// an effect was issued and `Ok(Some(answer))` when answered inline.
     fn prepare_tool_call(
         &mut self,
+        id: ChainIndex,
         alias: &str,
         args: serde_json::Value,
         site: CallSite,
-    ) -> Result<Dispatched> {
-        match self.tool_route(alias, &site)? {
-            ToolRoute::Adhoc(binding) => self.prepare_adhoc_call(&binding, args, site),
-            ToolRoute::Discovery(binding) => self.prepare_discovery_call(&binding, args, site),
+    ) -> Result<Option<Answer>> {
+        match self.chains[id].tool_route(alias, &site)? {
+            ToolRoute::Adhoc(binding) => self.prepare_adhoc_call(id, &binding, args, site),
+            ToolRoute::Discovery(binding) => self.prepare_discovery_call(id, &binding, args, site),
             ToolRoute::Catalog(binding) => {
-                self.prepare_catalog_call(binding, args, site)?;
-                Ok(Dispatched::Issued)
+                self.prepare_catalog_call(id, binding, args, site)?;
+                Ok(None)
             }
         }
     }
 
-    /// Answers a call routed to the adhoc tool `binding` binds: the
-    /// one-time counts install, the attempt counted under the tool's id,
-    /// the call opened on the frame, then the handler's answer, settled on
-    /// the driver thread without an effect.
+    /// Answers a call routed to the adhoc tool `binding` binds.
     fn prepare_adhoc_call(
         &mut self,
+        id: ChainIndex,
         binding: &ToolBinding,
         args: serde_json::Value,
         site: CallSite,
-    ) -> Result<Dispatched> {
+    ) -> Result<Option<Answer>> {
+        let chain = &mut self.chains[id];
         let report = ScriptReport {
-            turn: self.call_turn(&site),
+            turn: chain.call_turn(&site),
         };
-        // The attempt counts at dispatch, before the handler runs, so a
-        // handler that then fails still counts.
         let counted = binding.id().to_string();
-        self.section_call_counts()?.increment(&counted)?;
+        chain.section_call_counts()?.increment(&counted)?;
         let call_id = match site {
             CallSite::Script => None,
             CallSite::Model { call_id, .. } | CallSite::Batch { call_id, .. } => Some(call_id),
         };
-        self.chain.frame_mut()?.push_adhoc_call(AdhocCall {
+        chain.frame_mut()?.push_adhoc_call(AdhocCall {
             tool: binding.id().clone(),
             alias: binding.alias().to_owned(),
             call_id,
             report,
             listing: false,
         });
-        Ok(Dispatched::Answered(Answer::ToolCallResult(
-            ToolCallOutcome::Adhoc {
-                alias: binding.alias().to_owned(),
-                args,
-            },
-        )))
+        Ok(Some(Answer::ToolCallResult(ToolCallOutcome::Adhoc {
+            alias: binding.alias().to_owned(),
+            args,
+        })))
     }
 
     /// Answers a model call routed to `binding`, a discovery tool or a
-    /// Dynamic Set tool the model named directly. A `CallDynamicTool` call
-    /// that reaches its target goes to that tool's preparer. Any other
-    /// call is answered inline: the attempt counted, then a listing
-    /// reported succeeded and untrusted, wrapped with the run's nonce, or
-    /// a refusal reported failed and trusted, its `ToolResult` under the
-    /// call's id and `binding`, as a failed model call reports.
-    ///
-    /// # Errors
-    /// Returns an `Internal` failure when the chain's section holds no frozen
-    /// sets, which a model call can only reach after the freeze, and the
-    /// error of the counts install or of the target's preparer.
+    /// Dynamic Set tool the model named directly.
     fn prepare_discovery_call(
         &mut self,
+        id: ChainIndex,
         binding: &ToolBinding,
         args: Value,
         site: CallSite,
-    ) -> Result<Dispatched> {
+    ) -> Result<Option<Answer>> {
         let tool = DiscoveryTool::of(binding.id());
-        let frozen = self
-            .chain
+        let frozen = self.chains[id]
             .frame()?
             .vm()
             .messages()
@@ -526,7 +432,16 @@ impl ChainOps<'_> {
         };
         let (text, trust, boundary) = match discovered {
             Discovered::Reached(target, args) => {
-                return self.prepare_reached(target, args, site);
+                if let Some(adhoc) = self.chains[id]
+                    .frame()?
+                    .vm()
+                    .adhoc_tools()
+                    .by_id(target.id())?
+                {
+                    return self.prepare_adhoc_call(id, &adhoc, args, site);
+                }
+                self.prepare_catalog_call(id, target, args, site)?;
+                return Ok(None);
             }
             Discovered::Listing(listing) => (
                 listing,
@@ -539,11 +454,10 @@ impl ChainOps<'_> {
                 event_lifecycle::TOOL_CALL_FAILED,
             ),
         };
+        let chain = &mut self.chains[id];
         let counted = tool.unwrap_or(DiscoveryTool::Call).id();
-        let counts = self.section_call_counts()?;
-        counts.increment(counted)?;
-        let turn = self.call_turn(&site);
-        let chain = &*self.chain;
+        chain.section_call_counts()?.increment(counted)?;
+        let turn = chain.call_turn(&site);
         let text = match trust {
             OutputTrust::Trusted => text,
             _ => chain.ctx.nonce().wrap(&text),
@@ -561,76 +475,47 @@ impl ChainOps<'_> {
             &text,
             trust,
         );
-        Ok(Dispatched::Answered(Answer::ToolCallResult(
-            ToolCallOutcome::Plain(text),
-        )))
+        Ok(Some(Answer::ToolCallResult(ToolCallOutcome::Plain(text))))
     }
 
-    /// Hands a `CallDynamicTool` call's inner `args`, under the call's own
-    /// `site`, to the preparer of `target`: the adhoc tool the section's VM
-    /// defines under its id, else the catalog tool, issued as a model call.
-    fn prepare_reached(
-        &mut self,
-        target: ToolBinding,
-        args: Value,
-        site: CallSite,
-    ) -> Result<Dispatched> {
-        let adhoc = self.chain.frame()?.vm().adhoc_tools().by_id(target.id())?;
-        if let Some(adhoc) = adhoc {
-            return self.prepare_adhoc_call(&adhoc, args, site);
-        }
-        self.prepare_catalog_call(target, args, site)?;
-        Ok(Dispatched::Issued)
-    }
-
-    /// Issues a call under the `binding` its route resolved: the one-time
-    /// counts install, the attempt counted under the tool's id, the call's
-    /// identity forked from the chain's access, and the issued effect,
-    /// whose origin names the frame's section entry and the caller: the
-    /// model, with the requesting round's model, for a `Model` or `Batch`
-    /// site, and the script for a `Script` site. The answer's rules - the
-    /// model-issued body under the call id, else the script body
-    /// classified by the binding's declared output kind - and a `Batch`
-    /// site's slot are the continuation's, applied when the answer lands.
+    /// Issues a call under the `binding` its route resolved.
     fn prepare_catalog_call(
         &mut self,
+        id: ChainIndex,
         binding: ToolBinding,
         args: serde_json::Value,
         site: CallSite,
     ) -> Result<()> {
-        let report = ScriptReport {
-            turn: self.call_turn(&site),
-        };
-        // The attempt counts at dispatch - before the tool runs, so a
-        // canceled dispatch still counts.
         let counted = binding.id().to_string();
-        self.section_call_counts()?.increment(&counted)?;
-        let prompt = self.prompt();
-        let chain = &*self.chain;
-        let frame = chain.frame()?;
-        // The list's last send is the requesting round's: a section runs
-        // one loop at a time, so no other round commits to the list
-        // between a round's answer and the issue of its calls.
-        let (caller, model) = match &site {
-            CallSite::Script => (ToolCaller::Script, None),
-            CallSite::Model { .. } | CallSite::Batch { .. } => {
-                (ToolCaller::Model, frame.vm().messages().last_model())
-            }
+        let (report, origin, spawner_access, origin_tag) = {
+            let chain = &mut self.chains[id];
+            let report = ScriptReport {
+                turn: chain.call_turn(&site),
+            };
+            chain.section_call_counts()?.increment(&counted)?;
+            let frame = chain.frame()?;
+            let (caller, model) = match &site {
+                CallSite::Script => (ToolCaller::Script, None),
+                CallSite::Model { .. } | CallSite::Batch { .. } => {
+                    (ToolCaller::Model, frame.vm().messages().last_model())
+                }
+            };
+            let mut origin =
+                ToolCallOrigin::new(chain.section_name(), caller).with_entry(frame.entry_id());
+            origin.model = model;
+            let spawner_access = Arc::clone(chain.access()?);
+            let prompt = chain.ctx.prompt();
+            let blocks = chain
+                .walk
+                .current()
+                .section(prompt)
+                .map_or(&[][..], Section::blocks);
+            let origin_tag = prompt_origin(prompt, &counted, blocks);
+            (report, origin, spawner_access, origin_tag)
         };
-        let mut origin =
-            ToolCallOrigin::new(chain.section_name(), caller).with_entry(frame.entry_id());
-        origin.model = model;
-        // The call runs under an identity of its own, forked from the
-        // chain's, so two calls in flight at once are two identities, and
-        // the end of one call refuses that call's later operations alone.
-        // A refused fork fails the call at its caller, and the counts
-        // already taken stay taken.
         let access = self
-            .scope()?
-            .spawn(
-                chain.access()?,
-                prompt_origin(&prompt, &counted, chain.blocks(&prompt)),
-            )
+            .run_scope()?
+            .spawn(&spawner_access, origin_tag)
             .map_err(|cause| error::make_files_error(&cause))?;
         let effect = Effect::ToolCall {
             tool: binding.id().clone(),
@@ -645,17 +530,12 @@ impl ChainOps<'_> {
             site,
             access: Arc::new(access),
         });
-        self.issue(effect, resume);
+        self.issue(id, effect, resume);
         Ok(())
     }
 }
 
-/// What a `GetDynamicTools` call with `args` comes to: the lookup of its
-/// `toolName`, else the search its `pattern` makes, else the whole
-/// Dynamic Set.
-///
-/// # Errors
-/// Returns an `Internal` failure should a listing not serialize.
+/// What a `GetDynamicTools` call with `args` comes to.
 fn search(frozen: &RenderedTools, args: &Value) -> Result<Discovered> {
     let tool = DiscoveryTool::Search.wire_name();
     let refused = |refusal| Ok(Discovered::Refused(refusal));
@@ -698,9 +578,7 @@ fn search(frozen: &RenderedTools, args: &Value) -> Result<Discovered> {
     listing(&found)
 }
 
-/// What a `CallDynamicTool` call with `args` comes to: the Dynamic Set
-/// tool its `toolName` names, reached with its `arguments`, an empty
-/// object when absent.
+/// What a `CallDynamicTool` call with `args` comes to.
 fn reach(frozen: &RenderedTools, mut args: Value) -> Discovered {
     let tool = DiscoveryTool::Call.wire_name();
     let target = match text_arg(tool, &args, "toolName") {
@@ -768,7 +646,7 @@ const REGEX_SIZE_LIMIT: usize = 256 * 1024;
 
 /// Compiles a search's `pattern`, or the refusal for one past
 /// [`PATTERN_LIMIT`] characters, past [`REGEX_SIZE_LIMIT`], or that is no
-/// regex, naming the parser's reason, the last line of its report.
+/// regex.
 fn compiled(pattern: &str) -> std::result::Result<Regex, String> {
     let tool = DiscoveryTool::Search.wire_name();
     let length = pattern.chars().count();
@@ -806,9 +684,6 @@ fn cut(description: &str) -> Cow<'_, str> {
 }
 
 /// A listing's text: `listed` as compact JSON.
-///
-/// # Errors
-/// Returns an `Internal` failure should `listed` not serialize.
 fn listing(listed: &impl Serialize) -> Result<Discovered> {
     serde_json::to_string(listed)
         .map(Discovered::Listing)

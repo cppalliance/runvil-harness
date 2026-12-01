@@ -18,7 +18,7 @@ use runvil_model_client::model::ModelBinding;
 use runvil_types::ids::TaskId;
 use runvil_vfs::VfsOp;
 
-use super::non_empty::NonEmpty;
+use super::NonEmpty;
 use super::record::ToolCallRecord;
 use crate::error::Error;
 use crate::messages::MessageList;

@@ -10,8 +10,8 @@ use runvil_vfs::{PathReason, VfsError};
 use serde_json::Value;
 
 use super::{
-    CONCAT_CHUNK_NAME, CONCAT_SOURCE, ErrorKind, METATABLE_REGISTRY, error_table,
-    install_metatable, make_store_error, store_error_value_fields,
+    CONCAT_CHUNK_NAME, CONCAT_SOURCE, METATABLE_REGISTRY, error_table, install_metatable,
+    make_store_error, store_error_value_fields,
 };
 use crate::error::{make_internal_error, make_lua_runtime_error};
 use crate::tests::assert_engine_chunk_name;
@@ -54,10 +54,6 @@ fn the_concat_chunk_name_is_that_of_an_engine_chunk() {
 
 #[test]
 fn the_concat_chunk_is_loaded_once() {
-    // A second load of the chunk takes more bytes than one. The bytes of a
-    // build are held to those of a metatable that is made here by one load
-    // and one call, each in a VM of its own whose collector is stopped, so
-    // that each count is of what was made.
     let built = mlua::Lua::new();
     built.gc_stop();
     let before = built.used_memory();
@@ -88,40 +84,7 @@ fn the_concat_chunk_is_loaded_once() {
     assert_eq!(built_bytes, lua.used_memory() - before);
 }
 
-#[test]
-fn every_error_kind_tag_parses_back_to_its_kind() {
-    for kind in ErrorKind::ALL {
-        assert_eq!(kind.tag().parse::<ErrorKind>(), Ok(*kind));
-    }
-}
-
-#[test]
-fn an_unknown_error_kind_names_the_text_and_every_accepted_tag() {
-    let error = "stoer"
-        .parse::<ErrorKind>()
-        .expect_err("a misspelled tag is not a kind");
-    assert_eq!(error.code, ErrorCode::InvalidValue);
-    assert_eq!(
-        error.facts.get(&ErrorFact::Name),
-        Some(&Value::from("stoer"))
-    );
-    assert_eq!(error.prose, error.message);
-    let message = error.to_string();
-    assert!(message.contains("`stoer`"), "the rejected text: {message}");
-    for kind in ErrorKind::ALL {
-        assert!(
-            message.contains(&format!("`{}`", kind.tag())),
-            "required every accepted tag, actual {message:?} without `{}`",
-            kind.tag()
-        );
-    }
-}
-
 /// Every store failure beside the code named after its variant.
-#[expect(
-    clippy::too_many_lines,
-    reason = "one table holds every variant beside its code"
-)]
 fn every_store_failure() -> Vec<(VfsError, ErrorCode)> {
     let path = || "a.md".to_owned();
     let text = || "why".to_owned();

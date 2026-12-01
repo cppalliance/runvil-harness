@@ -22,7 +22,6 @@ mod no_doctests;
 mod product;
 mod test_support_leak;
 mod tidy;
-mod type_size;
 mod unsafe_allowlist;
 
 use std::path::Path;

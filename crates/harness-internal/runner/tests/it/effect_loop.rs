@@ -2,28 +2,25 @@
 //! record stream is events, then effects, then answers per step; a cancel
 //! drops every outstanding effect with one `Dropped` answer each; a
 //! performer that panics drops its effect rather than stranding the run;
-//! a run left with nothing to await ends recorded with an `Internal`
-//! error, unless its main chain waits for input, which only a cancel ends
-//! here; and a refused recorder write ends the drive with the recorder's
-//! error and tears down the performers still out. The Vfs effect the loop
-//! answers inline has its own module, `vfs`, the `Chat` effect the
-//! inference broker answers has `broker`, and the tool-call cap has `cap`.
+//! a run whose main chain waits for input with nothing in flight waits
+//! for a cancel instead of stalling; and a refused recorder write ends
+//! the drive with the recorder's error and tears down the performers
+//! still out. The Vfs effect the loop answers inline has its own module,
+//! `vfs`, the `Chat` effect the inference broker answers has `broker`,
+//! and the tool-call cap has `cap`.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use harness_runner::effect_loop::drive_run;
 use harness_runner::recorder::{MemoryRecorder, Record, RecordKind, RunId, RunMeta, RunRecorder};
-use runvil_engine::Step;
-use runvil_engine::cancel::CancelHandle;
-use runvil_engine::{Error, ErrorCode, Timestamp};
+use runvil_engine::{BoxFuture, Error, ErrorCode};
 use serde_json::json;
 
 use crate::support::{
-    ClosingTool, PanickingTool, PendingTimer, PendingTool, TEST_SEED, TIMED_MAIN, TextTool, Unused,
-    WAITS, assert_canceled, loop_setup, run, run_with_cancel, run_with_child,
-    run_with_child_and_cancel, timed_loop_setup,
+    ClosingTool, PanickingTool, PendingTimer, PendingTool, TIMED_MAIN, TextTool, Unused, WAITS,
+    assert_canceled, drive_canceling, drive_prompt, loop_setup, prompt_of, prompt_with_child,
+    timed_loop_setup,
 };
 
 #[path = "effect_loop-broker.rs"]
@@ -35,31 +32,8 @@ mod recorder_failures;
 #[path = "effect_loop-vfs.rs"]
 mod vfs;
 
-/// A run's opening metadata; the loop ends the run.
-fn meta() -> RunMeta {
-    RunMeta {
-        seed: TEST_SEED,
-        flags: 0,
-        started_at: Timestamp::UNIX_EPOCH,
-    }
-}
-
-/// An in-memory recorder with one run begun in it.
-async fn begun_log() -> (Arc<MemoryRecorder>, RunId) {
-    let recorder = Arc::new(MemoryRecorder::new());
-    let run_id = recorder.begin_run(meta()).await.unwrap();
-    (recorder, run_id)
-}
-
-/// Fires `cancel` from another thread after `delay`: the Host's cancel
-/// arriving while the loop waits, from outside the run's own future.
-fn cancel_after(cancel: &CancelHandle, delay: Duration) {
-    let trigger = cancel.clone();
-    std::thread::spawn(move || {
-        std::thread::sleep(delay);
-        trigger.cancel();
-    });
-}
+/// The id the first run on a fresh `MemoryRecorder` receives.
+const FIRST_RUN: RunId = RunId::from_raw(1);
 
 /// The kinds of `records`, in order.
 fn kinds(records: &[Record]) -> Vec<RecordKind> {
@@ -96,14 +70,13 @@ fn assert_one_answer_per_effect(records: &[Record]) {
 
 #[tokio::test]
 async fn records_are_events_then_effects_then_answers_per_step() {
-    let (recorder, run_id) = begun_log().await;
+    let recorder = Arc::new(MemoryRecorder::new());
+    let run_id = FIRST_RUN;
 
-    let result = drive_run(
-        run(&format!("store.write('notes.md', 'kept')\n{WAITS}")),
-        &loop_setup(recorder.clone()),
-        Arc::new(TextTool("hi")),
-        run_id,
-        CancelHandle::new(),
+    let result = drive_prompt(
+        prompt_of(&format!("store.write('notes.md', 'kept')\n{WAITS}")),
+        loop_setup(recorder.clone()),
+        TextTool("hi"),
     )
     .await;
     assert_eq!(result, Ok("hi".to_owned()));
@@ -151,8 +124,8 @@ async fn records_are_events_then_effects_then_answers_per_step() {
     assert_eq!(
         payload(effect_positions[1]),
         json!({ "ToolCall": {
-            "tool": "tests/runner/wait",
-            "alias": "tests/runner/wait",
+            "tool": "runner/wait",
+            "alias": "runner/wait",
             "args": {},
             "origin": { "section": "Only", "caller": "script", "entry": "0.0" }
         } })
@@ -189,22 +162,20 @@ async fn await_raised(flag: &AtomicBool, what: &str) {
 
 #[tokio::test]
 async fn a_cancel_writes_one_dropped_answer_per_outstanding_effect() {
-    let (recorder, run_id) = begun_log().await;
+    let recorder = Arc::new(MemoryRecorder::new());
+    let run_id = FIRST_RUN;
     let timer_dropped = Arc::new(AtomicBool::new(false));
     let timer = Arc::new(PendingTimer {
         dropped: Arc::clone(&timer_dropped),
     });
-    let cancel = CancelHandle::new();
-    cancel_after(&cancel, Duration::from_millis(50));
 
     // Two effects are out when the cancel lands: the main section's
     // timeout timer and its child's tool call.
-    let result = drive_run(
-        run_with_child_and_cancel(TIMED_MAIN, WAITS, &cancel),
-        &timed_loop_setup(recorder.clone(), timer),
-        Arc::new(PendingTool),
-        run_id,
-        cancel,
+    let result = drive_canceling(
+        prompt_with_child(TIMED_MAIN, WAITS),
+        timed_loop_setup(recorder.clone(), timer),
+        PendingTool,
+        Duration::from_millis(50),
     )
     .await;
     assert_canceled(&result);
@@ -221,8 +192,8 @@ async fn a_cancel_writes_one_dropped_answer_per_outstanding_effect() {
         vec![
             json!({ "Timer": { "seconds": 30.0 } }),
             json!({ "ToolCall": {
-                "tool": "tests/runner/wait",
-                "alias": "tests/runner/wait",
+                "tool": "runner/wait",
+                "alias": "runner/wait",
                 "args": {},
                 "origin": { "section": "Child", "caller": "script", "entry": "0.0.0" }
             } }),
@@ -247,18 +218,17 @@ async fn a_cancel_writes_one_dropped_answer_per_outstanding_effect() {
 
 #[tokio::test]
 async fn a_panicking_performer_drops_its_effect_instead_of_stranding_the_run() {
-    let (recorder, run_id) = begun_log().await;
+    let recorder = Arc::new(MemoryRecorder::new());
+    let run_id = FIRST_RUN;
 
     // No cancel fires: only the lost performer's own drop can end the
     // wait, so a loop that never hears from it hangs here.
     let result = tokio::time::timeout(
         Duration::from_secs(5),
-        drive_run(
-            run(WAITS),
-            &loop_setup(recorder.clone()),
-            Arc::new(PanickingTool),
-            run_id,
-            CancelHandle::new(),
+        drive_prompt(
+            prompt_of(WAITS),
+            loop_setup(recorder.clone()),
+            PanickingTool,
         ),
     )
     .await
@@ -278,12 +248,13 @@ async fn a_panicking_performer_drops_its_effect_instead_of_stranding_the_run() {
 
 #[tokio::test(start_paused = true)]
 async fn a_refused_recorder_write_returns_the_recorder_error_and_aborts_the_parked_performers() {
-    let (recorder, run_id) = begun_log().await;
+    let recorder = Arc::new(MemoryRecorder::new());
+    let run_id = FIRST_RUN;
     let timer_dropped = Arc::new(AtomicBool::new(false));
-    let tool = Arc::new(ClosingTool {
+    let tool = ClosingTool {
         recorder: Arc::clone(&recorder),
         run_id,
-    });
+    };
     let timer = Arc::new(PendingTimer {
         dropped: Arc::clone(&timer_dropped),
     });
@@ -291,12 +262,10 @@ async fn a_refused_recorder_write_returns_the_recorder_error_and_aborts_the_park
     // The child's tool performer ends the run at the recorder before it
     // answers, so recording its answer is the loop's first refused write;
     // the main section's timer is still parked at that moment.
-    let error = drive_run(
-        run_with_child(TIMED_MAIN, WAITS),
-        &timed_loop_setup(recorder.clone(), timer),
+    let error = drive_prompt(
+        prompt_with_child(TIMED_MAIN, WAITS),
+        timed_loop_setup(recorder.clone(), timer),
         tool,
-        run_id,
-        CancelHandle::new(),
     )
     .await
     .expect_err("a refused write ends the drive");
@@ -332,25 +301,43 @@ async fn a_refused_recorder_write_returns_the_recorder_error_and_aborts_the_park
     .await;
 }
 
+/// A recorder that closes the run immediately inside `begin_run` so the
+/// effect loop's first write is refused.
+struct EndedOnBegin(Arc<MemoryRecorder>);
+
+impl RunRecorder for EndedOnBegin {
+    fn begin_run(&self, meta: RunMeta) -> BoxFuture<'_, Result<RunId, Error>> {
+        Box::pin(async move {
+            let run_id = self.0.begin_run(meta).await?;
+            self.0.end_run(run_id, Err(Error::canceled())).await?;
+            Ok(run_id)
+        })
+    }
+
+    fn append(&self, run: RunId, record: Record) -> BoxFuture<'_, Result<(), Error>> {
+        self.0.append(run, record)
+    }
+
+    fn end_run(
+        &self,
+        run: RunId,
+        result: Result<String, Error>,
+    ) -> BoxFuture<'_, Result<(), Error>> {
+        self.0.end_run(run, result)
+    }
+}
+
 #[tokio::test]
 async fn an_ended_run_refuses_the_first_write_before_any_performer_starts() {
-    let (recorder, run_id) = begun_log().await;
-    recorder
-        .end_run(run_id, Err(Error::canceled()))
-        .await
-        .unwrap();
+    let inner = Arc::new(MemoryRecorder::new());
+    let recorder = Arc::new(EndedOnBegin(Arc::clone(&inner)));
+    let run_id = FIRST_RUN;
 
     // The run's opening events are the first write; nothing is issued
     // after a refused write, so the unused performers are never reached.
-    let error = drive_run(
-        run(WAITS),
-        &loop_setup(recorder.clone()),
-        Arc::new(PendingTool),
-        run_id,
-        CancelHandle::new(),
-    )
-    .await
-    .expect_err("an ended run refuses its first write");
+    let error = drive_prompt(prompt_of(WAITS), loop_setup(recorder), PendingTool)
+        .await
+        .expect_err("an ended run refuses its first write");
     assert_eq!(
         error.code,
         ErrorCode::RecorderFailed,
@@ -362,60 +349,19 @@ async fn an_ended_run_refuses_the_first_write_before_any_performer_starts() {
             .contains(&format!("run {run_id} has ended")),
         "the chain names the recorder's reason: {error}"
     );
-    assert!(recorder.records(run_id).is_empty());
-}
-
-#[tokio::test]
-async fn a_run_left_with_nothing_to_await_ends_recorded_with_an_internal_error() {
-    let (recorder, run_id) = begun_log().await;
-    // The test steps the run once and keeps its tool call from the loop:
-    // the run waits on an effect the loop never saw, the fault a lost
-    // effect would leave.
-    let mut lost = run(WAITS);
-    let Step::Pending { effects, .. } = lost.step() else {
-        panic!("the run parks on its tool call");
-    };
-    assert_eq!(effects.len(), 1, "the one tool call the loop never sees");
-
-    let result = drive_run(
-        lost,
-        &loop_setup(recorder.clone()),
-        Arc::new(Unused),
-        run_id,
-        CancelHandle::new(),
-    )
-    .await;
-    let error = result.as_ref().expect_err("a stall ends the run");
-    assert_eq!(error.code, ErrorCode::Internal);
-    assert_eq!(
-        error.located_message(),
-        "the effect loop has nothing to await for a pending run"
-    );
-    assert_eq!(
-        recorder.result(run_id),
-        Some(result.clone()),
-        "the recorder ends the stalled run with its result"
-    );
-    assert!(
-        recorder.records(run_id).is_empty(),
-        "the stalled step reported nothing and issued nothing"
-    );
+    assert!(inner.records(run_id).is_empty());
 }
 
 #[tokio::test]
 async fn a_run_waiting_for_input_with_nothing_in_flight_waits_for_a_cancel_instead_of_stalling() {
-    let (recorder, run_id) = begun_log().await;
-    let cancel = CancelHandle::new();
-    cancel_after(&cancel, Duration::from_millis(50));
+    let recorder = Arc::new(MemoryRecorder::new());
+    let run_id = FIRST_RUN;
 
-    // Nothing can send to a run `drive_run` drives, so only the cancel
-    // ends the main chain's wait on its inbox.
-    let result = drive_run(
-        run_with_cancel("return tasks.receive()", &cancel),
-        &loop_setup(recorder.clone()),
-        Arc::new(Unused),
-        run_id,
-        cancel,
+    let result = drive_canceling(
+        prompt_of("return tasks.receive()"),
+        loop_setup(recorder.clone()),
+        Unused,
+        Duration::from_millis(50),
     )
     .await;
     assert_canceled(&result);

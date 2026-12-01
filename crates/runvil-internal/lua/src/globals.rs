@@ -2,7 +2,7 @@
 //!
 //! The guard owns the three Engine-owned globals, and no metatable author
 //! code sets on `_G` ever sees any of their keys. `args`, the read-only
-//! table of the chain's arguments ([`crate::args`]), is never a raw
+//! table of the chain's arguments ([`set_args`]), is never a raw
 //! global: reads return the table injection installed and writes raise
 //! the read-only refusal. `prose`, each block's
 //! lazily rendered text ([`crate::prose`]), is never a raw global either:
@@ -37,12 +37,27 @@
 //! take one.
 
 use std::fmt;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock, Mutex};
 
-use mlua::{AnyUserData, Function, Lua, Table, Value};
+use mlua::{AnyUserData, Function, Lua, LuaSerdeExt, MultiValue, Table, Value};
+use runvil_types::emitter::Emitter;
+use runvil_types::untrusted::GuardNonce;
+use serde_json::Value as Json;
 
 use crate::error::{self, Error, Result};
+use crate::hardening::set_global_function;
 use crate::program::LuaProgram;
+use crate::proxy::{key_text, read_only_proxy};
+
+/// The refusal an assignment of the `args` global raises.
+pub(crate) const ARGS_ASSIGNMENT_REFUSAL: &str =
+    "args is read-only: assign to `var` or a section global instead";
+
+/// The label `getmetatable` returns for `args` and each table inside it.
+const ARGS_LABEL: &str = "args is read-only";
+
+/// The failure of a poisoned live `sys` slot.
+pub(crate) const SYS_LIVE_POISONED: &str = "sys live slot was poisoned";
 
 /// The guard chunk's name.
 const GLOBALS_CHUNK_NAME: &str = "@crates/runvil-internal/lua/src/__impl_globals.lua";
@@ -61,18 +76,10 @@ static GLOBALS_PROGRAM: LazyLock<Result<LuaProgram>> =
 
 /// Installs the `_G` guard and the `setmetatable` and `getmetatable`
 /// replacements on a fresh VM.
-///
-/// Must run before hardening removes `rawequal`, `rawget`, and `rawset`,
-/// which the chunk captures, and before any other chunk captures the base
-/// `setmetatable` or `getmetatable`.
-///
-/// # Errors
-/// Returns a `LuaRuntime` failure if the chunk cannot load or run, or the guard
-/// and the replacements cannot be installed.
 pub(crate) fn install(lua: &Lua) -> Result<()> {
     let globals = lua.globals();
     let state = lua.create_table().map_err(error::make_lua_error)?;
-    let refuse_args = refusal(lua, crate::args::ASSIGNMENT_REFUSAL)?;
+    let refuse_args = refusal(lua, ARGS_ASSIGNMENT_REFUSAL)?;
     let refuse_prose = refusal(lua, crate::prose::ASSIGNMENT_REFUSAL)?;
     let refuse_messages = refusal(lua, crate::messages::ASSIGNMENT_REFUSAL)?;
     let argument_error = crate::stdlib::argument_error(lua).map_err(error::make_lua_error)?;
@@ -100,6 +107,160 @@ pub(crate) fn install(lua: &Lua) -> Result<()> {
     globals
         .set_metatable(Some(guard))
         .map_err(error::make_lua_error)
+}
+
+/// Installs `args`, the chain's arguments, on the `_G` guard.
+pub(crate) fn install_args(lua: &Lua, args: &Json) -> Result<()> {
+    if !args.is_object() {
+        return Err(error::make_internal_error(format!(
+            "args must be a JSON object, got {}",
+            lua.to_value(args)
+                .map_err(error::make_lua_error)?
+                .type_name()
+        )));
+    }
+    let value = read_only_json_value(lua, args)?;
+    set_args(lua, value)
+}
+
+/// Builds the read-only Lua form of a JSON value inside `args`.
+fn read_only_json_value(lua: &Lua, value: &Json) -> Result<Value> {
+    let wrap = |data: Table| -> Result<Value> {
+        read_only_proxy(
+            lua,
+            Value::Table(data),
+            |key| {
+                let field = match key {
+                    Value::String(_) => format!("'{}'", key_text(key)),
+                    other => key_text(other),
+                };
+                format!("args is read-only: cannot set field {field}")
+            },
+            ARGS_LABEL,
+        )
+        .map(Value::Table)
+        .map_err(error::make_lua_error)
+    };
+    match value {
+        Json::Array(values) => {
+            let data = lua
+                .create_table_with_capacity(values.len(), 0)
+                .map_err(error::make_lua_error)?;
+            data.set_metatable(Some(lua.array_metatable()))
+                .map_err(error::make_lua_error)?;
+            for (index, value) in values.iter().enumerate() {
+                data.raw_set(index + 1, read_only_json_value(lua, value)?)
+                    .map_err(error::make_lua_error)?;
+            }
+            wrap(data)
+        }
+        Json::Object(values) => {
+            let data = lua
+                .create_table_with_capacity(0, values.len())
+                .map_err(error::make_lua_error)?;
+            for (key, value) in values {
+                data.raw_set(key.as_str(), read_only_json_value(lua, value)?)
+                    .map_err(error::make_lua_error)?;
+            }
+            wrap(data)
+        }
+        scalar => lua.to_value(scalar).map_err(error::make_lua_error),
+    }
+}
+
+/// Checks that `sys` is a JSON object, failing with an `Internal` error
+/// otherwise.
+pub(crate) fn check_sys_object(sys: &Json) -> Result<()> {
+    match sys {
+        Json::Object(_) => Ok(()),
+        other => Err(error::make_internal_error(format!(
+            "sys must be a table, got {other}"
+        ))),
+    }
+}
+
+/// Builds a sealed Lua `sys` table backed directly by `sys_live`.
+pub(crate) fn seal_sys(lua: &Lua, sys_live: &Arc<Mutex<Json>>) -> Result<Table> {
+    {
+        let guard = sys_live
+            .lock()
+            .map_err(|_| error::make_internal_error(SYS_LIVE_POISONED))?;
+        check_sys_object(&guard)?;
+    }
+
+    let live = Arc::clone(sys_live);
+    let index = lua
+        .create_function(move |lua, (_table, key): (Value, Value)| {
+            let Value::String(name) = key else {
+                return Err(mlua::Error::runtime(
+                    "sys fields must be accessed by string key".to_owned(),
+                ));
+            };
+            let guard = live.lock().map_err(|_| {
+                mlua::Error::external(error::make_internal_error(SYS_LIVE_POISONED))
+            })?;
+            let Some(map) = guard.as_object() else {
+                return Err(mlua::Error::external(error::make_internal_error(format!(
+                    "sys must be a table, got {}",
+                    *guard
+                ))));
+            };
+            let entry = match name.to_str() {
+                Ok(field) => map.get(&*field),
+                Err(_) => None,
+            };
+            match entry {
+                None => Err(mlua::Error::runtime(format!(
+                    "unknown sys field '{}'",
+                    name.to_string_lossy()
+                ))),
+                Some(Json::Null) => Ok(Value::Nil),
+                Some(value) => lua.to_value(value),
+            }
+        })
+        .map_err(error::make_lua_error)?;
+
+    read_only_proxy(
+        lua,
+        Value::Function(index),
+        |key| format!("sys is read-only; cannot set '{}'", key_text(key)),
+        "sys is sealed",
+    )
+    .map_err(error::make_lua_error)
+}
+
+/// Installs `log`. The closure captures owned strings and an emitter clone,
+/// so it outlives any single chunk.
+pub(crate) fn install_log(lua: &Lua, emitter: &Emitter, section: &str) -> Result<()> {
+    let section = section.to_owned();
+    let emitter = emitter.clone();
+    let log = lua
+        .create_function(move |_, arguments: MultiValue| {
+            if arguments.len() != 1 {
+                return Err(mlua::Error::external("log expects exactly one argument"));
+            }
+            let Some(Value::String(message)) = arguments.into_iter().next() else {
+                return Err(mlua::Error::external("log message must be a UTF-8 string"));
+            };
+            let message = message
+                .to_str()
+                .map_err(|_| mlua::Error::external("log message must be a UTF-8 string"))?;
+            emitter.lua(&section, &message);
+            Ok(())
+        })
+        .map_err(error::make_lua_error)?;
+    set_global_function(lua, "log", &log).map_err(error::make_lua_error)
+}
+
+/// Installs `untrusted(s)`. Every wrap the VM performs shares one owned
+/// clone of the run's nonce, and a non-string argument fails through mlua's
+/// automatic type error.
+pub(crate) fn install_untrusted(lua: &Lua, nonce: &GuardNonce) -> Result<()> {
+    let nonce = nonce.clone();
+    let untrusted = lua
+        .create_function(move |_, s: mlua::BorrowedStr| Ok(nonce.wrap(&s)))
+        .map_err(error::make_lua_error)?;
+    set_global_function(lua, "untrusted", &untrusted).map_err(error::make_lua_error)
 }
 
 /// Whether `function` is the guard's `__index` or its `__newindex`.

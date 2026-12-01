@@ -8,32 +8,32 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use harness_runner::effect_loop::drive_run;
 use harness_runner::recorder::{MemoryRecorder, Record, RecordKind, RunId};
-use runvil_engine::cancel::CancelHandle;
 use runvil_engine::vfs::{Origin, VfsOp, VfsRef, perform_vfs_op};
 use serde_json::json;
 
-use super::{answers, assert_one_answer_per_effect, begun_log, kinds};
+use super::{FIRST_RUN, answers, assert_one_answer_per_effect, kinds};
 use crate::support::{
-    GatedTool, TextTool, Unused, WAITS, loop_setup, run, run_of_sections, run_with_child,
+    GatedTool, TextTool, Unused, WAITS, drive_prompt, loop_setup, prompt_of, prompt_of_sections,
+    prompt_with_child,
 };
 
 #[tokio::test]
 async fn a_run_of_only_vfs_operations_completes_with_one_answer_per_effect() {
-    let (recorder, run_id) = begun_log().await;
+    let recorder = Arc::new(MemoryRecorder::new());
+    let run_id = FIRST_RUN;
 
     // Every effect of every step is a Vfs effect, so no performer is ever
     // out: a loop that awaited an answer, or reported a stall, after
     // answering them inline would fail the run here.
-    let result = drive_run(
-        run("store.write('a.md', '1')\n\
+    let result = drive_prompt(
+        prompt_of(
+            "store.write('a.md', '1')\n\
              store.append('a.md', '2')\n\
-             return store.read('a.md')"),
-        &loop_setup(recorder.clone()),
-        Arc::new(Unused),
-        run_id,
-        CancelHandle::new(),
+             return store.read('a.md')",
+        ),
+        loop_setup(recorder.clone()),
+        Unused,
     )
     .await;
     assert_eq!(
@@ -104,23 +104,22 @@ const WRITES_BESIDE_A_PARKED_CALL: &str = "local t = tasks.spawn('../Child')\n\
 
 #[tokio::test]
 async fn a_vfs_chain_keeps_stepping_while_a_tool_call_is_parked() {
-    let (recorder, run_id) = begun_log().await;
+    let recorder = Arc::new(MemoryRecorder::new());
+    let run_id = FIRST_RUN;
     let gate = Arc::new(tokio::sync::Semaphore::new(0));
-    let tool = Arc::new(GatedTool {
+    let tool = GatedTool {
         gate: Arc::clone(&gate),
-    });
+    };
     let setup = loop_setup(recorder.clone());
 
     // The first write and the child's gated tool call are issued in one
     // step. The loop answers the write inline and steps again, so the
     // second write is issued, answered, and recorded while the tool call
     // is still parked; only then does the watcher open the gate.
-    let drive = drive_run(
-        run_with_child(WRITES_BESIDE_A_PARKED_CALL, WAITS),
-        &setup,
+    let drive = drive_prompt(
+        prompt_with_child(WRITES_BESIDE_A_PARKED_CALL, WAITS),
+        setup,
         tool,
-        run_id,
-        CancelHandle::new(),
     );
     let (result, before_gate) = tokio::time::timeout(Duration::from_secs(5), async {
         tokio::join!(
@@ -162,14 +161,13 @@ const WITHDRAWS_A_WRITE: [(&str, &str); 3] = [
 
 #[tokio::test]
 async fn a_vfs_effect_withdrawn_in_the_step_that_issued_it_is_dropped_unperformed() {
-    let (recorder, run_id) = begun_log().await;
+    let recorder = Arc::new(MemoryRecorder::new());
+    let run_id = FIRST_RUN;
 
-    let result = drive_run(
-        run_of_sections(&WITHDRAWS_A_WRITE),
-        &loop_setup(recorder.clone()),
-        Arc::new(Unused),
-        run_id,
-        CancelHandle::new(),
+    let result = drive_prompt(
+        prompt_of_sections(&WITHDRAWS_A_WRITE),
+        loop_setup(recorder.clone()),
+        Unused,
     )
     .await;
     assert_eq!(
@@ -219,14 +217,13 @@ fn label(record: &Record) -> String {
 
 #[tokio::test]
 async fn a_step_with_a_vfs_effect_records_its_inline_answer_before_the_next_effect() {
-    let (recorder, run_id) = begun_log().await;
+    let recorder = Arc::new(MemoryRecorder::new());
+    let run_id = FIRST_RUN;
 
-    drive_run(
-        run_with_child(WRITES_BESIDE_A_PARKED_CALL, WAITS),
-        &loop_setup(recorder.clone()),
-        Arc::new(TextTool("done")),
-        run_id,
-        CancelHandle::new(),
+    drive_prompt(
+        prompt_with_child(WRITES_BESIDE_A_PARKED_CALL, WAITS),
+        loop_setup(recorder.clone()),
+        TextTool("done"),
     )
     .await
     .unwrap();
@@ -332,14 +329,13 @@ const EDITS_ITS_STORE: &str = "store.write('notes.md', 'one')\n\
 
 #[tokio::test]
 async fn a_runs_vfs_records_rebuild_its_store() {
-    let (recorder, run_id) = begun_log().await;
+    let recorder = Arc::new(MemoryRecorder::new());
+    let run_id = FIRST_RUN;
 
-    let returned = drive_run(
-        run(EDITS_ITS_STORE),
-        &loop_setup(recorder.clone()),
-        Arc::new(Unused),
-        run_id,
-        CancelHandle::new(),
+    let returned = drive_prompt(
+        prompt_of(EDITS_ITS_STORE),
+        loop_setup(recorder.clone()),
+        Unused,
     )
     .await
     .expect("the run completes");

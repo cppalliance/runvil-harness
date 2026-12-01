@@ -16,8 +16,6 @@
 //! link that resolves outside the root and a path that passes through
 //! a dangling link.
 
-mod files;
-mod resolve;
 #[cfg(test)]
 mod tests;
 
@@ -32,26 +30,26 @@ mod platform;
 mod platform;
 
 use std::borrow::Cow;
-use std::fs::{self, File};
+use std::ffi::OsStr;
+use std::fmt::Write as _;
+use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::error::{PathReason, VfsError};
-use crate::glob::validate_glob_pattern;
+use crate::glob::{GlobToken, compile_glob, matches_tokens, validate_glob_pattern};
 use crate::path::{VfsPath, canonicalize_absolute};
 use crate::stat::{Entry, Stat};
 use crate::traits::{AcquireContext, ExecId, Vfs, VfsAccess};
-use files::{
-    GlobFilter, atomic_write, create_parent, rollback_dirs, stat_of, utf8_name, walk_glob,
-    walk_root,
-};
-use resolve::{RealRoot, contain, contain_no_follow, join_virtual};
+
+/// Uniquifies failure-atomic temp file names within the process.
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Maximum collisions tolerated while allocating a sibling temp file.
+const TEMP_ATTEMPTS: usize = 256;
 
 /// Maps an I/O failure to the error kind the trait surface promises.
-/// Each `path` field holds the canonical path alone, so a caller reading
-/// the field per its documented contract gets a path, never the OS
-/// error's text. A failure outside the named kinds keeps its kind, its
-/// OS error code, and the OS text beside the path in `Io`.
 fn map_io(path: &str, err: &std::io::Error) -> VfsError {
     let path = path.to_owned();
     match err.kind() {
@@ -87,18 +85,11 @@ pub enum Writability {
 /// [`RealBackend::rooted`] keeps every path inside its root directory.
 /// It checks containment both lexically and after canonicalizing the
 /// path. Writes, copies, and renames are failure-atomic.
-///
-/// On Windows and macOS, whose file systems treat paths that differ only
-/// in case as one file, a claims check over a rooted backend keys each
-/// path below the mount by its lowercase spelling, so where claims are
-/// checked two spellings of one file conflict as one path does.
-///
-/// The backend accepts an `ExecId` for attribution and ignores it,
-/// because every identity sees the same real filesystem.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct RealBackend {
-    root: RealRoot,
+    /// `None` in identity mode; `Some(canonical_root)` in rooted mode.
+    root: Option<PathBuf>,
     read_only: bool,
 }
 
@@ -110,7 +101,7 @@ impl RealBackend {
     #[must_use]
     pub fn identity() -> RealBackend {
         RealBackend {
-            root: RealRoot::Identity,
+            root: None,
             read_only: false,
         }
     }
@@ -136,8 +127,6 @@ impl RealBackend {
     fn rooted_path(dir: &Path) -> Result<RealBackend, VfsError> {
         let bytes = dir.as_os_str().as_encoded_bytes();
         let display = std::str::from_utf8(bytes).map_err(|err| VfsError::NotUtf8 {
-            // The bytes before `valid_up_to` are UTF-8 by the error's own
-            // account.
             path: std::str::from_utf8(&bytes[..err.valid_up_to()])
                 .unwrap_or_default()
                 .to_owned(),
@@ -150,14 +139,12 @@ impl RealBackend {
             });
         }
         Ok(RealBackend {
-            root: RealRoot::Rooted(canonical),
+            root: Some(canonical),
             read_only: false,
         })
     }
 
     /// Sets whether the backend rejects all mutations.
-    ///
-    /// The flag is a property of the mount, separate from any policy.
     #[must_use]
     pub(crate) fn with_read_only(mut self, read_only: bool) -> RealBackend {
         self.read_only = read_only;
@@ -177,23 +164,14 @@ impl RealBackend {
     /// Whether the claims over this backend fold case: a rooted backend
     /// on a platform whose file systems fold it.
     pub(crate) fn folds_case(&self) -> bool {
-        match self.root {
-            RealRoot::Identity => false,
-            RealRoot::Rooted(_) => platform::FOLDS_CASE,
-        }
+        self.root.is_some() && platform::FOLDS_CASE
     }
 }
 
 impl Vfs for RealBackend {
     fn acquire(&mut self, cx: &AcquireContext) -> Result<Box<dyn VfsAccess>, VfsError> {
-        // Attribution is accepted as a no-op: the real filesystem holds
-        // no per-identity state, and where conflicts are checked, the
-        // claims model above the backend checks them.
         let _ = cx;
-        Ok(Box::new(RealAccess {
-            root: self.root.clone(),
-            read_only: self.read_only,
-        }))
+        Ok(Box::new(RealAccess(self.clone())))
     }
 
     fn release(&mut self, id: ExecId) -> Result<(), VfsError> {
@@ -206,43 +184,37 @@ impl Vfs for RealBackend {
     }
 }
 
-/// One identity's session with a [`RealBackend`]. The identity is
-/// dropped on the floor: attribution is a no-op.
-struct RealAccess {
-    root: RealRoot,
-    read_only: bool,
-}
+/// One identity's session with a [`RealBackend`].
+struct RealAccess(RealBackend);
 
 impl RealAccess {
-    /// Resolves a canonical virtual path to its real path, applying
-    /// containment in rooted mode.
+    /// Resolves a canonical virtual path to its real path using `contain_fn`
+    /// in rooted mode.
+    fn resolve_with<'a>(
+        &self,
+        path: &'a VfsPath,
+        contain_fn: fn(&Path, &Path, &VfsPath) -> Result<PathBuf, VfsError>,
+    ) -> Result<Cow<'a, Path>, VfsError> {
+        match &self.0.root {
+            None => Ok(Cow::Borrowed(platform::identity_to_real(path.as_str()))),
+            Some(root) => {
+                let candidate = join_virtual(root, path.as_str(), path)?;
+                contain_fn(root, &candidate, path).map(Cow::Owned)
+            }
+        }
+    }
+
     fn resolve<'a>(&self, path: &'a VfsPath) -> Result<Cow<'a, Path>, VfsError> {
-        match &self.root {
-            RealRoot::Identity => Ok(Cow::Borrowed(platform::identity_to_real(path.as_str()))),
-            RealRoot::Rooted(root) => {
-                let candidate = join_virtual(root, path.as_str(), path)?;
-                contain(root, &candidate, path).map(Cow::Owned)
-            }
-        }
+        self.resolve_with(path, contain)
     }
 
-    /// Resolves a canonical virtual path to its real path without
-    /// following a final-component link, applying containment to the
-    /// parent in rooted mode.
     fn resolve_no_follow<'a>(&self, path: &'a VfsPath) -> Result<Cow<'a, Path>, VfsError> {
-        match &self.root {
-            RealRoot::Identity => Ok(Cow::Borrowed(platform::identity_to_real(path.as_str()))),
-            RealRoot::Rooted(root) => {
-                let candidate = join_virtual(root, path.as_str(), path)?;
-                contain_no_follow(root, &candidate, path).map(Cow::Owned)
-            }
-        }
+        self.resolve_with(path, contain_no_follow)
     }
 
-    /// Rejects mutations on a read-only backend before anything is
-    /// touched: a denied operation never partially applies.
+    /// Rejects mutations on a read-only backend before anything is touched.
     fn check_writable(&self, path: &VfsPath) -> Result<(), VfsError> {
-        if self.read_only {
+        if self.0.read_only {
             return Err(VfsError::ReadOnly {
                 path: path.to_string(),
             });
@@ -257,18 +229,18 @@ impl RealAccess {
                 reason,
             });
         }
-        // The walk spells each match from the virtual walk root, so a
-        // link the root resolves through keeps the pattern's spelling.
         let walk_from = canonicalize_absolute(walk_root(pattern))?;
         let root = self.resolve(&walk_from)?;
         if !root.is_dir() {
             return Ok(Vec::new());
         }
-        let rooted_base = match &self.root {
-            RealRoot::Rooted(base) => Some(base.as_path()),
-            RealRoot::Identity => None,
-        };
-        walk_glob(&root, walk_from.as_str(), pattern, rooted_base, filter)
+        walk_glob(
+            &root,
+            walk_from.as_str(),
+            pattern,
+            self.0.root.as_deref(),
+            filter,
+        )
     }
 }
 
@@ -284,7 +256,6 @@ impl VfsAccess for RealAccess {
     }
 
     fn read_range(&self, path: &VfsPath, offset: u64, len: u64) -> Result<Vec<u8>, VfsError> {
-        // Seek, never materialize: a real file can position directly.
         let real = self.resolve(path)?;
         if real.is_dir() {
             return Err(VfsError::IsADirectory {
@@ -350,8 +321,6 @@ impl VfsAccess for RealAccess {
         }
         let real = self.resolve_no_follow(path)?;
         let metadata = fs::symlink_metadata(&real).map_err(|err| map_io(path.as_str(), &err))?;
-        // symlink_metadata does not follow links: a symlink is removed
-        // as a link, never its target.
         if metadata.is_dir() {
             if recursive {
                 fs::remove_dir_all(&real)
@@ -368,10 +337,6 @@ impl VfsAccess for RealAccess {
 
     fn exists(&self, path: &VfsPath) -> Result<bool, VfsError> {
         let real = self.resolve_no_follow(path)?;
-        // symlink_metadata counts a dangling link as existing. Only a
-        // confirmed absence is Ok(false); every other failure (a
-        // denied permission, a genuine I/O error) surfaces as Err, as
-        // the trait contract requires.
         match fs::symlink_metadata(&real) {
             Ok(_) => Ok(true),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
@@ -400,7 +365,6 @@ impl VfsAccess for RealAccess {
             let entry = entry.map_err(|err| map_io(path.as_str(), &err))?;
             let file_name = entry.file_name();
             let name = utf8_name(&file_name, path.as_str())?;
-            // DirEntry::metadata does not follow symlinks.
             let metadata = entry
                 .metadata()
                 .map_err(|err| map_io(path.as_str(), &err))?;
@@ -470,8 +434,6 @@ impl VfsAccess for RealAccess {
         }
         let real_from = self.resolve_no_follow(from)?;
         let real_to = self.resolve_no_follow(to)?;
-        // Validation finishes before the rename syscall, so a failed
-        // rename changes nothing; the rename itself is atomic.
         let from_meta =
             fs::symlink_metadata(&real_from).map_err(|err| map_io(from.as_str(), &err))?;
         if from == to {
@@ -585,4 +547,462 @@ fn check_rename_dest(
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(RenameDest::Ready),
         Err(err) => Err(map_io(to.as_str(), &err)),
     }
+}
+
+/// Joins a canonical virtual path onto a real directory.
+fn join_virtual(root: &Path, virtual_path: &str, original: &VfsPath) -> Result<PathBuf, VfsError> {
+    let mut real = root.to_path_buf();
+    for segment in virtual_path.split('/').filter(|s| !s.is_empty()) {
+        let mut components = Path::new(segment).components();
+        let one_normal = matches!(
+            (components.next(), components.next()),
+            (Some(std::path::Component::Normal(_)), None)
+        );
+        if !one_normal {
+            return Err(outside(
+                original,
+                format!("{original} has a path segment that is not one plain name"),
+            ));
+        }
+        real.push(segment);
+    }
+    Ok(real)
+}
+
+/// The refusal of `original`, which leaves the root as `detail` says.
+fn outside(original: &VfsPath, detail: String) -> VfsError {
+    VfsError::OutsideRoot {
+        path: original.to_string(),
+        detail,
+    }
+}
+
+/// Canonicalize containment: the candidate's nearest existing ancestor
+/// is canonicalized and must sit under the (already canonical) root;
+/// the missing tail is re-appended lexically.
+fn contain(root: &Path, candidate: &Path, original: &VfsPath) -> Result<PathBuf, VfsError> {
+    let escapes = || outside(original, format!("{original} escapes the mounted root"));
+    let mut ancestor = candidate;
+    let mut tail: Vec<&OsStr> = Vec::new();
+    loop {
+        if ancestor.exists() {
+            let canonical =
+                fs::canonicalize(ancestor).map_err(|err| map_io(original.as_str(), &err))?;
+            if !canonical.starts_with(root) {
+                return Err(escapes());
+            }
+            let mut resolved = canonical;
+            for component in tail.iter().rev() {
+                resolved.push(component);
+            }
+            if !resolved.starts_with(root) {
+                return Err(escapes());
+            }
+            return Ok(resolved);
+        }
+        if ancestor.symlink_metadata().is_ok() {
+            return Err(outside(
+                original,
+                format!("{original} passes through a dangling symbolic link"),
+            ));
+        }
+        let Some(parent) = ancestor.parent() else {
+            return Err(escapes());
+        };
+        let Some(name) = ancestor.file_name() else {
+            return Err(escapes());
+        };
+        tail.push(name);
+        ancestor = parent;
+    }
+}
+
+/// No-follow containment: the candidate's parent is contained as in
+/// [`contain`], and the final component is appended unchanged.
+fn contain_no_follow(
+    root: &Path,
+    candidate: &Path,
+    original: &VfsPath,
+) -> Result<PathBuf, VfsError> {
+    if candidate == root {
+        return Ok(root.to_path_buf());
+    }
+    let (Some(parent), Some(name)) = (candidate.parent(), candidate.file_name()) else {
+        return Err(outside(
+            original,
+            format!("{original} escapes the mounted root"),
+        ));
+    };
+    let mut resolved = contain(root, parent, original)?;
+    resolved.push(name);
+    if !resolved.starts_with(root) {
+        return Err(outside(
+            original,
+            format!("{original} escapes the mounted root"),
+        ));
+    }
+    Ok(resolved)
+}
+
+/// Writes `contents` to `dest`, the real path of `path`, failure-atomically.
+fn atomic_write(dest: &Path, path: &VfsPath, contents: &[u8]) -> Result<(), VfsError> {
+    let Some(parent) = dest.parent() else {
+        return Err(VfsError::Backend {
+            message: format!("write destination of {path} has no parent directory"),
+        });
+    };
+    if dest.file_name().is_none() {
+        return Err(VfsError::Backend {
+            message: format!("write destination of {path} has no file name"),
+        });
+    }
+    let failed = |err: std::io::Error| map_io(path.as_str(), &err);
+    let (temp, mut file) = create_temp_file(parent, path, &failed)?;
+    let outcome = (|| {
+        platform::copy_permissions(dest, &file).map_err(failed)?;
+        file.write_all(contents).map_err(failed)?;
+        file.sync_all().map_err(failed)?;
+        drop(file);
+        fs::rename(&temp, dest).map_err(failed)
+    })();
+    if outcome.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    outcome
+}
+
+fn create_temp_file(
+    parent: &Path,
+    path: &VfsPath,
+    failed: &impl Fn(std::io::Error) -> VfsError,
+) -> Result<(PathBuf, fs::File), VfsError> {
+    let pid = std::process::id();
+    let mut name = String::with_capacity(32);
+    let mut temp = parent.join(".vfs-tmp");
+    for _ in 0..TEMP_ATTEMPTS {
+        let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        name.clear();
+        let _ = write!(name, ".vfs-tmp-{pid}-{seq}");
+        temp.set_file_name(&name);
+        match OpenOptions::new().write(true).create_new(true).open(&temp) {
+            Ok(file) => return Ok((temp, file)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(failed(err)),
+        }
+    }
+    Err(VfsError::Backend {
+        message: format!("could not allocate temporary file for {path}"),
+    })
+}
+
+/// Creates the destination's missing ancestor directories top-down.
+fn create_parent(real: &Path, path: &VfsPath) -> Result<Vec<PathBuf>, VfsError> {
+    let mut pairs: Vec<(&str, &Path)> = Vec::new();
+    let mut v_cur = path.as_str();
+    let mut r_cur = real;
+    while let Some((v_parent, _)) = v_cur.rsplit_once('/') {
+        let Some(r_parent) = r_cur.parent() else {
+            break;
+        };
+        if v_parent.is_empty() {
+            break;
+        }
+        pairs.push((v_parent, r_parent));
+        v_cur = v_parent;
+        r_cur = r_parent;
+    }
+
+    let mut created = Vec::new();
+    for (v_anc, r_anc) in pairs.into_iter().rev() {
+        match fs::metadata(r_anc) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => {
+                rollback_dirs(&created);
+                return Err(VfsError::NotADirectory {
+                    path: v_anc.to_owned(),
+                });
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => match fs::create_dir(r_anc) {
+                Ok(()) => created.push(r_anc.to_path_buf()),
+                Err(create_err) if create_err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if !fs::metadata(r_anc).is_ok_and(|meta| meta.is_dir()) {
+                        rollback_dirs(&created);
+                        return Err(VfsError::NotADirectory {
+                            path: v_anc.to_owned(),
+                        });
+                    }
+                }
+                Err(create_err) => {
+                    rollback_dirs(&created);
+                    return Err(map_io(v_anc, &create_err));
+                }
+            },
+            Err(err) => {
+                rollback_dirs(&created);
+                return Err(map_io(v_anc, &err));
+            }
+        }
+    }
+    Ok(created)
+}
+
+/// Removes directories newly created by [`create_parent`] in reverse order.
+fn rollback_dirs(created: &[PathBuf]) {
+    for dir in created.iter().rev() {
+        let _ = fs::remove_dir(dir);
+    }
+}
+
+/// The directory the walk must start from.
+fn walk_root(pattern: &str) -> &str {
+    let literal = match pattern.find('*') {
+        Some(star) => &pattern[..star],
+        None => pattern,
+    };
+    match literal.rfind('/') {
+        Some(0) | None => "/",
+        Some(slash) => &literal[..slash],
+    }
+}
+
+/// `name`, a real file or directory name that `holder` holds, as UTF-8 text.
+fn utf8_name<'a>(name: &'a OsStr, holder: &str) -> Result<&'a str, VfsError> {
+    std::str::from_utf8(name.as_encoded_bytes()).map_err(|err| VfsError::NotUtf8 {
+        path: holder.to_owned(),
+        valid_up_to: err.valid_up_to(),
+    })
+}
+
+/// Which entry types [`walk_glob`] keeps.
+#[derive(Clone, Copy)]
+enum GlobFilter {
+    Any,
+    FilesOnly,
+    DirsOnly,
+}
+
+struct WalkFrame {
+    real_dir: PathBuf,
+    virtual_dir: String,
+    reachable: Vec<bool>,
+    is_canonical: bool,
+}
+
+/// Stateful iterative glob walker maintaining one shared ancestor stack and
+/// one reusable reachability scratch buffer across the entire traversal.
+/// In `rem`, `None` is a `**` segment and `Some(tokens)` is a single segment.
+/// In `stack`, `None` pops one active ancestor and `Some(frame)` enters a directory.
+struct GlobWalker<'a> {
+    rem: Vec<Option<Vec<GlobToken>>>,
+    rooted_base: Option<&'a Path>,
+    filter: GlobFilter,
+    matches: Vec<String>,
+    stack: Vec<Option<WalkFrame>>,
+    active_ancestors: Vec<PathBuf>,
+    next_reachable: Vec<bool>,
+}
+
+impl GlobWalker<'_> {
+    fn run(&mut self) -> Result<(), VfsError> {
+        while let Some(step) = self.stack.pop() {
+            let Some(frame) = step else {
+                self.active_ancestors.pop();
+                continue;
+            };
+            let failed = |err: std::io::Error| map_io(&frame.virtual_dir, &err);
+            let entries = fs::read_dir(&frame.real_dir).map_err(failed)?;
+            let canon = if frame.is_canonical {
+                Some(frame.real_dir)
+            } else {
+                fs::canonicalize(&frame.real_dir).ok()
+            };
+            if let Some(canon) = canon {
+                self.active_ancestors.push(canon);
+                self.stack.push(None);
+            }
+            for entry in entries {
+                let entry = entry.map_err(failed)?;
+                let file_name = entry.file_name();
+                let name = utf8_name(&file_name, &frame.virtual_dir)?;
+                step_reachable(
+                    &self.rem,
+                    &frame.reachable,
+                    name.as_bytes(),
+                    &mut self.next_reachable,
+                );
+                let is_match = self.next_reachable[self.rem.len()];
+                let should_descend = self.next_reachable[..self.rem.len()].iter().any(|&b| b);
+                if !is_match && !should_descend {
+                    continue;
+                }
+                let file_type = entry.file_type().map_err(failed)?;
+                let child_path = || {
+                    if frame.virtual_dir == "/" {
+                        format!("/{name}")
+                    } else {
+                        format!("{}/{name}", frame.virtual_dir)
+                    }
+                };
+                if file_type.is_symlink() {
+                    self.visit_symlink(&entry.path(), child_path(), is_match, should_descend);
+                } else if file_type.is_dir() {
+                    let record =
+                        is_match && matches!(self.filter, GlobFilter::Any | GlobFilter::DirsOnly);
+                    if record && !should_descend {
+                        self.matches.push(child_path());
+                    } else if should_descend {
+                        let child_virtual = child_path();
+                        if record {
+                            self.matches.push(child_virtual.clone());
+                        }
+                        self.stack.push(Some(WalkFrame {
+                            real_dir: entry.path(),
+                            virtual_dir: child_virtual,
+                            reachable: self.next_reachable.clone(),
+                            is_canonical: false,
+                        }));
+                    }
+                } else if file_type.is_file()
+                    && is_match
+                    && matches!(self.filter, GlobFilter::Any | GlobFilter::FilesOnly)
+                {
+                    self.matches.push(child_path());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn visit_symlink(
+        &mut self,
+        link_path: &Path,
+        child_virtual: String,
+        is_match: bool,
+        should_descend: bool,
+    ) {
+        let Ok(canonical) = fs::canonicalize(link_path) else {
+            return;
+        };
+        if let Some(root) = self.rooted_base
+            && !canonical.starts_with(root)
+        {
+            return;
+        }
+        let Ok(meta) = fs::metadata(&canonical) else {
+            return;
+        };
+        if meta.is_dir() {
+            let record = is_match && matches!(self.filter, GlobFilter::Any | GlobFilter::DirsOnly);
+            let descend = should_descend && !self.active_ancestors.contains(&canonical);
+            if record && !descend {
+                self.matches.push(child_virtual);
+            } else if descend {
+                if record {
+                    self.matches.push(child_virtual.clone());
+                }
+                self.stack.push(Some(WalkFrame {
+                    real_dir: canonical,
+                    virtual_dir: child_virtual,
+                    reachable: self.next_reachable.clone(),
+                    is_canonical: true,
+                }));
+            }
+        } else if meta.is_file()
+            && is_match
+            && matches!(self.filter, GlobFilter::Any | GlobFilter::FilesOnly)
+        {
+            self.matches.push(child_virtual);
+        }
+    }
+}
+
+/// Iteratively walks `root_dir` (virtual path `virtual_root`) matching the
+/// canonical `pattern`.
+fn walk_glob(
+    root_dir: &Path,
+    virtual_root: &str,
+    pattern: &str,
+    rooted_base: Option<&Path>,
+    filter: GlobFilter,
+) -> Result<Vec<String>, VfsError> {
+    let base_depth = split_segments(virtual_root).count();
+    let rem: Vec<Option<Vec<GlobToken>>> = split_segments(pattern)
+        .skip(base_depth)
+        .map(|seg| (seg != "**").then(|| compile_glob(seg.as_bytes())))
+        .collect();
+    if rem.is_empty() {
+        return Ok(Vec::new());
+    }
+    let state_len = rem.len() + 1;
+    let mut init = vec![false; state_len];
+    init[0] = true;
+    propagate_double_stars(&rem, &mut init);
+
+    let mut walker = GlobWalker {
+        rem,
+        rooted_base,
+        filter,
+        matches: Vec::new(),
+        stack: vec![Some(WalkFrame {
+            real_dir: root_dir.to_path_buf(),
+            virtual_dir: virtual_root.to_owned(),
+            reachable: init,
+            is_canonical: false,
+        })],
+        active_ancestors: Vec::new(),
+        next_reachable: vec![false; state_len],
+    };
+    walker.run()?;
+    walker.matches.sort_unstable();
+    Ok(walker.matches)
+}
+
+fn split_segments(path: &str) -> impl Iterator<Item = &str> {
+    let trimmed = path.trim_start_matches('/');
+    (!trimmed.is_empty())
+        .then(|| trimmed.split('/'))
+        .into_iter()
+        .flatten()
+}
+
+fn propagate_double_stars(rem: &[Option<Vec<GlobToken>>], state: &mut [bool]) {
+    for i in 0..rem.len() {
+        if state[i] && rem[i].is_none() {
+            state[i + 1] = true;
+        }
+    }
+}
+
+fn step_reachable(
+    rem: &[Option<Vec<GlobToken>>],
+    current: &[bool],
+    name: &[u8],
+    next: &mut [bool],
+) {
+    next.fill(false);
+    for i in 0..rem.len() {
+        if !current[i] {
+            continue;
+        }
+        match &rem[i] {
+            None => {
+                next[i] = true;
+                next[i + 1] = true;
+            }
+            Some(tokens) => {
+                if matches_tokens(tokens, name) {
+                    next[i + 1] = true;
+                }
+            }
+        }
+    }
+    propagate_double_stars(rem, next);
+}
+
+/// Builds metadata from only the fields the operating system tracks.
+fn stat_of(metadata: &fs::Metadata) -> Stat {
+    Stat::new(platform::file_type_of(metadata.file_type()), metadata.len())
+        .with_mode(platform::mode_of(metadata))
+        .with_modified(metadata.modified().ok())
+        .with_created(metadata.created().ok())
 }

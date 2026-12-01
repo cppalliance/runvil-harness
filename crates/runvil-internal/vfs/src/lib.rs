@@ -158,17 +158,6 @@ fn is_mutation(op: Op) -> bool {
     }
 }
 
-/// Plan mode's markdown rule: a `.md` suffix, case-sensitively - the
-/// virtual namespace follows POSIX path rules strictly, so `.MD` is not
-/// markdown and the case-insensitive suggestion does not apply.
-#[expect(
-    clippy::case_sensitive_file_extension_comparisons,
-    reason = "virtual paths are POSIX-strict; case-insensitive extension matching is an operating-system notion"
-)]
-fn is_markdown(path: &VfsPath) -> bool {
-    path.as_str().ends_with(".md")
-}
-
 impl Policy for ModePolicy {
     fn check(&self, op: Op, path: &VfsPath) -> Verdict {
         if !is_mutation(op) {
@@ -183,7 +172,11 @@ impl Policy for ModePolicy {
             // destination alike, so Plan refuses to even read a
             // non-markdown source. The policy cannot tell the two apart
             // there; conservative refusal is the safe side.
-            Mode::Plan if is_markdown(path) => Verdict::Allow,
+            #[expect(
+                clippy::case_sensitive_file_extension_comparisons,
+                reason = "virtual paths are POSIX-strict; case-insensitive extension matching is an operating-system notion"
+            )]
+            Mode::Plan if path.as_str().ends_with(".md") => Verdict::Allow,
             Mode::Plan => Verdict::Deny(format!(
                 "{op:?} on {path} is refused: the Plan mode allows mutations only to markdown paths"
             )),

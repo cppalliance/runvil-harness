@@ -6,19 +6,19 @@
 //! every prompt it links, and checks the `uses:` list of each against
 //! the Host's Packs.
 
-use std::fmt::{self, Write as _};
+use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use harness_plugin_loader::{
     HostResources, PluginReport, insert_plugin, insert_plugin_dir, insert_plugin_file, make_report,
 };
-use runvil_engine::{Error, ErrorCode, ErrorFact, Prompt, PromptFinder};
+use runvil_engine::{Error, ErrorFact, Prompt, PromptFinder};
 use runvil_plugin::{PackInfo, PackRegistry};
 use runvil_plugin_sys::PluginEntry;
 use serde_json::Value;
 
-use crate::packs::{Packs, Refused};
+use crate::packs::Packs;
 
 /// What every run of one Host shares: its installed Packs, how it finds
 /// prompts, and the report of each of its Plugins.
@@ -86,23 +86,8 @@ impl Host {
             Err(error) => tracing::debug!(prompt = name, %error, "prompt failed to parse"),
         }
         let prompt = parsed?;
-        let refusals = self.packs.refusals(&prompt);
-        if refusals.is_empty() {
-            return Ok(Arc::new(prompt));
-        }
-        let mut notice = String::from("the environment cannot satisfy this prompt:");
-        for Refused { by, id, reason } in &refusals {
-            // Writing to a String is infallible.
-            let _ = match by {
-                Some(linked) => write!(notice, "\n- {linked}: {id} is unavailable: {reason}"),
-                None => write!(notice, "\n- {id} is unavailable: {reason}"),
-            };
-        }
-        Err(Error::new(
-            ErrorCode::RequirementsUnmet,
-            notice.clone(),
-            notice,
-        ))
+        self.packs.check_declared(&prompt)?;
+        Ok(Arc::new(prompt))
     }
 
     /// Every Pack of the Host, in the order of their names: each Pack

@@ -18,9 +18,9 @@ use std::time::Duration;
 use runvil_plugin::VfsOutcome;
 use serde_json::json;
 
+use crate::call::Parked;
 use crate::fakes::*;
-use crate::park::Parked;
-use crate::resources::HostResources;
+use crate::plugin::HostResources;
 
 /// A weak handle on the slot behind `ctx`, the `ctx` of a waker a step
 /// was lent. It shows whether the slot is alive and keeps it alive no
@@ -440,7 +440,7 @@ fn the_slots_outlive_the_unload_so_a_wake_inside_it_reaches_live_memory() {
         {
             pub(super) static KEPT: Kept = Kept::new();
             /// The slot behind the waker the step was lent.
-            pub(super) static SLOT: Mutex<Option<std::sync::Weak<crate::park::Parked>>> =
+            pub(super) static SLOT: Mutex<Option<std::sync::Weak<crate::call::Parked>>> =
                 Mutex::new(None);
             /// Inside RV_PLUGIN_UNLOAD: 1 when that slot was alive, and 2
             /// when it was freed already.
@@ -567,7 +567,7 @@ fn a_wake_after_its_call_ended_is_harmless_and_costs_the_next_call_in_the_slot_o
     };
     assert_eq!(result.expect("the later call succeeds").text(), "done");
     assert_eq!(plug::STEPS.load(Ordering::SeqCst), 2);
-    assert_eq!(plugin.slots().made(), 1);
+    assert_eq!(plugin.slots.made(), 1);
 }
 
 #[test]
@@ -605,7 +605,7 @@ fn calls_in_a_row_take_one_slot_and_calls_in_flight_at_once_hold_one_each() {
         call_tool(&*pack, "quick", json!({})).expect("the call succeeds");
     }
     assert_eq!(
-        plugin.slots().made(),
+        plugin.slots.made(),
         1,
         "a hundred calls in a row made one slot"
     );
@@ -623,13 +623,13 @@ fn calls_in_a_row_take_one_slot_and_calls_in_flight_at_once_hold_one_each() {
             two[0], two[1],
             "round {round}: two calls in flight at once hold a slot each"
         );
-        assert_eq!(plugin.slots().made(), 2, "round {round}");
+        assert_eq!(plugin.slots.made(), 2, "round {round}");
         drop((one_call, other_call));
         // Each of these calls ends in its step and is dropped after that,
         // and gives its slot back once.
         for _ in 0..10 {
             call_tool(&*pack, "quick", json!({})).expect("the call succeeds");
         }
-        assert_eq!(plugin.slots().made(), 2, "round {round}");
+        assert_eq!(plugin.slots.made(), 2, "round {round}");
     }
 }

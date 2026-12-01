@@ -47,10 +47,9 @@ use std::ffi::c_void;
 use mlua::{Lua, LuaSerdeExt, LuaString, Table, Value};
 use serde_json::Value as Json;
 
-use crate::json::{key_type, missing_list_item, too_deep};
+use crate::json::{json_of, key_refusal, key_type, missing_list_item, too_deep};
 use crate::messages::viewed_size;
 use crate::order::{FirstRefusal, listed, position};
-use crate::plain_json::{json_of, key_refusal};
 use crate::protocol::JsonSize;
 use crate::proxy::{key_step, view_data};
 use crate::walk_budget::{DEPTH_LIMIT, TooLarge, WalkBudget};

@@ -5,7 +5,8 @@
 
 use runvil_model_client::client::Role;
 
-use super::non_empty::NonEmpty;
+use super::NonEmpty;
+use crate::compactors::ByteCounter;
 use crate::walk_budget::DEPTH_LIMIT;
 
 /// The most bytes a record's `meta` may take as compact JSON.
@@ -32,8 +33,7 @@ pub enum MessageContent {
 
 /// One normalized tool call an assistant message holds: the
 /// provider-neutral `{id, name, arguments}` record every later component
-/// consumes. The record stays neutral; the projection's `wire_message`
-/// renders it as the OpenAI function-call wire shape at dispatch time.
+/// consumes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolCallRecord {
     /// The call identifier tool results correlate against.
@@ -45,58 +45,27 @@ pub struct ToolCallRecord {
     pub arguments: serde_json::Value,
 }
 
-/// A message record's role. A tool result holds the call ID it answers,
-/// which only a tool result has.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RecordRole {
-    /// A system instruction.
-    System,
-    /// The user's turn.
-    User,
-    /// The model's turn.
-    Assistant,
-    /// A tool result.
-    Tool {
-        /// The ID of the call the result answers.
-        tool_call_id: String,
-    },
-}
-
-impl RecordRole {
-    /// The wire role.
-    #[must_use]
-    pub(crate) fn kind(&self) -> Role {
-        match self {
-            RecordRole::System => Role::System,
-            RecordRole::User => Role::User,
-            RecordRole::Assistant => Role::Assistant,
-            RecordRole::Tool { .. } => Role::Tool,
-        }
-    }
-
-    /// The call ID a tool result answers; `None` for every other role.
-    #[must_use]
-    pub(crate) fn tool_call_id(&self) -> Option<&str> {
-        match self {
-            RecordRole::Tool { tool_call_id } => Some(tool_call_id),
-            RecordRole::System | RecordRole::User | RecordRole::Assistant => None,
-        }
-    }
-}
-
 /// One validated message record: the plain-message contract every later
 /// component (projection, `models.loop`, the message builders) consumes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MessageRecord {
-    /// The message role, with a tool result's call ID.
-    pub role: RecordRole,
+    /// The message role.
+    pub role: Role,
     /// The visible content.
     pub content: MessageContent,
     /// The normalized tool calls the record holds; the record parse refuses
     /// them on every role but assistant.
     pub tool_calls: Vec<ToolCallRecord>,
+    /// The ID of the call a tool result answers; `None` for every other role.
+    pub tool_call_id: Option<String>,
     /// Metadata the projection never sends; `None` when absent or JSON null.
     pub meta: Option<serde_json::Value>,
+}
+
+impl AsRef<MessageRecord> for MessageRecord {
+    fn as_ref(&self) -> &Self {
+        self
+    }
 }
 
 impl MessageRecord {
@@ -123,11 +92,11 @@ impl MessageRecord {
     /// The record's JSON form, made as `F`.
     fn form<F: Form>(&self) -> F {
         let fields = [
-            Some(("role", F::text(self.role.kind().as_str()))),
+            Some(("role", F::text(self.role.as_str()))),
             Some(("content", self.content.form())),
             self.calls_form().map(|calls| ("tool_calls", calls)),
-            self.role
-                .tool_call_id()
+            self.tool_call_id
+                .as_deref()
                 .map(|id| ("tool_call_id", F::text(id))),
             self.meta.as_ref().map(|meta| ("meta", F::json(meta))),
         ];
@@ -286,44 +255,14 @@ impl Form for JsonSize {
 }
 
 /// The message roles the chat protocol accepts, comma-separated.
-fn chat_roles() -> String {
-    Role::ALL
-        .iter()
-        .map(|role| role.as_str())
-        .collect::<Vec<_>>()
-        .join(", ")
-}
+const CHAT_ROLES: &str = "system, user, assistant, tool";
 
-/// The content-part types the chat protocol accepts (the Multimodal
-/// contract: text parts and image-URL parts).
+/// The content-part types the chat protocol accepts.
 const CHAT_PART_TYPES: [&str; 2] = ["text", "image_url"];
 
 /// Validates one record in its JSON form, as a list builder adds it.
 /// `index` is the 1-based position the record takes, named in the
 /// error.
-///
-/// The rules: a known role; `content` a string or a non-empty
-/// content-parts array with known part types and payloads; a
-/// `tool_call_id` a string, required on tool records and refused on every
-/// other; a present `tool_calls` an array of normalized
-/// `{id, name, arguments}` records, refused when non-empty on every role
-/// but assistant; a `meta` of any JSON value, none when
-/// null, at most [`MAX_RECORD_META_BYTES`] as compact JSON. Fields beyond
-/// the five a record holds (`role`, `content`, `tool_call_id`,
-/// `tool_calls`, `meta`) are dropped.
-///
-/// The record's JSON form nests at most [`DEPTH_LIMIT`] levels, the
-/// record's own object and the arrays and objects around a field's value
-/// included, holds at most `values` values, the record's own object and
-/// its `role` included, and holds at most `bytes` bytes of text, the keys
-/// of its objects included. A view of the record converts to data as that
-/// form, so a record past a limit would be one that no later `append`
-/// takes. `values` and `bytes` are what one conversion on the list's VM
-/// may spend: a builder converts each field by itself, so every field can
-/// be within them and the record past one.
-/// Cross-record checks - unique call IDs, complete call-result pairing,
-/// provider-required alternation - belong to the per-dispatch projection
-/// ([`crate::projection`]).
 pub(crate) fn parse_record(
     index: usize,
     entry: &serde_json::Value,
@@ -338,27 +277,82 @@ pub(crate) fn parse_record(
             Ok(role) => role,
             Err(_) => {
                 return Err(format!(
-                    "messages[{index}] role {role:?} is unknown; known roles: {}",
-                    chat_roles()
+                    "messages[{index}] role {role:?} is unknown; known roles: {CHAT_ROLES}"
                 ));
             }
         },
         _ => {
             return Err(format!(
-                "messages[{index}] role must be a string, one of: {}",
-                chat_roles()
+                "messages[{index}] role must be a string, one of: {CHAT_ROLES}"
             ));
         }
+    };
+    let content_refusal = || {
+        format!("messages[{index}] content must be a string or a non-empty array of content parts")
     };
     let content = match entry.get("content") {
         Some(serde_json::Value::String(text)) => MessageContent::Text(text.clone()),
         Some(serde_json::Value::Array(parts)) => {
-            match NonEmpty::from_vec(parse_content_parts(index, parts)?) {
+            let parsed_parts = parts
+                .iter()
+                .enumerate()
+                .map(|(position, part)| {
+                    let part_index = position + 1;
+                    let malformed = || {
+                        format!(
+                            "messages[{index}] content part {part_index} must be a table \
+                             with a string type field"
+                        )
+                    };
+                    let serde_json::Value::Object(part) = part else {
+                        return Err(malformed());
+                    };
+                    let kind = match part.get("type") {
+                        Some(serde_json::Value::String(kind)) => kind.as_str(),
+                        _ => return Err(malformed()),
+                    };
+                    match kind {
+                        "text" => match part.get("text") {
+                            Some(serde_json::Value::String(text)) => {
+                                Ok(ContentPart::Text(text.clone()))
+                            }
+                            _ => Err(format!(
+                                "messages[{index}] content part {part_index} is a text part \
+                                 and must set a string text field"
+                            )),
+                        },
+                        "image_url" => {
+                            let image_refusal = || {
+                                format!(
+                                    "messages[{index}] content part {part_index} is an image_url \
+                                     part and must set an image_url table with a string url field"
+                                )
+                            };
+                            let Some(serde_json::Value::Object(image)) = part.get("image_url")
+                            else {
+                                return Err(image_refusal());
+                            };
+                            match image.get("url") {
+                                Some(serde_json::Value::String(url)) => {
+                                    Ok(ContentPart::ImageUrl(url.clone()))
+                                }
+                                _ => Err(image_refusal()),
+                            }
+                        }
+                        unknown => Err(format!(
+                            "messages[{index}] content part {part_index} has unknown type \
+                             {unknown:?}; known types: {}",
+                            CHAT_PART_TYPES.join(", ")
+                        )),
+                    }
+                })
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            match NonEmpty::from_vec(parsed_parts) {
                 Some(parts) => MessageContent::Parts(parts),
-                None => return Err(content_refusal(index)),
+                None => return Err(content_refusal()),
             }
         }
-        _ => return Err(content_refusal(index)),
+        _ => return Err(content_refusal()),
     };
     let tool_call_id = match entry.get("tool_call_id") {
         None => None,
@@ -367,8 +361,8 @@ pub(crate) fn parse_record(
             return Err(format!("messages[{index}] tool_call_id must be a string"));
         }
     };
-    let role = match (role, tool_call_id) {
-        (Role::Tool, Some(tool_call_id)) => RecordRole::Tool { tool_call_id },
+    match (role, &tool_call_id) {
+        (Role::Tool, Some(_)) | (Role::System | Role::User | Role::Assistant, None) => {}
         (Role::Tool, None) => {
             return Err(format!(
                 "messages[{index}] is a tool message and must set a string tool_call_id"
@@ -379,29 +373,64 @@ pub(crate) fn parse_record(
                 "messages[{index}] sets a tool_call_id but is not a tool message"
             ));
         }
-        (Role::System, None) => RecordRole::System,
-        (Role::User, None) => RecordRole::User,
-        (Role::Assistant, None) => RecordRole::Assistant,
         (other, None) => {
             return Err(format!(
-                "messages[{index}] role {:?} is unknown; known roles: {}",
-                other.as_str(),
-                chat_roles()
+                "messages[{index}] role {:?} is unknown; known roles: {CHAT_ROLES}",
+                other.as_str()
             ));
         }
-    };
+    }
     let tool_calls = match entry.get("tool_calls") {
         None => Vec::new(),
         Some(serde_json::Value::Array(calls)) => calls
             .iter()
             .enumerate()
-            .map(|(position, call)| parse_tool_call_record(index, position + 1, call))
+            .map(|(position, call)| {
+                let call_index = position + 1;
+                let serde_json::Value::Object(call) = call else {
+                    return Err(format!(
+                        "messages[{index}] tool_calls[{call_index}] must be a table"
+                    ));
+                };
+                let id = match call.get("id") {
+                    Some(serde_json::Value::String(id)) => id.clone(),
+                    _ => {
+                        return Err(format!(
+                            "messages[{index}] tool_calls[{call_index}] must set a string id"
+                        ));
+                    }
+                };
+                let name = match call.get("name") {
+                    Some(serde_json::Value::String(name)) => name.clone(),
+                    _ => {
+                        return Err(format!(
+                            "messages[{index}] tool_calls[{call_index}] must set a string name"
+                        ));
+                    }
+                };
+                let arguments = match call.get("arguments") {
+                    None | Some(serde_json::Value::Null) => {
+                        serde_json::Value::Object(serde_json::Map::new())
+                    }
+                    Some(arguments @ serde_json::Value::Object(_)) => arguments.clone(),
+                    Some(_) => {
+                        return Err(format!(
+                            "messages[{index}] tool_calls[{call_index}] arguments must be a table"
+                        ));
+                    }
+                };
+                Ok(ToolCallRecord {
+                    id,
+                    name,
+                    arguments,
+                })
+            })
             .collect::<std::result::Result<Vec<_>, _>>()?,
         Some(_) => {
             return Err(format!("messages[{index}] tool_calls must be an array"));
         }
     };
-    if role != RecordRole::Assistant && !tool_calls.is_empty() {
+    if role != Role::Assistant && !tool_calls.is_empty() {
         return Err(format!(
             "messages[{index}] sets tool_calls but is not an assistant message"
         ));
@@ -409,7 +438,9 @@ pub(crate) fn parse_record(
     let meta = match entry.get("meta") {
         None | Some(serde_json::Value::Null) => None,
         Some(meta) => {
-            let size = meta.to_string().len();
+            let mut counter = ByteCounter(0);
+            let _ = serde_json::to_writer(&mut counter, meta);
+            let size = usize::try_from(counter.0).unwrap_or(usize::MAX);
             if size > MAX_RECORD_META_BYTES {
                 return Err(format!(
                     "messages[{index}] meta is {size} bytes as JSON; the limit is \
@@ -419,28 +450,13 @@ pub(crate) fn parse_record(
             Some(meta.clone())
         }
     };
-    within_limits(
-        index,
-        MessageRecord {
-            role,
-            content,
-            tool_calls,
-            meta,
-        },
-        values,
-        bytes,
-    )
-}
-
-/// `record`, which takes the position `index`, when its JSON form nests at
-/// most [`DEPTH_LIMIT`] levels and holds at most `values` values and
-/// `bytes` bytes of text, and the refusal of a deeper or a larger one.
-fn within_limits(
-    index: usize,
-    record: MessageRecord,
-    values: usize,
-    bytes: usize,
-) -> std::result::Result<MessageRecord, String> {
+    let record = MessageRecord {
+        role,
+        content,
+        tool_calls,
+        tool_call_id,
+        meta,
+    };
     let size = record.json_size();
     if size.depth > DEPTH_LIMIT {
         return Err(format!(
@@ -462,123 +478,4 @@ fn within_limits(
         ));
     }
     Ok(record)
-}
-
-/// The refusal for a `content` that is neither a string nor a non-empty
-/// content-parts array.
-fn content_refusal(index: usize) -> String {
-    format!("messages[{index}] content must be a string or a non-empty array of content parts")
-}
-
-/// Parses one message's content-parts array: each part is a table whose
-/// `type` names a known part kind, with that kind's required payload.
-fn parse_content_parts(
-    index: usize,
-    parts: &[serde_json::Value],
-) -> std::result::Result<Vec<ContentPart>, String> {
-    parts
-        .iter()
-        .enumerate()
-        .map(|(position, part)| parse_content_part(index, position + 1, part))
-        .collect()
-}
-
-/// Parses one content part into its typed variant: a `text` part has a
-/// string `text` field; an `image_url` part has an `image_url` table
-/// with a string `url` field.
-fn parse_content_part(
-    index: usize,
-    part_index: usize,
-    part: &serde_json::Value,
-) -> std::result::Result<ContentPart, String> {
-    let malformed = || {
-        format!(
-            "messages[{index}] content part {part_index} must be a table \
-             with a string type field"
-        )
-    };
-    let serde_json::Value::Object(part) = part else {
-        return Err(malformed());
-    };
-    let kind = match part.get("type") {
-        Some(serde_json::Value::String(kind)) => kind.as_str(),
-        _ => return Err(malformed()),
-    };
-    match kind {
-        "text" => match part.get("text") {
-            Some(serde_json::Value::String(text)) => Ok(ContentPart::Text(text.clone())),
-            _ => Err(format!(
-                "messages[{index}] content part {part_index} is a text part \
-                 and must set a string text field"
-            )),
-        },
-        "image_url" => {
-            let Some(serde_json::Value::Object(image)) = part.get("image_url") else {
-                return Err(image_url_refusal(index, part_index));
-            };
-            match image.get("url") {
-                Some(serde_json::Value::String(url)) => Ok(ContentPart::ImageUrl(url.clone())),
-                _ => Err(image_url_refusal(index, part_index)),
-            }
-        }
-        unknown => Err(format!(
-            "messages[{index}] content part {part_index} has unknown type \
-             {unknown:?}; known types: {}",
-            CHAT_PART_TYPES.join(", ")
-        )),
-    }
-}
-
-/// The refusal for an `image_url` part without an `image_url` table
-/// holding a string `url`.
-fn image_url_refusal(index: usize, part_index: usize) -> String {
-    format!(
-        "messages[{index}] content part {part_index} is an image_url part and must set an \
-         image_url table with a string url field"
-    )
-}
-
-/// Parses one tool call into its normalized record: a string `id`, a
-/// string `name`, and an `arguments` object that normalizes to `{}` when
-/// absent.
-fn parse_tool_call_record(
-    index: usize,
-    call_index: usize,
-    call: &serde_json::Value,
-) -> std::result::Result<ToolCallRecord, String> {
-    let serde_json::Value::Object(call) = call else {
-        return Err(format!(
-            "messages[{index}] tool_calls[{call_index}] must be a table"
-        ));
-    };
-    let id = match call.get("id") {
-        Some(serde_json::Value::String(id)) => id.clone(),
-        _ => {
-            return Err(format!(
-                "messages[{index}] tool_calls[{call_index}] must set a string id"
-            ));
-        }
-    };
-    let name = match call.get("name") {
-        Some(serde_json::Value::String(name)) => name.clone(),
-        _ => {
-            return Err(format!(
-                "messages[{index}] tool_calls[{call_index}] must set a string name"
-            ));
-        }
-    };
-    let arguments = match call.get("arguments") {
-        None | Some(serde_json::Value::Null) => serde_json::Value::Object(serde_json::Map::new()),
-        Some(arguments @ serde_json::Value::Object(_)) => arguments.clone(),
-        Some(_) => {
-            return Err(format!(
-                "messages[{index}] tool_calls[{call_index}] arguments must be a table"
-            ));
-        }
-    };
-    Ok(ToolCallRecord {
-        id,
-        name,
-        arguments,
-    })
 }

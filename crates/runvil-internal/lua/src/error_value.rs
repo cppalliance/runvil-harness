@@ -15,30 +15,26 @@
 //! all).
 //!
 //! [`ErrorKind`] names the closed vocabulary of kinds; [`error_kind`] and
-//! [`error_fields`] render a universal error into the shape;
+//! [`error_fields`] render a universal error into the shape; and
 //! [`normalized`] is what the shim's `pcall` and `xpcall` replacements
 //! run a caught value through (so a Rust callback's failure, which mlua
-//! raises as an opaque userdata, takes the same shape); and
-//! [`raised_from`] reads a table back into a universal error when a
-//! raise surfaces as a block coroutine's failure, so the failure survives
-//! the boundary in both directions. A table rendered from a universal
-//! error keeps that error beside it, which [`retained_error`] reads back
-//! whole.
+//! raises as an opaque userdata, takes the same shape). A table rendered
+//! from a universal error keeps that error beside it, which
+//! [`retained_error`] reads back whole.
 
-use std::collections::BTreeMap;
+use std::borrow::Cow;
 use std::num::NonZeroU32;
-use std::str::FromStr;
 
 use mlua::{AnyUserData, Function, Lua, Table, Value};
 use runvil_types::error::{Error, ErrorCode, ErrorFact, coordinates};
-use runvil_types::ids::TaskId;
+use runvil_vfs::{VfsError, VfsOp};
 use serde_json::Value as Json;
 
-use crate::chunk_line::{engine_position_len, first_prompt_line};
 use crate::error::{
-    accepted_tags, author_line, authored_at, call_line, failure_text, lua_text,
-    make_internal_error, make_lua_runtime_error, prompt_file, root_cause, root_text,
+    author_line, authored_at, call_line, failure_text, lua_text, make_internal_error,
+    make_lua_runtime_error, prompt_file, root_cause, root_text,
 };
+use crate::program::{engine_position_len, first_prompt_line};
 
 /// The registry key of the shared error metatable, which
 /// [`install_metatable`] builds once per VM, so every error table on that
@@ -106,7 +102,7 @@ pub enum ErrorKind {
     /// includes `task`).
     Canceled,
     /// A store operation's own failure; includes `reason` and the
-    /// [`VfsError`](runvil_vfs::VfsError) variant's fields.
+    /// [`VfsError`] variant's fields.
     Store,
     /// A Lua authoring or runtime failure: a compile error, a runtime error
     /// or memory refusal in author code, an Engine function's argument
@@ -120,26 +116,6 @@ pub enum ErrorKind {
 }
 
 impl ErrorKind {
-    /// Every kind, in declaration order.
-    pub(crate) const ALL: &'static [ErrorKind] = &[
-        ErrorKind::ToolLoopExhausted,
-        ErrorKind::ContextExhausted,
-        ErrorKind::EmptyModelReply,
-        ErrorKind::ModelFailure,
-        ErrorKind::ModelRequired,
-        ErrorKind::OutOfScopeTool,
-        ErrorKind::UnboundTool,
-        ErrorKind::ModelOnlyTool,
-        ErrorKind::Tool,
-        ErrorKind::TaskNotOwned,
-        ErrorKind::TaskConsumed,
-        ErrorKind::TasksLive,
-        ErrorKind::Canceled,
-        ErrorKind::Store,
-        ErrorKind::Lua,
-        ErrorKind::Internal,
-    ];
-
     /// Returns the `kind` string the Lua table holds.
     #[must_use]
     pub(crate) fn tag(self) -> &'static str {
@@ -162,56 +138,11 @@ impl ErrorKind {
             ErrorKind::Internal => "internal",
         }
     }
-
-    /// Parses a `kind` string; `None` for a tag outside the vocabulary.
-    #[must_use]
-    pub(crate) fn from_tag(tag: &str) -> Option<ErrorKind> {
-        match tag {
-            "tool_loop_exhausted" => Some(ErrorKind::ToolLoopExhausted),
-            "context_exhausted" => Some(ErrorKind::ContextExhausted),
-            "empty_model_reply" => Some(ErrorKind::EmptyModelReply),
-            "model_failure" => Some(ErrorKind::ModelFailure),
-            "model_required" => Some(ErrorKind::ModelRequired),
-            "out_of_scope_tool" => Some(ErrorKind::OutOfScopeTool),
-            "unbound_tool" => Some(ErrorKind::UnboundTool),
-            "model_only_tool" => Some(ErrorKind::ModelOnlyTool),
-            "tool" => Some(ErrorKind::Tool),
-            "task_not_owned" => Some(ErrorKind::TaskNotOwned),
-            "task_consumed" => Some(ErrorKind::TaskConsumed),
-            "tasks_live" => Some(ErrorKind::TasksLive),
-            "canceled" => Some(ErrorKind::Canceled),
-            "store" => Some(ErrorKind::Store),
-            "lua" => Some(ErrorKind::Lua),
-            "internal" => Some(ErrorKind::Internal),
-            _ => None,
-        }
-    }
 }
 
 impl std::fmt::Display for ErrorKind {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(self.tag())
-    }
-}
-
-impl FromStr for ErrorKind {
-    type Err = Error;
-
-    /// Parses a kind from its exact tag, as `ErrorKind::from_tag` does. Other
-    /// text is an [`InvalidValue`](ErrorCode::InvalidValue) error that names
-    /// it and lists every tag.
-    fn from_str(tag: &str) -> Result<ErrorKind, Self::Err> {
-        ErrorKind::from_tag(tag).ok_or_else(|| {
-            let text = format!(
-                "invalid error kind `{tag}`: required one of {}",
-                accepted_tags(ErrorKind::ALL.iter().map(|kind| kind.tag()))
-            );
-            let mut error = Error::new(ErrorCode::InvalidValue, text.clone(), text);
-            error
-                .facts
-                .insert(ErrorFact::Name, serde_json::Value::from(tag));
-            error
-        })
     }
 }
 
@@ -321,8 +252,8 @@ fn kind_of(code: ErrorCode) -> ErrorKind {
 }
 
 /// The one string field a failure with `code` holds and the fact behind
-/// it, which both [`error_fields`] and [`field_facts`] read; `None` for a
-/// code whose table holds no such field.
+/// it, which [`error_fields`] reads; `None` for a code whose table holds
+/// no such field.
 fn string_fact(code: ErrorCode) -> Option<(&'static str, ErrorFact)> {
     match code {
         ErrorCode::ContextExhausted => Some(("reason", ErrorFact::Reason)),
@@ -354,11 +285,13 @@ fn joined_tasks(error: &Error) -> Vec<(String, ErrorField)> {
     let Some(Json::Array(tasks)) = error.facts.get(&ErrorFact::Tasks) else {
         return Vec::new();
     };
-    let joined = tasks
-        .iter()
-        .filter_map(Json::as_str)
-        .collect::<Vec<_>>()
-        .join(", ");
+    let mut joined = String::new();
+    for id in tasks.iter().filter_map(Json::as_str) {
+        if !joined.is_empty() {
+            joined.push_str(", ");
+        }
+        joined.push_str(id);
+    }
     vec![("tasks".to_owned(), ErrorField::String(joined))]
 }
 
@@ -370,12 +303,7 @@ pub fn error_kind(error: &Error) -> ErrorKind {
 }
 
 /// Returns the fields a universal error's Lua error table holds beside
-/// `kind`, `code`, and `message`, from its facts: `reason` for context exhaustion,
-/// `finish_reason` for an empty reply when the backend gave one, `name` for
-/// a refused tool call, `tasks` for leaked tasks, `task` for a task
-/// operation's refusal or a canceled task's delivery, and a store
-/// failure's `reason` and fields. Every other code's table has no fields,
-/// whatever facts it holds.
+/// `kind`, `code`, and `message`, from its facts.
 #[must_use]
 pub fn error_fields(error: &Error) -> Vec<(String, ErrorField)> {
     match error.code {
@@ -384,37 +312,6 @@ pub fn error_fields(error: &Error) -> Vec<(String, ErrorField)> {
         code => string_fact(code)
             .map(|(name, key)| string_field(error, name, key))
             .unwrap_or_default(),
-    }
-}
-
-/// Returns the facts an error table holds for a failure with `code`, the
-/// inverse of [`error_fields`]: each field that code's table gives, under
-/// its fact, with `tasks` split back into the ids it joins. `field` reads
-/// one field of the table by its name, and is asked for the fields of
-/// that code alone, so a field of another shape, or one the code's table
-/// never gives, holds no fact, and no other entry of the table is read.
-///
-/// # Errors
-/// Returns the failure of `field`.
-fn field_facts(
-    code: ErrorCode,
-    field: impl Fn(&str) -> mlua::Result<Option<ErrorField>>,
-) -> mlua::Result<BTreeMap<ErrorFact, Json>> {
-    let string = |name: &str, key: ErrorFact, shape: fn(&str) -> Json| {
-        let value = field(name)?;
-        let fact = value.as_ref().and_then(ErrorField::as_str);
-        Ok(fact.map(|text| (key, shape(text))).into_iter().collect())
-    };
-    match code {
-        ErrorCode::TasksLive => string("tasks", ErrorFact::Tasks, |joined| {
-            let tasks: Vec<&str> = joined.split(", ").filter(|id| !id.is_empty()).collect();
-            Json::from(tasks)
-        }),
-        code if kind_of(code) == ErrorKind::Store => store_field_facts(field),
-        code => match string_fact(code) {
-            Some((name, key)) => string(name, key, |text| Json::from(text)),
-            None => Ok(BTreeMap::new()),
-        },
     }
 }
 
@@ -428,53 +325,58 @@ const STORE_FACTS: [(&str, ErrorFact); 5] = [
     ("count", ErrorFact::Count),
 ];
 
-/// Returns the variant's own fields, without `reason`, in the shape
-/// `make_store_error` documents.
-fn store_error_fields(error: &runvil_vfs::VfsError) -> Vec<(String, ErrorField)> {
-    use runvil_vfs::VfsError;
+/// Returns the code and the variant's own fields, without `reason`, in the
+/// shape `make_store_error` documents.
+fn store_error_parts(error: &VfsError) -> (ErrorCode, Vec<(String, ErrorField)>) {
+    let path_field = |path: &str| vec![("path".to_owned(), ErrorField::String(path.to_owned()))];
     let integer = |value: usize| ErrorField::Integer(i64::try_from(value).unwrap_or(i64::MAX));
     match error {
-        VfsError::NotFound { path }
-        | VfsError::AlreadyExists { path }
-        | VfsError::NotADirectory { path }
-        | VfsError::IsADirectory { path }
-        | VfsError::DirectoryNotEmpty { path }
-        | VfsError::InvalidRange { path, .. }
-        | VfsError::PermissionDenied { path, .. }
-        | VfsError::ApprovalRequired { path, .. }
-        | VfsError::ScopeEnded { path }
-        | VfsError::ReadOnly { path }
-        | VfsError::OutsideRoot { path, .. }
-        | VfsError::RootProtected { path }
-        | VfsError::CrossMount { path, .. }
-        | VfsError::Io { path, .. }
-        | VfsError::Unsupported { path, .. }
-        | VfsError::Conflict { path, .. } => {
-            vec![("path".to_owned(), ErrorField::String(path.clone()))]
-        }
-        VfsError::NotUtf8 { path, valid_up_to } => vec![
-            ("path".to_owned(), ErrorField::String(path.clone())),
-            ("valid_up_to".to_owned(), integer(*valid_up_to)),
-        ],
-        VfsError::InvalidPath { path, reason } => vec![
-            ("path".to_owned(), ErrorField::String(path.clone())),
-            (
-                "rule".to_owned(),
-                ErrorField::String(reason.tag().to_owned()),
-            ),
-        ],
+        VfsError::NotFound { path } => (ErrorCode::NotFound, path_field(path)),
+        VfsError::AlreadyExists { path } => (ErrorCode::AlreadyExists, path_field(path)),
+        VfsError::NotADirectory { path } => (ErrorCode::NotADirectory, path_field(path)),
+        VfsError::IsADirectory { path } => (ErrorCode::IsADirectory, path_field(path)),
+        VfsError::DirectoryNotEmpty { path } => (ErrorCode::DirectoryNotEmpty, path_field(path)),
+        VfsError::InvalidRange { path, .. } => (ErrorCode::InvalidRange, path_field(path)),
+        VfsError::PermissionDenied { path, .. } => (ErrorCode::PermissionDenied, path_field(path)),
+        VfsError::ApprovalRequired { path, .. } => (ErrorCode::ApprovalRequired, path_field(path)),
+        VfsError::ScopeEnded { path } => (ErrorCode::ScopeEnded, path_field(path)),
+        VfsError::ReadOnly { path } => (ErrorCode::ReadOnly, path_field(path)),
+        VfsError::OutsideRoot { path, .. } => (ErrorCode::OutsideRoot, path_field(path)),
+        VfsError::RootProtected { path } => (ErrorCode::RootProtected, path_field(path)),
+        VfsError::CrossMount { path, .. } => (ErrorCode::CrossMount, path_field(path)),
+        VfsError::Io { path, .. } => (ErrorCode::Io, path_field(path)),
+        VfsError::Unsupported { path, .. } => (ErrorCode::Unsupported, path_field(path)),
+        VfsError::Conflict { path, .. } => (ErrorCode::Conflict, path_field(path)),
+        VfsError::NotUtf8 { path, valid_up_to } => (
+            ErrorCode::NotUtf8,
+            vec![
+                ("path".to_owned(), ErrorField::String(path.clone())),
+                ("valid_up_to".to_owned(), integer(*valid_up_to)),
+            ],
+        ),
+        VfsError::InvalidPath { path, reason } => (
+            ErrorCode::InvalidPath,
+            vec![
+                ("path".to_owned(), ErrorField::String(path.clone())),
+                (
+                    "rule".to_owned(),
+                    ErrorField::String(reason.tag().to_owned()),
+                ),
+            ],
+        ),
         VfsError::Anchor {
             path,
             anchor,
             count,
-        } => vec![
-            ("path".to_owned(), ErrorField::String(path.clone())),
-            ("anchor".to_owned(), ErrorField::String(anchor.clone())),
-            ("count".to_owned(), integer(*count)),
-        ],
-        // `Backend` names no path, and `VfsError` is `#[non_exhaustive]`:
-        // a variant added later reports no fields until it is named here.
-        _ => Vec::new(),
+        } => (
+            ErrorCode::Anchor,
+            vec![
+                ("path".to_owned(), ErrorField::String(path.clone())),
+                ("anchor".to_owned(), ErrorField::String(anchor.clone())),
+                ("count".to_owned(), integer(*count)),
+            ],
+        ),
+        _ => (ErrorCode::Backend, Vec::new()),
     }
 }
 
@@ -482,12 +384,12 @@ fn store_error_fields(error: &runvil_vfs::VfsError) -> Vec<(String, ErrorField)>
 /// in the shape [`make_store_error`] documents.
 #[cfg(any(test, feature = "test-support"))]
 #[must_use]
-pub fn store_error_value_fields(error: &runvil_vfs::VfsError) -> Vec<(String, ErrorField)> {
+pub fn store_error_value_fields(error: &VfsError) -> Vec<(String, ErrorField)> {
     let mut fields = vec![(
         "reason".to_owned(),
         ErrorField::String(error.tag().to_owned()),
     )];
-    fields.extend(store_error_fields(error));
+    fields.extend(store_error_parts(error).1);
     fields
 }
 
@@ -495,17 +397,11 @@ pub fn store_error_value_fields(error: &runvil_vfs::VfsError) -> Vec<(String, Er
 /// VFS: the code named after the variant, the variant's fields as facts under
 /// the names a Lua error table gives them, the failure's display text as the
 /// message, and the code's default prose.
-///
-/// A store error value carries the `reason` tag, as `VfsError::tag` names
-/// it, first, then the variant's own fields: the paths the failure names,
-/// plus `anchor` and its integer `count` for an anchor error, `rule` for an
-/// invalid path, or the integer `valid_up_to` for text that is not UTF-8.
-/// The rule is the tag `PathReason::tag` returns.
 #[must_use]
-pub fn make_store_error(error: &runvil_vfs::VfsError) -> Error {
-    let code = store_error_code(error);
+pub fn make_store_error(error: &VfsError) -> Error {
+    let (code, fields) = store_error_parts(error);
     let mut converted = Error::new(code, error.to_string(), code.prose());
-    for (name, field) in store_error_fields(error) {
+    for (name, field) in fields {
         let Some(&(_, key)) = STORE_FACTS.iter().find(|(known, _)| *known == name) else {
             continue;
         };
@@ -518,11 +414,91 @@ pub fn make_store_error(error: &runvil_vfs::VfsError) -> Error {
     converted
 }
 
+/// The store failure `cause` with `message` in place of its own text.
+#[must_use]
+pub fn make_store_failure_error(cause: &VfsError, message: String) -> Error {
+    let mut error = make_store_error(cause);
+    error.message = message;
+    error
+}
+
+/// The model-facing message for a failed store operation.
+#[must_use]
+pub fn store_error_message(op: &VfsOp, error: &VfsError) -> String {
+    store_error_message_for_glob(matches!(op, VfsOp::Glob { .. }), error)
+}
+
+/// The model-facing message for a failed store operation when only whether the
+/// operation was a glob (`is_glob`) is needed.
+#[must_use]
+pub fn store_error_message_for_glob(is_glob: bool, error: &VfsError) -> String {
+    match error {
+        VfsError::NotFound { path } => format!("file not found in store: {path}"),
+        VfsError::AlreadyExists { path } => format!("file already exists in store: {path}"),
+        VfsError::NotADirectory { path } => format!("not a directory in store: {path}"),
+        VfsError::IsADirectory { path } => format!("is a directory in store: {path}"),
+        VfsError::DirectoryNotEmpty { path } => format!("directory not empty in store: {path}"),
+        VfsError::NotUtf8 { path, valid_up_to } => {
+            format!("file in store is not UTF-8 after byte {valid_up_to}: {path}")
+        }
+        VfsError::InvalidPath { path, reason } => {
+            if is_glob {
+                format!("invalid glob pattern {path:?}: {reason}")
+            } else {
+                format!("invalid path {path:?}: {reason}")
+            }
+        }
+        VfsError::InvalidRange { path, reason } => {
+            format!("invalid line range for {path}: {reason}")
+        }
+        VfsError::Anchor {
+            path,
+            anchor,
+            count,
+        } => {
+            if anchor.is_empty() {
+                format!("str_replace requires a non-empty anchor: {path}")
+            } else if *count == 0 {
+                format!("anchor {anchor:?} was not found in {path}, expected exactly one")
+            } else {
+                format!(
+                    "anchor {anchor:?} occurs {count} times in {path}, expected exactly one; \
+                     include more surrounding text so it matches once"
+                )
+            }
+        }
+        VfsError::PermissionDenied { path, reason } => {
+            format!("permission denied for store path {path}: {reason}")
+        }
+        VfsError::ApprovalRequired { path, reason } => {
+            format!("store path {path} needs approval, which this run cannot give: {reason}")
+        }
+        VfsError::ScopeEnded { path } => format!(
+            "store access ended: the run or tool call that owned it has ended, so {path} \
+             can no longer be touched through it"
+        ),
+        VfsError::ReadOnly { path } => format!("store path is read-only: {path}"),
+        VfsError::OutsideRoot { path, detail } => {
+            format!("store path {path} is outside the mounted root: {detail}")
+        }
+        VfsError::RootProtected { path } => {
+            format!("the store's mounted root cannot be removed, renamed, or replaced: {path}")
+        }
+        VfsError::CrossMount { path, detail } => {
+            format!("store operation on {path} spans two mounts: {detail}")
+        }
+        VfsError::Io { path, message, .. } => format!("store I/O failure on {path}: {message}"),
+        VfsError::Unsupported { path, detail } => {
+            format!("unsupported store operation on {path}: {detail}")
+        }
+        VfsError::Conflict { path, detail } => format!("store conflict on {path}: {detail}"),
+        VfsError::Backend { message } => format!("store backend failure: {message}"),
+        _ => "store operation failed".to_owned(),
+    }
+}
+
 /// Returns the fields a store failure's universal error renders into its
-/// Lua error table, the inverse of [`make_store_error`]: the code's tag as
-/// `reason`, then each store fact under the field name
-/// [`make_store_error`] documents for it, a string fact as a string and a
-/// count or an offset as an integer.
+/// Lua error table, the inverse of [`make_store_error`].
 fn store_fact_fields(error: &Error) -> Vec<(String, ErrorField)> {
     let mut fields = vec![(
         "reason".to_owned(),
@@ -542,65 +518,7 @@ fn store_fact_fields(error: &Error) -> Vec<(String, ErrorField)> {
     fields
 }
 
-/// Returns the store facts a store failure's Lua error table holds, the
-/// inverse of [`store_fact_fields`]: each store field that `field` reads,
-/// under its fact, a string field as a string and an integer field as a
-/// number. `reason` is the code's tag, not a fact.
-///
-/// # Errors
-/// Returns the failure of `field`.
-fn store_field_facts(
-    field: impl Fn(&str) -> mlua::Result<Option<ErrorField>>,
-) -> mlua::Result<BTreeMap<ErrorFact, Json>> {
-    let mut facts = BTreeMap::new();
-    for (name, key) in STORE_FACTS {
-        let value = match field(name)? {
-            Some(ErrorField::String(text)) => Json::from(text),
-            Some(ErrorField::Integer(number)) => Json::from(number),
-            None => continue,
-        };
-        facts.insert(key, value);
-    }
-    Ok(facts)
-}
-
-/// The code named after the variant.
-fn store_error_code(error: &runvil_vfs::VfsError) -> ErrorCode {
-    use runvil_vfs::VfsError;
-    match error {
-        VfsError::NotFound { .. } => ErrorCode::NotFound,
-        VfsError::AlreadyExists { .. } => ErrorCode::AlreadyExists,
-        VfsError::NotADirectory { .. } => ErrorCode::NotADirectory,
-        VfsError::IsADirectory { .. } => ErrorCode::IsADirectory,
-        VfsError::DirectoryNotEmpty { .. } => ErrorCode::DirectoryNotEmpty,
-        VfsError::NotUtf8 { .. } => ErrorCode::NotUtf8,
-        VfsError::InvalidPath { .. } => ErrorCode::InvalidPath,
-        VfsError::InvalidRange { .. } => ErrorCode::InvalidRange,
-        VfsError::Anchor { .. } => ErrorCode::Anchor,
-        VfsError::PermissionDenied { .. } => ErrorCode::PermissionDenied,
-        VfsError::ApprovalRequired { .. } => ErrorCode::ApprovalRequired,
-        VfsError::ScopeEnded { .. } => ErrorCode::ScopeEnded,
-        VfsError::ReadOnly { .. } => ErrorCode::ReadOnly,
-        VfsError::OutsideRoot { .. } => ErrorCode::OutsideRoot,
-        VfsError::RootProtected { .. } => ErrorCode::RootProtected,
-        VfsError::CrossMount { .. } => ErrorCode::CrossMount,
-        VfsError::Io { .. } => ErrorCode::Io,
-        VfsError::Unsupported { .. } => ErrorCode::Unsupported,
-        VfsError::Conflict { .. } => ErrorCode::Conflict,
-        // `VfsError` is `#[non_exhaustive]`: a variant added later is a
-        // backend failure until it is named here.
-        _ => ErrorCode::Backend,
-    }
-}
-
-/// Returns the VM's shared error metatable. The hardening of a VM builds
-/// it, through [`install_metatable`], and a VM that was never hardened
-/// gets it at the first call.
-///
-/// `__tostring` returns the table's `message`, so an author's `tostring`
-/// (and mlua's own stringification when the table surfaces as a coroutine
-/// failure) renders exactly the message text; `__concat` renders the same
-/// way, so `'prefix: ' .. err` keeps working where the error was a string.
+/// Returns the VM's shared error metatable.
 fn metatable(lua: &Lua) -> mlua::Result<Table> {
     if let Value::Table(existing) = lua.named_registry_value::<Value>(METATABLE_REGISTRY)? {
         return Ok(existing);
@@ -632,30 +550,12 @@ fn retained(lua: &Lua) -> mlua::Result<Table> {
     Ok(retained)
 }
 
-/// Sets `kind` and `code` on `fields`, fills a missing `message` from the
-/// kind, and attaches the shared metatable.
-fn finish_table(lua: &Lua, kind: ErrorKind, code: ErrorCode, fields: Table) -> mlua::Result<Table> {
-    fields.raw_set("kind", kind.tag())?;
-    fields.raw_set("code", code.tag())?;
-    if fields.raw_get::<Value>("message")?.is_nil() {
-        fields.raw_set("message", kind.tag())?;
-    }
-    fields.set_metatable(Some(metatable(lua)?))?;
-    Ok(fields)
-}
-
 /// Renders a universal error as the Lua error table: the `kind`
 /// [`error_kind`] names, the error's code, its `message`, and the
-/// [`error_fields`] beside them, under the shared metatable. The `message`
-/// is the prose, after `{file}:{line}: ` when the error is located and not
-/// internal, since an internal failure's location is in Rust. The table
-/// keeps `error` beside it, for [`retained_error`].
-///
-/// # Errors
-/// Returns an `mlua` error if the table cannot be created on `lua`.
+/// [`error_fields`] beside them, under the shared metatable.
 pub(crate) fn error_table(lua: &Lua, error: &Error) -> mlua::Result<Table> {
     let table = lua.create_table()?;
-    table.raw_set("message", message(error))?;
+    table.raw_set("message", &*message(error))?;
     for (name, value) in error_fields(error) {
         let value = match value {
             ErrorField::String(value) => Value::String(lua.create_string(value)?),
@@ -663,27 +563,25 @@ pub(crate) fn error_table(lua: &Lua, error: &Error) -> mlua::Result<Table> {
         };
         table.raw_set(name, value)?;
     }
-    let table = finish_table(lua, error_kind(error), error.code, table)?;
+    table.raw_set("kind", error_kind(error).tag())?;
+    table.raw_set("code", error.code.tag())?;
+    table.set_metatable(Some(metatable(lua)?))?;
     retained(lua)?.raw_set(&table, lua.create_any_userdata(error.clone())?)?;
     Ok(table)
 }
 
 /// The `message` of the error table of `error`.
-fn message(error: &Error) -> String {
+fn message(error: &Error) -> Cow<'_, str> {
     match &error.at {
         Some(at) if error.code != ErrorCode::Internal => {
-            format!("{}: {}", coordinates(at), error.prose)
+            Cow::Owned(format!("{}: {}", coordinates(at), error.prose))
         }
-        _ => error.prose.clone(),
+        _ => Cow::Borrowed(&error.prose),
     }
 }
 
 /// Reads back the universal error a raised value was rendered from, when
-/// it is an error table [`error_table`] built on this VM. Any other value
-/// is `None`.
-///
-/// # Errors
-/// Returns an `mlua` error if the retained error cannot be read.
+/// it is an error table built on this VM. Any other value is `None`.
 pub(crate) fn retained_error(lua: &Lua, value: &Value) -> mlua::Result<Option<Error>> {
     let Value::Table(table) = value else {
         return Ok(None);
@@ -694,69 +592,25 @@ pub(crate) fn retained_error(lua: &Lua, value: &Value) -> mlua::Result<Option<Er
     }
 }
 
-/// Builds the table the shim's `error_value(kind, { message = message })`
-/// builds: `message` as it is, under the code `kind` gives.
-///
-/// # Errors
-/// Returns an `mlua` error if the table cannot be created on `lua`.
-pub(crate) fn message_table(lua: &Lua, kind: ErrorKind, message: &str) -> mlua::Result<Table> {
-    let fields = lua.create_table()?;
-    fields.raw_set("message", message)?;
-    let code = table_code(kind, &fields);
-    finish_table(lua, kind, code, fields)
+/// Builds a `LuaRuntime` error table with `message` and retains its universal
+/// [`Error`] in `RETAINED_REGISTRY` so [`retained_error`] recovers it if uncaught.
+pub(crate) fn lua_error_table(lua: &Lua, message: &str) -> mlua::Result<Table> {
+    let table = lua.create_table()?;
+    table.raw_set("kind", ErrorKind::Lua.tag())?;
+    table.raw_set("code", ErrorCode::LuaRuntime.tag())?;
+    table.raw_set("message", message)?;
+    table.set_metatable(Some(metatable(lua)?))?;
+    let error = make_lua_runtime_error(message);
+    retained(lua)?.raw_set(&table, lua.create_any_userdata(error)?)?;
+    Ok(table)
 }
 
-/// Builds the VM's shared error metatable. The hardening of a VM calls
-/// this before any block runs, so the chunk of the `__concat` takes the
-/// Engine's `tostring`, and not a function that a block put in its place.
-///
-/// # Errors
-/// Returns an `mlua` error if the metatable cannot be built.
+/// Builds the VM's shared error metatable.
 pub(crate) fn install_metatable(lua: &Lua) -> mlua::Result<()> {
     metatable(lua).map(drop)
 }
 
-/// Builds the `error_value(kind, fields)` chunk capture for the shim: the
-/// Lua-side constructor of the same table shape, so a shim raise and a
-/// Rust-raised error are indistinguishable to author code. The table's
-/// code is the one its fields name, or else the one its kind gives. An
-/// unknown kind is a shim bug and fails the call.
-///
-/// # Errors
-/// Returns an `mlua` error if the function cannot be created.
-pub(crate) fn install_error_value(lua: &Lua) -> mlua::Result<Function> {
-    lua.create_function(|lua, (tag, fields): (String, Option<Table>)| {
-        let kind = tag.parse::<ErrorKind>().map_err(|error| {
-            mlua::Error::external(crate::error::make_internal_error(format!(
-                "the shim raised {error}"
-            )))
-        })?;
-        let fields = match fields {
-            Some(fields) => fields,
-            None => lua.create_table()?,
-        };
-        let code = table_code(kind, &fields);
-        finish_table(lua, kind, code, fields)
-    })
-}
-
 /// A Rust callback's failure as the universal error its table renders.
-///
-/// mlua raises a callback's `Err` into Lua as an opaque userdata whose
-/// `tostring` is the error's display; author code cannot index it, so
-/// `err.kind` fails at exactly the call sites that fail directly from
-/// Rust. The classifier reads the universal error back out of the mlua
-/// wrapper when the callback raised one, and otherwise sorts mlua's own
-/// variants: an authoring or argument failure (a runtime or syntax error,
-/// a bad argument, a value conversion, an external error of another type,
-/// an exhausted memory quota) is `LuaRuntime`, with the root error's text
-/// as its message and the author prose of what failed; anything else is
-/// mlua's own machinery failing, which the author cannot act on, so it is
-/// `Internal`, at its Rust line. Any other failure is placed on the line of
-/// the failing call, which the traceback mlua took as the callback failed
-/// names; when that names no author frame, on the line of the innermost
-/// author frame running, or else on the call line. A universal failure the
-/// prompt's Lua caused gets its author prose.
 fn classified(lua: &Lua, error: &mlua::Error) -> Error {
     let (failure, what) = match error.downcast_ref::<Error>() {
         Some(typed) => (typed.clone(), None),
@@ -788,8 +642,7 @@ fn classified(lua: &Lua, error: &mlua::Error) -> Error {
 }
 
 /// The prompt line of the innermost author frame in the traceback mlua
-/// took as a callback in `error` failed: the innermost callback's that
-/// names one. Read before [`root_cause`] drops the tracebacks.
+/// took as a callback in `error` failed.
 fn traceback_line(error: &mlua::Error) -> Option<NonZeroU32> {
     match error {
         mlua::Error::CallbackError { traceback, cause } => {
@@ -800,23 +653,12 @@ fn traceback_line(error: &mlua::Error) -> Option<NonZeroU32> {
     }
 }
 
-/// The text a Rust callback's failure prints as: the `message` of the
-/// error table [`normalized`] makes of it.
-///
-/// A `__close` handler is the one place an author's code gets such a
-/// failure as `mlua` raised it, a userdata. Lua calls the handler itself,
-/// before the `pcall` that would catch the failure returns, so no
-/// replacement stands between the two. What `mlua` prints the userdata as
-/// can hold the address of a table that a metamethod raised.
+/// The text a Rust callback's failure prints as.
 pub(crate) fn failure_message(lua: &Lua, failure: &mlua::Error) -> String {
-    message(&classified(lua, failure))
+    message(&classified(lua, failure)).into_owned()
 }
 
-/// Returns what `normalize_failure` returns for `value`: a Rust callback's
-/// failure as the error table its classification names, a string without
-/// the position of a chunk of the Engine's own in front of it, and
-/// anything else unchanged, for the capture and the loop's compactor rule
-/// alike.
+/// Returns what `normalize_failure` returns for `value`.
 pub(crate) fn normalized(lua: &Lua, value: Value) -> mlua::Result<Value> {
     match value {
         Value::Error(error) => Ok(Value::Table(error_table(lua, &classified(lua, &error))?)),
@@ -830,117 +672,6 @@ pub(crate) fn normalized(lua: &Lua, value: Value) -> mlua::Result<Value> {
         }
         other => Ok(other),
     }
-}
-
-/// Whether `table` is an error table built on this VM, recognized by the
-/// shared metatable, so an author's own table with a `kind` field is not
-/// mistaken for one.
-fn is_error_table(lua: &Lua, table: &Table) -> mlua::Result<bool> {
-    let Some(attached) = table.metatable() else {
-        return Ok(false);
-    };
-    Ok(attached.to_pointer() == metatable(lua)?.to_pointer())
-}
-
-/// The code a table of `kind` stands for when it names none, where
-/// `field` reads one of its string fields: a `canceled` table with a
-/// `task` field that parses is that task's cancellation and without one
-/// a cancel; a `make_task_not_owned_error` or `make_task_consumed_error` table is its
-/// task refusal only with such a field; a `make_context_exhausted_error` table is
-/// context exhaustion only with a `reason`; a `store` table is the store
-/// code its `reason` tag names, or `Backend`; and a kind whose failure
-/// needs structure the table does not hold is `LuaRuntime`.
-fn kind_code(kind: ErrorKind, field: impl Fn(&str) -> Option<String>) -> ErrorCode {
-    let task = || field("task").is_some_and(|task| task.parse::<TaskId>().is_ok());
-    match kind {
-        ErrorKind::ToolLoopExhausted => ErrorCode::ToolLoopExhausted,
-        ErrorKind::ContextExhausted if field("reason").is_some() => ErrorCode::ContextExhausted,
-        ErrorKind::EmptyModelReply => ErrorCode::EmptyReply,
-        ErrorKind::ModelRequired => ErrorCode::ModelRequired,
-        ErrorKind::Canceled if task() => ErrorCode::TaskCanceled,
-        ErrorKind::Canceled => ErrorCode::Canceled,
-        ErrorKind::Tool => ErrorCode::ToolOther,
-        ErrorKind::TaskNotOwned if task() => ErrorCode::TaskNotOwned,
-        ErrorKind::TaskConsumed if task() => ErrorCode::TaskConsumed,
-        ErrorKind::Store => {
-            let store = ErrorCode::NotFound.number()..=ErrorCode::Backend.number();
-            field("reason")
-                .and_then(|reason| ErrorCode::from_tag(&reason))
-                .filter(|code| store.contains(&code.number()))
-                .unwrap_or(ErrorCode::Backend)
-        }
-        ErrorKind::ContextExhausted
-        | ErrorKind::TaskNotOwned
-        | ErrorKind::TaskConsumed
-        | ErrorKind::OutOfScopeTool
-        | ErrorKind::UnboundTool
-        | ErrorKind::ModelOnlyTool
-        | ErrorKind::TasksLive
-        | ErrorKind::Lua
-        | ErrorKind::ModelFailure
-        | ErrorKind::Internal => ErrorCode::LuaRuntime,
-    }
-}
-
-/// The code an error table of `kind` holding `fields` names: its `code`
-/// field's, when that is a code's tag, and else the one its kind gives. A
-/// field that cannot be read as a string names nothing.
-fn table_code(kind: ErrorKind, fields: &Table) -> ErrorCode {
-    let string = |name: &str| match fields.raw_get::<Value>(name) {
-        Ok(Value::String(text)) => text.to_str().ok().map(|text| text.to_owned()),
-        _ => None,
-    };
-    string("code")
-        .and_then(|tag| ErrorCode::from_tag(&tag))
-        .unwrap_or_else(|| kind_code(kind, string))
-}
-
-/// Reads a raised Lua value back as the universal error it stands for,
-/// when it is an error table built on this VM. The code is the one
-/// [`table_code`] names; the message and the prose are both the table's
-/// `message`, with U+FFFD for each part of it that is not UTF-8; and the
-/// facts are the fields that code's table gives, each read by its name,
-/// under the fact it holds. A field holds a UTF-8 string or an integer,
-/// and no other entry of the table is read, so the read copies at most
-/// twice the text of the fields it reads: the message, where a byte that
-/// is not UTF-8 is the three bytes of U+FFFD, the `code`, a `task` or a
-/// `reason`, and the facts, where the fact of `tasks` is one string for
-/// each id. Any other value is `None`, and so is a table whose `kind` is
-/// not a kind's tag.
-///
-/// # Errors
-/// Returns an `mlua` error if the table's fields cannot be read.
-pub(crate) fn raised_from(lua: &Lua, value: &Value) -> mlua::Result<Option<Error>> {
-    let Value::Table(table) = value else {
-        return Ok(None);
-    };
-    if !is_error_table(lua, table)? {
-        return Ok(None);
-    }
-    let Value::String(tag) = table.raw_get::<Value>("kind")? else {
-        return Ok(None);
-    };
-    let Some(kind) = tag.to_str().ok().and_then(|tag| ErrorKind::from_tag(&tag)) else {
-        return Ok(None);
-    };
-    let message = match table.raw_get::<Value>("message")? {
-        Value::String(message) => message.to_string_lossy(),
-        _ => kind.tag().to_owned(),
-    };
-    let field = |name: &str| {
-        Ok(match table.raw_get::<Value>(name)? {
-            Value::String(value) => value
-                .to_str()
-                .ok()
-                .map(|value| ErrorField::String(value.to_owned())),
-            Value::Integer(value) => Some(ErrorField::Integer(value)),
-            _ => None,
-        })
-    };
-    let code = table_code(kind, table);
-    let mut error = Error::new(code, message.clone(), message);
-    error.facts = field_facts(code, field)?;
-    Ok(Some(error))
 }
 
 #[cfg(test)]

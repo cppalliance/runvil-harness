@@ -4,8 +4,7 @@
 use mlua::{Lua, Value};
 use serde_json::json;
 
-use super::decode::{adhoc_params_schema, model_tool_name, tool_id};
-use super::userdata::LuaToolHandle;
+use super::{LuaToolHandle, adhoc_params_schema, model_tool_name, tool_id};
 use crate::test_vm::{TestVm, echo_tool};
 use crate::walk_budget::HeapCeiling;
 

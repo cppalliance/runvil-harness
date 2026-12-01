@@ -15,6 +15,7 @@
 //! down to every mount.
 
 use std::cell::RefCell;
+use std::collections::btree_map::Entry as BTreeEntry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -111,14 +112,9 @@ impl Vfs for Router {
     }
 
     fn release(&mut self, id: ExecId) -> Result<(), VfsError> {
-        // The routing access's close releases the identity at every
-        // touched mount; the router itself holds no per-identity state.
         let _ = id;
         Ok(())
     }
-
-    // read_only() keeps the default: a router mixes mounts, and the
-    // routing access enforces each mount's own flag per operation.
 }
 
 /// One identity's session with the router. Resolves the longest-prefix
@@ -135,35 +131,93 @@ struct RoutingAccess {
 }
 
 impl RoutingAccess {
-    /// Runs `op` against the session of the mount serving `path`,
+    /// Resolves the mount serving `path`.
+    fn mount_for(&self, path: &VfsPath) -> Result<(&VfsPathBuf, &Mounted), VfsError> {
+        resolve(&self.mounts, path.as_str()).ok_or_else(|| VfsError::NotFound {
+            path: path.to_string(),
+        })
+    }
+
+    /// Runs `op` against the session of the resolved `(prefix, backend)`,
     /// acquiring that session on first touch.
-    fn with_mount<R>(
+    fn with_resolved<R>(
         &self,
-        path: &VfsPath,
+        prefix: &VfsPathBuf,
+        backend: &Mounted,
         op: impl FnOnce(&mut dyn VfsAccess) -> Result<R, VfsError>,
     ) -> Result<R, VfsError> {
-        let (prefix, backend) =
-            resolve(&self.mounts, path.as_str()).ok_or_else(|| VfsError::NotFound {
-                path: path.to_string(),
-            })?;
         let mut acquired = self.acquired.borrow_mut();
-        if !acquired.contains_key(prefix) {
-            let session = lock(backend).acquire(&self.cx)?;
-            acquired.insert(prefix.clone(), session);
-        }
-        let Some(session) = acquired.get_mut(prefix) else {
-            unreachable!("the session was just acquired")
+        let session = match acquired.entry(prefix.clone()) {
+            BTreeEntry::Occupied(entry) => entry.into_mut(),
+            BTreeEntry::Vacant(entry) => entry.insert(lock(backend).acquire(&self.cx)?),
         };
         op(session.as_mut())
     }
 
-    /// The mount-relative path the serving backend sees.
-    fn strip(&self, path: &VfsPath) -> Result<VfsPath, VfsError> {
-        let (prefix, _) =
-            resolve(&self.mounts, path.as_str()).ok_or_else(|| VfsError::NotFound {
+    /// Resolves `path`'s mount once, strips the mount prefix, and runs `op`.
+    fn read_mount<R>(
+        &self,
+        path: &VfsPath,
+        op: impl FnOnce(&mut dyn VfsAccess, &VfsPath) -> Result<R, VfsError>,
+    ) -> Result<R, VfsError> {
+        let (prefix, backend) = self.mount_for(path)?;
+        let stripped = canonicalize_absolute(strip_mount(prefix.as_str(), path.as_str()))?;
+        self.with_resolved(prefix, backend, |session| op(session, &stripped))
+    }
+
+    /// Resolves `path`'s mount once, checks that it is writable, strips the
+    /// mount prefix, and runs `op`.
+    fn write_mount<R>(
+        &self,
+        path: &VfsPath,
+        op: impl FnOnce(&mut dyn VfsAccess, &VfsPath) -> Result<R, VfsError>,
+    ) -> Result<R, VfsError> {
+        let (prefix, backend) = self.mount_for(path)?;
+        Self::ensure_writable(backend, path)?;
+        let stripped = canonicalize_absolute(strip_mount(prefix.as_str(), path.as_str()))?;
+        self.with_resolved(prefix, backend, |session| op(session, &stripped))
+    }
+
+    fn ensure_writable(backend: &Mounted, path: &VfsPath) -> Result<(), VfsError> {
+        if lock(backend).read_only() {
+            return Err(VfsError::ReadOnly {
                 path: path.to_string(),
-            })?;
-        canonicalize_absolute(strip_mount(prefix.as_str(), path.as_str()))
+            });
+        }
+        Ok(())
+    }
+
+    /// Resolves both paths of a two-path operation, checking write flags and
+    /// same-mount requirement before running `op`.
+    fn two_path_mount<R>(
+        &self,
+        from: &VfsPath,
+        to: &VfsPath,
+        op_name: &str,
+        write_from: bool,
+        op: impl FnOnce(&mut dyn VfsAccess, &VfsPath, &VfsPath) -> Result<R, VfsError>,
+    ) -> Result<R, VfsError> {
+        let (from_prefix, from_backend) = self.mount_for(from)?;
+        if write_from {
+            Self::ensure_writable(from_backend, from)?;
+        }
+        let (to_prefix, to_backend) = self.mount_for(to)?;
+        Self::ensure_writable(to_backend, to)?;
+        if from_prefix != to_prefix {
+            return Err(VfsError::CrossMount {
+                path: from.to_string(),
+                detail: format!(
+                    "{op_name} needs one mount, but {from} is served by the mount at {from_prefix} \
+                     and {to} by the mount at {to_prefix}"
+                ),
+            });
+        }
+        let from_stripped =
+            canonicalize_absolute(strip_mount(from_prefix.as_str(), from.as_str()))?;
+        let to_stripped = canonicalize_absolute(strip_mount(to_prefix.as_str(), to.as_str()))?;
+        self.with_resolved(from_prefix, from_backend, |session| {
+            op(session, &from_stripped, &to_stripped)
+        })
     }
 
     /// The names of the directories that `path` has only because a mount
@@ -191,46 +245,6 @@ impl RoutingAccess {
         names.into_iter().collect()
     }
 
-    /// Rejects mutations on read-only mounts before anything is
-    /// touched: a denied operation never partially applies.
-    fn check_writable(&self, path: &VfsPath) -> Result<(), VfsError> {
-        let (_, backend) =
-            resolve(&self.mounts, path.as_str()).ok_or_else(|| VfsError::NotFound {
-                path: path.to_string(),
-            })?;
-        if lock(backend).read_only() {
-            return Err(VfsError::ReadOnly {
-                path: path.to_string(),
-            });
-        }
-        Ok(())
-    }
-
-    /// Two-path operations require one mount: backend atomicity
-    /// guarantees stop at the mount boundary.
-    fn one_mount(&self, from: &VfsPath, to: &VfsPath, op: &str) -> Result<(), VfsError> {
-        let from_prefix = resolve(&self.mounts, from.as_str())
-            .ok_or_else(|| VfsError::NotFound {
-                path: from.to_string(),
-            })?
-            .0;
-        let to_prefix = resolve(&self.mounts, to.as_str())
-            .ok_or_else(|| VfsError::NotFound {
-                path: to.to_string(),
-            })?
-            .0;
-        if from_prefix != to_prefix {
-            return Err(VfsError::CrossMount {
-                path: from.to_string(),
-                detail: format!(
-                    "{op} needs one mount, but {from} is served by the mount at {from_prefix} \
-                     and {to} by the mount at {to_prefix}"
-                ),
-            });
-        }
-        Ok(())
-    }
-
     /// Runs a glob through the mount serving `pattern` and restores the
     /// mount prefix on every match.
     fn glob_through(
@@ -238,16 +252,10 @@ impl RoutingAccess {
         pattern: &str,
         glob: impl FnOnce(&mut dyn VfsAccess, &str) -> Result<Vec<String>, VfsError>,
     ) -> Result<Vec<String>, VfsError> {
-        // Patterns are not paths, but they route like one:
-        // canonicalizing resolves dot segments and rejects escapes past
-        // the namespace root; wildcards are ordinary segments.
         let canonical = canonicalize_absolute(pattern)?;
-        let (prefix, _) =
-            resolve(&self.mounts, canonical.as_str()).ok_or_else(|| VfsError::NotFound {
-                path: canonical.to_string(),
-            })?;
-        let scoped = strip_mount(prefix.as_str(), canonical.as_str()).to_owned();
-        let mut matches = self.with_mount(&canonical, |session| glob(session, &scoped))?;
+        let (prefix, backend) = self.mount_for(&canonical)?;
+        let scoped = strip_mount(prefix.as_str(), canonical.as_str());
+        let mut matches = self.with_resolved(prefix, backend, |session| glob(session, scoped))?;
         for path in &mut matches {
             *path = rejoin(prefix.as_str(), path);
         }
@@ -257,40 +265,31 @@ impl RoutingAccess {
 
 impl VfsAccess for RoutingAccess {
     fn read(&self, path: &VfsPath) -> Result<Vec<u8>, VfsError> {
-        let stripped = self.strip(path)?;
-        self.with_mount(path, |session| session.read(&stripped))
+        self.read_mount(path, |session, stripped| session.read(stripped))
     }
 
     fn read_range(&self, path: &VfsPath, offset: u64, len: u64) -> Result<Vec<u8>, VfsError> {
-        // Delegated, not defaulted, so backends that can seek never
-        // materialize the file.
-        let stripped = self.strip(path)?;
-        self.with_mount(path, |session| session.read_range(&stripped, offset, len))
+        self.read_mount(path, |session, stripped| {
+            session.read_range(stripped, offset, len)
+        })
     }
 
     fn write(&mut self, path: &VfsPath, contents: &[u8]) -> Result<(), VfsError> {
-        self.check_writable(path)?;
-        let stripped = self.strip(path)?;
-        self.with_mount(path, |session| session.write(&stripped, contents))
+        self.write_mount(path, |session, stripped| session.write(stripped, contents))
     }
 
     fn append(&mut self, path: &VfsPath, contents: &[u8]) -> Result<(), VfsError> {
-        self.check_writable(path)?;
-        let stripped = self.strip(path)?;
-        self.with_mount(path, |session| session.append(&stripped, contents))
+        self.write_mount(path, |session, stripped| session.append(stripped, contents))
     }
 
     fn remove(&mut self, path: &VfsPath, recursive: bool) -> Result<(), VfsError> {
-        self.check_writable(path)?;
-        let stripped = self.strip(path)?;
-        self.with_mount(path, |session| session.remove(&stripped, recursive))
+        self.write_mount(path, |session, stripped| {
+            session.remove(stripped, recursive)
+        })
     }
 
     fn exists(&self, path: &VfsPath) -> Result<bool, VfsError> {
-        let stripped = self.strip(path)?;
-        let served = self.with_mount(path, |session| session.exists(&stripped))?;
-        // A directory a mount sits under exists, whatever its serving
-        // backend says.
+        let served = self.read_mount(path, |session, stripped| session.exists(stripped))?;
         Ok(served || !self.mount_children(path).is_empty())
     }
 
@@ -299,25 +298,17 @@ impl VfsAccess for RoutingAccess {
     }
 
     fn glob_kind(&self, pattern: &str, dirs_only: bool) -> Result<Vec<String>, VfsError> {
-        // Mirrors `glob`: the dirs-only flag must survive the mount
-        // boundary. The trait default re-splits inside the serving
-        // session with the already-stripped pattern, which loses the
-        // flag and filters the files-only result down to nothing.
         self.glob_through(pattern, |session, scoped| {
             session.glob_kind(scoped, dirs_only)
         })
     }
 
     fn list(&self, path: &VfsPath) -> Result<Vec<Entry>, VfsError> {
-        let stripped = self.strip(path)?;
-        let served = self.with_mount(path, |session| session.list(&stripped));
+        let served = self.read_mount(path, |session, stripped| session.list(stripped));
         let children = self.mount_children(path);
         if children.is_empty() {
             return served;
         }
-        // A directory a mount sits under lists the mount's next segment
-        // as a directory, beside what its serving backend holds, and
-        // exists as an empty directory when that backend holds nothing.
         let mut entries = match served {
             Ok(entries) => entries,
             Err(VfsError::NotFound { .. }) => Vec::new(),
@@ -336,8 +327,7 @@ impl VfsAccess for RoutingAccess {
     }
 
     fn stat(&self, path: &VfsPath) -> Result<Stat, VfsError> {
-        let stripped = self.strip(path)?;
-        match self.with_mount(path, |session| session.stat(&stripped)) {
+        match self.read_mount(path, |session, stripped| session.stat(stripped)) {
             Err(VfsError::NotFound { .. }) if !self.mount_children(path).is_empty() => {
                 Ok(Stat::new(FileType::Directory, 0))
             }
@@ -346,61 +336,48 @@ impl VfsAccess for RoutingAccess {
     }
 
     fn mkdir(&mut self, path: &VfsPath, recursive: bool) -> Result<(), VfsError> {
-        self.check_writable(path)?;
-        let stripped = self.strip(path)?;
-        self.with_mount(path, |session| session.mkdir(&stripped, recursive))
+        self.write_mount(path, |session, stripped| session.mkdir(stripped, recursive))
     }
 
     fn rename(&mut self, from: &VfsPath, to: &VfsPath) -> Result<(), VfsError> {
-        self.check_writable(from)?;
-        self.check_writable(to)?;
-        self.one_mount(from, to, "rename")?;
-        let from_stripped = self.strip(from)?;
-        let to_stripped = self.strip(to)?;
-        self.with_mount(from, |session| session.rename(&from_stripped, &to_stripped))
+        self.two_path_mount(
+            from,
+            to,
+            "rename",
+            true,
+            |session, from_stripped, to_stripped| session.rename(from_stripped, to_stripped),
+        )
     }
 
     fn copy(&mut self, from: &VfsPath, to: &VfsPath) -> Result<(), VfsError> {
-        self.check_writable(to)?;
-        self.one_mount(from, to, "copy")?;
-        let from_stripped = self.strip(from)?;
-        let to_stripped = self.strip(to)?;
-        self.with_mount(from, |session| session.copy(&from_stripped, &to_stripped))
+        self.two_path_mount(
+            from,
+            to,
+            "copy",
+            false,
+            |session, from_stripped, to_stripped| session.copy(from_stripped, to_stripped),
+        )
     }
 
     fn str_replace(&mut self, path: &VfsPath, old: &str, new: &str) -> Result<(), VfsError> {
-        // Delegated so backends can push down; the read-only check here
-        // covers the backend's default read-plus-write as well.
-        self.check_writable(path)?;
-        let stripped = self.strip(path)?;
-        self.with_mount(path, |session| session.str_replace(&stripped, old, new))
+        self.write_mount(path, |session, stripped| {
+            session.str_replace(stripped, old, new)
+        })
     }
 
     fn symlink(&mut self, target: &VfsPath, link: &VfsPath) -> Result<(), VfsError> {
-        self.check_writable(link)?;
-        let stripped = self.strip(link)?;
-        // The target is a stored name, not resolved: it passes verbatim.
-        self.with_mount(link, |session| session.symlink(target, &stripped))
+        self.write_mount(link, |session, stripped| session.symlink(target, stripped))
     }
 
     fn read_link(&self, path: &VfsPath) -> Result<VfsPathBuf, VfsError> {
-        let stripped = self.strip(path)?;
-        self.with_mount(path, |session| session.read_link(&stripped))
+        self.read_mount(path, |session, stripped| session.read_link(stripped))
     }
 
     fn chmod(&mut self, path: &VfsPath, mode: u32) -> Result<(), VfsError> {
-        self.check_writable(path)?;
-        let stripped = self.strip(path)?;
-        self.with_mount(path, |session| session.chmod(&stripped, mode))
+        self.write_mount(path, |session, stripped| session.chmod(stripped, mode))
     }
 
     fn close(&mut self) -> Result<(), VfsError> {
-        // Release the identity at every touched mount, reporting the
-        // first failure. Each session closes and drops first: a mounted
-        // handle's session releases through its own capability, and the
-        // backend-level release after it is its no-op counterpart. Plain
-        // backends get their one release here. The sessions are taken,
-        // so a later drop releases nothing twice.
         let mut outcome = Ok(());
         for (prefix, mut session) in std::mem::take(self.acquired.get_mut()) {
             let closed = session.close();
@@ -417,8 +394,6 @@ impl VfsAccess for RoutingAccess {
 
 impl Drop for RoutingAccess {
     fn drop(&mut self) {
-        // A session dropped without `close` still releases every
-        // touched mount; the failures go unreported.
         let _ = self.close();
     }
 }
@@ -458,9 +433,6 @@ impl VfsRefBuilder {
     /// Makes the built handle check claims, consuming and returning the
     /// builder: each operation through it claims its region, and one that
     /// conflicts with an operation not ordered before it is refused.
-    ///
-    /// A store asks for the check. A handle that a caller builds makes
-    /// none, so the setting stays inside this crate.
     #[must_use]
     pub(crate) fn checking_claims(mut self) -> VfsRefBuilder {
         self.checks_claims = true;
@@ -481,22 +453,24 @@ impl VfsRefBuilder {
     #[track_caller]
     pub fn mount(mut self, prefix: &str, backend: impl Vfs + 'static) -> VfsRefBuilder {
         let canonical = self.free_prefix(prefix);
-        self.folds = self.folds.with(&CaseFolds::of(&canonical, &backend));
+        self.folds = self
+            .folds
+            .with(&CaseFolds::of(canonical.as_str(), &backend));
         self.mounts
-            .insert(canonical.to_buf(), Arc::new(Mutex::new(Box::new(backend))));
+            .insert(canonical, Arc::new(Mutex::new(Box::new(backend))));
         self
     }
 
     /// Canonicalizes the mount prefix `prefix` and checks that no mount
     /// sits there yet.
     #[track_caller]
-    fn free_prefix(&self, prefix: &str) -> VfsPath {
+    fn free_prefix(&self, prefix: &str) -> VfsPathBuf {
         let canonical = match canonicalize_absolute(prefix) {
-            Ok(canonical) => canonical,
+            Ok(canonical) => canonical.to_buf(),
             Err(err) => panic!("invalid mount prefix {prefix:?}: {err}"),
         };
         assert!(
-            !self.mounts.contains_key(&canonical.to_buf()),
+            !self.mounts.contains_key(&canonical),
             "a mount already sits at {prefix:?}"
         );
         canonical
@@ -514,20 +488,6 @@ impl VfsRefBuilder {
 
     /// Installs a callback that observes operations, consuming and
     /// returning the builder.
-    ///
-    /// The built handle calls this operation sink just before the
-    /// backend runs each operation that its own policy allows, of an
-    /// access whose scope and identity are live. Only those operations
-    /// reach the sink, and a handle that is mounted as the backend can
-    /// still refuse one afterward. It is called once for each path of
-    /// the operation, so a copy or a rename is two calls. Each call receives
-    /// an `OpEvent` with the operation kind, the canonical path, and the
-    /// `Origin` of the access that made the call. The sink only
-    /// observes: it returns `()`, and the operation's result stays
-    /// hidden from it.
-    ///
-    /// The sink runs inline on the thread that performs the operation,
-    /// so it must be cheap.
     #[must_use]
     pub fn on_op(mut self, sink: impl Fn(OpEvent<'_>) + Send + Sync + 'static) -> VfsRefBuilder {
         self.sink = Some(Arc::new(sink));
@@ -536,13 +496,6 @@ impl VfsRefBuilder {
 
     /// Builds the handle with the installed mounts, policy, and
     /// operation sink.
-    ///
-    /// The mount table is fixed from this point on. The policy defaults
-    /// to [`AllowAll`], and the handle has an operation sink only when
-    /// `on_op` installed one. The handle checks no claims: two unordered
-    /// accesses to one path both run.
-    ///
-    /// [`AllowAll`]: crate::AllowAll
     #[must_use]
     pub fn build(self) -> VfsRef {
         let policy = self.policy.unwrap_or_else(|| Arc::new(AllowAll));

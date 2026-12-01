@@ -1,47 +1,25 @@
-//! Checks the strict `lua` fence rule and splits content into Lua and prose blocks.
+//! Checks the strict `lua` fence rule and compiles section content into Lua and prose blocks.
 //!
 //! A section's content is an alternating sequence of `lua` fences and
 //! prose. [`Prompt::parse`](crate::Prompt::parse) states the strict fence
 //! rule. This module finds the first fence or line in the body that breaks
 //! its Label, Opener, Closer, or Lookalike case, so the parse can reject it,
-//! and splits content into [`RawBlock`]s, which this crate compiles into
-//! [`Block`](crate::Block)s.
+//! and compiles each section's content directly into [`Block`]s.
 
+use std::borrow::Cow;
 use std::num::NonZeroU32;
 use std::ops::Range;
 
-use pulldown_cmark::{CodeBlockKind, CowStr, Event, Options, Parser, Tag};
+use pulldown_cmark::CowStr;
+use runvil_lua::LuaProgram;
 use runvil_types::error::{Error, ErrorCode, ErrorFact};
 
-use crate::{Result, error, position};
+use crate::sections::{PromptBody, line_add, newlines_before, nz_source_line};
+use crate::{Block, Result, error};
 
 /// The message for a `lua` fence whose opening line breaks the Opener rule,
 /// and for a Lookalike line.
 const OPENER_MESSAGE: &str = "`lua` fence opening line must be exactly ```lua";
-
-/// Uncompiled block produced while scanning section content.
-pub(crate) enum RawBlock<'a> {
-    Lua {
-        source: String,
-        /// Lines before the first line of Lua source within section content.
-        line_offset: u32,
-        /// The block's place in its section, which names it in its compile
-        /// location.
-        role: LuaRole,
-    },
-    Prose(&'a str),
-}
-
-/// A Lua block's place among its section's blocks.
-pub(crate) enum LuaRole {
-    /// The first block.
-    Prologue,
-    /// Neither first nor last, with its 1-based place among the section's
-    /// Lua blocks.
-    Middle(usize),
-    /// The last block, when it is not also the first.
-    Epilog,
-}
 
 /// Removes complete leading lines that contain only whitespace.
 pub(crate) fn trim_leading_blank_lines(content: &str) -> &str {
@@ -64,8 +42,9 @@ pub(crate) fn trim_leading_blank_lines(content: &str) -> &str {
 fn extract_exact_fence<'a>(
     content: &'a str,
     location: &str,
+    role: &'static str,
     opening_line: Option<NonZeroU32>,
-) -> Result<(String, &'a str)> {
+) -> Result<(&'a str, &'a str)> {
     let mut offset = 0;
     for line in content.split_inclusive('\n') {
         let text = line.strip_suffix('\n').unwrap_or(line);
@@ -76,7 +55,7 @@ fn extract_exact_fence<'a>(
                     "parser: fence split met a closing line the validator refuses",
                 ));
             }
-            let source = content[..offset].trim_end_matches(['\r', '\n']).to_string();
+            let source = content[..offset].trim_end_matches(['\r', '\n']);
             return Ok((source, &content[offset + line.len()..]));
         }
         offset += line.len();
@@ -84,7 +63,7 @@ fn extract_exact_fence<'a>(
     Err(error::on_line(
         error::make_failure_error(
             ErrorCode::FenceInvalid,
-            format!("{location} fence is not closed"),
+            format!("{location} {role} `lua` fence is not closed"),
         ),
         opening_line,
     ))
@@ -98,58 +77,17 @@ fn strip_exact_lua_opening(content: &str) -> Option<&str> {
         .or_else(|| (content == "```lua").then_some(""))
 }
 
-/// Yields the extent and the label of every fence the Markdown parser
-/// reports, in source order.
-///
-/// Each extent starts at the opening line's first byte and ends where the
-/// parser ends the block. That includes fences inside block quotes and list
-/// items, and never a fence inside another code block's body, so fence-looking
-/// lines in a longer fence stay prose rather than being reserved or rejected.
-fn fence_openings(content: &str) -> impl Iterator<Item = (Range<usize>, CowStr<'_>)> {
-    Parser::new_ext(content, Options::empty())
-        .into_offset_iter()
-        .filter_map(|(event, range)| {
-            let Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(label))) = event else {
-                return None;
-            };
-            let line_start = content[..range.start]
-                .rfind('\n')
-                .map_or(0, |newline| newline + 1);
-            Some((line_start..range.end, label))
-        })
-}
-
-/// Returns the byte offsets of exact `lua` opening lines.
-fn exact_lua_openings(content: &str) -> Vec<usize> {
-    fence_openings(content)
-        .filter_map(|(extent, _)| {
-            (content[extent.start..].lines().next() == Some("```lua")).then_some(extent.start)
-        })
-        .collect()
-}
-
 /// Returns the first violation in `body` in source order, as a fence
 /// failure located at its line without the terminator, for a body that
 /// starts in the file after `frontmatter_lines` lines.
-///
-/// Each fence the Markdown parser reports is checked against the Label rule,
-/// then the Opener rule, then the Closer rule. A fence the parser leaves
-/// unclosed reports nothing here; [`split_section_blocks`] reports it. Every
-/// other line is checked against the Lookalike rule: after leading spaces and
-/// tabs, three or more backticks or tildes, optional spaces or tabs, then
-/// `lua` in any letter case. Such a line sits where the parser reports no
-/// fence, such as in an indented code block or a raw HTML block, and fails
-/// with the Opener rule's message. Lines inside a fence's extent are never
-/// checked against the Lookalike rule, so a fence nested in another fence's
-/// body never fails. The failure's `Reason` fact names the rule: `label`,
-/// `opener`, `closer`, or `lookalike`.
-pub(crate) fn first_fence_violation(body: &str, frontmatter_lines: u32) -> Option<Error> {
-    let mut extents = Vec::new();
-    let mut fence = None;
-    for (extent, label) in fence_openings(body) {
-        fence = fence.or_else(|| fence_violation(body, extent.clone(), &label));
-        extents.push(extent);
-    }
+pub(crate) fn first_fence_violation(
+    body: &str,
+    frontmatter_lines: u32,
+    fences: &[(Range<usize>, CowStr<'_>)],
+) -> Option<Error> {
+    let fence = fences
+        .iter()
+        .find_map(|(extent, label)| fence_violation(body, extent.clone(), label));
     let lookalike = body
         .split_inclusive('\n')
         .scan(0, |next, line| {
@@ -157,10 +95,10 @@ pub(crate) fn first_fence_violation(body: &str, frontmatter_lines: u32) -> Optio
             *next += line.len();
             Some(start)
         })
-        .filter(|start| !extents.iter().any(|extent| extent.contains(start)))
+        .filter(|start| !fences.iter().any(|(extent, _)| extent.contains(start)))
         .map(|start| line_at(body, start))
         .find(|line| is_lua_lookalike(&body[line.clone()]))
-        .map(|line| (line, "lookalike", OPENER_MESSAGE.to_owned()));
+        .map(|line| (line, "lookalike", Cow::Borrowed(OPENER_MESSAGE)));
     let (line, rule, message) = [fence, lookalike]
         .into_iter()
         .flatten()
@@ -183,23 +121,24 @@ fn fence_violation(
     body: &str,
     extent: Range<usize>,
     label: &str,
-) -> Option<(Range<usize>, &'static str, String)> {
+) -> Option<(Range<usize>, &'static str, Cow<'static, str>)> {
     let opening = line_at(body, extent.start);
     if label != "lua" {
         return is_lua_like(label).then(|| {
             let message =
                 format!("unrecognized fence label `{label}`; the only Lua fence label is `lua`");
-            (opening, "label", message)
+            (opening, "label", Cow::Owned(message))
         });
     }
     if &body[opening.clone()] != "```lua" {
-        return Some((opening, "opener", OPENER_MESSAGE.to_owned()));
+        return Some((opening, "opener", Cow::Borrowed(OPENER_MESSAGE)));
     }
     let closing = closing_line(body, extent)?;
-    (&body[closing.clone()] != "```").then(|| {
-        let message = "`lua` fence closing line must be exactly ```".to_owned();
-        (closing, "closer", message)
-    })
+    (&body[closing.clone()] != "```").then_some((
+        closing,
+        "closer",
+        Cow::Borrowed("`lua` fence closing line must be exactly ```"),
+    ))
 }
 
 /// Byte range of the line starting at `start`, without its terminator.
@@ -212,11 +151,6 @@ fn line_at(content: &str, start: usize) -> Range<usize> {
 
 /// Byte range of the closing line of an exact `lua` fence whose block covers
 /// `extent`, or `None` when the block is unclosed.
-///
-/// The closing line is the block's own last line, so this always agrees
-/// with the Markdown parser on where the fence ends. A block the parser
-/// leaves unclosed ends on a body line, which never has a closing line's
-/// shape, because such a line would have closed it.
 fn closing_line(body: &str, extent: Range<usize>) -> Option<Range<usize>> {
     let block = body[extent.clone()].trim_end_matches(['\r', '\n']);
     let last = block.rfind('\n')? + 1;
@@ -252,76 +186,59 @@ fn is_lua_like(text: &str) -> bool {
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case("lua"))
 }
 
-/// Byte offset where leading blank lines end.
-fn leading_content_start(content: &str) -> usize {
-    content.len() - trim_leading_blank_lines(content).len()
-}
-
-/// Byte ranges of every genuine thematic break in `content`.
-///
-/// Pulldown reports a `Rule` only for a real CommonMark thematic break: a
-/// `---` inside a fenced code block is code, and a text line immediately
-/// followed by `---` is a setext heading underline, never a rule.
-fn rule_ranges(content: &str) -> Vec<Range<usize>> {
-    Parser::new_ext(content, Options::empty())
-        .into_offset_iter()
-        .filter_map(|(event, range)| matches!(event, Event::Rule).then_some(range))
-        .collect()
-}
-
 /// Returns the pending Markdown of one prose segment: everything after the
 /// segment's last thematic break.
-///
-/// The break itself is never included, and commentary above it is excluded.
-fn pending_prose<'a>(content: &'a str, segment: Range<usize>, rules: &[Range<usize>]) -> &'a str {
+fn pending_prose<'a>(
+    content: &'a str,
+    sec_start: usize,
+    segment: Range<usize>,
+    rules: &[Range<usize>],
+) -> &'a str {
+    let abs_start = sec_start + segment.start;
+    let abs_end = sec_start + segment.end;
     let start = rules
         .iter()
-        .filter(|rule| rule.start >= segment.start && rule.end <= segment.end)
-        .map(|rule| rule.end)
+        .filter(|rule| rule.start >= abs_start && rule.end <= abs_end)
+        .map(|rule| rule.end - sec_start)
         .max()
         .unwrap_or(segment.start);
     &content[start..segment.end]
 }
 
-/// Splits a section into alternating exact `lua` fences and prose segments.
-///
-/// Every exact `lua` fence the Markdown parser reports becomes a Lua block.
-/// Text between fences becomes prose (including an empty segment between
-/// consecutive fences, so a prologue and an epilog around empty prose stay
-/// `[Lua, Prose, Lua]`). Leading blank lines before a leading fence are
-/// discarded. Each prose segment is the pending Markdown buffer for the
-/// fence that follows it: a thematic break resets the buffer, so only the
-/// Markdown below the segment's last break is captured.
-///
-/// The parse runs [`first_fence_violation`] on the whole body first, so the
-/// first exact closing line after an exact opener is the line the Markdown
-/// parser closes the fence on.
-///
-/// `content` starts on file line `content_abs_line`, and `location` names
-/// its section in a failure, such as ``section `Main` `` or `preamble`.
-///
-/// # Errors
-/// Returns a `FenceInvalid` failure on its opening line when an exact `lua`
-/// fence is not closed, and an `Internal` failure when an opening the
-/// Markdown parser reports falls inside the previous fence's extracted
-/// source.
-pub(crate) fn split_section_blocks<'a>(
-    content: &'a str,
+/// Splits a section into alternating exact `lua` fences and prose segments and
+/// compiles them directly into [`Block`]s.
+pub(crate) fn compile_section_blocks(
+    body: &PromptBody<'_>,
+    content: &str,
     location: &str,
     content_abs_line: u32,
-) -> Result<Vec<RawBlock<'a>>> {
-    let openings = exact_lua_openings(content);
-    let rules = rule_ranges(content);
+) -> Result<Vec<Block>> {
+    let sec_start = content
+        .as_ptr()
+        .addr()
+        .checked_sub(body.shared.as_ptr().addr())
+        .ok_or_else(|| {
+            error::make_internal_error("parser: section text is not a slice of the prompt body")
+        })?;
+    let sec_end = sec_start + content.len();
+    let start_idx = body.lua_openings.partition_point(|&o| o < sec_start);
+    let end_idx = body.lua_openings.partition_point(|&o| o < sec_end);
+    let openings = &body.lua_openings[start_idx..end_idx];
+
     if openings.is_empty() {
-        let pending = pending_prose(content, 0..content.len(), &rules);
-        return Ok(vec![RawBlock::Prose(pending.trim())]);
+        let pending = pending_prose(content, sec_start, 0..content.len(), &body.rules).trim();
+        return Ok(vec![Block::Prose {
+            text: body.body_text(pending)?,
+            line: body.file_line_of(pending)?,
+        }]);
     }
 
-    let leading_start = leading_content_start(content);
-    let mut blocks = Vec::new();
+    let leading_start = content.len() - trim_leading_blank_lines(content).len();
+    let mut blocks = Vec::with_capacity(openings.len() * 2 + 1);
     let mut pos = 0usize;
 
-    for (index, &opening) in openings.iter().enumerate() {
+    for (index, &abs_opening) in openings.iter().enumerate() {
+        let opening = abs_opening - sec_start;
         let after_open = if opening < pos {
             None
         } else {
@@ -332,63 +249,55 @@ pub(crate) fn split_section_blocks<'a>(
                 "parser: section fence split disagrees with the Markdown parser",
             ));
         };
-        // An unclosed fence runs to the end of its content, so it is always the last block.
-        let fence = if index == 0 && opening == leading_start {
-            format!("{location} prologue `lua`")
-        } else {
-            format!("{location} epilog `lua`")
-        };
-        let before = position::newlines_before(content, opening);
+        let is_leading = index == 0 && opening == leading_start;
+        let role_word = if is_leading { "prologue" } else { "epilog" };
+        let before = newlines_before(content, opening);
         let opening_line = before
             .as_ref()
             .ok()
             .and_then(|&newlines| content_abs_line.checked_add(newlines))
             .and_then(NonZeroU32::new);
-        let (source, rest) = extract_exact_fence(after_open, &fence, opening_line)?;
+        let (source, rest) = extract_exact_fence(after_open, location, role_word, opening_line)?;
         let fence_end = content.len() - rest.len();
 
         if !(pos == 0 && opening == leading_start) {
-            let pending = pending_prose(content, pos..opening, &rules);
-            blocks.push(RawBlock::Prose(pending.trim()));
+            let pending = pending_prose(content, sec_start, pos..opening, &body.rules).trim();
+            blocks.push(Block::Prose {
+                text: body.body_text(pending)?,
+                line: body.file_line_of(pending)?,
+            });
         }
 
-        let line_offset = position::line_add(before?, 1)?;
-        blocks.push(RawBlock::Lua {
-            source,
-            line_offset,
-            role: LuaRole::Middle(index + 1),
-        });
+        let line_offset = line_add(before?, 1)?;
+        let abs_line = line_add(content_abs_line, line_offset)?;
+        let is_last = index + 1 == openings.len()
+            && pending_prose(content, sec_start, fence_end..content.len(), &body.rules)
+                .trim()
+                .is_empty();
+        let compile_loc = if is_leading {
+            format!("{location} prologue")
+        } else if is_last {
+            format!("{location} epilog")
+        } else {
+            format!("{location} lua {}", index + 1)
+        };
+        let program =
+            LuaProgram::compile(source, body.file, &compile_loc, nz_source_line(abs_line)?)
+                .map_err(|mut err| {
+                    err.facts.clear();
+                    err
+                })?;
+        blocks.push(Block::Lua(program));
         pos = fence_end;
     }
 
-    let trailing = pending_prose(content, pos..content.len(), &rules).trim();
+    let trailing = pending_prose(content, sec_start, pos..content.len(), &body.rules).trim();
     if !trailing.is_empty() {
-        blocks.push(RawBlock::Prose(trailing));
-    }
-
-    if let Some(RawBlock::Lua { role, .. }) = blocks.first_mut() {
-        *role = LuaRole::Prologue;
-    }
-    if blocks.len() > 1
-        && let Some(RawBlock::Lua { role, .. }) = blocks.last_mut()
-    {
-        *role = LuaRole::Epilog;
+        blocks.push(Block::Prose {
+            text: body.body_text(trailing)?,
+            line: body.file_line_of(trailing)?,
+        });
     }
 
     Ok(blocks)
-}
-
-/// The compile location of one Lua block, from its section's location and
-/// its role.
-///
-/// A middle block is named by its 1-based place among the section's Lua
-/// blocks. The location is the display name mapped runtime errors give the
-/// block; mapping itself matches the block's line-based chunk name, so the
-/// location need not be unique or short.
-pub(crate) fn lua_block_location(section_location: &str, role: &LuaRole) -> String {
-    match role {
-        LuaRole::Prologue => format!("{section_location} prologue"),
-        LuaRole::Epilog => format!("{section_location} epilog"),
-        LuaRole::Middle(n) => format!("{section_location} lua {n}"),
-    }
 }

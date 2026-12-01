@@ -19,7 +19,7 @@ use runvil_engine::effect::{ToolCallOrigin, ToolCaller};
 use runvil_engine::make_tool_error;
 use runvil_engine::packs::RosterEntry;
 use runvil_engine::vfs::{VfsError, VfsOp, VfsOutcome};
-use runvil_engine::{Error, ErrorCode};
+use runvil_engine::{Error, ErrorCode, ErrorFact};
 use runvil_engine::{Prompt, Run, RunParams, RunSeed, Step, Timestamp};
 use runvil_plugin::{
     BoxFuture, Pack, PackId, PackInfo, PackRegistry, ToolContext, ToolFiles, ToolId, ToolInfo,
@@ -27,8 +27,7 @@ use runvil_plugin::{
 };
 use serde_json::{Value, json};
 
-use super::{Packs, Refused, RunPacks};
-use crate::performers::ToolPerformer;
+use super::{BUILTIN, Builtin, Packs, RunPacks};
 
 #[path = "packs-tests-linked.rs"]
 mod linked;
@@ -207,23 +206,17 @@ fn linking(own: &str, linked: &[(&str, &str)]) -> Prompt {
     Prompt::parse(&finder, "prompt").unwrap()
 }
 
-/// The refusal of the Pack `id` for `reason`, declared by the linked
-/// prompt `by`, or by the parsed prompt when `by` is `None`.
-fn refused(by: Option<&str>, id: &str, reason: &str) -> Refused {
-    Refused {
-        by: by.map(str::to_owned),
-        id: name(id),
-        reason: reason.to_owned(),
+/// Picks `prompt`'s Packs, makes them for a run with no user, applies
+/// `failures` as the Packs whose `ready` failed, and takes the run's
+/// snapshot without waiting on any `ready`.
+fn begin(host: &Packs, mut failures: BTreeMap<&'static str, String>, prompt: &Prompt) -> RunPacks {
+    let (mut made, unresolved) = host.make(prompt, false);
+    for item in &mut made {
+        if let Some(reason) = failures.remove(item.fqn) {
+            item.pack = Err(reason);
+        }
     }
-}
-
-/// Picks `prompt`'s Packs, makes them for a run with no user, and takes
-/// the run's snapshot of them with `failures` as the Packs whose `ready`
-/// failed, without waiting on any `ready`.
-fn begin(host: &Packs, failures: BTreeMap<&'static str, String>, prompt: &Prompt) -> RunPacks {
-    let picked = host.pick(prompt);
-    let made = host.make(&picked, false);
-    RunPacks::snapshot(made, failures, picked.unresolved)
+    RunPacks::snapshot(prompt, made, unresolved)
 }
 
 /// The snapshot of a run with no user of `prompt`'s Packs, or `None` when
@@ -236,7 +229,7 @@ fn snapshot(host: &Packs, prompt: &Prompt) -> Option<RunPacks> {
 
 /// The ids in `run`'s catalog, in catalog order.
 fn snapshot_ids(run: &RunPacks) -> Vec<String> {
-    run.catalog()
+    run.catalog
         .tools()
         .iter()
         .map(|tool| tool.id.to_string())
@@ -251,7 +244,7 @@ fn catalog_ids(host: &Packs, prompt: &Prompt) -> Vec<String> {
 /// The run's usable Pack ids, in id order.
 fn usable(host: &Packs, prompt: &Prompt) -> Vec<String> {
     let run = begin(host, BTreeMap::new(), prompt);
-    run.roster()
+    run.roster
         .into_iter()
         .filter(|(_, entry)| matches!(entry, RosterEntry::Usable { .. }))
         .map(|(name, _)| name.to_string())
@@ -276,12 +269,61 @@ fn unavailable_for(reason: &str) -> RosterEntry {
 /// roster fails with.
 fn refusal(run: &RunPacks, prompt: &Prompt) -> String {
     let ctx = RunParams::new(RunSeed::from_bytes([0; 32]), Timestamp::UNIX_EPOCH)
-        .with_packs(run.roster());
+        .with_packs(run.roster.clone());
     match Run::new(Arc::new(prompt.clone()), "{}", ctx).step() {
         Step::Done {
             result: Err(error), ..
         } => error.located_message(),
         other => panic!("the run's first step refuses it: {other:?}"),
+    }
+}
+
+#[test]
+fn no_builtin_takes_a_reserved_pack_id() {
+    for info in BUILTIN {
+        let (_, id) = info.fqn.split_once('/').unwrap();
+        let id = PackId::parse(id).unwrap();
+        assert!(!id.is_reserved(), "{} takes a reserved Pack id", info.fqn);
+    }
+}
+
+#[test]
+fn builtins_offer_no_tools_or_prelude() {
+    for info in BUILTIN {
+        assert!(info.prelude.is_none(), "{} has a prelude", info.fqn);
+        assert!(Builtin.tools().is_empty(), "{} offers tools", info.fqn);
+    }
+}
+
+#[test]
+fn each_builtin_has_a_description() {
+    for info in BUILTIN {
+        assert!(
+            !info.description.is_empty(),
+            "a Host listing Packs can say what {} does",
+            info.fqn
+        );
+    }
+}
+
+#[test]
+fn the_registry_refuses_the_name_and_the_pack_id_of_each_builtin() {
+    for info in BUILTIN {
+        let (_, id) = info.fqn.split_once('/').unwrap();
+        let other_vendor: &'static str = String::leak(format!("acme/{id}"));
+        for fqn in [info.fqn, other_vendor] {
+            let refusal = PackRegistry::new()
+                .insert(
+                    PackInfo::new(fqn),
+                    |_: &PackId| -> Result<Arc<dyn Pack>, Error> { Ok(Arc::new(Builtin)) },
+                )
+                .expect_err("the registry refuses a built-in's name and its Pack id");
+            assert_eq!(
+                refusal.facts.get(&ErrorFact::Reason),
+                Some(&json!("pack_id_taken")),
+                "{fqn}: {refusal:?}"
+            );
+        }
     }
 }
 
@@ -294,7 +336,7 @@ fn the_roster_hands_each_usable_pack_with_the_vendor_of_its_fqn() {
     ]);
     let run = begin(&host, BTreeMap::new(), &prompt("uses:\n  - acme/kit\n"));
     assert_eq!(
-        run.roster(),
+        run.roster,
         BTreeMap::from([
             (name("kit"), usable_from("acme")),
             (name("poop"), usable_from("acme")),
@@ -338,8 +380,8 @@ fn each_snapshot_makes_each_pack_the_run_holds_once_and_each_run_gets_its_own_in
         "the next run makes them again"
     );
     for id in ["kit", "web"] {
-        let mine = first.usable(&name(id)).unwrap();
-        let theirs = second.usable(&name(id)).unwrap();
+        let mine = first.usable.get(&name(id)).unwrap();
+        let theirs = second.usable.get(&name(id)).unwrap();
         assert!(
             !Arc::ptr_eq(mine, theirs),
             "each run gets its own {id} instance"
@@ -372,7 +414,7 @@ fn a_pack_whose_id_an_unresolved_entry_names_is_never_made() {
         "the run holds no kit Pack, so runvil/kit is not made, and the undeclared acme/poop is"
     );
     assert_eq!(
-        run.roster().get(&name("kit")),
+        run.roster.get(&name("kit")),
         Some(&unavailable_for("acme/kit is not installed"))
     );
     assert_eq!(
@@ -409,18 +451,18 @@ fn a_refusing_factory_leaves_its_pack_unavailable_to_that_run_only_and_the_next_
     let host = Packs::new(registry);
     let declares = prompt("uses:\n  - acme/flaky\n");
     assert!(
-        host.refusals(&declares).is_empty(),
+        host.check_declared(&declares).is_ok(),
         "no run has made the Pack yet, so the Host refuses nothing at parse"
     );
 
     let first = snapshot(&host, &declares).unwrap();
     assert_eq!(
-        first.roster().get(&name("flaky")),
+        first.roster.get(&name("flaky")),
         Some(&unavailable_for("flaky is down for its first run"))
     );
     let second = snapshot(&host, &declares).unwrap();
     assert_eq!(
-        second.roster().get(&name("flaky")),
+        second.roster.get(&name("flaky")),
         Some(&usable_from("acme")),
         "the next run made it again"
     );
@@ -441,7 +483,7 @@ fn a_panicking_factory_leaves_its_pack_unavailable_naming_the_panic() {
     let declares = prompt("uses:\n  - acme/brittle\n");
     let run = snapshot(&host, &declares).unwrap();
     assert_eq!(
-        run.roster().get(&name("brittle")),
+        run.roster.get(&name("brittle")),
         Some(&unavailable_for("the Pack's factory panicked"))
     );
     assert_eq!(
@@ -478,7 +520,7 @@ fn a_pack_its_factory_refused_never_has_its_ready_polled() {
 
     let run = snapshot(&host, &declares).expect("a Pack its factory refused is never waited on");
     assert_eq!(
-        run.roster().get(&name("pending")),
+        run.roster.get(&name("pending")),
         Some(&unavailable_for("pending is down for its first run"))
     );
     assert!(
@@ -500,7 +542,7 @@ fn a_factory_refusal_is_reported_as_unavailable_with_its_reason() {
     let declares = prompt("uses:\n  - acme/backed\n");
     let run = begin(&bare, BTreeMap::new(), &declares);
     assert_eq!(
-        run.roster().get(&name("backed")),
+        run.roster.get(&name("backed")),
         Some(&unavailable_for(
             "backed needs a backend, and it was handed none"
         ))
@@ -516,7 +558,7 @@ fn a_factory_refusal_is_reported_as_unavailable_with_its_reason() {
     let served = host_with(vec![(PackInfo::new("acme/backed"), backed(Some("up")))]);
     let run = begin(&served, BTreeMap::new(), &declares);
     assert_eq!(
-        run.roster().get(&name("backed")),
+        run.roster.get(&name("backed")),
         Some(&usable_from("acme")),
         "the factory makes the Pack from the backend it holds"
     );
@@ -527,7 +569,7 @@ fn a_declared_builtin_is_met_over_a_fresh_registry() {
     let host = host(&[]);
     let run = begin(&host, BTreeMap::new(), &prompt("uses:\n  - subagents\n"));
     assert_eq!(
-        run.roster().get(&name("subagents")),
+        run.roster.get(&name("subagents")),
         Some(&usable_from("runvil"))
     );
 }
@@ -538,7 +580,7 @@ fn the_builtin_adds_no_catalog_tool_and_no_prelude() {
     let declares = prompt("uses:\n  - subagents\n");
     assert!(catalog_ids(&host, &declares).is_empty());
     let run = begin(&host, BTreeMap::new(), &declares);
-    assert!(run.preludes(&declares).is_empty());
+    assert!(run.preludes.is_empty());
 }
 
 #[test]
@@ -554,7 +596,7 @@ fn the_roster_lists_the_builtin_stub_as_usable_and_each_pack_that_cannot_serve_w
         &prompt("uses:\n  - acme/kit\n  - acme/backed\n"),
     );
     assert_eq!(
-        run.roster(),
+        run.roster,
         BTreeMap::from([
             (
                 name("backed"),
@@ -573,9 +615,8 @@ fn the_roster_lists_the_builtin_stub_as_usable_and_each_pack_that_cannot_serve_w
 fn only_a_run_with_a_user_holds_runvil_user_usable() {
     let host = host(&[]);
     let roster = |prompt: &Prompt, has_user: bool| {
-        let picked = host.pick(prompt);
-        let made = host.make(&picked, has_user);
-        RunPacks::snapshot(made, BTreeMap::new(), picked.unresolved).roster()
+        let (made, unresolved) = host.make(prompt, has_user);
+        RunPacks::snapshot(prompt, made, unresolved).roster
     };
     for prompt in [prompt(""), prompt("uses:\n  - user\n")] {
         assert_eq!(
@@ -590,11 +631,10 @@ fn only_a_run_with_a_user_holds_runvil_user_usable() {
         );
     }
     let declares = prompt("uses:\n  - user\n");
-    let picked = host.pick(&declares);
-    let made = host.make(&picked, true);
-    let run = RunPacks::snapshot(made, BTreeMap::new(), picked.unresolved);
+    let (made, unresolved) = host.make(&declares, true);
+    let run = RunPacks::snapshot(&declares, made, unresolved);
     assert!(
-        run.catalog().tools().is_empty() && run.preludes(&declares).is_empty(),
+        run.catalog.tools().is_empty() && run.preludes.is_empty(),
         "runvil/user adds no catalog tool and no prelude"
     );
 }
@@ -643,7 +683,7 @@ fn an_undeclared_packs_tools_reach_the_catalog_but_its_prelude_does_not() {
     );
     let run = begin(&host, BTreeMap::new(), &prompt);
     let preludes: Vec<String> = run
-        .preludes(&prompt)
+        .preludes
         .iter()
         .map(|prelude| prelude.pack().to_string())
         .collect();
@@ -661,7 +701,7 @@ fn preludes_follow_the_prompts_declaration_order_and_carry_the_pack_id() {
     let prompt = prompt("uses:\n  - third\n  - acme/second\n  - first\n");
     let run = begin(&host, BTreeMap::new(), &prompt);
     let order: Vec<String> = run
-        .preludes(&prompt)
+        .preludes
         .iter()
         .map(|prelude| prelude.pack().to_string())
         .collect();
@@ -722,14 +762,14 @@ fn asks() -> Factory {
 
 /// Calls `tool` through `run` from a script, lending the call no files
 /// to ask, and returns its result.
-async fn call(run: &dyn ToolPerformer, tool: &str) -> Result<ToolOutput, Error> {
+async fn call(run: &RunPacks, tool: &str) -> Result<ToolOutput, Error> {
     call_with(run, tool, Arc::new(NoFiles)).await
 }
 
 /// Calls `tool` through `run` from a script, lending the call `files`,
 /// and returns its result.
 async fn call_with(
-    run: &dyn ToolPerformer,
+    run: &RunPacks,
     tool: &str,
     files: Arc<dyn ToolFiles>,
 ) -> Result<ToolOutput, Error> {
@@ -844,7 +884,7 @@ fn a_panicking_tools_leaves_its_pack_unavailable_rather_than_unwinding() {
     // unwinding out of the run's setup future.
     let run = snapshot(&host, &declares).expect("the snapshot returns");
     assert_eq!(
-        run.roster().get(&name("broken")),
+        run.roster.get(&name("broken")),
         Some(&unavailable_for("the Pack panicked in tools")),
         "the panicking Pack is unavailable for its own reason"
     );
@@ -852,24 +892,22 @@ fn a_panicking_tools_leaves_its_pack_unavailable_rather_than_unwinding() {
 
 #[test]
 fn a_panicking_ready_leaves_its_pack_unavailable_rather_than_unwinding() {
-    // `ready` can panic while it builds the future or while that future is
-    // polled, and both must leave only the Pack unavailable.
     for method in ["ready", "ready-polled"] {
         let mut registry = PackRegistry::new();
         registry
-            .insert(info("acme/pending"), {
+            .insert(info("acme/broken"), {
                 move |_id: &PackId| -> Result<Arc<dyn Pack>, Error> {
                     Ok(Arc::new(Panicking { method }))
                 }
             })
             .unwrap();
         let host = Packs::new(registry);
-        let declares = prompt("uses:\n  - acme/pending\n");
+        let declares = prompt("uses:\n  - acme/broken\n");
         let run = snapshot(&host, &declares).expect("the snapshot returns");
         assert_eq!(
-            run.roster().get(&name("pending")),
+            run.roster.get(&name("broken")),
             Some(&unavailable_for("the Pack panicked in ready")),
-            "a panic in `{method}` leaves only the Pack unavailable"
+            "{method}: the panicking Pack is unavailable for its own reason"
         );
     }
 }

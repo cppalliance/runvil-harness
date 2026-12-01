@@ -18,9 +18,9 @@ use runvil_prompt::test_support::one_section;
 use super::fixtures::{echo_tool, failing_tool};
 use super::models_loop::loop_scenario;
 use super::*;
-use crate::lua::ToolBinding;
 use crate::test_support::recording::ToolResultReport;
 use crate::test_support::scenario::Trace;
+use runvil_lua::ToolBinding;
 
 /// Records every observation and every `on_tool_result` report as one
 /// rendered line, so a test reads the arm's whole reporting sequence.

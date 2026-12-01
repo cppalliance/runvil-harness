@@ -44,11 +44,12 @@ use runvil_model_client::client::{Message, Role};
 use runvil_types::ids::RoundId;
 use serde_json::{Map, Value as Json};
 
-use crate::bindings::ToolBinding;
+use crate::bindings::{OfferMode, RenderedTools, ToolBinding};
 use crate::data::data_of;
 use crate::error::{self, Error, Result, author_refusal, make_lua_runtime_error};
-use crate::protocol::{JsonSize, MessageRecord, RecordRole, parse_record};
-use crate::scope::{OfferMode, RenderedTools};
+use crate::order::whole_i64;
+use crate::projection::project_messages;
+use crate::protocol::{JsonSize, MessageRecord, parse_record};
 use crate::walk_budget::WalkBudget;
 
 /// The refusal of an assignment of the `messages` global.
@@ -122,6 +123,12 @@ impl MessageList {
             .collect()
     }
 
+    /// Projects the list's records under the lock without deep-cloning
+    /// [`MessageRecord`] values.
+    pub(crate) fn project(&self) -> Result<Vec<Message>> {
+        project_messages(&self.state().records)
+    }
+
     /// How many records the list holds.
     fn len(&self) -> usize {
         self.state().records.len()
@@ -130,20 +137,25 @@ impl MessageList {
     /// The record at the 1-based `index`, if the list holds one there.
     fn record(&self, index: usize) -> Option<Arc<MessageRecord>> {
         let position = index.checked_sub(1)?;
-        self.state().records.get(position).cloned()
+        self.state().records.get(position).map(Arc::clone)
     }
 
     /// Returns one unique tool-call id for each id in `raw`, preserving every
     /// id that neither this list nor an earlier entry in `raw` already holds
     /// and adding a numeric suffix (`_2`, `_3`, ...) to each collision.
-    pub(crate) fn unique_tool_call_ids(&self, raw: &[&str]) -> Vec<String> {
+    pub(crate) fn unique_tool_call_ids<'a>(
+        &self,
+        raw: impl IntoIterator<Item = &'a str>,
+    ) -> Vec<String> {
         let state = self.state();
-        let mut out: Vec<String> = Vec::with_capacity(raw.len());
-        for &id in raw {
+        let raw = raw.into_iter();
+        let (lower, _) = raw.size_hint();
+        let mut out: Vec<String> = Vec::with_capacity(lower);
+        for id in raw {
             let taken = |candidate: &str| {
                 out.iter().any(|prev| prev == candidate)
                     || state.records.iter().any(|record| {
-                        record.role.tool_call_id() == Some(candidate)
+                        record.tool_call_id.as_deref() == Some(candidate)
                             || record.tool_calls.iter().any(|call| call.id == candidate)
                     })
             };
@@ -178,11 +190,7 @@ impl MessageList {
     /// non-system record.
     pub(crate) fn push_shared(&self, record: Arc<MessageRecord>) -> Result<()> {
         let mut state = self.state();
-        if record.role == RecordRole::System
-            && state
-                .records
-                .iter()
-                .any(|held| held.role != RecordRole::System)
+        if record.role == Role::System && state.records.iter().any(|held| held.role != Role::System)
         {
             return Err(make_late_system_error(state.records.len() + 1));
         }
@@ -196,20 +204,59 @@ impl MessageList {
     fn replace(&self, first: usize, last: usize, records: Vec<MessageRecord>) -> Result<()> {
         let mut state = self.state();
         let len = state.records.len();
-        if !in_bounds(first, last, len) {
+        if !(first >= 1 && last <= len && first <= last + 1) {
             return Err(make_out_of_bounds_error(first, last, len));
         }
-        check_leading_system_roles(
-            state.records[..first - 1]
-                .iter()
-                .map(|record| &record.role)
-                .chain(records.iter().map(|record| &record.role))
-                .chain(state.records[last..].iter().map(|record| &record.role)),
-        )?;
+        let roles = state.records[..first - 1]
+            .iter()
+            .map(|record| record.role)
+            .chain(records.iter().map(|record| record.role))
+            .chain(state.records[last..].iter().map(|record| record.role));
+        let mut seen_non_system = false;
+        for (index, role) in roles.enumerate() {
+            if role == Role::System {
+                if seen_non_system {
+                    return Err(make_late_system_error(index + 1));
+                }
+            } else {
+                seen_non_system = true;
+            }
+        }
         state
             .records
             .splice(first - 1..last, records.into_iter().map(Arc::new));
         Ok(())
+    }
+
+    /// Validates `entry` as the record at `index` on `lua`.
+    fn parsed(lua: &Lua, index: usize, entry: &Json) -> mlua::Result<MessageRecord> {
+        let budget = WalkBudget::for_vm(lua);
+        parse_record(index, entry, budget.values(), budget.bytes()).map_err(author_refusal)
+    }
+
+    /// Appends the record a builder makes from `role` and `fields`, leaving
+    /// out each field given as nil, and returns the list for chaining.
+    fn build<const N: usize>(
+        lua: &Lua,
+        this: AnyUserData,
+        role: Role,
+        fields: [(&str, Value); N],
+    ) -> mlua::Result<AnyUserData> {
+        let list = this.borrow::<MessageList>()?.clone();
+        let index = list.len() + 1;
+        let mut entry = Map::new();
+        entry.insert("role".to_owned(), Json::from(role.as_str()));
+        for (name, value) in fields {
+            if !value.is_nil() {
+                let value = json(lua, value, |reason| {
+                    format!("messages[{index}] {name} must be JSON-representable: {reason}")
+                })?;
+                entry.insert(name.to_owned(), value);
+            }
+        }
+        let record = Self::parsed(lua, index, &Json::Object(entry))?;
+        list.push(record).map_err(mlua::Error::external)?;
+        Ok(this)
     }
 
     /// Records `sent` as the list's send in `round` to the model named
@@ -241,7 +288,7 @@ impl MessageList {
     /// The attached frozen sets, if they are attached.
     #[must_use]
     pub fn rendered_tools(&self) -> Option<Arc<RenderedTools>> {
-        self.state().rendered.clone()
+        self.state().rendered.as_ref().map(Arc::clone)
     }
 
     /// The binding the attached sets hold under `wire_name`, with the set
@@ -295,13 +342,9 @@ impl MessageList {
 pub(crate) struct Snapshot(Vec<Arc<MessageRecord>>);
 
 impl Snapshot {
-    /// A copy of the records in order, as [`MessageList::to_records`]
-    /// copies a list's.
-    pub(crate) fn to_records(&self) -> Vec<MessageRecord> {
-        self.0
-            .iter()
-            .map(|record| MessageRecord::clone(record))
-            .collect()
+    /// Projects the snapshot's records without cloning [`MessageRecord`] values.
+    pub(crate) fn project(&self) -> Result<Vec<Message>> {
+        project_messages(&self.0)
     }
 
     /// Adds already-shared `records` after the snapshot's own, so putting it
@@ -316,9 +359,6 @@ const FIELDS: [&str; 5] = ["role", "content", "tool_calls", "tool_call_id", "met
 
 /// A read-only view of one record, which `messages[i]` and iteration
 /// return.
-/// It serializes as the record's JSON form, so a view converts like the
-/// record table it stands for. It holds its record by `Arc`, so reading
-/// one copies nothing until a field is read.
 #[derive(Clone, Debug)]
 struct RecordView(Arc<MessageRecord>);
 
@@ -329,12 +369,6 @@ impl serde::Serialize for RecordView {
     ) -> std::result::Result<S::Ok, S::Error> {
         self.0.to_json().serialize(serializer)
     }
-}
-
-/// Whether `replace` can edit `first..=last` on a list of `len` records:
-/// `1 <= first <= last + 1 <= len + 1`.
-fn in_bounds(first: usize, last: usize, len: usize) -> bool {
-    first >= 1 && last <= len && first <= last + 1
 }
 
 /// Returns the refusal for a `replace` range outside the list's bounds,
@@ -353,31 +387,7 @@ fn make_out_of_bounds_error(
     ))
 }
 
-/// Refuses a role sequence whose system records do not all lead it, naming the
-/// 1-based position of the first late one.
-fn check_leading_system_roles<'a>(roles: impl IntoIterator<Item = &'a RecordRole>) -> Result<()> {
-    let mut seen_non_system = false;
-    for (index, role) in roles.into_iter().enumerate() {
-        if *role == RecordRole::System {
-            if seen_non_system {
-                return Err(make_late_system_error(index + 1));
-            }
-        } else {
-            seen_non_system = true;
-        }
-    }
-    Ok(())
-}
-
-/// The list a method was called on.
-fn handle(this: &AnyUserData) -> mlua::Result<MessageList> {
-    Ok(this.borrow::<MessageList>()?.clone())
-}
-
-/// One Lua value in its JSON form. A `DeserializeError` (non-JSON data,
-/// gap, cycle, or size limit) is wrapped through `wrap_deserialize`; every
-/// other `mlua` error (such as `MemoryError` or a cancel abort) propagates
-/// untouched. A view inside the value is read as the table it stands for.
+/// One Lua value in its JSON form.
 fn json(
     lua: &Lua,
     value: Value,
@@ -389,79 +399,14 @@ fn json(
     })
 }
 
-/// A whole record given to `append` or `replace`, in its JSON form, for
-/// the position `index` it takes.
-fn record_json(lua: &Lua, index: usize, value: Value) -> mlua::Result<Json> {
-    json(lua, value, |reason| {
-        format!("messages[{index}] must be a JSON-representable message table: {reason}")
-    })
-}
-
-/// Validates `entry` as the record at `index`, the end of `list`, and
-/// appends it.
-fn add(lua: &Lua, list: &MessageList, index: usize, entry: &Json) -> mlua::Result<()> {
-    list.push(parsed(lua, index, entry)?)
-        .map_err(mlua::Error::external)
-}
-
-/// The record `entry` is at `index`, as [`parse_record`] reads it. The
-/// record holds at most the values and the bytes of text one conversion on
-/// `lua` may spend, so a view of it converts.
-fn parsed(lua: &Lua, index: usize, entry: &Json) -> mlua::Result<MessageRecord> {
-    let budget = WalkBudget::for_vm(lua);
-    parse_record(index, entry, budget.values(), budget.bytes()).map_err(author_refusal)
-}
-
-/// Appends the record a builder makes from `role` and `fields`, leaving
-/// out each field given as nil, and returns the list for chaining.
-fn build<const N: usize>(
-    lua: &Lua,
-    this: AnyUserData,
-    role: Role,
-    fields: [(&str, Value); N],
-) -> mlua::Result<AnyUserData> {
-    let list = handle(&this)?;
-    let index = list.len() + 1;
-    let mut entry = Map::new();
-    entry.insert("role".to_owned(), Json::from(role.as_str()));
-    for (name, value) in fields {
-        if !value.is_nil() {
-            let value = json(lua, value, |reason| {
-                format!("messages[{index}] {name} must be JSON-representable: {reason}")
-            })?;
-            entry.insert(name.to_owned(), value);
-        }
-    }
-    add(lua, &list, index, &Json::Object(entry))?;
-    Ok(this)
-}
-
-/// A Lua number under the integer rule: an integer, or a float with an
-/// integral value.
-fn integral(value: &Value) -> Option<i64> {
-    match value {
-        Value::Integer(integer) => Some(*integer),
-        Value::Number(number) if number.fract() == 0.0 =>
-        {
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "the value is integral, and a magnitude past i64 saturates to a value \
-                          that is out of range either way"
-            )]
-            Some(*number as i64)
-        }
-        _ => None,
-    }
-}
-
 /// The 1-based list index a Lua key names under the integer rule.
 fn key_index(key: &Value) -> Option<usize> {
-    integral(key).and_then(|index| usize::try_from(index).ok())
+    whole_i64(key).and_then(|index| usize::try_from(index).ok())
 }
 
 /// One `replace` bound under the integer rule.
 fn bound(name: &str, value: &Value) -> mlua::Result<i64> {
-    integral(value).ok_or_else(|| match value {
+    whole_i64(value).ok_or_else(|| match value {
         Value::Number(bound) => {
             author_refusal(format!("replace {name} must be an integer, got {bound}"))
         }
@@ -490,13 +435,13 @@ fn field_position(key: &Value) -> Option<usize> {
 /// The field `name` of `record`, or nil when the record has none.
 fn field(lua: &Lua, record: &MessageRecord, name: &str) -> mlua::Result<Value> {
     match name {
-        "role" => lua.to_value(record.role.kind().as_str()),
+        "role" => lua.to_value(record.role.as_str()),
         "content" => lua.to_value(&record.content.to_json()),
         "tool_calls" => match record.tool_calls_json() {
             Some(calls) => lua.to_value(&calls),
             None => Ok(Value::Nil),
         },
-        "tool_call_id" => match record.role.tool_call_id() {
+        "tool_call_id" => match record.tool_call_id.as_deref() {
             Some(id) => lua.to_value(id),
             None => Ok(Value::Nil),
         },
@@ -558,7 +503,7 @@ impl UserData for MessageList {
             methods.add_function(
                 name,
                 move |lua, (this, content, meta): (AnyUserData, Value, Value)| {
-                    build(lua, this, role, [("content", content), ("meta", meta)])
+                    Self::build(lua, this, role, [("content", content), ("meta", meta)])
                 },
             );
         }
@@ -569,7 +514,7 @@ impl UserData for MessageList {
             methods.add_function(
                 name,
                 move |lua, (this, content, value, meta): (AnyUserData, Value, Value, Value)| {
-                    build(
+                    Self::build(
                         lua,
                         this,
                         role,
@@ -579,15 +524,19 @@ impl UserData for MessageList {
             );
         }
         methods.add_function("append", |lua, (this, record): (AnyUserData, Value)| {
-            let list = handle(&this)?;
+            let list = this.borrow::<MessageList>()?.clone();
             let index = list.len() + 1;
-            add(lua, &list, index, &record_json(lua, index, record)?)?;
+            let entry = json(lua, record, |reason| {
+                format!("messages[{index}] must be a JSON-representable message table: {reason}")
+            })?;
+            let parsed = Self::parsed(lua, index, &entry)?;
+            list.push(parsed).map_err(mlua::Error::external)?;
             Ok(this)
         });
         methods.add_function(
             "replace",
             |lua, (this, first, last, records): (AnyUserData, Value, Value, Variadic<Value>)| {
-                let target = handle(&this)?;
+                let target = this.borrow::<MessageList>()?.clone();
                 if !target.compacting() {
                     return Err(author_refusal(
                         "replace works only inside a compactor; rewrite history with \
@@ -599,7 +548,9 @@ impl UserData for MessageList {
                 let last = bound("last", &last)?;
                 let len = target.len();
                 let (first, last) = match (usize::try_from(first), usize::try_from(last)) {
-                    (Ok(first), Ok(last)) if in_bounds(first, last, len) => (first, last),
+                    (Ok(first), Ok(last)) if first >= 1 && last <= len && first <= last + 1 => {
+                        (first, last)
+                    }
                     _ => {
                         return Err(mlua::Error::external(make_out_of_bounds_error(
                             first, last, len,
@@ -611,7 +562,13 @@ impl UserData for MessageList {
                     .enumerate()
                     .map(|(offset, value)| {
                         let index = first + offset;
-                        parsed(lua, index, &record_json(lua, index, value)?)
+                        let entry = json(lua, value, |reason| {
+                            format!(
+                                "messages[{index}] must be a JSON-representable message table: \
+                                 {reason}"
+                            )
+                        })?;
+                        Self::parsed(lua, index, &entry)
                     })
                     .collect::<mlua::Result<Vec<_>>>()?;
                 target
@@ -631,7 +588,7 @@ impl UserData for MessageList {
         methods.add_meta_function(
             MetaMethod::Pairs,
             |lua, this: AnyUserData| -> mlua::Result<(Function, AnyUserData, Value)> {
-                let list = handle(&this)?;
+                let list = this.borrow::<MessageList>()?.clone();
                 let extent = list.len();
                 let next = lua.create_function(move |lua, (_, previous): (Value, Value)| {
                     next_record(lua, &list, &previous, extent)

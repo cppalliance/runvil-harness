@@ -1,9 +1,18 @@
-//! Tests for the `Listed` values `catalog` keeps.
+//! Tests for the [`Ready`] catalog `list_ready` builds and the call deadline.
 
-use rmcp::model::Tool;
+use std::time::Duration;
+
+use axum::Router;
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::response::IntoResponse;
+use axum::routing::post;
+use rmcp::ServiceExt as _;
+use rmcp::model::{ClientCapabilities, ClientConfig, Implementation, Tool};
+use rmcp::transport::StreamableHttpClientTransport;
+use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 use serde_json::{Value, json};
 
-use super::catalog;
+use super::{Ready, list_ready};
 
 fn tool(name: &str, extra: &Value) -> Tool {
     let mut value = json!({ "name": name, "inputSchema": { "type": "object" } });
@@ -17,51 +26,120 @@ fn plain(name: &str) -> Tool {
     tool(name, &json!({}))
 }
 
-#[test]
-fn every_tool_is_kept_under_the_name_its_server_lists() {
-    let names: Vec<String> = catalog(vec![
+async fn listed_ready(tools: Vec<Tool>) -> Ready {
+    let tools_json = serde_json::to_value(tools).expect("tools serialize");
+    let app = Router::new().route(
+        "/mcp",
+        post(move |body: axum::Json<Value>| {
+            let tools_json = tools_json.clone();
+            async move {
+                let method = body.get("method").and_then(Value::as_str);
+                let id = body.get("id").cloned();
+                let mut headers = HeaderMap::new();
+                headers.insert("mcp-session-id", HeaderValue::from_static("sess-1"));
+                match method {
+                    Some("initialize") => (
+                        StatusCode::OK,
+                        headers,
+                        axum::Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "protocolVersion": "2025-03-26",
+                                "capabilities": { "tools": {} },
+                                "serverInfo": { "name": "test", "version": "0.1.0" }
+                            }
+                        })),
+                    )
+                        .into_response(),
+                    Some("notifications/initialized") => {
+                        (StatusCode::ACCEPTED, headers).into_response()
+                    }
+                    Some("tools/list") => (
+                        StatusCode::OK,
+                        headers,
+                        axum::Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "tools": tools_json }
+                        })),
+                    )
+                        .into_response(),
+                    _ => StatusCode::NOT_FOUND.into_response(),
+                }
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("binds");
+    let addr = listener.local_addr().expect("addr");
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let transport = StreamableHttpClientTransport::from_config(
+        StreamableHttpClientTransportConfig::with_uri(format!("http://{addr}/mcp")),
+    );
+    let service = ClientConfig::new(
+        ClientCapabilities::default(),
+        Implementation::new("Runvil", "0.3.0"),
+    )
+    .serve(transport)
+    .await
+    .expect("handshake succeeds");
+    let ready = list_ready("ns", &service).await.expect("lists tools");
+    drop(service);
+    server.abort();
+    ready
+}
+
+#[tokio::test]
+async fn every_tool_is_kept_under_the_name_its_server_lists() {
+    let ready = listed_ready(vec![
         plain("Get_Paper"),
         plain("has space"),
         plain("café"),
         plain("v1.2"),
     ])
-    .into_iter()
-    .map(|listed| listed.name)
-    .collect();
+    .await;
+    let names: Vec<&str> = ready.summary["tools"]
+        .as_array()
+        .expect("tools array")
+        .iter()
+        .map(|entry| entry["tool"].as_str().expect("tool name"))
+        .collect();
     assert_eq!(names, ["Get_Paper", "has space", "café", "v1.2"]);
 }
 
-#[test]
-fn the_description_is_the_description_else_the_title_else_the_name() {
-    let listed = catalog(vec![
+#[tokio::test]
+async fn the_description_is_the_description_else_the_title_else_the_name() {
+    let ready = listed_ready(vec![
         tool("a", &json!({ "description": "does a", "title": "A" })),
         tool("b", &json!({ "title": "Title B" })),
         plain("c"),
-    ]);
-    let described: Vec<_> = listed.iter().map(|l| l.description.as_str()).collect();
+    ])
+    .await;
+    let described: Vec<&str> = ready.summary["tools"]
+        .as_array()
+        .expect("tools array")
+        .iter()
+        .map(|entry| entry["description"].as_str().expect("description"))
+        .collect();
     assert_eq!(described, ["does a", "Title B", "c"]);
 }
 
-#[test]
-fn the_input_schema_is_kept_as_the_server_lists_it() {
+#[tokio::test]
+async fn the_input_schema_is_kept_as_the_server_lists_it() {
     let schema = json!({ "type": "object", "properties": { "id": { "type": "string" } }, "required": ["id"] });
-    let listed = catalog(vec![tool("get", &json!({ "inputSchema": schema }))]);
-    assert_eq!(Value::Object((*listed[0].input_schema).clone()), schema);
+    let ready = listed_ready(vec![tool("get", &json!({ "inputSchema": schema }))]).await;
+    let entry: Value = serde_json::from_str(&ready.tools["get"]).expect("valid single tool JSON");
+    assert_eq!(entry["inputSchema"], schema);
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn call_deadline_is_not_delayed_by_queued_control_posts() {
-    use std::time::Duration;
-
-    use axum::Router;
-    use axum::http::{HeaderMap, HeaderValue, StatusCode};
-    use axum::response::IntoResponse;
-    use axum::routing::post;
     use futures_util::StreamExt as _;
-    use rmcp::ServiceExt as _;
-    use rmcp::model::{ClientCapabilities, ClientConfig, Implementation, JsonObject};
-    use rmcp::transport::StreamableHttpClientTransport;
-    use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
+    use rmcp::model::JsonObject;
     use runvil_plugin::ErrorCode;
 
     let app = Router::new().route(

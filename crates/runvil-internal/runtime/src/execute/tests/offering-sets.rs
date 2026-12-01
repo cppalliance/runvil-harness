@@ -166,7 +166,7 @@ fn the_scope_gate_says_a_name_exists_only_for_a_catalog_tools_own_wire_name() {
         // The section holds no Dynamic Set tool and offers only gh_search,
         // so the refusal differs only in whether the name exists. It is
         // placed on the loop's line.
-        let offered = ["gh_search".to_owned()];
+        let offered = ["gh_search"];
         let error = trace.error();
         if error
             == &placed(

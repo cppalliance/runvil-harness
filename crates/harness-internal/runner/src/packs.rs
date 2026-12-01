@@ -1,8 +1,8 @@
-﻿//! The Host's installed Packs: [`Packs`], which keeps the factory of
-//! every Pack a [`PackRegistry`] holds and of the two built-in Packs,
-//! the pick of each run's Packs, the
-//! instance each run makes of each of them, and the snapshot each run
-//! takes of those instances.
+//! The Host's installed Packs: [`Packs`], which keeps the factory of
+//! every Pack a [`PackRegistry`] holds and of the two built-in Packs
+//! (`runvil/subagents` and `runvil/user`), the pick of each run's Packs,
+//! the instance each run makes of each of them, and the snapshot each
+//! run takes of those instances.
 //!
 //! `HostBuilder::build` makes the registry and lends it to each of the
 //! Host's Plugins, which insert Packs into it, each with its
@@ -33,8 +33,8 @@
 //! it takes a snapshot of the instances: the catalog the Engine offers
 //! the run, the roster that says how each Pack stands, a declared Pack
 //! the pick could not resolve included, the preludes of the Packs the
-//! prompt and the prompts it links declare, and the performer that sends
-//! each tool call to the instance its id names. The instances drop with
+//! prompt and the prompts it links declare, and the usable Packs that
+//! answer each render and tool call. The instances drop with
 //! the snapshot, when the run's future ends.
 //!
 //! The snapshot reads each usable Pack's tool list once, so the run's
@@ -44,7 +44,8 @@
 //! reaches a catalog tool.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt;
+use std::fmt::{self, Write as _};
+use std::future::Future;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::pin;
 use std::sync::Arc;
@@ -63,9 +64,40 @@ use runvil_plugin::{
 };
 use serde_json::Value;
 
-use crate::effect_loop::panic_message;
-use crate::packs_builtin::{BUILTIN, builtin, builtin_id};
-use crate::performers::ToolPerformer;
+use crate::performers::panic_message;
+
+/// The Packs every Host has beside the ones its Plugins inserted:
+/// `runvil/subagents`, and `runvil/user`, which marks a prompt that needs
+/// a human. Neither offers tools or has a prelude. A run holds
+/// `runvil/user` only when its setup has a user.
+pub(crate) const BUILTIN: [PackInfo; 2] = [
+    PackInfo::new("runvil/subagents").description(
+        "Reserves the subagents name for the Engine's subagent tools, which are not built yet",
+    ),
+    PackInfo::new("runvil/user")
+        .description("Marks a prompt that needs a human; only a run with a user holds it"),
+];
+
+/// The instance of a built-in Pack, which offers no tools; see [`BUILTIN`].
+struct Builtin;
+
+impl Pack for Builtin {
+    fn tools(&self) -> Vec<ToolInfo> {
+        Vec::new()
+    }
+
+    fn call<'a>(
+        &'a self,
+        cx: ToolContext<'a>,
+        _args: Value,
+    ) -> BoxFuture<'a, Result<ToolOutput, Error>> {
+        let message = format!(
+            "{} belongs to a built-in Pack, whose calls the Engine answers",
+            cx.tool()
+        );
+        Box::pin(async move { Err(make_tool_error(ErrorCode::ToolOther, message)) })
+    }
+}
 
 /// The vendor a bare `uses:` entry means.
 const RUNVIL: &str = "runvil";
@@ -103,22 +135,6 @@ struct Installed {
     factory: Result<Arc<dyn PackFactory>, String>,
 }
 
-/// The Packs one run holds, picked by `Packs::pick`, and each `uses:`
-/// entry of its prompt, or of a prompt that one links, that the pick
-/// cannot resolve.
-#[derive(Debug)]
-pub(crate) struct Picked {
-    /// The FQN of each of the run's Packs: the declared ones, in the
-    /// order `declared` reads their entries, then every other installed
-    /// Pack. A Pack whose Pack id an unresolved entry names is not among
-    /// them.
-    fqns: Vec<&'static str>,
-    /// Each declared Pack id the Host installed no Pack for under the
-    /// vendor an entry names, with the reason it is unavailable, or
-    /// `None` when it is simply missing.
-    unresolved: BTreeMap<PackId, Option<String>>,
-}
-
 /// One `uses:` entry a run reads, and the prompt that declares it.
 struct Declared<'a> {
     /// The entry.
@@ -152,26 +168,13 @@ fn declared(prompt: &Prompt) -> Vec<Declared<'_>> {
         .collect()
 }
 
-/// A declared Pack that can serve no run of a Host, as `Packs::refusals`
-/// reports it.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) struct Refused {
-    /// The file of the linked prompt that declares the Pack, or `None`
-    /// when the parsed prompt declares it.
-    pub(crate) by: Option<String>,
-    /// The Pack id the entry names.
-    pub(crate) id: PackId,
-    /// Why the Pack cannot serve.
-    pub(crate) reason: String,
-}
-
 /// One of a run's Packs as the run made it: its FQN, Pack id, and
 /// `PackInfo`, with the run's instance or the reason the run has none.
-struct Made<'a> {
-    fqn: &'static str,
-    id: &'a PackId,
-    info: PackInfo,
-    pack: Result<Arc<dyn Pack>, String>,
+pub(crate) struct Made<'a> {
+    pub(crate) fqn: &'static str,
+    pub(crate) id: &'a PackId,
+    pub(crate) info: PackInfo,
+    pub(crate) pack: Result<Arc<dyn Pack>, String>,
 }
 
 impl Packs {
@@ -191,13 +194,15 @@ impl Packs {
             });
             (info.fqn, Installed { id, info, factory })
         });
+        let builtin_factory: Arc<dyn PackFactory> =
+            Arc::new(|_: &PackId| Ok(Arc::new(Builtin) as _));
         let builtins = BUILTIN.into_iter().filter_map(|info| {
-            let id = builtin_id(&info)?;
-            let factory: Arc<dyn PackFactory> = Arc::new(builtin);
+            let (_, name) = info.fqn.split_once('/')?;
+            let id = PackId::parse(name).ok()?;
             let installed = Installed {
                 id,
                 info,
-                factory: Ok(factory),
+                factory: Ok(Arc::clone(&builtin_factory)),
             };
             Some((info.fqn, installed))
         });
@@ -231,29 +236,27 @@ impl Packs {
         if cancel.is_canceled() {
             return None;
         }
-        let picked = self.pick(prompt);
-        let made = self.make(&picked, has_user);
-        let failures = wait_ready(&made, cancel).await?;
-        if cancel.is_canceled() {
+        let (mut made, unresolved) = self.make(prompt, has_user);
+        if !wait_ready(&mut made, cancel).await {
             return None;
         }
-        Some(RunPacks::snapshot(made, failures, picked.unresolved))
+        Some(RunPacks::snapshot(prompt, made, unresolved))
     }
 
-    /// Picks the Packs a run of `prompt` holds: every installed Pack, the
-    /// ones the `uses:` entries of `prompt` and of the prompts it links
-    /// name first, less a Pack whose Pack id an entry the pick cannot
-    /// resolve names.
+    /// Picks the Packs a run of `prompt` holds and makes the run's instance
+    /// of each, in pick order, returning `(made, unresolved)`.
     ///
-    /// A bare entry means the `runvil` Pack of that id. One the Host did
-    /// not install is missing, or unavailable naming the other vendor's
-    /// Pack of that id; a `vendor/name` the Host did not install is
-    /// unavailable. The run holds an unresolved entry's Pack id as
-    /// unavailable or missing, so the Pack another vendor installed under
-    /// that Pack id stays out of the run, though the entry of another of
-    /// the run's prompts names it. A Pack id that two unresolved entries
-    /// name keeps the first reason either gives.
-    fn pick(&self, prompt: &Prompt) -> Picked {
+    /// Every installed Pack is included, the ones the `uses:` entries of
+    /// `prompt` and of the prompts it links name first, less a Pack whose
+    /// Pack id an unresolved entry names. A Pack inserted unavailable keeps
+    /// its reason and is never made, and neither is [`USER`] when `has_user`
+    /// is false (it is unavailable with [`NO_USER`]). A factory that refuses
+    /// or panics leaves its Pack unavailable to this run with the reason.
+    pub(crate) fn make(
+        &self,
+        prompt: &Prompt,
+        has_user: bool,
+    ) -> (Vec<Made<'_>>, BTreeMap<PackId, Option<String>>) {
         let mut fqns = Vec::new();
         let mut unresolved: BTreeMap<PackId, Option<String>> = BTreeMap::new();
         for Declared { entry, .. } in declared(prompt) {
@@ -275,28 +278,15 @@ impl Packs {
                 .get(fqn)
                 .is_some_and(|installed| !unresolved.contains_key(&installed.id))
         });
-        let declared = fqns.len();
-        fqns.reserve(self.installed.len().saturating_sub(declared));
+        let declared_len = fqns.len();
+        fqns.reserve(self.installed.len().saturating_sub(declared_len));
         for (&fqn, installed) in &self.installed {
-            if !fqns[..declared].contains(&fqn) && !unresolved.contains_key(&installed.id) {
+            if !fqns[..declared_len].contains(&fqn) && !unresolved.contains_key(&installed.id) {
                 fqns.push(fqn);
             }
         }
-        Picked { fqns, unresolved }
-    }
-
-    /// Makes the run's instance of each of its `packs`, in pick order.
-    ///
-    /// A Pack inserted unavailable keeps its reason and is never made, and
-    /// neither is [`USER`] when `has_user` is false: it is unavailable to
-    /// the run with [`NO_USER`] as the reason. A factory that refuses
-    /// leaves its Pack unavailable to this run with the refusal as the
-    /// reason, logged at debug. A factory that panics leaves its Pack
-    /// unavailable with [`FACTORY_PANICKED`], logged at error.
-    fn make(&self, packs: &Picked, has_user: bool) -> Vec<Made<'_>> {
-        packs
-            .fqns
-            .iter()
+        let made = fqns
+            .into_iter()
             .filter_map(|fqn| {
                 let (&fqn, installed) = self.installed.get_key_value(fqn)?;
                 let pack = match &installed.factory {
@@ -311,35 +301,48 @@ impl Packs {
                     pack,
                 })
             })
-            .collect()
+            .collect();
+        (made, unresolved)
     }
 
-    /// Why each Pack that `prompt` or a prompt it links declares can serve
-    /// no run of this Host: not installed, or inserted unavailable. A bare
-    /// `uses:` id means `runvil/<id>`. Each refusal names the linked
-    /// prompt that declares the Pack, and the entries come in the order
-    /// `declared` reads them. Empty when every one is installed with a
-    /// factory.
+    /// Checks that every Pack `prompt` or a prompt it links declares is
+    /// installed with a factory; returns `RequirementsUnmet` naming each
+    /// declared Pack that can serve no run of this Host.
     ///
     /// Only a run makes a Pack, so a factory that would refuse a run is no
     /// refusal here.
-    pub(crate) fn refusals(&self, prompt: &Prompt) -> Vec<Refused> {
-        declared(prompt)
-            .into_iter()
-            .filter_map(|Declared { entry, by }| {
-                let reason = match self.find(entry) {
-                    Ok((_, installed)) => installed.factory.as_ref().err()?.clone(),
-                    Err(reason) => reason.unwrap_or_else(|| {
-                        format!("{}/{} is not installed", entry.vendor(), entry.id())
-                    }),
-                };
-                Some(Refused {
-                    by: by.map(str::to_owned),
-                    id: entry.id().clone(),
-                    reason,
-                })
-            })
-            .collect()
+    pub(crate) fn check_declared(&self, prompt: &Prompt) -> Result<(), Error> {
+        let mut notice = String::new();
+        for Declared { entry, by } in declared(prompt) {
+            let reason = match self.find(entry) {
+                Ok((_, installed)) => {
+                    let Some(reason) = installed.factory.as_ref().err() else {
+                        continue;
+                    };
+                    reason.clone()
+                }
+                Err(reason) => reason.unwrap_or_else(|| {
+                    format!("{}/{} is not installed", entry.vendor(), entry.id())
+                }),
+            };
+            if notice.is_empty() {
+                notice.push_str("the environment cannot satisfy this prompt:");
+            }
+            let id = entry.id();
+            let _ = match by {
+                Some(linked) => write!(notice, "\n- {linked}: {id} is unavailable: {reason}"),
+                None => write!(notice, "\n- {id} is unavailable: {reason}"),
+            };
+        }
+        if notice.is_empty() {
+            Ok(())
+        } else {
+            Err(Error::new(
+                ErrorCode::RequirementsUnmet,
+                notice.clone(),
+                notice,
+            ))
+        }
     }
 
     /// The installed Pack the `uses:` entry `entry` names, by FQN, or why
@@ -426,15 +429,12 @@ fn new_pack(factory: &dyn PackFactory, installed: &Installed) -> Result<Arc<dyn 
 }
 
 /// Waits until the `ready` of each instance in `made` resolves, polling
-/// them together, and returns the reason of each one that will not be
-/// ready, by FQN, or `None` when `cancel` fires. A Pack the run could not
-/// make is never waited on.
-async fn wait_ready(
-    made: &[Made<'_>],
-    cancel: &CancelHandle,
-) -> Option<BTreeMap<&'static str, String>> {
-    let waits = made.iter().filter_map(|made| {
-        let pack = made.pack.as_ref().ok()?;
+/// them together, and updates each failed entry in place to `Err(reason)`.
+/// Returns `false` when `cancel` fires before or during the wait.
+pub(crate) async fn wait_ready(made: &mut [Made<'_>], cancel: &CancelHandle) -> bool {
+    let waits = made.iter_mut().filter_map(|made| {
+        let pack = Arc::clone(made.pack.as_ref().ok()?);
+        let fqn = made.fqn;
         // A Pack's `ready` must not panic, and one that does leaves only
         // its own Pack unavailable rather than unwinding through the run's
         // setup future. The call is inside the guarded future, because
@@ -448,40 +448,29 @@ async fn wait_ready(
                 Ok(result) => result,
                 Err(panic) => {
                     tracing::error!(
-                        fqn = made.fqn,
+                        fqn,
                         panic = panic_message(&*panic),
                         "Pack panicked in ready; the Pack is unavailable to this run"
                     );
                     Err(make_tool_error(ErrorCode::ToolOther, READY_PANICKED))
                 }
             };
-            (made.fqn, result)
+            if let Err(error) = result {
+                tracing::warn!(
+                    fqn,
+                    %error,
+                    "Pack will not be ready; this run treats it as unavailable"
+                );
+                made.pack = Err(error.to_string());
+            }
         })
     });
     let joined = pin!(join_all(waits));
     // The cancel arm is polled first, so a run canceled already does not
     // wait.
     match select(cancel.canceled(), joined).await {
-        Either::Left(((), _)) => None,
-        Either::Right((results, _)) => {
-            if cancel.is_canceled() {
-                return None;
-            }
-            Some(
-                results
-                    .into_iter()
-                    .filter_map(|(fqn, result)| {
-                        let error = result.err()?;
-                        tracing::warn!(
-                            fqn,
-                            %error,
-                            "Pack will not be ready; this run treats it as unavailable"
-                        );
-                        Some((fqn, error.to_string()))
-                    })
-                    .collect(),
-            )
-        }
+        Either::Left(((), _)) => false,
+        Either::Right((_, _)) => !cancel.is_canceled(),
     }
 }
 
@@ -502,152 +491,96 @@ fn tools_of(pack: &dyn Pack) -> Result<Vec<ToolInfo>, String> {
     }
 }
 
-/// One run's frozen snapshot of its Pack instances, by Pack id, and its
-/// one tool catalog. It performs the run's renders and tool calls, and
-/// the instances drop with it.
+/// One run's frozen snapshot of its Pack instances, roster, preludes, and
+/// tool catalog. It performs the run's renders and tool calls, and the
+/// instances drop with it.
+#[derive(Default)]
 pub(crate) struct RunPacks {
-    packs: BTreeMap<PackId, PackState>,
-    catalog: ToolCatalog,
-}
-
-/// What one of the run's Packs looks like to it.
-enum PackState {
-    /// It can serve; its validated tools are in the run's catalog.
-    Usable { info: PackInfo, pack: Arc<dyn Pack> },
-    /// The pick could not resolve it, or it was inserted unavailable, or
-    /// its factory refused or panicked, or its `ready` failed, for this
-    /// reason.
-    Unavailable(String),
+    pub(crate) usable: BTreeMap<PackId, Arc<dyn Pack>>,
+    pub(crate) roster: BTreeMap<PackId, RosterEntry>,
+    pub(crate) catalog: ToolCatalog,
+    pub(crate) preludes: Vec<Prelude>,
 }
 
 impl RunPacks {
-    /// Takes the snapshot of the run's `made` Packs, which share no Pack
-    /// id.
+    /// Takes the snapshot of the run's `made` Packs, which share no Pack id.
     ///
-    /// `failures` holds the reason of each Pack whose `ready` failed, by
-    /// FQN, which the run treats as unavailable, as it does a Pack it has
-    /// no instance of. Every other Pack is usable, and only its tool list
-    /// is read and validated. The run's one catalog is built from every
-    /// usable Pack's validated tools, in Pack id order. Each declared Pack
-    /// id the pick could not resolve that `unresolved` gives a reason for
-    /// is unavailable with that reason; one with no reason stays out, so
-    /// the run finds it missing. The roster names each of the run's Packs
-    /// with the reason of each one that can't serve, and the declared
-    /// preludes are the declared, usable Packs', in the order `declared`
-    /// reads their entries.
-    fn snapshot(
+    /// Every Pack in `made` whose `pack` is `Ok` and whose `tools` succeeds is
+    /// usable, and its validated tools join the run's catalog in Pack id order.
+    /// Each declared Pack id the pick could not resolve that `unresolved` gives
+    /// a reason for is unavailable with that reason; one with no reason stays
+    /// out, so the run finds it missing.
+    pub(crate) fn snapshot(
+        prompt: &Prompt,
         made: Vec<Made<'_>>,
-        mut failures: BTreeMap<&'static str, String>,
         unresolved: BTreeMap<PackId, Option<String>>,
     ) -> RunPacks {
         let mut seen = BTreeSet::new();
-        // The input arrives in pick order, declared Packs first, so the
-        // catalog is built after `made` is collected, from these lists in
-        // Pack id order.
         let mut usable_tools: BTreeMap<&PackId, Vec<ToolInfo>> = BTreeMap::new();
-        let mut packs: BTreeMap<PackId, PackState> = made
-            .into_iter()
-            .map(|made| {
-                let state = match (made.pack, failures.remove(made.fqn)) {
-                    (Err(reason), _) | (Ok(_), Some(reason)) => PackState::Unavailable(reason),
-                    (Ok(pack), None) => match tools_of(pack.as_ref()) {
-                        Ok(tools) => {
-                            usable_tools.insert(made.id, validated(made.id, tools, &mut seen));
-                            PackState::Usable {
-                                info: made.info,
-                                pack,
-                            }
-                        }
-                        Err(reason) => PackState::Unavailable(reason),
-                    },
-                };
-                (made.id.clone(), state)
-            })
-            .collect();
-        packs.extend(
-            unresolved
-                .into_iter()
-                .filter_map(|(name, reason)| Some((name, PackState::Unavailable(reason?)))),
-        );
+        let mut usable_infos: BTreeMap<&PackId, PackInfo> = BTreeMap::new();
+        let mut usable: BTreeMap<PackId, Arc<dyn Pack>> = BTreeMap::new();
+        let mut roster: BTreeMap<PackId, RosterEntry> = BTreeMap::new();
+
+        for made in made {
+            let entry = match made.pack.and_then(|pack| {
+                let tools = tools_of(pack.as_ref())?;
+                Ok((pack, tools))
+            }) {
+                Ok((pack, tools)) => {
+                    usable_tools.insert(made.id, validated(made.id, tools, &mut seen));
+                    usable_infos.insert(made.id, made.info);
+                    usable.insert(made.id.clone(), pack);
+                    let vendor = made
+                        .info
+                        .fqn
+                        .split_once('/')
+                        .map_or(made.info.fqn, |(vendor, _)| vendor);
+                    RosterEntry::Usable {
+                        vendor: vendor.to_owned(),
+                    }
+                }
+                Err(reason) => RosterEntry::Unavailable { reason },
+            };
+            roster.insert(made.id.clone(), entry);
+        }
+        roster.extend(unresolved.into_iter().filter_map(|(name, reason)| {
+            Some((name, RosterEntry::Unavailable { reason: reason? }))
+        }));
         let catalog =
             ToolCatalog::new(usable_tools.into_values().flatten()).unwrap_or_else(|error| {
-                // Every tool passed containment and uniqueness validation one
-                // at a time, so this build cannot fail.
                 tracing::warn!(%error, "the run's catalog failed after per-tool validation");
                 ToolCatalog::default()
             });
-        RunPacks { packs, catalog }
-    }
-
-    /// The run's catalog: a clone sharing the snapshot's one list.
-    pub(crate) fn catalog(&self) -> ToolCatalog {
-        self.catalog.clone()
-    }
-
-    /// The run's roster, the one account of how each of its Packs stands:
-    /// each usable Pack, with or without tools, with the vendor of its
-    /// FQN, and each one that can't serve with the reason, a declared Pack
-    /// the pick could not resolve included, in id order.
-    pub(crate) fn roster(&self) -> BTreeMap<PackId, RosterEntry> {
-        self.packs
-            .iter()
-            .map(|(name, pack)| {
-                let entry = match pack {
-                    PackState::Usable { info, .. } => {
-                        let vendor = info
-                            .fqn
-                            .split_once('/')
-                            .map_or(info.fqn, |(vendor, _)| vendor);
-                        RosterEntry::Usable {
-                            vendor: vendor.to_owned(),
-                        }
-                    }
-                    PackState::Unavailable(reason) => RosterEntry::Unavailable {
-                        reason: reason.clone(),
-                    },
-                };
-                (name.clone(), entry)
-            })
-            .collect()
-    }
-
-    /// The prelude of each usable Pack that `prompt` or a prompt it links
-    /// declares, in the order `declared` reads their entries, each under
-    /// the Pack's id and each Pack's once.
-    pub(crate) fn preludes(&self, prompt: &Prompt) -> Vec<Prelude> {
-        let mut seen = BTreeSet::new();
-        declared(prompt)
+        let mut seen_preludes = BTreeSet::new();
+        let preludes = declared(prompt)
             .into_iter()
-            .filter(|Declared { entry, .. }| seen.insert(entry.id()))
-            .filter_map(|Declared { entry, .. }| match self.packs.get(entry.id()) {
-                Some(PackState::Usable { info, .. }) => info
-                    .prelude
-                    .map(|source| Prelude::new(entry.id().clone(), source)),
-                _ => None,
+            .filter(|Declared { entry, .. }| seen_preludes.insert(entry.id()))
+            .filter_map(|Declared { entry, .. }| {
+                let info = usable_infos.get(entry.id())?;
+                info.prelude
+                    .map(|source| Prelude::new(entry.id().clone(), source))
             })
-            .collect()
-    }
-
-    /// The usable Pack whose id is `pack`.
-    fn usable(&self, pack: &PackId) -> Option<&Arc<dyn Pack>> {
-        match self.packs.get(pack)? {
-            PackState::Usable { pack, .. } => Some(pack),
-            PackState::Unavailable(_) => None,
+            .collect();
+        RunPacks {
+            usable,
+            roster,
+            catalog,
+            preludes,
         }
     }
-}
 
-impl ToolPerformer for RunPacks {
-    fn call(
+    /// Calls `tool` on its Pack instance with `args`, lending it `origin`
+    /// and `files`.
+    pub(crate) fn call(
         &self,
         tool: ToolId,
         alias: String,
         origin: ToolCallOrigin,
         args: Value,
         files: Arc<dyn ToolFiles>,
-    ) -> BoxFuture<'static, Result<ToolOutput, Error>> {
-        let pack = self.usable(&tool.pack()).map(Arc::clone);
-        Box::pin(async move {
+    ) -> impl Future<Output = Result<ToolOutput, Error>> + Send + 'static {
+        let pack = self.usable.get(&tool.pack()).cloned();
+        async move {
             let Some(pack) = pack else {
                 tracing::error!(
                     tool = %tool,
@@ -662,7 +595,7 @@ impl ToolPerformer for RunPacks {
             };
             let cx = ToolContext::new(&tool, &origin, files.as_ref());
             pack.call(cx, args).await
-        })
+        }
     }
 
     /// Asks each usable Pack's `render` once per non-empty set, one at a
@@ -670,17 +603,17 @@ impl ToolPerformer for RunPacks {
     /// asks for it; should one, its tools pass through as offered. A Pack
     /// whose render fails fails the whole render, with an error that names
     /// the Pack and holds the Pack's own as its cause.
-    fn render(
+    pub(crate) fn render(
         &self,
         entry: String,
         model: ModelInfo,
         offered: Vec<PackToolSets<ToolInfo>>,
-    ) -> BoxFuture<'static, Result<Vec<PackToolSets<ToolInfo>>, Error>> {
+    ) -> impl Future<Output = Result<Vec<PackToolSets<ToolInfo>>, Error>> + Send + 'static {
         let packs: Vec<Option<Arc<dyn Pack>>> = offered
             .iter()
-            .map(|sets| self.usable(&sets.pack).map(Arc::clone))
+            .map(|sets| self.usable.get(&sets.pack).cloned())
             .collect();
-        Box::pin(async move {
+        async move {
             let mut rendered = offered;
             for (sets, pack) in rendered.iter_mut().zip(packs) {
                 let Some(pack) = pack else {
@@ -705,7 +638,7 @@ impl ToolPerformer for RunPacks {
                 }
             }
             Ok(rendered)
-        })
+        }
     }
 }
 
@@ -714,10 +647,10 @@ impl fmt::Debug for RunPacks {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let packs = fmt::from_fn(|f| {
             let mut list = f.debug_list();
-            for (name, pack) in &self.packs {
-                let state = match pack {
-                    PackState::Usable { .. } => "usable",
-                    PackState::Unavailable(_) => "unavailable",
+            for (name, entry) in &self.roster {
+                let state = match entry {
+                    RosterEntry::Usable { .. } => "usable",
+                    RosterEntry::Unavailable { .. } => "unavailable",
                 };
                 list.entry(&(name, state));
             }
@@ -726,7 +659,7 @@ impl fmt::Debug for RunPacks {
         f.debug_struct("RunPacks")
             .field("packs", &packs)
             .field("catalog", &self.catalog)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -746,7 +679,7 @@ fn validated(pack: &PackId, tools: Vec<ToolInfo>, seen: &mut BTreeSet<ToolId>) -
                 );
                 return false;
             }
-            if seen.contains(&tool.id) {
+            if !seen.insert(tool.id.clone()) {
                 tracing::warn!(
                     pack = %pack,
                     tool = %tool.id,
@@ -754,7 +687,6 @@ fn validated(pack: &PackId, tools: Vec<ToolInfo>, seen: &mut BTreeSet<ToolId>) -
                 );
                 return false;
             }
-            seen.insert(tool.id.clone());
             true
         })
         .collect()

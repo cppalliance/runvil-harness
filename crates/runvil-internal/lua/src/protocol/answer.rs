@@ -8,8 +8,8 @@ use runvil_vfs::VfsOutcome;
 
 use crate::bindings::ToolOutputKind;
 use crate::compactors::OverflowReason;
-use crate::error::{Error, Result, tool};
-use crate::plain_json::json_of_text;
+use crate::error::{Error, Result};
+use crate::json::json_of_text;
 
 /// One dispatched `tools.call`'s successful answer: a bound tool's output,
 /// classified by the binding's declared [`ToolOutputKind`] so the envelope
@@ -66,7 +66,11 @@ impl ToolCallOutcome {
     pub(crate) fn parse_structured(alias: &str, text: &str) -> Result<serde_json::Value> {
         json_of_text(text.as_bytes()).map_err(|error| {
             let detail = format!("structured tool {alias:?} returned invalid JSON: {error}");
-            tool(Error::new(ErrorCode::ToolOther, detail.clone(), detail))
+            Error::new(
+                ErrorCode::ToolOther,
+                format!("tool call failure: {detail}"),
+                detail,
+            )
         })
     }
 }

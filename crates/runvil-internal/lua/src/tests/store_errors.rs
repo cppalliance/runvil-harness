@@ -52,10 +52,6 @@ fn a_store_failure_caught_by_pcall_carries_the_reason_tag() {
 
 /// One store failure's rendering: the reason tag, the fields (with the
 /// anchor's `count` checked as an integer), and the model-facing message.
-#[expect(
-    clippy::too_many_lines,
-    reason = "one table holds every reason's rendering beside its fields and message"
-)]
 #[test]
 fn store_error_values_carry_reason_fields_and_message_for_each_reason() {
     use runvil_vfs::{PathReason, VfsError};
@@ -370,7 +366,7 @@ fn a_raised_store_error_renders_an_integer_count_and_the_prose() {
             .expect("the message reads"),
         error.prose
     );
-    let raised = crate::error_value::raised_from(&lua, &Value::Table(table))
+    let raised = crate::error_value::retained_error(&lua, &Value::Table(table))
         .expect("the table reads back")
         .expect("the table is a structured error table");
     assert_eq!(

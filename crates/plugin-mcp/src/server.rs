@@ -1,29 +1,53 @@
-//! One configured server: its state, the tools it listed, and the calls
-//! that go to it.
+//! One configured server: its connection task, HTTP transport guard, state,
+//! the tools it listed, and the `tools/call` requests that go to it.
 
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
-use rmcp::ServiceError;
+use futures_util::StreamExt as _;
+use reqwest::header::{HeaderName, HeaderValue};
 use rmcp::model::{
-    CallToolRequest, CallToolRequestParams, CancelledNotificationParam, ClientRequest, JsonObject,
-    RequestId, Tool,
+    CallToolRequest, CallToolRequestParams, CallToolResult, CancelledNotificationParam,
+    ClientCapabilities, ClientConfig, ClientJsonRpcMessage, ClientRequest, ContentBlock,
+    Implementation, JsonObject, PaginatedRequestParams, RequestId, ResourceContents, ServerResult,
 };
-use rmcp::service::{Peer, PeerRequestOptions, RoleClient};
+use rmcp::service::{ClientInitializeError, Peer, PeerRequestOptions, RoleClient, RunningService};
+use rmcp::transport::StreamableHttpClientTransport;
+use rmcp::transport::common::client_side_sse::BoxedSseResponse;
+use rmcp::transport::streamable_http_client::{
+    StreamableHttpClient, StreamableHttpClientTransportConfig, StreamableHttpError,
+    StreamableHttpPostResponse,
+};
+use rmcp::{ServiceError, ServiceExt};
 use runvil_plugin::{Error, ErrorCode, make_tool_error};
 use serde_json::{Value, json};
 use tokio::runtime::Handle;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
-use crate::result;
+use crate::entry::RemoteEntry;
+
+/// How long a server has to finish the handshake and list its tools.
+pub(crate) const STARTUP_DEADLINE: Duration = Duration::from_mins(2);
 
 /// How long a call may take before it fails as a transport error.
-pub(crate) const CALL_DEADLINE: Duration = Duration::from_mins(5);
+const CALL_DEADLINE: Duration = Duration::from_mins(5);
+
+/// Maximum `tools/list` pages accepted from one MCP server.
+const MAX_TOOL_PAGES: usize = 64;
+
+/// Maximum tools accepted from one MCP server across all pages.
+const MAX_TOOLS: usize = 1_000;
 
 /// Maximum serialized size in bytes of one server's full tool listing.
-pub(crate) const MAX_CATALOG_BYTES: usize = 2 * 1024 * 1024;
+const MAX_CATALOG_BYTES: usize = 2 * 1024 * 1024;
+
+/// What a content block this change does not know becomes. rmcp's content
+/// types are `#[non_exhaustive]`, so a new kind reaches this text.
+const UNSUPPORTED: &str = "[unsupported content omitted]";
 
 /// Where a server is. It leaves `Starting` when the first attempt settles
 /// and never returns to it. A `Failed` server moves to `Ready` when a later
@@ -40,66 +64,285 @@ pub(crate) enum State {
 #[derive(Debug)]
 pub(crate) struct Ready {
     pub(crate) peer: Peer<RoleClient>,
-    pub(crate) tools: Vec<Listed>,
+    /// Pre-serialized JSON for `get_dynamic_tools(namespace, toolName)`, keyed by tool name.
+    pub(crate) tools: BTreeMap<String, String>,
     /// Pre-serialized JSON for `get_dynamic_tools(namespace)`.
     pub(crate) full_json: String,
     /// Pre-built summary entry (without schemas) for `get_dynamic_tools()`.
     pub(crate) summary: Value,
 }
 
-/// One tool the server listed.
+/// A server's connection: a watch on the connection task's state, and the
+/// task (or `None` when the entry was refused at parse time).
 #[derive(Debug)]
-pub(crate) struct Listed {
-    /// The name the server lists the tool under, which a call sends.
-    pub(crate) name: String,
-    pub(crate) description: String,
-    pub(crate) input_schema: Arc<JsonObject>,
-    /// Pre-serialized JSON for `get_dynamic_tools(namespace, toolName)`.
-    pub(crate) single_json: String,
+pub(crate) struct Server {
+    pub(crate) state: watch::Receiver<State>,
+    pub(crate) connection: Option<JoinHandle<()>>,
 }
 
-/// Serializes a string or schema object as compact JSON.
+impl Drop for Server {
+    /// Aborts the connection task, which drops the running service and so
+    /// ends the HTTP session.
+    fn drop(&mut self) {
+        if let Some(connection) = &self.connection {
+            connection.abort();
+        }
+    }
+}
+
+/// Lifecycle state of the startup cancellation gate for one connection
+/// attempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StartupGate {
+    Active,
+    Cancelled,
+    Disarmed,
+}
+
+/// Cancels any in-flight startup HTTP request or initialize SSE stream when
+/// dropped before [`StartupGuard::disarm`] runs.
+struct StartupGuard(Option<watch::Sender<StartupGate>>);
+
+impl StartupGuard {
+    fn disarm(mut self) {
+        if let Some(tx) = self.0.take() {
+            let _ = tx.send(StartupGate::Disarmed);
+        }
+    }
+}
+
+impl Drop for StartupGuard {
+    fn drop(&mut self) {
+        if let Some(tx) = self.0.take() {
+            let _ = tx.send(StartupGate::Cancelled);
+        }
+    }
+}
+
+/// Resolves only when `rx` transitions to [`StartupGate::Cancelled`]; pends
+/// forever once disarmed or closed so post-handshake traffic is never aborted.
+async fn wait_cancelled(mut rx: watch::Receiver<StartupGate>) {
+    let settled = rx
+        .wait_for(|state| *state != StartupGate::Active)
+        .await
+        .map(|s| *s);
+    match settled {
+        Ok(StartupGate::Cancelled) => {}
+        _ => std::future::pending::<()>().await,
+    }
+}
+
+/// Strips request URLs from `reqwest::Error` before `rmcp` logs or wraps it.
+fn scrub_error(error: StreamableHttpError<reqwest::Error>) -> StreamableHttpError<reqwest::Error> {
+    match error {
+        StreamableHttpError::Client(client) => StreamableHttpError::Client(client.without_url()),
+        other => other,
+    }
+}
+
+/// `StreamableHttpClient` wrapper enforcing no redirects, URL-stripped errors,
+/// and startup cancellation over one shared `reqwest::Client`.
+#[derive(Clone)]
+struct HttpClient {
+    inner: reqwest::Client,
+    startup: watch::Receiver<StartupGate>,
+}
+
+impl HttpClient {
+    async fn run_guarded<T, F>(&self, fut: F) -> Result<T, StreamableHttpError<reqwest::Error>>
+    where
+        F: Future<Output = Result<T, StreamableHttpError<reqwest::Error>>>,
+    {
+        let gate = *self.startup.borrow();
+        match gate {
+            StartupGate::Disarmed => fut.await.map_err(scrub_error),
+            StartupGate::Cancelled => Err(StreamableHttpError::TransportChannelClosed),
+            StartupGate::Active => {
+                let cancelled = wait_cancelled(self.startup.clone());
+                tokio::select! {
+                    biased;
+                    () = cancelled => Err(StreamableHttpError::TransportChannelClosed),
+                    res = fut => res.map_err(scrub_error),
+                }
+            }
+        }
+    }
+
+    /// Wraps an SSE stream returned during startup so dropping [`StartupGuard`]
+    /// drops the inner HTTP stream and closes its TCP socket immediately.
+    fn guard_sse(&self, stream: BoxedSseResponse) -> BoxedSseResponse {
+        if *self.startup.borrow() == StartupGate::Disarmed {
+            return stream;
+        }
+        let startup = self.startup.clone();
+        futures_util::stream::unfold((stream, startup), |(mut stream, startup)| async move {
+            let gate = *startup.borrow();
+            match gate {
+                StartupGate::Disarmed => stream.next().await.map(|item| (item, (stream, startup))),
+                StartupGate::Cancelled => None,
+                StartupGate::Active => {
+                    let cancelled = wait_cancelled(startup.clone());
+                    tokio::select! {
+                        biased;
+                        () = cancelled => None,
+                        item = stream.next() => item.map(|item| (item, (stream, startup))),
+                    }
+                }
+            }
+        })
+        .boxed()
+    }
+}
+
+impl StreamableHttpClient for HttpClient {
+    type Error = reqwest::Error;
+
+    async fn post_message(
+        &self,
+        uri: Arc<str>,
+        message: ClientJsonRpcMessage,
+        session_id: Option<Arc<str>>,
+        auth_header: Option<String>,
+        custom_headers: HashMap<HeaderName, HeaderValue>,
+    ) -> Result<StreamableHttpPostResponse, StreamableHttpError<Self::Error>> {
+        let res = self
+            .run_guarded(self.inner.post_message(
+                uri,
+                message,
+                session_id,
+                auth_header,
+                custom_headers,
+            ))
+            .await?;
+        Ok(match res {
+            StreamableHttpPostResponse::Sse(s, id) => {
+                StreamableHttpPostResponse::Sse(self.guard_sse(s), id)
+            }
+            other => other,
+        })
+    }
+
+    async fn post_message_with_max_sse_event_size(
+        &self,
+        uri: Arc<str>,
+        message: ClientJsonRpcMessage,
+        session_id: Option<Arc<str>>,
+        auth_header: Option<String>,
+        custom_headers: HashMap<HeaderName, HeaderValue>,
+        max_sse_event_size: usize,
+    ) -> Result<StreamableHttpPostResponse, StreamableHttpError<Self::Error>> {
+        let res = self
+            .run_guarded(self.inner.post_message_with_max_sse_event_size(
+                uri,
+                message,
+                session_id,
+                auth_header,
+                custom_headers,
+                max_sse_event_size,
+            ))
+            .await?;
+        Ok(match res {
+            StreamableHttpPostResponse::Sse(s, id) => {
+                StreamableHttpPostResponse::Sse(self.guard_sse(s), id)
+            }
+            other => other,
+        })
+    }
+
+    async fn delete_session(
+        &self,
+        uri: Arc<str>,
+        session_id: Arc<str>,
+        auth_header: Option<String>,
+        custom_headers: HashMap<HeaderName, HeaderValue>,
+    ) -> Result<(), StreamableHttpError<Self::Error>> {
+        self.run_guarded(
+            self.inner
+                .delete_session(uri, session_id, auth_header, custom_headers),
+        )
+        .await
+    }
+
+    async fn get_stream(
+        &self,
+        uri: Arc<str>,
+        session_id: Option<Arc<str>>,
+        last_event_id: Option<String>,
+        auth_header: Option<String>,
+        custom_headers: HashMap<HeaderName, HeaderValue>,
+    ) -> Result<BoxedSseResponse, StreamableHttpError<Self::Error>> {
+        self.run_guarded(self.inner.get_stream(
+            uri,
+            session_id,
+            last_event_id,
+            auth_header,
+            custom_headers,
+        ))
+        .await
+        .map(|s| self.guard_sse(s))
+    }
+
+    async fn get_stream_with_max_sse_event_size(
+        &self,
+        uri: Arc<str>,
+        session_id: Option<Arc<str>>,
+        last_event_id: Option<String>,
+        auth_header: Option<String>,
+        custom_headers: HashMap<HeaderName, HeaderValue>,
+        max_sse_event_size: usize,
+    ) -> Result<BoxedSseResponse, StreamableHttpError<Self::Error>> {
+        self.run_guarded(self.inner.get_stream_with_max_sse_event_size(
+            uri,
+            session_id,
+            last_event_id,
+            auth_header,
+            custom_headers,
+            max_sse_event_size,
+        ))
+        .await
+        .map(|s| self.guard_sse(s))
+    }
+}
+
+/// Says what went wrong in the handshake from the error's kind alone: rmcp's
+/// `Display` text for a transport failure carries the request URL, which may
+/// hold an `${env:NAME}` value.
+fn handshake_cause(error: &ClientInitializeError) -> String {
+    match error {
+        ClientInitializeError::TransportError { context, .. } => {
+            format!("the transport failed while {context}")
+        }
+        ClientInitializeError::ConnectionClosed(_) => "the server closed the connection".to_owned(),
+        ClientInitializeError::JsonRpcError(_) => {
+            "the server answered the handshake with an error".to_owned()
+        }
+        ClientInitializeError::NoCompatibleProtocolVersion { .. } => {
+            "the server and this client share no protocol version".to_owned()
+        }
+        ClientInitializeError::Cancelled => "the handshake was canceled".to_owned(),
+        _ => "the server's answer was not a valid initialize result".to_owned(),
+    }
+}
+
+/// The wait before the next attempt after `failures` failed ones: one
+/// second, doubling, at most a minute.
+fn retry_delay(failures: u32) -> Duration {
+    Duration::from_secs(1 << failures.min(6)).min(Duration::from_mins(1))
+}
+
+/// Serializes a string as compact JSON.
 fn json_str(text: &str) -> Result<String, String> {
     serde_json::to_string(text)
         .map_err(|_| "the MCP server's tool catalog could not be serialized".to_owned())
 }
 
-fn json_object(object: &JsonObject) -> Result<String, String> {
-    serde_json::to_string(object)
-        .map_err(|_| "the MCP server's tool catalog could not be serialized".to_owned())
-}
-
-/// Keeps every tool the server listed, under the name it listed. A tool's
-/// description is its `description`, else its `title`, else its name.
-pub(crate) fn catalog(tools: Vec<Tool>) -> Vec<Listed> {
-    tools
-        .into_iter()
-        .map(|tool| {
-            let name = tool.name.to_string();
-            let description = tool
-                .description
-                .as_deref()
-                .or(tool.title.as_deref())
-                .unwrap_or(&name)
-                .to_owned();
-            Listed {
-                description,
-                input_schema: tool.input_schema,
-                name,
-                single_json: String::new(),
-            }
-        })
-        .collect()
-}
-
-/// Builds a [`Ready`] snapshot on the background connection task, checking
-/// [`MAX_CATALOG_BYTES`] and pre-serializing every listing view so
-/// `Mcp::list` never clones or serializes tool schemas on the Harness poll
-/// thread.
-pub(crate) fn build_ready(
+/// Lists tools page by page under explicit page, count, byte, and cursor
+/// cycle bounds and builds a [`Ready`] snapshot with pre-serialized listing
+/// views so `Mcp::list` never clones or serializes tool schemas on the
+/// Harness poll thread.
+async fn list_ready(
     namespace: &str,
-    peer: Peer<RoleClient>,
-    mut tools: Vec<Listed>,
+    service: &RunningService<RoleClient, ClientConfig>,
 ) -> Result<Ready, String> {
     let ns_json = json_str(namespace)?;
     let mut full_json = String::new();
@@ -107,75 +350,262 @@ pub(crate) fn build_ready(
         full_json,
         r#"{{"namespace":{ns_json},"status":"ready","tools":["#
     );
-    let mut summary_tools = Vec::with_capacity(tools.len());
+    let mut summary_tools = Vec::new();
+    let mut tools = BTreeMap::new();
+    let mut cursor: Option<String> = None;
+    let mut seen_cursors: HashSet<String> = HashSet::new();
+    let mut approx_bytes: usize = 0;
 
-    for (index, tool) in tools.iter_mut().enumerate() {
-        let name_json = json_str(&tool.name)?;
-        let desc_json = json_str(&tool.description)?;
-        let schema_json = json_object(&tool.input_schema)?;
-
-        if index > 0 {
-            full_json.push(',');
-        }
-        let _ = write!(
-            full_json,
-            r#"{{"description":{desc_json},"inputSchema":{schema_json},"tool":{name_json}}}"#
-        );
-        if full_json.len() + 2 > MAX_CATALOG_BYTES {
+    for _page in 0..MAX_TOOL_PAGES {
+        let params = PaginatedRequestParams::default().with_cursor(cursor);
+        let result = service.list_tools(Some(params)).await.map_err(|e| {
+            format!(
+                "listing the MCP server's tools failed: {}",
+                service_cause(&e)
+            )
+        })?;
+        if summary_tools.len().saturating_add(result.tools.len()) > MAX_TOOLS {
             return Err(format!(
-                "the MCP server's tool catalog exceeded the {MAX_CATALOG_BYTES}-byte size limit"
+                "the MCP server's tool catalog exceeded the {MAX_TOOLS}-tool limit"
             ));
         }
+        for tool in result.tools {
+            let name = tool.name.to_string();
+            let description = tool
+                .description
+                .as_deref()
+                .or(tool.title.as_deref())
+                .unwrap_or(&name);
+            let name_json = json_str(&name)?;
+            let desc_json = json_str(description)?;
+            let schema_json = serde_json::to_string(&*tool.input_schema)
+                .map_err(|_| "the MCP server's tool catalog could not be serialized".to_owned())?;
+            approx_bytes = approx_bytes
+                .saturating_add(name.len())
+                .saturating_add(description.len())
+                .saturating_add(schema_json.len());
+            if !summary_tools.is_empty() {
+                full_json.push(',');
+            }
+            let _ = write!(
+                full_json,
+                r#"{{"description":{desc_json},"inputSchema":{schema_json},"tool":{name_json}}}"#
+            );
+            if approx_bytes > MAX_CATALOG_BYTES || full_json.len() + 2 > MAX_CATALOG_BYTES {
+                return Err(format!(
+                    "the MCP server's tool catalog exceeded the {MAX_CATALOG_BYTES}-byte size limit"
+                ));
+            }
+            let single_json = format!(
+                r#"{{"description":{desc_json},"inputSchema":{schema_json},"namespace":{ns_json},"tool":{name_json}}}"#
+            );
+            summary_tools.push(json!({
+                "description": description,
+                "tool": name,
+            }));
+            tools.entry(name).or_insert(single_json);
+        }
+        match result.next_cursor {
+            Some(next) if !next.is_empty() => {
+                if !seen_cursors.insert(next.clone()) {
+                    return Err(
+                        "the MCP server repeated a pagination cursor while listing tools"
+                            .to_owned(),
+                    );
+                }
+                cursor = Some(next);
+            }
+            _ => {
+                full_json.push_str("]}");
+                let summary = json!({
+                    "namespace": namespace,
+                    "status": "ready",
+                    "tools": summary_tools,
+                });
+                return Ok(Ready {
+                    peer: service.peer().clone(),
+                    tools,
+                    full_json,
+                    summary,
+                });
+            }
+        }
+    }
+    Err(format!(
+        "the MCP server's tool catalog exceeded the {MAX_TOOL_PAGES}-page limit"
+    ))
+}
 
-        tool.single_json = format!(
-            r#"{{"description":{desc_json},"inputSchema":{schema_json},"namespace":{ns_json},"tool":{name_json}}}"#
+/// Connects to `entry`, the server named `server` in the configuration,
+/// and publishes `Ready` or `Failed` on `state`, giving each attempt
+/// `deadline`. After a failure it logs the reason, waits [`retry_delay`],
+/// and tries again, until an attempt succeeds. Then it keeps the
+/// connection open until the task is aborted or the transport ends.
+/// Neither end changes the published state.
+pub(crate) async fn run(
+    server: String,
+    entry: RemoteEntry,
+    deadline: Duration,
+    state: watch::Sender<State>,
+) {
+    let Ok(client) = reqwest::Client::builder()
+        .pool_max_idle_per_host(0)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+    else {
+        let reason = "the MCP HTTP client could not be initialized".to_owned();
+        tracing::warn!(%server, %reason, "the MCP server cannot start");
+        state.send_replace(State::Failed(reason));
+        return;
+    };
+    let mut failures = 0;
+    loop {
+        let (gate_tx, gate_rx) = watch::channel(StartupGate::Active);
+        let guard = StartupGuard(Some(gate_tx));
+        // The headers go through the config, never a caller-built client, and
+        // never `auth_header`, which adds `Bearer` itself and would double the
+        // one an `Authorization` value already holds.
+        let transport = StreamableHttpClientTransport::with_client(
+            HttpClient {
+                inner: client.clone(),
+                startup: gate_rx,
+            },
+            StreamableHttpClientTransportConfig::with_uri(entry.url.clone())
+                .custom_headers(entry.headers.clone()),
         );
-        summary_tools.push(json!({
-            "description": tool.description,
-            "tool": tool.name,
-        }));
-    }
-    full_json.push_str("]}");
-
-    let summary = json!({
-        "namespace": namespace,
-        "status": "ready",
-        "tools": summary_tools,
-    });
-    Ok(Ready {
-        peer,
-        tools,
-        full_json,
-        summary,
-    })
-}
-
-/// A server's connection: a watch on the connection task's state, and the
-/// task.
-#[derive(Debug)]
-pub(crate) struct Server {
-    state: watch::Receiver<State>,
-    connection: JoinHandle<()>,
-}
-
-impl Server {
-    pub(crate) fn new(state: watch::Receiver<State>, connection: JoinHandle<()>) -> Server {
-        Server { state, connection }
-    }
-
-    /// The server's state now. The borrow holds the connection task's
-    /// next publish back, so it is dropped before any await.
-    pub(crate) fn state(&self) -> watch::Ref<'_, State> {
-        self.state.borrow()
+        let server_name = &server;
+        let start = async move {
+            // Declare no `capabilities`, because an optional extension such as
+            // `io.modelcontextprotocol/ui` would make GitHub's server answer with
+            // interactive forms that this Pack cannot show.
+            let config = ClientConfig::new(
+                ClientCapabilities::default(),
+                Implementation::new("Runvil", env!("CARGO_PKG_VERSION")),
+            );
+            let service = config
+                .serve(transport)
+                .await
+                .map_err(|e| format!("the MCP handshake failed: {}", handshake_cause(&e)))?;
+            guard.disarm();
+            let ready = list_ready(server_name, &service).await?;
+            Ok::<_, String>((service, ready))
+        };
+        let reason = match tokio::time::timeout(deadline, start).await {
+            Ok(Ok((service, ready))) => {
+                state.send_replace(State::Ready(ready));
+                // Holding the service keeps the session open; its end changes no state.
+                let _ = service.waiting().await;
+                return;
+            }
+            Ok(Err(reason)) => reason,
+            Err(_) => format!(
+                "the MCP server did not finish starting within {} seconds",
+                deadline.as_secs()
+            ),
+        };
+        tracing::warn!(%server, %reason, "the MCP server did not start; it is tried again");
+        state.send_replace(State::Failed(reason));
+        tokio::time::sleep(retry_delay(failures)).await;
+        failures = failures.saturating_add(1);
     }
 }
 
-impl Drop for Server {
-    /// Aborts the connection task, which drops the running service and so
-    /// ends the HTTP session.
-    fn drop(&mut self) {
-        self.connection.abort();
+/// Says what went wrong from the error's kind alone. rmcp's own `Display`
+/// text for a transport failure carries the request URL, and an entry's URL
+/// may hold an `${env:NAME}` value, so that text never reaches a reason.
+fn service_cause(error: &ServiceError) -> &'static str {
+    match error {
+        ServiceError::McpError(_) => "the server answered with an error",
+        ServiceError::TransportSend(_) => "the request could not be sent to the server",
+        ServiceError::TransportClosed => "the connection to the server closed",
+        ServiceError::UnexpectedResponse => "the server answered with an unexpected response type",
+        ServiceError::Cancelled { .. } => "the request was canceled",
+        ServiceError::Timeout { .. } => "the request timed out",
+        _ => "the request failed",
     }
+}
+
+/// Maps a transport-level failure to a tool error, with the code that says
+/// whether retrying could help.
+fn make_service_error(error: &ServiceError) -> Error {
+    let code = match error {
+        ServiceError::McpError(_) | ServiceError::UnexpectedResponse => ErrorCode::ToolBackend,
+        _ => ErrorCode::ToolTransport,
+    };
+    let text = match error {
+        ServiceError::Timeout { timeout } => format!(
+            "the MCP call did not finish within {} seconds",
+            timeout.as_secs()
+        ),
+        ServiceError::McpError(e) => format!("the MCP server refused the call: {}", e.message),
+        other => format!("the MCP call failed: {}", service_cause(other)),
+    };
+    make_tool_error(code, text)
+}
+
+/// Maps the answer to a `tools/call` request to its text.
+fn output(response: Result<ServerResult, ServiceError>) -> Result<String, Error> {
+    match response.map_err(|e| make_service_error(&e))? {
+        ServerResult::CallToolResult(result) => render(&result),
+        _ => Err(make_tool_error(
+            ErrorCode::ToolBackend,
+            "the MCP server answered a tool call with something other than a tool result",
+        )),
+    }
+}
+
+/// Joins a result's text blocks, embedded text resources, and placeholders
+/// with blank lines (or `structured_content` when `content` is empty). An
+/// `is_error` result becomes a backend error that carries the server's text.
+fn render(result: &CallToolResult) -> Result<String, Error> {
+    let text = if result.content.is_empty() {
+        result
+            .structured_content
+            .as_ref()
+            .map(ToString::to_string)
+            .unwrap_or_default()
+    } else {
+        let mut out = String::new();
+        for (i, block) in result.content.iter().enumerate() {
+            if i > 0 {
+                out.push_str("\n\n");
+            }
+            match block {
+                ContentBlock::Text(text) => out.push_str(&text.text),
+                ContentBlock::Image(image) => {
+                    let _ = write!(out, "[image omitted: {}]", image.mime_type);
+                }
+                ContentBlock::Audio(audio) => {
+                    let _ = write!(out, "[audio omitted: {}]", audio.mime_type);
+                }
+                ContentBlock::ResourceLink(link) => {
+                    let _ = write!(out, "[resource: {}]", link.uri);
+                }
+                ContentBlock::Resource(embedded) => match &embedded.resource {
+                    ResourceContents::TextResourceContents { text, .. } => out.push_str(text),
+                    ResourceContents::BlobResourceContents { mime_type, .. } => {
+                        let _ = write!(
+                            out,
+                            "[binary resource omitted: {}]",
+                            mime_type.as_deref().unwrap_or("unknown type")
+                        );
+                    }
+                    _ => out.push_str(UNSUPPORTED),
+                },
+                _ => out.push_str(UNSUPPORTED),
+            }
+        }
+        out
+    };
+    if result.is_error == Some(true) {
+        let message = if text.trim().is_empty() {
+            "the MCP tool reported an error and gave no text".to_owned()
+        } else {
+            text
+        };
+        return Err(make_tool_error(ErrorCode::ToolBackend, message));
+    }
+    Ok(text)
 }
 
 /// A spawned call, aborted when the call awaiting it is dropped.
@@ -225,18 +655,18 @@ async fn send(
         let handle = peer
             .send_cancellable_request(request, PeerRequestOptions::no_options())
             .await
-            .map_err(|e| result::make_service_error(&e))?;
+            .map_err(|e| make_service_error(&e))?;
         let mut guard = CancelOnDrop {
             armed: Some((handle.peer.clone(), handle.id.clone())),
             runtime,
         };
         let response = handle.await_response().await;
         guard.armed = None;
-        result::output(response)
+        output(response)
     };
     match tokio::time::timeout(deadline, call).await {
         Ok(outcome) => outcome,
-        Err(_) => Err(result::make_service_error(&ServiceError::Timeout {
+        Err(_) => Err(make_service_error(&ServiceError::Timeout {
             timeout: deadline,
         })),
     }
@@ -266,3 +696,11 @@ pub(crate) async fn call(
 #[cfg(test)]
 #[path = "server-tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "server-tests-connect.rs"]
+mod connect_tests;
+
+#[cfg(test)]
+#[path = "server-tests-result.rs"]
+mod result_tests;

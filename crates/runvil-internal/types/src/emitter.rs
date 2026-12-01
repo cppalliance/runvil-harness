@@ -60,10 +60,15 @@ impl EventBuffer {
     /// Allocates `task`'s next provenance: its current counter, advanced
     /// by one. Saturating at `u32::MAX`, which no reachable run approaches.
     fn next_provenance(&mut self, task: &TaskId) -> Provenance {
-        let seq = self.seqs.entry(task.clone()).or_insert(0);
-        let provenance = Provenance::new(task.clone(), *seq);
-        *seq = seq.saturating_add(1);
-        provenance
+        let seq = if let Some(seq) = self.seqs.get_mut(task) {
+            let current = *seq;
+            *seq = current.saturating_add(1);
+            current
+        } else {
+            self.seqs.insert(task.clone(), 1);
+            0
+        };
+        Provenance::new(task.clone(), seq)
     }
 }
 
@@ -235,10 +240,6 @@ impl Emitter {
 
     /// Reports one completed assistant reply: `round`'s text reply with
     /// its [`ReplyOrigin`] provenance.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the reply report names its full run coordinates, including the round and origin, in one call"
-    )]
     pub fn assistant_reply(
         &self,
         section: &str,
@@ -288,10 +289,6 @@ impl Emitter {
     /// answered it, or `None` for an adhoc tool or when the caller reported
     /// none. The event records `trust` as its `trusted` flag: `true` only
     /// for [`OutputTrust::Trusted`].
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the result report names its full run coordinates, including the alias, the tool it resolved to, and its vendor, in one call"
-    )]
     pub fn tool_result(
         &self,
         section: &str,

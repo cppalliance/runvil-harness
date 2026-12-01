@@ -3,8 +3,8 @@
 //! preamble requires sets in `var` for the sections after it.
 
 use crate::execute::tests::fixtures::echo_tool;
-use crate::model::ToolSchema;
 use crate::test_support::scripted_chat::{ScriptedChat, text};
+use runvil_model_client::client::ToolSchema;
 
 use super::*;
 

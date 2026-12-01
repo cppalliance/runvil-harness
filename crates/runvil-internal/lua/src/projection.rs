@@ -39,29 +39,134 @@ use runvil_model_client::detail::message_from_validated_parts;
 use serde_json::Value;
 
 use crate::error::{Result, make_lua_runtime_error};
-use crate::protocol::{ContentPart, MessageContent, MessageRecord, RecordRole};
+use crate::protocol::{ContentPart, MessageContent, MessageRecord, NonEmpty};
 
 /// Validates and projects one author-built message list into the wire
 /// messages for one model dispatch.
 ///
 /// # Errors
 /// Returns a `LuaRuntime` failure naming the offending 1-based index when the list
-/// violates a cross-record rule: a malformed record (a system message
-/// outside the leading block, content parts in a system block that must
-/// be composed), a duplicate tool-call
-/// ID, an orphan tool record, or an assistant tool call with no result.
-pub fn project_messages(messages: &[MessageRecord]) -> Result<Vec<Message>> {
+/// violates a cross-record rule.
+pub fn project_messages<R: AsRef<MessageRecord>>(messages: &[R]) -> Result<Vec<Message>> {
     validate(messages)?;
-    Ok(project(messages))
+    let system_len = leading_system_len(messages);
+    let mut projected: Vec<Cow<'_, MessageRecord>> = Vec::with_capacity(messages.len());
+    match system_len {
+        0 => {}
+        1 => projected.push(Cow::Borrowed(messages[0].as_ref())),
+        _ => {
+            let mut composed = String::new();
+            for (position, item) in messages[..system_len].iter().enumerate() {
+                if position > 0 {
+                    composed.push_str("\n\n");
+                }
+                if let MessageContent::Text(text) = &item.as_ref().content {
+                    composed.push_str(text);
+                }
+            }
+            projected.push(Cow::Owned(MessageRecord {
+                role: Role::System,
+                content: MessageContent::Text(composed),
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+                meta: None,
+            }));
+        }
+    }
+    let coalesce =
+        |left: &mut MessageContent, right: &MessageContent, separator: &str| match (left, right) {
+            (MessageContent::Text(a), MessageContent::Text(b)) => {
+                if a.is_empty() {
+                    a.clone_from(b);
+                } else if !b.is_empty() {
+                    a.push_str(separator);
+                    a.push_str(b);
+                }
+            }
+            (MessageContent::Parts(parts), _) => {
+                if !separator.is_empty() {
+                    parts.extend([ContentPart::Text(separator.to_owned())]);
+                }
+                match right {
+                    MessageContent::Text(text) if !text.is_empty() => {
+                        parts.extend([ContentPart::Text(text.clone())]);
+                    }
+                    MessageContent::Text(_) => {}
+                    MessageContent::Parts(more) => parts.extend(more.iter().cloned()),
+                }
+            }
+            (left @ MessageContent::Text(_), MessageContent::Parts(parts)) => {
+                let leading_text =
+                    match std::mem::replace(left, MessageContent::Text(String::new())) {
+                        MessageContent::Text(text) => text,
+                        MessageContent::Parts(_) => unreachable!("matched MessageContent::Text"),
+                    };
+                let mut combined =
+                    Vec::with_capacity(parts.len() + usize::from(!leading_text.is_empty()) + 1);
+                if !leading_text.is_empty() {
+                    combined.push(ContentPart::Text(leading_text));
+                }
+                if !separator.is_empty() {
+                    combined.push(ContentPart::Text(separator.to_owned()));
+                }
+                combined.extend(parts.iter().cloned());
+                if let Some(non_empty) = NonEmpty::from_vec(combined) {
+                    *left = MessageContent::Parts(non_empty);
+                }
+            }
+        };
+    for item in &messages[system_len..] {
+        let record = item.as_ref();
+        match projected.last_mut() {
+            Some(last)
+                if last.role == record.role
+                    && last.tool_calls.is_empty()
+                    && record.tool_calls.is_empty()
+                    && matches!(last.role, Role::User | Role::Assistant) =>
+            {
+                let separator = if last.role == Role::User { "\n\n" } else { "" };
+                coalesce(&mut last.to_mut().content, &record.content, separator);
+            }
+            Some(last)
+                if last.role == Role::Assistant
+                    && last.tool_calls.is_empty()
+                    && record.role == Role::Assistant =>
+            {
+                let last = last.to_mut();
+                coalesce(&mut last.content, &record.content, "");
+                last.tool_calls.clone_from(&record.tool_calls);
+            }
+            _ => projected.push(Cow::Borrowed(record)),
+        }
+    }
+    Ok(projected
+        .into_iter()
+        .map(|record| {
+            let content = record.content.to_json();
+            let tool_calls = (!record.tool_calls.is_empty()).then(|| {
+                record
+                    .tool_calls
+                    .iter()
+                    .map(|call| wire_tool_call(&call.id, &call.name, &call.arguments))
+                    .collect()
+            });
+            message_from_validated_parts(
+                record.role,
+                content,
+                record.tool_call_id.clone(),
+                tool_calls,
+            )
+        })
+        .collect())
 }
 
 /// The cross-record validation pass: every rule that rejects a list, each
 /// error naming the offending 1-based index (the list is Lua-authored).
-fn validate(messages: &[MessageRecord]) -> Result<()> {
+fn validate<R: AsRef<MessageRecord>>(messages: &[R]) -> Result<()> {
     let system_len = leading_system_len(messages);
     if system_len > 1 {
-        for (position, record) in messages[..system_len].iter().enumerate() {
-            if matches!(record.content, MessageContent::Parts(_)) {
+        for (position, item) in messages[..system_len].iter().enumerate() {
+            if matches!(item.as_ref().content, MessageContent::Parts(_)) {
                 return Err(make_lua_runtime_error(format!(
                     "messages[{}] is a system message with content parts; only plain \
                      text system messages can be composed",
@@ -70,21 +175,18 @@ fn validate(messages: &[MessageRecord]) -> Result<()> {
             }
         }
     }
-    // Every call ID ever seen: uniqueness holds across the whole list, not
-    // only within one batch.
     let mut seen: BTreeSet<&str> = BTreeSet::new();
-    // The open batch: the assistant record's 1-based index and its still
-    // unanswered call IDs, in call order.
     let mut pending: Option<(usize, Vec<&str>)> = None;
-    for (position, record) in messages.iter().enumerate() {
+    for (position, item) in messages.iter().enumerate() {
+        let record = item.as_ref();
         let index = position + 1;
-        match &record.role {
-            RecordRole::System if position >= system_len => {
+        match record.role {
+            Role::System if position >= system_len => {
                 return Err(make_lua_runtime_error(format!(
                     "messages[{index}] is a system message outside the leading system block"
                 )));
             }
-            RecordRole::Assistant if !record.tool_calls.is_empty() => {
+            Role::Assistant if !record.tool_calls.is_empty() => {
                 reject_unanswered(pending.as_ref())?;
                 for call in &record.tool_calls {
                     if !seen.insert(call.id.as_str()) {
@@ -104,8 +206,8 @@ fn validate(messages: &[MessageRecord]) -> Result<()> {
                         .collect(),
                 ));
             }
-            RecordRole::Tool { tool_call_id } => {
-                let id = tool_call_id.as_str();
+            Role::Tool => {
+                let id = record.tool_call_id.as_deref().unwrap_or_default();
                 match &mut pending {
                     Some((_, unanswered)) if unanswered.contains(&id) => {
                         unanswered.retain(|open| *open != id);
@@ -121,7 +223,7 @@ fn validate(messages: &[MessageRecord]) -> Result<()> {
                     }
                 }
             }
-            RecordRole::System | RecordRole::User | RecordRole::Assistant => {
+            _ => {
                 reject_unanswered(pending.as_ref())?;
             }
         }
@@ -129,9 +231,7 @@ fn validate(messages: &[MessageRecord]) -> Result<()> {
     reject_unanswered(pending.as_ref())
 }
 
-/// The incomplete-pairing failure for the open batch, if one is open: any
-/// record (or the list's end) arriving before every call is answered breaks
-/// the atomic call-result pairing.
+/// The incomplete-pairing failure for the open batch, if one is open.
 fn reject_unanswered(pending: Option<&(usize, Vec<&str>)>) -> Result<()> {
     if let Some((index, unanswered)) = pending
         && let Some(id) = unanswered.first()
@@ -144,128 +244,11 @@ fn reject_unanswered(pending: Option<&(usize, Vec<&str>)>) -> Result<()> {
 }
 
 /// How many records open the list with the system role.
-fn leading_system_len(messages: &[MessageRecord]) -> usize {
+fn leading_system_len<R: AsRef<MessageRecord>>(messages: &[R]) -> usize {
     messages
         .iter()
-        .take_while(|record| record.role == RecordRole::System)
+        .take_while(|item| item.as_ref().role == Role::System)
         .count()
-}
-
-/// The projection pass over a validated list: compose the leading system
-/// block, heal same-role runs, and emit one wire message per projected
-/// record. Total by construction - [`validate`] rejected every failure
-/// shape, and the source array is never mutated.
-fn project(messages: &[MessageRecord]) -> Vec<Message> {
-    let system_len = leading_system_len(messages);
-    let mut projected: Vec<Cow<'_, MessageRecord>> = Vec::with_capacity(messages.len());
-    match system_len {
-        0 => {}
-        1 => projected.push(Cow::Borrowed(&messages[0])),
-        _ => projected.push(Cow::Owned(MessageRecord {
-            role: RecordRole::System,
-            content: MessageContent::Text(
-                messages[..system_len]
-                    .iter()
-                    .map(|record| visible_text(&record.content))
-                    .collect::<Vec<_>>()
-                    .join("\n\n"),
-            ),
-            tool_calls: Vec::new(),
-            meta: None,
-        })),
-    }
-    for record in &messages[system_len..] {
-        match projected.last_mut() {
-            // Two utterances of one role join with a blank line; fragments
-            // of one assistant reply reassemble with none.
-            Some(last)
-                if last.role == record.role
-                    && last.tool_calls.is_empty()
-                    && record.tool_calls.is_empty()
-                    && matches!(last.role, RecordRole::User | RecordRole::Assistant) =>
-            {
-                let separator = match last.role {
-                    RecordRole::User => "\n\n",
-                    RecordRole::Assistant | RecordRole::System | RecordRole::Tool { .. } => "",
-                };
-                append_content(&mut last.to_mut().content, &record.content, separator);
-            }
-            // Visible text merges into the tool-call turn it precedes rather
-            // than breaking provider alternation as a lone assistant message.
-            Some(last)
-                if last.role == RecordRole::Assistant
-                    && last.tool_calls.is_empty()
-                    && record.role == RecordRole::Assistant =>
-            {
-                let last = last.to_mut();
-                append_content(&mut last.content, &record.content, "");
-                last.tool_calls.clone_from(&record.tool_calls);
-            }
-            _ => projected.push(Cow::Borrowed(record)),
-        }
-    }
-    projected
-        .iter()
-        .map(|record| wire_message(record))
-        .collect()
-}
-
-/// Appends `right` onto `left` in place under one message: plain texts join
-/// with `separator`; when either side is a parts array the parts concatenate
-/// in arrival order with the separator as a text part between them. An empty
-/// text side contributes nothing, so stray empty fragments vanish into
-/// their run instead of poisoning the join.
-fn append_content(left: &mut MessageContent, right: &MessageContent, separator: &str) {
-    let separator_part = (!separator.is_empty()).then(|| ContentPart::Text(separator.to_owned()));
-    match (left, right) {
-        (MessageContent::Text(a), MessageContent::Text(b)) => {
-            if a.is_empty() {
-                a.clone_from(b);
-            } else if !b.is_empty() {
-                a.push_str(separator);
-                a.push_str(b);
-            }
-        }
-        (MessageContent::Parts(parts), _) => {
-            parts.extend(separator_part);
-            parts.extend(content_parts(right));
-        }
-        (left @ MessageContent::Text(_), MessageContent::Parts(parts)) => {
-            let leading_text = match std::mem::replace(left, MessageContent::Text(String::new())) {
-                MessageContent::Text(text) => text,
-                MessageContent::Parts(_) => unreachable!("matched MessageContent::Text"),
-            };
-            let mut leading = Vec::new();
-            if !leading_text.is_empty() {
-                leading.push(ContentPart::Text(leading_text));
-            }
-            leading.extend(separator_part);
-            *left = MessageContent::Parts(parts.clone().preceded_by(leading));
-        }
-    }
-}
-
-/// One content as a parts vector: a plain text is its one text part.
-fn content_parts(content: &MessageContent) -> Vec<ContentPart> {
-    match content {
-        MessageContent::Text(text) => {
-            if text.is_empty() {
-                Vec::new()
-            } else {
-                vec![ContentPart::Text(text.clone())]
-            }
-        }
-        MessageContent::Parts(parts) => parts.to_vec(),
-    }
-}
-
-/// The text of a plain-text content. Only called on composed system records,
-/// where validation refused parts, so the parts arm is unreachable.
-fn visible_text(content: &MessageContent) -> &str {
-    match content {
-        MessageContent::Text(text) => text,
-        MessageContent::Parts(_) => unreachable!("validation refused parts"),
-    }
 }
 
 /// Renders one tool call as the OpenAI function-call wire object.
@@ -275,51 +258,9 @@ fn wire_tool_call(id: &str, name: &str, arguments: &Value) -> Value {
         "type": "function",
         "function": {
             "name": name,
-            // `Value::to_string` is infallible; never
-            // `serde_json::to_string(..).unwrap_or_default()`, whose failure
-            // mode is a silently empty `arguments` string.
             "arguments": arguments.to_string(),
         },
     })
-}
-
-/// Converts one validated, projected record into its wire message: exactly
-/// the four contract fields, with each tool call rendered as the OpenAI
-/// function-call `{id, type: "function", function: {name, arguments}}`
-/// object, `arguments` a JSON-encoded string. This is the metadata strip -
-/// nothing else a record ever held can reach the provider - and the exact
-/// inverse of the inbound parser, so a replayed turn re-parses.
-fn wire_message(record: &MessageRecord) -> Message {
-    let content = match &record.content {
-        MessageContent::Text(text) => Value::String(text.clone()),
-        MessageContent::Parts(parts) => parts
-            .iter()
-            .map(|part| match part {
-                ContentPart::Text(text) => {
-                    serde_json::json!({ "type": "text", "text": text })
-                }
-                ContentPart::ImageUrl(url) => {
-                    serde_json::json!({
-                        "type": "image_url",
-                        "image_url": { "url": url },
-                    })
-                }
-            })
-            .collect(),
-    };
-    let tool_calls = (!record.tool_calls.is_empty()).then(|| {
-        record
-            .tool_calls
-            .iter()
-            .map(|call| wire_tool_call(&call.id, &call.name, &call.arguments))
-            .collect()
-    });
-    message_from_validated_parts(
-        record.role.kind(),
-        content,
-        record.role.tool_call_id().map(str::to_owned),
-        tool_calls,
-    )
 }
 
 /// Builds the projected assistant [`Message`] that `outcome` appends to a

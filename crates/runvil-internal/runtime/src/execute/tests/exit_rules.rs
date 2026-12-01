@@ -385,9 +385,9 @@ fn the_gate_reads_the_runs_own_prompt_first_and_then_each_linked_prompt_by_name(
 // --- A caller code ends the run as an internal error ---
 
 #[test]
-fn a_raised_error_table_with_a_caller_code_ends_the_run_with_an_internal_error() {
-    // A shim's own raise is an error table that keeps no error behind it,
-    // so the code its `code` field names is the code it is read back as.
+fn a_raised_error_table_with_a_mutated_code_keeps_its_retained_error() {
+    // A shim's error table retains its `LuaRuntime` error in the registry,
+    // so mutating `err.code` or `err.message` cannot forge a caller code.
     let source = one_section(
         "local ok, err = pcall(models.infer, 'a', 'b')
          assert(not ok and err.kind == 'lua', tostring(err))
@@ -397,15 +397,15 @@ fn a_raised_error_table_with_a_caller_code_ends_the_run_with_an_internal_error()
     );
     let trace = Scenario::new(source).run();
     let error = trace.error();
-    assert_eq!(
-        (error.code, error.prose.as_str(), error.located_message()),
-        (
-            ErrorCode::Internal,
-            ErrorCode::Internal.prose(),
-            "the recorder refused the write (at prompt:14)".to_owned()
-        ),
-        "the caller code becomes internal and keeps the table's message and line"
+    assert_eq!(error.code, ErrorCode::LuaRuntime);
+    assert!(
+        error
+            .located_message()
+            .contains("models.infer takes (prompt) or (model, prompt)"),
+        "the retained LuaRuntime error is preserved: {}",
+        error.located_message()
     );
+    assert!(error.located_message().ends_with(" (at prompt:14)"));
 }
 
 #[test]

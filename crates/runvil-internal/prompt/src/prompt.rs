@@ -1,18 +1,124 @@
-//! Holds the parsed prompt tree: [`Prompt`], its [`Section`]s, and their [`Block`]s.
+//! Holds the parsed prompt tree ([`Prompt`], [`Section`], [`Block`], [`BodyText`]),
+//! [`PromptFinder`], and prompt parsing.
 //!
 //! Code outside the Engine reads a prompt's file, its frontmatter, and the
 //! prompts its lists reach; the tree below them is the Engine's, reached
 //! through [`crate::detail`].
-//!
-//! Construction happens in the parsing modules; this module holds the value
-//! types and their accessors.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
+use std::fmt;
 use std::num::NonZeroU32;
+use std::ops::Range;
 use std::sync::Arc;
 
-use crate::{BodyText, Frontmatter};
 use runvil_lua::LuaProgram;
+use runvil_types::error::{Error, place};
+
+use crate::frontmatter::{PROMPTS_KEY, SplitSource};
+use crate::sections::{PromptBody, SectionWalker};
+use crate::{Frontmatter, error, frontmatter};
+
+/// Finds a prompt's source by its name, such as `research.md`. The name is
+/// the prompt's identity: [`Prompt::file`] and every failure use it.
+pub trait PromptFinder: Send + Sync {
+    /// The source of the prompt named `name`, or the error saying why it
+    /// cannot be found or read.
+    ///
+    /// # Errors
+    /// Whatever error the finder chooses; [`Prompt::parse`] returns it
+    /// unchanged.
+    fn find(&self, name: &str) -> Result<String, Error>;
+}
+
+/// Any `Fn(&str) -> Result<String, Error>` is a finder, so a test or a
+/// caller with one prompt needs no type of its own.
+impl<Func> PromptFinder for Func
+where
+    Func: Fn(&str) -> Result<String, Error> + Send + Sync,
+{
+    fn find(&self, name: &str) -> Result<String, Error> {
+        self(name)
+    }
+}
+
+/// A stretch of a prompt's text, read in place from the one shared copy.
+#[derive(Clone)]
+pub struct BodyText {
+    text: Arc<str>,
+    range: Range<usize>,
+}
+
+impl BodyText {
+    /// The text this stretch covers.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.text[self.range.clone()]
+    }
+
+    /// The shared copy this stretch reads from, and the bytes of it the
+    /// stretch covers: what a holder keeps to read the text later without
+    /// copying it.
+    #[must_use]
+    pub fn shared(&self) -> (Arc<str>, Range<usize>) {
+        (Arc::clone(&self.text), self.range.clone())
+    }
+
+    /// Locates `part` inside `text` by its byte offset.
+    ///
+    /// Returns `None` when `part` is not a subslice of `text`.
+    #[must_use]
+    pub(crate) fn within(text: &Arc<str>, part: &str) -> Option<BodyText> {
+        let start = part.as_ptr().addr().checked_sub(text.as_ptr().addr())?;
+        let end = start.checked_add(part.len())?;
+        (end <= text.len()).then(|| BodyText {
+            text: Arc::clone(text),
+            range: start..end,
+        })
+    }
+
+    /// A whole owned string, for synthetic sections in test support.
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub(crate) fn from_owned(text: String) -> BodyText {
+        let range = 0..text.len();
+        BodyText {
+            text: Arc::from(text),
+            range,
+        }
+    }
+}
+
+impl PartialEq for BodyText {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl Eq for BodyText {}
+
+impl PartialEq<str> for BodyText {
+    fn eq(&self, other: &str) -> bool {
+        self.as_str() == other
+    }
+}
+
+impl PartialEq<&str> for BodyText {
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == *other
+    }
+}
+
+impl AsRef<str> for BodyText {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl fmt::Debug for BodyText {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        <str as fmt::Debug>::fmt(self.as_str(), f)
+    }
+}
 
 /// One executable block inside a section: a compiled Lua fence or prose.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -193,5 +299,113 @@ impl Prompt {
     #[must_use]
     pub(crate) fn entry(&self) -> Option<&Section> {
         self.sections.first()
+    }
+
+    /// Finds the prompt `name` through `finder` and parses it, then finds
+    /// and parses every prompt its `prompts:` list reaches. A find failure
+    /// is the parse result. `name` names the prompt in failures and in
+    /// [`Prompt::file`].
+    ///
+    /// A listed prompt is found under the name its entry gives, parsed as
+    /// `name` is, and its own list is read in turn, so the returned prompt
+    /// holds every prompt the lists reach, each once, as
+    /// [`Prompt::linked`] gives them. An entry that names a prompt the
+    /// parse has already reached, `name` included, finds nothing again, so
+    /// prompts may list each other.
+    ///
+    /// # Errors
+    /// Returns the error `finder` returned for `name`, unchanged. The
+    /// error it returned for a listed prompt comes back as given, except
+    /// that one with no location is placed on the `prompts:` line of the
+    /// prompt whose list named it, when one line declares that key. A
+    /// listed prompt that fails to parse fails the parse with its own
+    /// failure, located in the listed prompt. Otherwise returns an
+    /// [`Error`] whose code is:
+    ///
+    /// - `FrontmatterInvalid` when the `---` delimiters are missing or the
+    ///   frontmatter fails to decode or validate its
+    ///   [`Frontmatter`] declarations.
+    /// - `StructureInvalid` when a heading skips a level (such as an H4
+    ///   directly under an H2, or a first heading deeper than a later
+    ///   one), a heading is empty, or two sibling sections have the same
+    ///   name.
+    /// - `FenceInvalid` when a `lua` fence is left open, or anywhere in the
+    ///   body a fence or line breaks the strict Lua fence rule.
+    /// - `LuaCompile` when a Lua block fails to compile as Lua.
+    /// - `Internal` when the parser fails through no fault of the prompt:
+    ///   one of its own invariants breaks, or the Lua compiler cannot start.
+    pub fn parse(finder: &dyn PromptFinder, name: &str) -> Result<Prompt, Error> {
+        let source = finder.find(name)?;
+        let mut prompt = Self::parse_source(&source, name)?;
+        prompt.linked = Self::parse_linked(finder, &prompt)?;
+        Ok(prompt)
+    }
+
+    /// Finds and parses every prompt the `prompts:` lists reach from
+    /// `main`, each once: the prompts `main` lists, in list order, then
+    /// the prompts each of those lists, in the order the parse reached
+    /// them.
+    fn parse_linked(
+        finder: &dyn PromptFinder,
+        main: &Prompt,
+    ) -> Result<BTreeMap<String, Arc<Prompt>>, Error> {
+        let mut linked = BTreeMap::new();
+        let mut unread = VecDeque::new();
+        Self::parse_listed(finder, main, main, &mut linked, &mut unread)?;
+        while let Some(lister) = unread.pop_front() {
+            Self::parse_listed(finder, main, &lister, &mut linked, &mut unread)?;
+        }
+        Ok(linked)
+    }
+
+    /// Finds and parses each prompt `lister` lists that is neither `main`
+    /// nor in `linked`, adds it to `linked`, and queues it on `unread` for
+    /// its own list.
+    fn parse_listed(
+        finder: &dyn PromptFinder,
+        main: &Prompt,
+        lister: &Prompt,
+        linked: &mut BTreeMap<String, Arc<Prompt>>,
+        unread: &mut VecDeque<Arc<Prompt>>,
+    ) -> Result<(), Error> {
+        let line = lister.key_lines.get(PROMPTS_KEY).copied();
+        for name in lister.frontmatter.prompts() {
+            if *name == main.file || linked.contains_key(name) {
+                continue;
+            }
+            let source = finder
+                .find(name)
+                .map_err(|error| place(error, &lister.file, line))?;
+            let prompt = Arc::new(Self::parse_source(&source, name)?);
+            linked.insert(name.clone(), Arc::clone(&prompt));
+            unread.push_back(prompt);
+        }
+        Ok(())
+    }
+
+    /// Parses `input`, the source of the prompt `file`, and adds the
+    /// prompt's context to a failure.
+    fn parse_source(input: &str, file: &str) -> Result<Prompt, Error> {
+        let (frontmatter, split) = frontmatter::parse_frontmatter(input)
+            .map_err(|error| error::with_prompt_context(error, None, file))?;
+        let sections = Self::parse_body(&split, file)
+            .map_err(|error| error::with_prompt_context(error, Some(frontmatter.name()), file))?;
+
+        Ok(Prompt {
+            file: file.to_owned(),
+            frontmatter,
+            sections,
+            key_lines: split.key_lines,
+            linked: BTreeMap::new(),
+        })
+    }
+
+    fn parse_body(split: &SplitSource<'_>, file: &str) -> crate::Result<Vec<Section>> {
+        let (body, headings) = PromptBody::scan(&split.body, split.frontmatter_lines, file)?;
+        let top = headings.iter().map(|h| h.level).min().unwrap_or(1);
+        let mut walker = SectionWalker::new(body, &headings);
+        let mut sections: Vec<Section> = walker.build_preamble(top)?.into_iter().collect();
+        sections.extend(walker.build_sections(top.saturating_sub(1))?);
+        Ok(sections)
     }
 }

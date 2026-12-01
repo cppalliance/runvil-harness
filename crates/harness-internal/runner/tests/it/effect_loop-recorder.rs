@@ -9,55 +9,42 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use harness_runner::effect_loop::drive_run;
 use harness_runner::recorder::{MemoryRecorder, Record, RecordKind, RunId, RunMeta, RunRecorder};
-use runvil_engine::cancel::CancelHandle;
 use runvil_engine::event::Event;
-use runvil_engine::{BoxFuture, Error, ErrorCode, ErrorFact};
+use runvil_engine::{BoxFuture, Error, ErrorCode, ErrorFact, Prompt};
 use serde_json::json;
 
-use super::{answers, await_raised, cancel_after, meta};
+use super::{FIRST_RUN, answers, await_raised};
 use crate::prepare::RefusingAppends;
 use crate::support::{
-    FailingRecorder, PendingTimer, TIMED_MAIN, TextTool, Unused, WAITS, loop_setup, run,
-    run_with_child, run_with_child_and_cancel, timed_loop_setup,
+    FailingRecorder, PendingTimer, TIMED_MAIN, TextTool, Unused, WAITS, drive_canceling,
+    drive_prompt, loop_setup, prompt_of, prompt_with_child, timed_loop_setup,
 };
 
-/// A run of one store write and one read: its every effect is a Vfs
+/// A prompt of one store write and one read: its every effect is a Vfs
 /// effect, so no performer is ever out.
-fn store_round_trip() -> runvil_engine::Run {
-    run("store.write('a.md', '1')\nreturn store.read('a.md')")
+fn store_round_trip() -> Arc<Prompt> {
+    prompt_of("store.write('a.md', '1')\nreturn store.read('a.md')")
 }
 
 #[tokio::test]
 async fn a_recorder_that_refuses_its_nth_call_ends_the_drive_with_a_recorder_error() {
     // The run's whole call count, from a recorder that refuses nothing.
     let baseline = Arc::new(FailingRecorder::never_failing());
-    let run_id = baseline.inner().begin_run(meta()).await.unwrap();
-    drive_run(
-        store_round_trip(),
-        &loop_setup(baseline.clone()),
-        Arc::new(Unused),
-        run_id,
-        CancelHandle::new(),
-    )
-    .await
-    .unwrap();
-    let total = baseline.calls();
-    assert!(total >= 5, "events, two effects, two answers, and the end");
-
-    for call in 1..=total {
-        let recorder = Arc::new(FailingRecorder::failing_on(call));
-        let run_id = recorder.inner().begin_run(meta()).await.unwrap();
-        let error = drive_run(
-            store_round_trip(),
-            &loop_setup(recorder.clone()),
-            Arc::new(Unused),
-            run_id,
-            CancelHandle::new(),
-        )
+    drive_prompt(store_round_trip(), loop_setup(baseline.clone()), Unused)
         .await
-        .expect_err("a refused call ends the drive");
+        .unwrap();
+    let total = baseline.calls();
+    assert!(
+        total >= 6,
+        "begin, events, two effects, two answers, and the end"
+    );
+
+    for call in 2..=total {
+        let recorder = Arc::new(FailingRecorder::failing_on(call));
+        let error = drive_prompt(store_round_trip(), loop_setup(recorder.clone()), Unused)
+            .await
+            .expect_err("a refused call ends the drive");
 
         assert_eq!(
             error.code,
@@ -74,12 +61,12 @@ async fn a_recorder_that_refuses_its_nth_call_ends_the_drive_with_a_recorder_err
             "the loop sends nothing after the refused call"
         );
         assert_eq!(
-            recorder.inner().records(run_id).len(),
-            call - 1,
-            "the refused call recorded nothing, and every call before it was a record"
+            recorder.inner().records(FIRST_RUN).len(),
+            call - 2,
+            "the refused call recorded nothing, and every call after begin was a record"
         );
         assert_eq!(
-            recorder.inner().result(run_id),
+            recorder.inner().result(FIRST_RUN),
             None,
             "an abandoned run is not ended at the recorder"
         );
@@ -91,26 +78,25 @@ async fn a_recorder_error_under_another_code_ends_the_drive_as_a_recorder_failur
     // Every append fails with the recorder's own `Io` error, so the run's
     // first write is refused.
     let recorder = Arc::new(RefusingAppends(MemoryRecorder::new()));
-    let run_id = recorder.begin_run(meta()).await.unwrap();
-    let error = drive_run(
-        store_round_trip(),
-        &loop_setup(recorder.clone()),
-        Arc::new(Unused),
-        run_id,
-        CancelHandle::new(),
-    )
-    .await
-    .expect_err("the refused append ends the drive");
+    let error = drive_prompt(store_round_trip(), loop_setup(recorder.clone()), Unused)
+        .await
+        .expect_err("the refused append ends the drive");
 
     assert_eq!(
         error.code,
         ErrorCode::RecorderFailed,
         "the recorder's `Io` error becomes a refusal, never the run's result"
     );
-    assert_eq!(error.message, "the run recorder failed: the disk is full");
-    assert_eq!(error.facts.get(&ErrorFact::Run), Some(&json!(run_id.get())));
     assert_eq!(
-        recorder.0.result(run_id),
+        error.message,
+        "the run could not be recorded: the run recorder failed: the disk is full"
+    );
+    assert_eq!(
+        error.facts.get(&ErrorFact::Run),
+        Some(&json!(FIRST_RUN.get()))
+    );
+    assert_eq!(
+        recorder.0.result(FIRST_RUN),
         None,
         "an abandoned run is not ended at the recorder"
     );
@@ -122,15 +108,11 @@ async fn a_recorder_that_refuses_an_answer_aborts_the_performers_still_out() {
     // a tool call that answers at once. A run canceled after the answer
     // lands shows which call records it: the first answer in the stream.
     let dry = Arc::new(FailingRecorder::never_failing());
-    let dry_run = dry.inner().begin_run(meta()).await.unwrap();
-    let cancel = CancelHandle::new();
-    cancel_after(&cancel, Duration::from_millis(50));
-    let dry_result = drive_run(
-        run_with_child_and_cancel(TIMED_MAIN, WAITS, &cancel),
-        &timed_loop_setup(dry.clone(), Arc::new(PendingTimer::default())),
-        Arc::new(TextTool("hi")),
-        dry_run,
-        cancel,
+    let dry_result = drive_canceling(
+        prompt_with_child(TIMED_MAIN, WAITS),
+        timed_loop_setup(dry.clone(), Arc::new(PendingTimer::default())),
+        TextTool("hi"),
+        Duration::from_millis(50),
     )
     .await;
     assert_ne!(
@@ -140,25 +122,22 @@ async fn a_recorder_that_refuses_an_answer_aborts_the_performers_still_out() {
     );
     let first_answer = dry
         .inner()
-        .records(dry_run)
+        .records(FIRST_RUN)
         .iter()
         .position(|record| record.kind == RecordKind::Answer)
         .expect("the tool call is answered");
 
-    // The same run, with the recorder refusing exactly that call: the
-    // timer's performer is still out when the drive fails.
+    // The same run, with the recorder refusing that answer call (call 1 is
+    // begin_run, so records[first_answer] is call `first_answer + 2`).
     let timer_dropped = Arc::new(AtomicBool::new(false));
     let timer = Arc::new(PendingTimer {
         dropped: Arc::clone(&timer_dropped),
     });
-    let recorder = Arc::new(FailingRecorder::failing_on(first_answer + 1));
-    let run_id = recorder.inner().begin_run(meta()).await.unwrap();
-    let error = drive_run(
-        run_with_child(TIMED_MAIN, WAITS),
-        &timed_loop_setup(recorder.clone(), timer),
-        Arc::new(TextTool("hi")),
-        run_id,
-        CancelHandle::new(),
+    let recorder = Arc::new(FailingRecorder::failing_on(first_answer + 2));
+    let error = drive_prompt(
+        prompt_with_child(TIMED_MAIN, WAITS),
+        timed_loop_setup(recorder.clone(), timer),
+        TextTool("hi"),
     )
     .await
     .expect_err("the refused answer ends the drive");
@@ -171,11 +150,11 @@ async fn a_recorder_that_refuses_an_answer_aborts_the_performers_still_out() {
     assert!(
         error
             .to_string()
-            .contains(&format!("refuses call {}", first_answer + 1)),
+            .contains(&format!("refuses call {}", first_answer + 2)),
         "the chain names the recorder's reason: {error}"
     );
     assert!(
-        answers(&recorder.inner().records(run_id)).is_empty(),
+        answers(&recorder.inner().records(FIRST_RUN)).is_empty(),
         "the refused answer was not recorded"
     );
     await_raised(
@@ -265,16 +244,9 @@ impl RunRecorder for CallLog {
 #[tokio::test]
 async fn the_loop_hands_each_event_to_append_event_with_its_record() {
     let recorder = CallLog::new(false);
-    let run_id = recorder.inner.begin_run(meta()).await.unwrap();
-    drive_run(
-        store_round_trip(),
-        &loop_setup(recorder.clone()),
-        Arc::new(Unused),
-        run_id,
-        CancelHandle::new(),
-    )
-    .await
-    .unwrap();
+    drive_prompt(store_round_trip(), loop_setup(recorder.clone()), Unused)
+        .await
+        .unwrap();
 
     let calls = recorder.calls();
     let mut events = 0;
@@ -314,7 +286,7 @@ async fn the_loop_hands_each_event_to_append_event_with_its_record() {
         "the run ends at the recorder: {calls:?}"
     );
     assert_eq!(
-        recorder.inner.records(run_id).len(),
+        recorder.inner.records(FIRST_RUN).len(),
         events + appended.len(),
         "the store under the override holds the record of each event beside the others"
     );
@@ -323,16 +295,9 @@ async fn the_loop_hands_each_event_to_append_event_with_its_record() {
 #[tokio::test]
 async fn a_refused_append_event_ends_the_drive_as_a_recorder_failure() {
     let recorder = CallLog::new(true);
-    let run_id = recorder.inner.begin_run(meta()).await.unwrap();
-    let error = drive_run(
-        store_round_trip(),
-        &loop_setup(recorder.clone()),
-        Arc::new(Unused),
-        run_id,
-        CancelHandle::new(),
-    )
-    .await
-    .expect_err("the refused event ends the drive");
+    let error = drive_prompt(store_round_trip(), loop_setup(recorder.clone()), Unused)
+        .await
+        .expect_err("the refused event ends the drive");
 
     assert_eq!(
         error.code,
@@ -341,9 +306,12 @@ async fn a_refused_append_event_ends_the_drive_as_a_recorder_failure() {
     );
     assert_eq!(
         error.message,
-        "the run recorder failed: the event store is full"
+        "the run could not be recorded: the run recorder failed: the event store is full"
     );
-    assert_eq!(error.facts.get(&ErrorFact::Run), Some(&json!(run_id.get())));
+    assert_eq!(
+        error.facts.get(&ErrorFact::Run),
+        Some(&json!(FIRST_RUN.get()))
+    );
 
     let calls = recorder.calls();
     let refused = calls
@@ -356,7 +324,7 @@ async fn a_refused_append_event_ends_the_drive_as_a_recorder_failure() {
         "the loop sends the recorder nothing after the refused event: {calls:?}"
     );
     assert_eq!(
-        recorder.inner.result(run_id),
+        recorder.inner.result(FIRST_RUN),
         None,
         "an abandoned run is not ended at the recorder"
     );

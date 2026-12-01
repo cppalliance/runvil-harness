@@ -4,7 +4,6 @@
 use super::*;
 use crate::seed::RunSeed;
 use crate::test_support::{SEED, Seeded};
-use crate::untrusted_inventory;
 
 /// A nonce over a seed drawn from `SEED`, standing in for a caller's
 /// CSPRNG-drawn run seed.
@@ -251,34 +250,125 @@ fn property_no_content_supplied_delimiter_survives() {
     }
 }
 
+/// Every full spelling of every Pipe, BareTag, and Literal table entry.
+fn spellings() -> Vec<String> {
+    let mut out = Vec::new();
+    for name in PIPE_NAMES {
+        out.push(format!("<|{name}|>"));
+        out.push(format!("<|{name}>"));
+        out.push(format!("<|/{name}|>"));
+        out.push(format!("<|/{name}>"));
+    }
+    for name in BARE_TAG_NAMES {
+        out.push(format!("<{name}>"));
+        out.push(format!("</{name}>"));
+    }
+    for name in LITERAL_OPENERS {
+        out.push((*name).to_owned());
+    }
+    out
+}
+
 /// Every full spelling of every inventory delimiter, plus representatives
 /// of the bounded fullwidth class.
 fn inventory_spellings() -> Vec<String> {
-    let mut out = Vec::new();
-    for group in untrusted_inventory::CONTROL_MARKUP {
-        for name in group.names {
-            match group.shape {
-                untrusted_inventory::Shape::Pipe => {
-                    out.push(format!("<|{name}|>"));
-                    out.push(format!("<|{name}>"));
-                    out.push(format!("<|/{name}|>"));
-                    out.push(format!("<|/{name}>"));
-                }
-                untrusted_inventory::Shape::BareTag => {
-                    out.push(format!("<{name}>"));
-                    out.push(format!("</{name}>"));
-                }
-                untrusted_inventory::Shape::Literal => out.push((*name).to_owned()),
-                untrusted_inventory::Shape::DoubledAngle => {
-                    out.push(format!("<<{name}>>"));
-                    out.push(format!("<</{name}>>"));
-                }
-            }
-        }
+    let mut out = spellings();
+    for name in DOUBLED_ANGLE_NAMES {
+        out.push(format!("<<{name}>>"));
+        out.push(format!("<</{name}>>"));
     }
     out.push("<\u{ff5c}User\u{ff5c}>".to_owned());
     out.push("<\u{ff5c}begin\u{2581}of\u{2581}sentence\u{ff5c}>".to_owned());
     out
+}
+
+#[test]
+fn every_table_spelling_matches_in_full_and_has_no_duplicates() {
+    let all = spellings();
+    for s in &all {
+        assert_eq!(
+            delimiter_len(s, false),
+            Some(s.len()),
+            "inventory spelling {s:?} did not match in full"
+        );
+    }
+    let mut deduped = all.clone();
+    deduped.sort();
+    deduped.dedup();
+    assert_eq!(
+        all.len(),
+        deduped.len(),
+        "duplicate spellings in the inventory"
+    );
+}
+
+#[test]
+fn fullwidth_class_matches_known_and_novel_spellings_and_stays_bounded() {
+    let user = "<\u{ff5c}User\u{ff5c}>";
+    assert_eq!(delimiter_len(user, false), Some(user.len()));
+    let sentence = "<\u{ff5c}begin\u{2581}of\u{2581}sentence\u{ff5c}>";
+    assert_eq!(delimiter_len(sentence, false), Some(sentence.len()));
+    let novel = "<\u{ff5c}SomeNew\u{ff5c}>";
+    assert_eq!(
+        delimiter_len(novel, false),
+        Some(novel.len()),
+        "the open class admits spellings added after the port"
+    );
+    assert_eq!(
+        delimiter_len("<\u{ff5c}\u{ff5c}>", false),
+        None,
+        "the name must start with a letter"
+    );
+    let at_bound = format!("<\u{ff5c}a{}\u{ff5c}>", "b".repeat(FULLWIDTH_NAME_MAX));
+    assert_eq!(
+        delimiter_len(&at_bound, false),
+        Some(at_bound.len()),
+        "a name at the 39-character bound still matches"
+    );
+    let past_bound = format!("<\u{ff5c}a{}\u{ff5c}>", "b".repeat(FULLWIDTH_NAME_MAX + 1));
+    assert_eq!(
+        delimiter_len(&past_bound, false),
+        None,
+        "the class is bounded"
+    );
+    assert_eq!(
+        delimiter_len("<\u{ff5c} \u{ff5c}>", false),
+        None,
+        "fullwidth punctuation pairs stay as typed"
+    );
+    assert_eq!(
+        delimiter_len("<\u{ff5c}a\u{4e2d}\u{6587}\u{ff5c}>", false),
+        None,
+        "a name with CJK content stays as typed"
+    );
+}
+
+#[test]
+fn doubled_angle_sys_and_closed_inventory_leave_prose_alone() {
+    assert_eq!(delimiter_len("<<SYS>>", false), None);
+    assert_eq!(delimiter_len("<SYS>>", true), Some("<SYS>>".len()));
+    assert_eq!(delimiter_len("</SYS>>", true), Some("</SYS>>".len()));
+    assert_eq!(delimiter_len("<SYS>>", false), None);
+    assert_eq!(delimiter_len("< SYS>>", true), None);
+    let prose = [
+        "<div>",
+        "<span class=\"x\">",
+        "List<String>",
+        "[1]",
+        "[inst]",
+        "[UNKNOWN]",
+        "<s >",
+        "<tool>",
+        "<|tool|",
+        "<|unknown_name|>",
+    ];
+    for text in prose {
+        assert_eq!(
+            delimiter_len(text, false),
+            None,
+            "{text:?} must stay as typed"
+        );
+    }
 }
 
 #[test]
@@ -403,10 +493,8 @@ fn property_no_bracket_delimiter_survives() {
     // Randomized content over the bytes bracket delimiters are built
     // from. Whatever the content, no bracket-family delimiter may survive
     // in the body and the two-delimiter invariant must hold.
-    let brackets: Vec<&str> = untrusted_inventory::CONTROL_MARKUP
+    let brackets: Vec<&str> = LITERAL_OPENERS
         .iter()
-        .filter(|g| matches!(g.shape, untrusted_inventory::Shape::Literal))
-        .flat_map(|g| g.names)
         .filter(|n| n.starts_with('['))
         .copied()
         .collect();

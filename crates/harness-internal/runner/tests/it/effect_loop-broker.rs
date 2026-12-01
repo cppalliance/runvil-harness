@@ -10,29 +10,26 @@
 //! and a nested `Infer` round none. A setup without streaming hands
 //! every round none. Streaming changes no record of the run.
 
-use std::collections::BTreeMap;
 use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex};
 
-use harness_runner::effect_loop::drive_run;
 use harness_runner::performers::{Delta, InferenceBroker, PieceSink};
-use harness_runner::recorder::{RecordKind, RunId, RunRecorder};
+use harness_runner::recorder::{MemoryRecorder, RecordKind, RunRecorder};
 use harness_runner::{HostSink, RunSetup};
+use runvil_engine::BoxFuture;
 use runvil_engine::Error;
-use runvil_engine::cancel::CancelHandle;
 use runvil_engine::effect::Round;
 use runvil_engine::event::ReplyOrigin;
 use runvil_engine::ids::RoundId;
 use runvil_engine::model::{
     Completion, CompletionOptions, CompletionResult, Message, ModelBinding, ModelCatalog, ModelId,
-    ModelInfo, ModelRole, Temperature, ThinkingMode, ToolSchema,
+    ModelInfo, Temperature, ThinkingMode, ToolSchema,
 };
-use runvil_engine::{BoxFuture, Prompt, Run, RunParams, Timestamp};
 use serde_json::{Value, json};
 
-use super::begun_log;
+use super::FIRST_RUN;
 use crate::scripted::{Kept, ScriptedBroker};
-use crate::support::{TEST_SEED, Unused};
+use crate::support::{Unused, drive_prompt, parsed};
 
 /// A program that infers once and then chats once: the nested round
 /// first, then the section's own round over its message list.
@@ -60,28 +57,6 @@ const TUNED_ROUND: &str = "---\nname: runner-broker-tuned\ndescription: one tune
     return messages[#messages].content\n\
     ```\n";
 
-/// A run over [`INFERS_THEN_CHATS`] with the `default` role filled by one
-/// current model.
-fn infers_then_chats() -> Run {
-    run_over(INFERS_THEN_CHATS)
-}
-
-/// A run over `source` with the `default` role filled by one current
-/// model, named `m`.
-fn run_over(source: &'static str) -> Run {
-    let prompt = Prompt::parse(&|_: &str| Ok(source.to_owned()), "prompt");
-    let prompt = Arc::new(prompt.expect("the broker fixture parses"));
-    let model = ModelInfo::new(
-        ModelId::gateway("m").expect("the model id is valid"),
-        "The host's current model",
-        NonZeroU32::new(131_072).expect("131072 is non-zero"),
-        ThinkingMode::Never,
-    );
-    let ctx = RunParams::new(TEST_SEED, Timestamp::UNIX_EPOCH)
-        .with_models(BTreeMap::from([(ModelRole::Default, model)]));
-    Run::new(prompt, "{}", ctx)
-}
-
 /// One round as the broker saw it: the last message's text and the round.
 type Seen = (String, Round);
 
@@ -104,7 +79,13 @@ struct RecordingBroker {
 
 impl InferenceBroker for RecordingBroker {
     fn models(&self) -> BoxFuture<'static, Result<ModelCatalog, Error>> {
-        unreachable!("the effect loop never lists models")
+        let model = ModelInfo::new(
+            ModelId::gateway("m").expect("the model id is valid"),
+            "The host's current model",
+            NonZeroU32::new(131_072).expect("131072 is non-zero"),
+            ThinkingMode::Never,
+        );
+        Box::pin(async move { ModelCatalog::new([model]) })
     }
 
     fn supports_streaming(&self) -> bool {
@@ -147,18 +128,12 @@ fn recording(recorder: Arc<dyn RunRecorder>) -> (RunSetup, Arc<Mutex<Vec<Seen>>>
 
 #[tokio::test]
 async fn the_broker_receives_each_rounds_round() {
-    let (recorder, run_id) = begun_log().await;
+    let recorder = Arc::new(MemoryRecorder::new());
     let (setup, rounds) = recording(recorder);
 
-    drive_run(
-        infers_then_chats(),
-        &setup,
-        Arc::new(Unused),
-        run_id,
-        CancelHandle::new(),
-    )
-    .await
-    .unwrap();
+    drive_prompt(parsed(INFERS_THEN_CHATS), setup, Unused)
+        .await
+        .unwrap();
     assert_eq!(
         *rounds.lock().unwrap(),
         vec![
@@ -177,24 +152,17 @@ async fn the_broker_receives_each_rounds_round() {
 
 #[tokio::test]
 async fn each_round_resumes_the_run_with_the_brokers_completion() {
-    let (recorder, run_id) = begun_log().await;
+    let recorder = Arc::new(MemoryRecorder::new());
     let (setup, _rounds) = recording(recorder.clone());
 
-    let result = drive_run(
-        infers_then_chats(),
-        &setup,
-        Arc::new(Unused),
-        run_id,
-        CancelHandle::new(),
-    )
-    .await;
+    let result = drive_prompt(parsed(INFERS_THEN_CHATS), setup, Unused).await;
     assert_eq!(
         result,
         Ok("re: infer round|re: chat round".to_owned()),
         "the program saw each round's reply as the broker wrote it"
     );
     let replies: Vec<Value> = recorder
-        .records(run_id)
+        .records(FIRST_RUN)
         .iter()
         .filter(|record| record.kind == RecordKind::Answer)
         .map(|record| record.payload["Chat"]["Ok"]["reply"].clone())
@@ -208,20 +176,14 @@ async fn each_round_resumes_the_run_with_the_brokers_completion() {
 
 #[tokio::test]
 async fn the_broker_receives_each_rounds_options_and_tool_schemas() {
-    let (recorder, run_id) = begun_log().await;
+    let recorder = Arc::new(MemoryRecorder::new());
     let broker = RecordingBroker::default();
     let asked = Arc::clone(&broker.asked);
     let setup = RunSetup::new(recorder, broker, Unused);
 
-    drive_run(
-        run_over(TUNED_ROUND),
-        &setup,
-        Arc::new(Unused),
-        run_id,
-        CancelHandle::new(),
-    )
-    .await
-    .unwrap();
+    drive_prompt(parsed(TUNED_ROUND), setup, Unused)
+        .await
+        .unwrap();
     let asked = asked.lock().unwrap();
     assert_eq!(asked.len(), 1, "the program makes one round: {asked:?}");
     let round = asked.first().expect("the one round");
@@ -271,8 +233,6 @@ fn collecting() -> (
     Kept<(Round, Delta)>,
 ) {
     let kept = Kept::default();
-    // The callback moves into a setup, so the test keeps this second
-    // handle to read what the callback collected.
     let sink = Arc::clone(&kept);
     (
         move |round, piece| sink.lock().unwrap().push((round, piece)),
@@ -287,8 +247,6 @@ fn keeping_one() -> (
     Kept<(Round, Delta)>,
 ) {
     let kept = Kept::default();
-    // The callback moves into a setup, so the test keeps this second
-    // handle to read what the callback kept.
     let sink = Arc::clone(&kept);
     (
         move |round, piece| {
@@ -301,28 +259,16 @@ fn keeping_one() -> (
     )
 }
 
-/// Drives [`INFERS_THEN_CHATS`] over `setup` as the run `run_id`, which
-/// the setup's recorder has begun.
-async fn drive_it(setup: &RunSetup, run_id: RunId) {
-    drive_run(
-        infers_then_chats(),
-        setup,
-        Arc::new(Unused),
-        run_id,
-        CancelHandle::new(),
-    )
-    .await
-    .unwrap();
-}
-
 #[tokio::test]
 async fn the_hosts_callback_gets_each_piece_in_order_under_the_chat_round() {
-    let (recorder, run_id) = begun_log().await;
+    let recorder = Arc::new(MemoryRecorder::new());
     let broker = ScriptedBroker::replying().emitting(pieces());
     let (sink, collected) = collecting();
     let setup = RunSetup::new(recorder, broker, Unused).streaming(sink);
 
-    drive_it(&setup, run_id).await;
+    drive_prompt(parsed(INFERS_THEN_CHATS), setup, Unused)
+        .await
+        .unwrap();
     assert_eq!(
         *collected.lock().unwrap(),
         pieces()
@@ -335,12 +281,14 @@ async fn the_hosts_callback_gets_each_piece_in_order_under_the_chat_round() {
 
 #[tokio::test]
 async fn an_infer_round_is_handed_no_callback_and_a_chat_round_one() {
-    let (recorder, run_id) = begun_log().await;
+    let recorder = Arc::new(MemoryRecorder::new());
     let broker = ScriptedBroker::replying().emitting(pieces());
     let handed = broker.handed();
     let setup = RunSetup::new(recorder, broker, Unused).streaming(|_round, _piece| {});
 
-    drive_it(&setup, run_id).await;
+    drive_prompt(parsed(INFERS_THEN_CHATS), setup, Unused)
+        .await
+        .unwrap();
     assert_eq!(
         *handed.lock().unwrap(),
         vec![(infer_round(), false), (chat_round(), true)],
@@ -350,12 +298,14 @@ async fn an_infer_round_is_handed_no_callback_and_a_chat_round_one() {
 
 #[tokio::test]
 async fn a_setup_without_streaming_hands_every_round_no_callback() {
-    let (recorder, run_id) = begun_log().await;
+    let recorder = Arc::new(MemoryRecorder::new());
     let broker = ScriptedBroker::replying().emitting(pieces());
     let handed = broker.handed();
     let setup = RunSetup::new(recorder, broker, Unused);
 
-    drive_it(&setup, run_id).await;
+    drive_prompt(parsed(INFERS_THEN_CHATS), setup, Unused)
+        .await
+        .unwrap();
     assert_eq!(
         *handed.lock().unwrap(),
         vec![(infer_round(), false), (chat_round(), false)],
@@ -367,16 +317,16 @@ async fn a_setup_without_streaming_hands_every_round_no_callback() {
 /// [`INFERS_THEN_CHATS`] over a broker that emits [`pieces`], with
 /// `streaming` as the setup's callback.
 async fn recorded(streaming: Option<HostSink>) -> Vec<(RecordKind, Value)> {
-    let (recorder, run_id) = begun_log().await;
+    let recorder = Arc::new(MemoryRecorder::new());
     let broker = ScriptedBroker::replying().emitting(pieces());
-    // The setup owns one handle to the recorder, and the test keeps this
-    // second one to read the run's records after the drive.
     let mut setup = RunSetup::new(Arc::clone(&recorder), broker, Unused);
     setup.streaming = streaming;
 
-    drive_it(&setup, run_id).await;
+    drive_prompt(parsed(INFERS_THEN_CHATS), setup, Unused)
+        .await
+        .unwrap();
     recorder
-        .records(run_id)
+        .records(FIRST_RUN)
         .into_iter()
         .map(|record| (record.kind, record.payload))
         .collect()

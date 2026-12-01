@@ -47,11 +47,13 @@ fn assert_runtime_error_line(program: &LuaProgram, absolute_line: u32) {
     let raw_error = function
         .call::<()>(())
         .expect_err("assert(false) must fail");
-    let mapped = program.map_runtime_error(&raw_error);
-    let msg = mapped.to_string();
+    let msg = raw_error.to_string();
+    let source_line = program.source_line().get();
+    let chunk_line = absolute_line - source_line + 1;
+    let needle = format!("[string \"line {source_line}\"]:{chunk_line}:");
     assert!(
-        msg.contains(&format!(":{absolute_line}:")),
-        "error must contain absolute line {absolute_line}: {msg}"
+        msg.contains(&needle),
+        "error must contain {needle} (for absolute line {absolute_line}): {msg}"
     );
 }
 
@@ -190,10 +192,11 @@ fn every_block_of_a_section_maps_only_its_own_errors() {
         .expect("bytecode must load")
         .call::<()>(())
         .expect_err("assert(false) must fail");
-    assert_eq!(
-        second.map_runtime_error(&raw_error).to_string(),
-        raw_error.to_string(),
-        "another block's program must leave the third block's error unmapped"
+    assert!(
+        !raw_error
+            .to_string()
+            .contains(&format!("[string \"line {}\"]", second.source_line())),
+        "another block's program must not share the third block's chunk name"
     );
 }
 
@@ -230,10 +233,11 @@ fn sections_sharing_a_title_get_locations_named_by_heading_line() {
         .expect("bytecode must load")
         .call::<()>(())
         .expect_err("assert(false) must fail");
-    assert_eq!(
-        under_a.map_runtime_error(&raw_error).to_string(),
-        raw_error.to_string(),
-        "the other `Helpers` must leave this one's error unmapped"
+    assert!(
+        !raw_error
+            .to_string()
+            .contains(&format!("[string \"line {}\"]", under_a.source_line())),
+        "the other `Helpers` must not share this one's chunk name"
     );
 }
 
@@ -261,10 +265,11 @@ fn every_preamble_block_maps_only_its_own_errors() {
         .expect("bytecode must load")
         .call::<()>(())
         .expect_err("assert(false) must fail");
-    assert_eq!(
-        second.map_runtime_error(&raw_error).to_string(),
-        raw_error.to_string(),
-        "the second preamble block must leave the first block's error unmapped"
+    assert!(
+        !raw_error
+            .to_string()
+            .contains(&format!("[string \"line {}\"]", second.source_line())),
+        "the second preamble block must not share the first block's chunk name"
     );
 }
 
@@ -340,10 +345,11 @@ fn a_shared_title_whose_heading_line_reaches_100_maps_its_prologue_line() {
         .expect("bytecode must load")
         .call::<()>(())
         .expect_err("assert(false) must fail");
-    assert_eq!(
-        under_a.map_runtime_error(&raw_error).to_string(),
-        raw_error.to_string(),
-        "the other `Research Worker Notes` must leave this one's error unmapped"
+    assert!(
+        !raw_error
+            .to_string()
+            .contains(&format!("[string \"line {}\"]", under_a.source_line())),
+        "the other `Research Worker Notes` must not share this one's chunk name"
     );
 }
 

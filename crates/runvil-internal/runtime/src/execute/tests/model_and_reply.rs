@@ -4,8 +4,8 @@
 
 use runvil_prompt::test_support::{PromptSource, parse_ok};
 
-use crate::model::ModelRole;
 use crate::test_support::scenario::{Trace, test_model};
+use runvil_types::models::ModelRole;
 
 use super::*;
 
@@ -68,7 +68,7 @@ fn models_use_forwards_binding_completion_options_to_the_gateway() {
         selected
             .options
             .temperature()
-            .map(crate::model::Temperature::get),
+            .map(runvil_model_client::model::Temperature::get),
         Some(0.0)
     );
     assert_eq!(

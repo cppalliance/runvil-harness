@@ -42,9 +42,10 @@ fn the_pick_reads_the_prompts_entries_then_each_linked_prompts_and_a_shared_entr
             ("a.md", "uses:\n  - kit\n  - web\n"),
         ],
     );
-    let picked = host.pick(&prompt);
+    let (made, unresolved) = host.make(&prompt, false);
+    let fqns: Vec<&str> = made.iter().map(|m| m.fqn).collect();
     assert_eq!(
-        picked.fqns,
+        fqns,
         [
             "runvil/web",
             "runvil/kit",
@@ -56,7 +57,7 @@ fn the_pick_reads_the_prompts_entries_then_each_linked_prompts_and_a_shared_entr
         "the prompt's Packs, then each linked prompt's in the order of the prompts' names, \
          then every other installed Pack, each once"
     );
-    assert!(picked.unresolved.is_empty(), "{:?}", picked.unresolved);
+    assert!(unresolved.is_empty(), "{unresolved:?}");
 }
 
 #[test]
@@ -69,9 +70,10 @@ fn a_linked_prompts_entry_the_host_cannot_serve_is_on_the_roster_and_keeps_its_p
             "uses:\n  - acme/web\n  - acme/gone\n  - nope\n",
         )],
     );
-    let picked = host.pick(&prompt);
+    let (made, _) = host.make(&prompt, false);
+    let fqns: Vec<&str> = made.iter().map(|m| m.fqn).collect();
     assert_eq!(
-        picked.fqns,
+        fqns,
         [
             "acme/offline",
             "acme/poop",
@@ -83,7 +85,7 @@ fn a_linked_prompts_entry_the_host_cannot_serve_is_on_the_roster_and_keeps_its_p
          stays out"
     );
     let run = begin(&host, BTreeMap::new(), &prompt);
-    let roster = run.roster();
+    let roster = &run.roster;
     assert_eq!(
         roster.get(&name("web")),
         Some(&unavailable_for("acme/web is not installed"))
@@ -111,26 +113,24 @@ fn two_prompts_that_name_one_pack_id_under_two_vendors_leave_that_pack_out_of_th
         "uses:\n  - web\n",
         &[("review.md", "uses:\n  - acme/web\n")],
     );
-    let picked = host.pick(&prompt);
+    let (made, _) = host.make(&prompt, false);
+    let fqns: Vec<&str> = made.iter().map(|m| m.fqn).collect();
     assert!(
-        !picked.fqns.contains(&"runvil/web"),
+        !fqns.contains(&"runvil/web"),
         "the prompt's own entry resolves runvil/web, and the linked prompt's entry keeps it \
-         out: {:?}",
-        picked.fqns
+         out: {fqns:?}"
     );
     let run = begin(&host, BTreeMap::new(), &prompt);
     assert_eq!(
-        run.roster().get(&name("web")),
+        run.roster.get(&name("web")),
         Some(&unavailable_for("acme/web is not installed"))
     );
     assert_eq!(snapshot_ids(&run), ["kit/use", "poop/scoop"]);
+    let error = host.check_declared(&prompt).expect_err("refused");
     assert_eq!(
-        host.refusals(&prompt),
-        [refused(
-            Some("review.md"),
-            "web",
-            "acme/web is not installed"
-        )],
+        error.message,
+        "the environment cannot satisfy this prompt:\n\
+         - review.md: web is unavailable: acme/web is not installed",
         "the Host refuses the prompt at parse for the entry it cannot serve"
     );
     assert_eq!(
@@ -150,9 +150,9 @@ fn an_unresolved_pack_id_keeps_the_first_reason_an_entry_gives() {
         "uses:\n  - nope\n",
         &[("review.md", "uses:\n  - acme/nope\n")],
     );
-    let picked = host.pick(&prompt);
+    let (_, unresolved) = host.make(&prompt, false);
     assert_eq!(
-        picked.unresolved,
+        unresolved,
         BTreeMap::from([(name("nope"), Some("acme/nope is not installed".to_owned()))])
     );
     // Both give a reason: the bare entry's, which is read first, stays.
@@ -160,9 +160,9 @@ fn an_unresolved_pack_id_keeps_the_first_reason_an_entry_gives() {
         "uses:\n  - poop\n",
         &[("review.md", "uses:\n  - zed/poop\n")],
     );
-    let picked = host.pick(&prompt);
+    let (_, unresolved) = host.make(&prompt, false);
     assert_eq!(
-        picked.unresolved,
+        unresolved,
         BTreeMap::from([(
             name("poop"),
             Some(
@@ -184,22 +184,22 @@ fn refusals_name_the_linked_prompt_that_declares_a_pack_and_read_a_shared_entry_
             ("a.md", "uses:\n  - acme/gone\n  - nope\n"),
         ],
     );
+    let error = host.check_declared(&prompt).expect_err("refused");
     assert_eq!(
-        host.refusals(&prompt),
-        [
-            refused(None, "gone", "acme/gone is not installed"),
-            refused(Some("a.md"), "nope", "runvil/nope is not installed"),
-            refused(Some("b.md"), "offline", "offline takes no configuration"),
-        ],
+        error.message,
+        "the environment cannot satisfy this prompt:\n\
+         - gone is unavailable: acme/gone is not installed\n\
+         - a.md: nope is unavailable: runvil/nope is not installed\n\
+         - b.md: offline is unavailable: offline takes no configuration",
         "each entry once, for the first prompt that declares it, and no refusal for an \
          installed Pack"
     );
     assert!(
-        host.refusals(&linking(
+        host.check_declared(&linking(
             "uses:\n  - web\n",
             &[("review.md", "uses:\n  - kit\n  - acme/poop\n")]
         ))
-        .is_empty(),
+        .is_ok(),
         "every Pack the two prompts declare is installed"
     );
 }
@@ -223,7 +223,7 @@ fn the_preludes_are_one_for_each_usable_pack_that_any_of_the_prompts_declares() 
     );
     let run = begin(&host, BTreeMap::new(), &prompt);
     let order: Vec<String> = run
-        .preludes(&prompt)
+        .preludes
         .iter()
         .map(|prelude| prelude.pack().to_string())
         .collect();

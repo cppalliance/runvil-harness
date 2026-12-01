@@ -14,9 +14,9 @@ use super::{
     Compactor, OverflowReason, UsageAnchor, exhaustion_detail, install_compactors, output_reserve,
     precheck,
 };
+use crate::bindings::RenderedTools;
 use crate::error::{Error, make_context_exhausted_error, make_lua_runtime_error};
 use crate::messages::MessageList;
-use crate::scope::RenderedTools;
 use crate::tests::user;
 
 /// A fresh VM whose `compactors` global runs over `list`.

@@ -6,7 +6,7 @@
 use mlua::{LuaSerdeExt, Table, Value};
 use serde_json::{Value as Json, json};
 
-use super::super::objects::TOOL_OBJECTS_REGISTRY;
+use super::super::TOOL_OBJECTS_REGISTRY;
 use super::parameters::search_set;
 use crate::error::root_text;
 use crate::test_vm::{TestVm, lua_over, offer_set, raised, scoped};

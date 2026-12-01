@@ -20,19 +20,22 @@
 //! read by [`Selection`], over the blocks of one section of the running
 //! prompt.
 
-mod blocks;
-mod lookup;
-mod walk;
+use std::collections::HashSet;
+use std::ffi::c_void;
+use std::fmt::{self, Write as _};
+use std::sync::Arc;
 
-pub(crate) use blocks::block_table;
+use mlua::{Function, Lua, LuaSerdeExt, LuaString, MultiValue, Table, Value};
+use runvil_markdown::{
+    Block, Kind, Path, Pick, Selector, Step, Writer, parse_body, pick, position,
+};
 
-use mlua::{Lua, LuaSerdeExt, LuaString, MultiValue, Table, Value};
-use runvil_markdown::{Path, Pick, Selector, Writer, pick};
-
-use self::lookup::Match;
-use self::walk::{Walk, whole};
 use crate::error::{self, Result, author_refusal};
 use crate::json::text_input_within;
+use crate::order::whole_i64;
+use crate::proxy::{Unsealed, unseal};
+use crate::section::{LibraryKey, SectionRead, resolve_section_target};
+use crate::walk_budget::{DEPTH_LIMIT, WalkBudget};
 
 /// The most bytes `markdown.parse` accepts, sized for its Rust-heap parse
 /// tree (up to ~130x input on dense heading lines).
@@ -78,7 +81,7 @@ fn parse(lua: &Lua, text: Value) -> mlua::Result<Table> {
     let bytes = text_input_within(text, FUNCTION, MARKDOWN_INPUT_LIMIT)?;
     let text = std::str::from_utf8(&bytes)
         .map_err(|_| author_refusal(format!("{FUNCTION}: text is not valid UTF-8")))?;
-    blocks::list_table(lua, &runvil_markdown::parse(text))
+    list_table(lua, &runvil_markdown::parse(text))
 }
 
 /// The selector of a lookup and the index after it.
@@ -94,11 +97,6 @@ pub(crate) struct Selection {
 impl Selection {
     /// Reads the `selector` and `n` arguments of `function`: none, a
     /// selector, or a selector and an index.
-    ///
-    /// # Errors
-    /// Returns the refusal of a selector that is not a string or is
-    /// malformed, of an index that is not a nonzero whole number, and of
-    /// an index with no selector before it.
     pub(crate) fn read(function: &str, selector: &Value, n: &Value) -> mlua::Result<Option<Self>> {
         let refuse = |message: String| author_refusal(format!("{function}: {message}"));
         let given = match selector {
@@ -113,7 +111,7 @@ impl Selection {
             }
         };
         let selector = Selector::parse(&given).map_err(refuse)?;
-        let n = match (n, whole(n)) {
+        let n = match (n, whole_i64(n)) {
             (Value::Nil, _) => None,
             (_, Some(n)) if n != 0 => Some(n),
             (Value::Integer(_) | Value::Number(_), Some(_)) => {
@@ -137,10 +135,6 @@ impl Selection {
     /// Picks one of `lines`, the lines of the blocks the selector matched
     /// in the section `place` names: the position of the pick, or the
     /// message of a miss.
-    ///
-    /// # Errors
-    /// Returns the message that asks for an index when several matched
-    /// and there is none.
     pub(crate) fn pick(
         &self,
         place: &str,
@@ -151,10 +145,7 @@ impl Selection {
 }
 
 /// `markdown.section(blocks, path [, selector [, n]])` and its
-/// `section_or` twin: the one section `path` names in `blocks`, or the one
-/// block of it the selector picks. A section or a block that is not there
-/// raises when `strict` and is nil otherwise; every other failure raises
-/// from both.
+/// `section_or` twin.
 fn section(
     lua: &Lua,
     function: &'static str,
@@ -180,7 +171,7 @@ fn section(
             Ok(Value::Nil)
         }
     };
-    let found = match lookup::sections(&mut walk, &blocks, &path)? {
+    let found = match sections(&mut walk, &blocks, &path)? {
         Err(number) => return miss(&walk, path.no_match(&given, number)),
         Ok(found) => found,
     };
@@ -194,7 +185,7 @@ fn section(
     let Some(selection) = selection else {
         return Ok(Value::Table(section.found));
     };
-    let members = lookup::members(&mut walk, &section.blocks, &selection.selector)?;
+    let members = members(&mut walk, &section.blocks, &selection.selector)?;
     let lines: Vec<Option<i64>> = members.iter().map(|block| block.line).collect();
     let place = format!("\"{}\"", given.trim());
     match selection
@@ -219,7 +210,7 @@ fn select(lua: &Lua, (blocks, selector): (Value, Value)) -> mlua::Result<Table> 
         return Err(walk.refuse("selector must be a string, got nil"));
     };
     let mut kept = Vec::new();
-    lookup::every(&mut walk, &blocks, &selection.selector, &mut kept)?;
+    every(&mut walk, &blocks, &selection.selector, &mut kept)?;
     let list = lua.create_table_with_capacity(kept.len(), 0)?;
     list.set_metatable(Some(lua.array_metatable()))?;
     for (index, block) in kept.into_iter().enumerate() {
@@ -229,12 +220,524 @@ fn select(lua: &Lua, (blocks, selector): (Value, Value)) -> mlua::Result<Table> 
 }
 
 /// `markdown.render(blocks)`: the `source` of every block of `blocks`, at
-/// any depth and in file order, as one text. The writer parts two blocks
-/// that would otherwise run together, and adds nothing between two blocks
-/// of one parse.
+/// any depth and in file order, as one text.
 fn render(lua: &Lua, blocks: &Value) -> mlua::Result<LuaString> {
     let mut walk = Walk::new(lua, "markdown.render");
     let mut writer = Writer::new();
-    blocks::write(&mut walk, blocks, &mut writer)?;
+    write(&mut walk, blocks, &mut writer)?;
     lua.create_string(writer.finish())
+}
+
+/// Builds the marked list of tables for `blocks`.
+fn list_table(lua: &Lua, blocks: &[Block]) -> mlua::Result<Table> {
+    let list = lua.create_table_with_capacity(blocks.len(), 0)?;
+    list.set_metatable(Some(lua.array_metatable()))?;
+    for (index, block) in blocks.iter().enumerate() {
+        list.raw_set(index + 1, block_table(lua, block)?)?;
+    }
+    Ok(list)
+}
+
+/// Builds the table for one block.
+pub(crate) fn block_table(lua: &Lua, block: &Block) -> mlua::Result<Table> {
+    let table = lua.create_table()?;
+    table.raw_set("kind", block.kind().name())?;
+    table.raw_set("line", block.line())?;
+    table.raw_set("source", block.source())?;
+    match block {
+        Block::Frontmatter { data, .. } => table.raw_set("data", lua.to_value(data)?)?,
+        Block::Section {
+            level,
+            title,
+            blocks,
+            ..
+        } => {
+            table.raw_set("level", *level)?;
+            table.raw_set("title", title.as_str())?;
+            table.raw_set("blocks", list_table(lua, blocks)?)?;
+        }
+        Block::Prose { text, .. } => table.raw_set("text", text.as_str())?,
+        Block::Fence {
+            lang, info, text, ..
+        } => {
+            table.raw_set("lang", lang.as_str())?;
+            table.raw_set("info", info.as_str())?;
+            table.raw_set("text", text.as_str())?;
+        }
+        Block::List { ordered, items, .. } => {
+            let list = lua.create_table_with_capacity(items.len(), 0)?;
+            list.set_metatable(Some(lua.array_metatable()))?;
+            for (index, item) in items.iter().enumerate() {
+                list.raw_set(index + 1, item.as_str())?;
+            }
+            table.raw_set("ordered", *ordered)?;
+            table.raw_set("items", list)?;
+        }
+        Block::Rule { .. } => {}
+    }
+    Ok(table)
+}
+
+/// Writes the `source` of every block of the list `value` to `writer`, in
+/// order, a section's before those of the blocks under it.
+fn write(walk: &mut Walk<'_>, value: &Value, writer: &mut Writer) -> mlua::Result<()> {
+    let list = walk.open(value)?;
+    walk.each(&list, &mut |walk, entry| {
+        let source = walk.text(&entry.field("source")?, "source")?;
+        let kind = entry.string("kind")?;
+        let kind = kind.as_ref().and_then(|kind| kind.to_str().ok());
+        let kind = kind.as_deref().unwrap_or_default();
+        writer.write(kind, &source);
+        if kind == Kind::Section.name() {
+            let blocks = entry.field("blocks")?;
+            if !blocks.is_nil() {
+                write(walk, &blocks, writer)?;
+            }
+        }
+        Ok(())
+    })?;
+    walk.close();
+    Ok(())
+}
+
+/// One block a lookup kept.
+struct Match {
+    found: Table,
+    line: Option<i64>,
+    blocks: Value,
+    list: Option<*const c_void>,
+}
+
+/// One step of a path applied to the whole tree.
+struct Search<'a> {
+    step: &'a Step,
+    starts: Option<&'a HashSet<*const c_void>>,
+    seen: HashSet<*const c_void>,
+    kept: Vec<Match>,
+}
+
+/// Finds the sections `path` names in the list `root`.
+fn sections(
+    walk: &mut Walk<'_>,
+    root: &Value,
+    path: &Path,
+) -> mlua::Result<std::result::Result<Vec<Match>, usize>> {
+    let mut starts: Option<HashSet<*const c_void>> = None;
+    let mut kept = Vec::new();
+    for (number, step) in path.steps().iter().enumerate() {
+        let mut search = Search {
+            step,
+            starts: starts.as_ref(),
+            seen: HashSet::new(),
+            kept: Vec::new(),
+        };
+        search_list(walk, root, false, true, &mut search)?;
+        kept = search.kept;
+        if let Some(n) = step.index {
+            kept = position(kept.len(), n)
+                .map(|at| kept.swap_remove(at))
+                .into_iter()
+                .collect();
+        }
+        if kept.is_empty() {
+            return Ok(Err(number + 1));
+        }
+        starts = Some(kept.iter().filter_map(|section| section.list).collect());
+    }
+    Ok(Ok(kept))
+}
+
+/// Applies one step to the list `list` and everything under it.
+fn search_list(
+    walk: &mut Walk<'_>,
+    list: &Value,
+    inside: bool,
+    root: bool,
+    search: &mut Search<'_>,
+) -> mlua::Result<*const c_void> {
+    let data = walk.open(list)?;
+    let pointer = data.to_pointer();
+    let here = search
+        .starts
+        .map_or(root, |starts| starts.contains(&pointer));
+    walk.each(&data, &mut |walk, entry| {
+        if !entry.is("kind", SECTION)? {
+            return Ok(());
+        }
+        let reachable = here || (search.step.deep && inside);
+        let kept = reachable
+            && entry.is("title", &search.step.title)?
+            && search.seen.insert(entry.found.to_pointer());
+        let slot = if kept {
+            search.kept.push(Match {
+                found: entry.found.clone(),
+                line: entry.line()?,
+                blocks: Value::Nil,
+                list: None,
+            });
+            Some(search.kept.len() - 1)
+        } else {
+            None
+        };
+        let blocks = entry.field("blocks")?;
+        if !blocks.is_nil() {
+            let list = search_list(walk, &blocks, inside || here, false, search)?;
+            if let Some(section) = slot.and_then(|slot| search.kept.get_mut(slot)) {
+                section.list = Some(list);
+                section.blocks = blocks;
+            }
+        }
+        Ok(())
+    })?;
+    walk.close();
+    Ok(pointer)
+}
+
+/// The `kind` of a section.
+const SECTION: &str = "section";
+
+/// Whether `selector` matches the block `entry`, and whether the block
+/// is a section.
+fn selects(selector: &Selector, entry: &Entry) -> mlua::Result<(bool, bool)> {
+    let kind = entry.string("kind")?;
+    let kind = kind.as_ref().and_then(|kind| kind.to_str().ok());
+    let kind = kind.as_deref().unwrap_or_default();
+    let lang = match selector {
+        Selector::Any | Selector::Kind(_) => None,
+        Selector::Fence(_) => entry.string("lang")?,
+    };
+    let lang = lang.as_ref().and_then(|lang| lang.to_str().ok());
+    Ok((selector.matches(kind, lang.as_deref()), kind == SECTION))
+}
+
+/// Finds the blocks `selector` matches among the direct members of the
+/// list `blocks`, in order.
+fn members(walk: &mut Walk<'_>, blocks: &Value, selector: &Selector) -> mlua::Result<Vec<Match>> {
+    let mut kept = Vec::new();
+    if blocks.is_nil() {
+        return Ok(kept);
+    }
+    let data = walk.open(blocks)?;
+    walk.each(&data, &mut |_, entry| {
+        let (selected, _) = selects(selector, entry)?;
+        if selected {
+            kept.push(Match {
+                found: entry.found.clone(),
+                line: entry.line()?,
+                blocks: Value::Nil,
+                list: None,
+            });
+        }
+        Ok(())
+    })?;
+    walk.close();
+    Ok(kept)
+}
+
+/// Adds to `kept` every block `selector` matches in the list `list` and
+/// under it, in file order, a section before its members.
+fn every(
+    walk: &mut Walk<'_>,
+    list: &Value,
+    selector: &Selector,
+    kept: &mut Vec<Table>,
+) -> mlua::Result<()> {
+    let data = walk.open(list)?;
+    walk.each(&data, &mut |walk, entry| {
+        let (selected, section) = selects(selector, entry)?;
+        if selected {
+            kept.push(entry.found.clone());
+        }
+        if section {
+            let blocks = entry.field("blocks")?;
+            if !blocks.is_nil() {
+                every(walk, &blocks, selector, kept)?;
+            }
+        }
+        Ok(())
+    })?;
+    walk.close();
+    Ok(())
+}
+
+/// One walk over a list of blocks, for one call of a `markdown` function.
+struct Walk<'lua> {
+    lua: &'lua Lua,
+    function: &'static str,
+    budget: WalkBudget,
+    open: Vec<*const c_void>,
+    at: Vec<usize>,
+}
+
+/// One block of a list.
+struct Entry {
+    found: Table,
+    data: Table,
+}
+
+impl Entry {
+    fn field(&self, name: &str) -> mlua::Result<Value> {
+        self.data.raw_get(name)
+    }
+
+    fn string(&self, name: &str) -> mlua::Result<Option<LuaString>> {
+        Ok(match self.field(name)? {
+            Value::String(text) => Some(text),
+            _ => None,
+        })
+    }
+
+    fn is(&self, name: &str, text: &str) -> mlua::Result<bool> {
+        Ok(self
+            .string(name)?
+            .is_some_and(|field| field.as_bytes() == text.as_bytes()))
+    }
+
+    fn line(&self) -> mlua::Result<Option<i64>> {
+        Ok(whole_i64(&self.field("line")?))
+    }
+}
+
+impl<'lua> Walk<'lua> {
+    fn new(lua: &'lua Lua, function: &'static str) -> Self {
+        Self {
+            lua,
+            function,
+            budget: WalkBudget::for_vm(lua),
+            open: Vec::new(),
+            at: Vec::new(),
+        }
+    }
+
+    fn refuse(&self, message: impl fmt::Display) -> mlua::Error {
+        author_refusal(format!("{}: {message}", self.function))
+    }
+
+    fn charge(&mut self) -> mlua::Result<()> {
+        self.budget
+            .charge_node()
+            .map_err(|_| self.refuse("blocks are too large to walk"))
+    }
+
+    fn charge_bytes(&mut self, count: usize) -> mlua::Result<()> {
+        self.budget
+            .charge_bytes(count)
+            .map_err(|_| self.refuse("blocks are too large to walk"))
+    }
+
+    fn block_name(&self) -> String {
+        let mut out = String::new();
+        for (position, index) in self.at.iter().enumerate() {
+            if position > 0 {
+                out.push('.');
+            }
+            let _ = write!(&mut out, "blocks[{index}]");
+        }
+        out
+    }
+
+    fn list_name(&self) -> String {
+        if self.at.is_empty() {
+            "blocks".to_owned()
+        } else {
+            format!("{}.blocks", self.block_name())
+        }
+    }
+
+    fn data(&self, table: &Table, name: &dyn Fn(&Self) -> String) -> mlua::Result<Table> {
+        match unseal(self.lua, table)? {
+            Unsealed::Data(data) => Ok(data),
+            Unsealed::Unreadable(label) => Err(self.refuse(format!(
+                "{} cannot be read ({label}); copy the fields you need into a plain table",
+                name(self),
+            ))),
+        }
+    }
+
+    fn open(&mut self, value: &Value) -> mlua::Result<Table> {
+        let Value::Table(table) = value else {
+            return Err(self.refuse(format!(
+                "{} must be a list of blocks, got {}",
+                self.list_name(),
+                value.type_name()
+            )));
+        };
+        let data = self.data(table, &Self::list_name)?;
+        if let Value::String(kind) = data.raw_get::<Value>("kind")? {
+            let kind = kind.to_string_lossy();
+            let got = if kind == "section" {
+                "a section; pass its blocks field".to_owned()
+            } else {
+                format!("a {kind} block")
+            };
+            return Err(self.refuse(format!(
+                "{} must be a list of blocks, got {got}",
+                self.list_name()
+            )));
+        }
+        let pointer = data.to_pointer();
+        if self.open.contains(&pointer) {
+            return Err(self.refuse(format!("{} contains itself", self.list_name())));
+        }
+        if self.open.len() >= DEPTH_LIMIT {
+            return Err(self.refuse(format!(
+                "{} is nested more than {DEPTH_LIMIT} levels deep",
+                self.list_name()
+            )));
+        }
+        self.open.push(pointer);
+        Ok(data)
+    }
+
+    fn close(&mut self) {
+        self.open.pop();
+    }
+
+    fn each(
+        &mut self,
+        list: &Table,
+        visit: &mut dyn FnMut(&mut Self, &Entry) -> mlua::Result<()>,
+    ) -> mlua::Result<()> {
+        for index in 1.. {
+            let item: Value = list.raw_get(index)?;
+            self.at.push(index);
+            let found = match item {
+                Value::Nil => {
+                    self.at.pop();
+                    break;
+                }
+                Value::Table(found) => found,
+                other => {
+                    return Err(self.refuse(format!(
+                        "{} must be a table, got {}",
+                        self.block_name(),
+                        other.type_name()
+                    )));
+                }
+            };
+            self.charge()?;
+            let data = self.data(&found, &Self::block_name)?;
+            visit(self, &Entry { found, data })?;
+            self.at.pop();
+        }
+        Ok(())
+    }
+
+    fn text(&mut self, value: &Value, field: &str) -> mlua::Result<String> {
+        let Value::String(text) = value else {
+            return Err(self.refuse(format!(
+                "{}.{field} must be a string, got {}",
+                self.block_name(),
+                value.type_name()
+            )));
+        };
+        self.charge_bytes(text.as_bytes().len())?;
+        match text.to_str() {
+            Ok(text) => Ok(text.to_owned()),
+            Err(_) => Err(self.refuse(format!("{}.{field} is not valid UTF-8", self.block_name()))),
+        }
+    }
+}
+
+/// Installs the `prompt` global over `read`, and hands the library
+/// environment what makes a library's own `prompt`.
+pub(crate) fn install_prompt_reads<R, E>(lua: &Lua, globals: &Table, read: R) -> Result<()>
+where
+    R: Fn(String, Option<LibraryKey>) -> std::result::Result<SectionRead, E>
+        + Send
+        + Sync
+        + 'static,
+    E: std::error::Error + Send + Sync + 'static,
+{
+    let read = Arc::new(read);
+    let prompt = prompt_table(lua, &read, None).map_err(error::make_lua_error)?;
+    globals
+        .raw_set("prompt", prompt)
+        .map_err(error::make_lua_error)?;
+    let prompt_from = lua
+        .create_function(move |lua, identity: String| {
+            prompt_table(lua, &read, Some(LibraryKey::new(identity)))
+        })
+        .map_err(error::make_lua_error)?;
+    crate::require::register_prompt(lua, prompt_from).map_err(error::make_lua_error)
+}
+
+/// Builds one `prompt` table over `read`.
+fn prompt_table<R, E>(lua: &Lua, read: &Arc<R>, from: Option<LibraryKey>) -> mlua::Result<Table>
+where
+    R: Fn(String, Option<LibraryKey>) -> std::result::Result<SectionRead, E>
+        + Send
+        + Sync
+        + 'static,
+    E: std::error::Error + Send + Sync + 'static,
+{
+    let section = prompt_reader(lua, read, from.clone(), "prompt.section", true)?;
+    let section_or = prompt_reader(lua, read, from, "prompt.section_or", false)?;
+    let prompt = lua.create_table()?;
+    prompt.raw_set("section", section)?;
+    prompt.raw_set("section_or", section_or)?;
+    Ok(prompt)
+}
+
+/// Builds one of the two `prompt` reads, named `function`.
+fn prompt_reader<R, E>(
+    lua: &Lua,
+    read: &Arc<R>,
+    from: Option<LibraryKey>,
+    function: &'static str,
+    strict: bool,
+) -> mlua::Result<Function>
+where
+    R: Fn(String, Option<LibraryKey>) -> std::result::Result<SectionRead, E>
+        + Send
+        + Sync
+        + 'static,
+    E: std::error::Error + Send + Sync + 'static,
+{
+    let read = Arc::clone(read);
+    lua.create_function(move |lua, (target, selector, n): (Value, Value, Value)| {
+        let path = resolve_section_target(target)?;
+        let selection = Selection::read(function, &selector, &n)?;
+        match selection.as_ref().map(|selection| &selection.selector) {
+            Some(Selector::Kind(Kind::Section)) => {
+                return Err(author_refusal(format!(
+                    "{function}: a section's own content has no subsections; name a subsection by its own path"
+                )));
+            }
+            Some(Selector::Kind(Kind::Frontmatter)) => {
+                return Err(author_refusal(format!(
+                    "{function}: a section's own content has no frontmatter"
+                )));
+            }
+            _ => {}
+        }
+        let text = match read(path.clone(), from.clone()).map_err(mlua::Error::external)? {
+            SectionRead::Found(text) => text,
+            SectionRead::Missing(error) if strict => return Err(mlua::Error::external(error)),
+            SectionRead::Missing(_) => return Ok(Value::Nil),
+        };
+        let Some(selection) = selection else {
+            return lua.create_string(text.markdown()).map(Value::String);
+        };
+        let refuse = |message: String| author_refusal(format!("{function}: {message}"));
+        let first_line = usize::try_from(text.line().get()).unwrap_or(usize::MAX);
+        let blocks = parse_body(text.markdown(), first_line);
+        let matches: Vec<&Block> = blocks
+            .iter()
+            .filter(|block| selection.selector.selects(block))
+            .collect();
+        let lines: Vec<Option<i64>> = matches
+            .iter()
+            .map(|block| i64::try_from(block.line()).ok())
+            .collect();
+        let place = format!("section `{}`", path.trim());
+        match selection.pick(&place, &lines).map_err(refuse)? {
+            Pick::Match(at) => match matches.get(at) {
+                Some(block) => block_table(lua, block).map(Value::Table),
+                None => Ok(Value::Nil),
+            },
+            Pick::Missing(message) if strict => Err(refuse(message)),
+            Pick::Missing(_) => Ok(Value::Nil),
+        }
+    })
 }

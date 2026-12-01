@@ -76,8 +76,8 @@ fn decode_yaml(yaml: &str) -> Option<Json> {
         .ok()
 }
 
-/// Root YAML seed that rejects non-mapping values on the first YAML event
-/// without materializing scalars or sequences into JSON.
+/// Root YAML seed and visitor that rejects non-mapping values on the first
+/// YAML event without materializing scalars or sequences into JSON.
 struct BoundedRoot<'a> {
     budget: &'a mut Budget,
 }
@@ -86,17 +86,11 @@ impl<'de> DeserializeSeed<'de> for BoundedRoot<'_> {
     type Value = Json;
 
     fn deserialize<D: de::Deserializer<'de>>(self, deserializer: D) -> Result<Json, D::Error> {
-        deserializer.deserialize_any(RootVisitor {
-            budget: self.budget,
-        })
+        deserializer.deserialize_any(self)
     }
 }
 
-struct RootVisitor<'a> {
-    budget: &'a mut Budget,
-}
-
-impl<'de> Visitor<'de> for RootVisitor<'_> {
+impl<'de> Visitor<'de> for BoundedRoot<'_> {
     type Value = Json;
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -104,7 +98,7 @@ impl<'de> Visitor<'de> for RootVisitor<'_> {
     }
 
     fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Json, A::Error> {
-        ValueVisitor {
+        BoundedValue {
             budget: self.budget,
             depth: 0,
         }
@@ -144,17 +138,11 @@ impl<'de> DeserializeSeed<'de> for BoundedKey<'_> {
     type Value = String;
 
     fn deserialize<D: de::Deserializer<'de>>(self, deserializer: D) -> Result<String, D::Error> {
-        deserializer.deserialize_str(KeyVisitor {
-            budget: self.budget,
-        })
+        deserializer.deserialize_str(self)
     }
 }
 
-struct KeyVisitor<'a> {
-    budget: &'a mut Budget,
-}
-
-impl Visitor<'_> for KeyVisitor<'_> {
+impl Visitor<'_> for BoundedKey<'_> {
     type Value = String;
 
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -181,19 +169,11 @@ impl<'de> DeserializeSeed<'de> for BoundedValue<'_> {
     type Value = Json;
 
     fn deserialize<D: de::Deserializer<'de>>(self, deserializer: D) -> Result<Json, D::Error> {
-        deserializer.deserialize_any(ValueVisitor {
-            budget: self.budget,
-            depth: self.depth,
-        })
+        deserializer.deserialize_any(self)
     }
 }
 
-struct ValueVisitor<'a> {
-    budget: &'a mut Budget,
-    depth: usize,
-}
-
-impl<'de> Visitor<'de> for ValueVisitor<'_> {
+impl<'de> Visitor<'de> for BoundedValue<'_> {
     type Value = Json;
 
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {

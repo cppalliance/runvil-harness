@@ -2,7 +2,7 @@
 //!
 //! `require '/path'` asks the caller's resolver for a [`Library`],
 //! loads its compiled blocks with the library's environment
-//! ([`library_env`](crate::library_env)), and runs them
+//! ([`build_env`]), and runs them
 //! in order inside the calling block's coroutine, so a library block's
 //! suspending calls are ordinary yields of that block. A block that runs
 //! off its end lets the next one run, and the first block that executes a
@@ -22,12 +22,12 @@ use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 
-use mlua::{Function, Lua, Value};
+use mlua::{Function, Lua, Table, Value};
 use runvil_types::emitter::{Emitter, LibraryLoad};
 use serde_json::Value as Json;
 
 use crate::error::{self, Error, Result};
-use crate::error_value::install_error_value;
+use crate::error_value::lua_error_table;
 use crate::hardening::set_global_function;
 use crate::program::{LuaProgram, ran_off_marker};
 use crate::prose::ProseState;
@@ -43,33 +43,74 @@ const REQUIRE_SOURCE: &str = include_str!("__impl_require.lua");
 static REQUIRE_PROGRAM: LazyLock<Result<LuaProgram>> =
     LazyLock::new(|| LuaProgram::compile_internal(REQUIRE_SOURCE, REQUIRE_CHUNK_NAME));
 
+/// The registry key of what makes a library's `call` and `tasks`.
+const SHIMS_REGISTRY: &str = "runvil.library_env.shims";
+
+/// The registry key of the function that makes a library's `prompt` table
+/// from the library's identity.
+const PROMPT_REGISTRY: &str = "runvil.library_env.prompt";
+
 /// The loads under way on one VM, outermost first: each library's path
 /// from the top, which its reports name.
 type Loading = Arc<Mutex<Vec<String>>>;
 
-/// The section VM's state `require` works on.
-pub(crate) struct VmShare<'a> {
-    /// The counter `jump` reads, stepped while a library loads.
-    pub(crate) depth: &'a Arc<AtomicU32>,
-    /// The live `sys` mirror a library block's `prose` renders from.
-    pub(crate) sys_live: &'a Arc<Mutex<Json>>,
-    /// Every library block's program loaded into the VM, which a block
-    /// failure maps through.
-    pub(crate) programs: &'a Arc<Mutex<Vec<LuaProgram>>>,
+/// Keeps what makes a library's `call` and `tasks`.
+pub(crate) fn register_shims(
+    lua: &Lua,
+    call_from: Function,
+    spawn_from: Function,
+    fanout_from: Function,
+    tasks: &Table,
+) -> mlua::Result<()> {
+    let shims = lua.create_table()?;
+    shims.raw_set("call_from", call_from)?;
+    shims.raw_set("spawn_from", spawn_from)?;
+    shims.raw_set("fanout_from", fanout_from)?;
+    shims.raw_set("tasks", tasks)?;
+    lua.set_named_registry_value(SHIMS_REGISTRY, shims)
+}
+
+/// Keeps `prompt_from`, which takes a library's identity and returns the
+/// `prompt` table whose reads start at that library.
+pub(crate) fn register_prompt(lua: &Lua, prompt_from: Function) -> mlua::Result<()> {
+    lua.set_named_registry_value(PROMPT_REGISTRY, prompt_from)
+}
+
+/// Builds the environment the blocks of the library under `key` load with.
+pub(crate) fn build_env(lua: &Lua, key: &LibraryKey) -> mlua::Result<Table> {
+    let identity = key.identity();
+    let env = lua.create_table()?;
+    if let Value::Table(shims) = lua.named_registry_value::<Value>(SHIMS_REGISTRY)? {
+        let make = |name: &str| -> mlua::Result<Function> {
+            shims.raw_get::<Function>(name)?.call(identity)
+        };
+        env.raw_set("call", make("call_from")?)?;
+        let shared = shims.raw_get::<Table>("tasks")?;
+        let tasks = lua.create_table()?;
+        for pair in shared.pairs::<Value, Value>() {
+            let (name, value) = pair?;
+            tasks.raw_set(name, value)?;
+        }
+        tasks.raw_set("spawn", make("spawn_from")?)?;
+        tasks.raw_set("fanout", make("fanout_from")?)?;
+        env.raw_set("tasks", tasks)?;
+    }
+    if let Value::Function(prompt_from) = lua.named_registry_value::<Value>(PROMPT_REGISTRY)? {
+        env.raw_set("prompt", prompt_from.call::<Table>(identity)?)?;
+    }
+    let globals = lua.globals();
+    let meta = lua.create_table()?;
+    meta.raw_set("__index", &globals)?;
+    meta.raw_set("__newindex", &globals)?;
+    meta.raw_set("__metatable", "a library's environment is guarded")?;
+    env.set_metatable(Some(meta))?;
+    Ok(env)
 }
 
 /// Installs `require` as a global over `resolver` and `loader`, rendering each
 /// library block's `prose` template through `render` with the prompt line it
 /// starts on, reporting each first load through a clone of `emitter` under
-/// `section`, and working on `vm`.
-///
-/// `resolver` maps a path to its `(LibraryKey, canonical_path)` on every
-/// `require` call without cloning block data; `loader` builds the [`Library`]
-/// only on a cache miss when the library is actually loaded.
-///
-/// # Errors
-/// Returns a `LuaRuntime` failure if the loader chunk or its helpers cannot be
-/// built or installed.
+/// `section`.
 pub(crate) fn install<R, L, E, P>(
     lua: &Lua,
     resolver: R,
@@ -77,7 +118,9 @@ pub(crate) fn install<R, L, E, P>(
     render: P,
     emitter: &Emitter,
     section: &str,
-    vm: &VmShare<'_>,
+    depth: &Arc<AtomicU32>,
+    sys_live: &Arc<Mutex<Json>>,
+    programs: &Arc<Mutex<Vec<LuaProgram>>>,
 ) -> Result<()>
 where
     R: Fn(String) -> std::result::Result<(LibraryKey, String), E> + Send + Sync + 'static,
@@ -86,11 +129,115 @@ where
     P: Fn(&str, Option<NonZeroU32>, ProseState<'_>) -> mlua::Result<String> + Send + Sync + 'static,
 {
     let loading = Loading::default();
-    let resolve = resolve_capture(lua, resolver)?;
-    let begin_load = begin_load_capture(lua, loader, &loading, vm, emitter, section)?;
-    let end_load = end_load_capture(lua, &loading, vm.depth, emitter, section)?;
-    let (swap_prose, restore_prose) = prose_captures(lua, render, vm.sys_live)?;
-    let error_value = install_error_value(lua).map_err(error::make_lua_error)?;
+    let resolve = lua
+        .create_function(move |_, path: Value| {
+            let path = match path {
+                Value::String(path) => path.to_str()?.to_owned(),
+                other => {
+                    return Err(mlua::Error::external(format!(
+                        "require takes a section path such as '/helpers', got {}",
+                        other.type_name()
+                    )));
+                }
+            };
+            let (key, library_path) = resolver(path).map_err(mlua::Error::external)?;
+            Ok((key.into_identity(), library_path))
+        })
+        .map_err(error::make_lua_error)?;
+
+    let begin_loading = Arc::clone(&loading);
+    let begin_depth = Arc::clone(depth);
+    let begin_programs = Arc::clone(programs);
+    let begin_emitter = emitter.clone();
+    let begin_section = section.to_owned();
+    let begin_load = lua
+        .create_function(move |lua, identity: String| {
+            let key = LibraryKey::new(identity);
+            let library = loader(&key).map_err(mlua::Error::external)?;
+            begin_emitter.library_load(&begin_section, &library.path, LibraryLoad::Started);
+            let blocks = build_env(lua, &library.key)
+                .map_err(error::make_lua_error)
+                .and_then(|env| {
+                    library
+                        .blocks
+                        .iter()
+                        .map(|block| block.program.load_in(lua, env.clone()))
+                        .collect::<Result<Vec<Function>>>()
+                });
+            let blocks = match blocks {
+                Ok(blocks) => blocks,
+                Err(error) => {
+                    begin_emitter.library_load(&begin_section, &library.path, LibraryLoad::Failed);
+                    return Err(mlua::Error::external(error));
+                }
+            };
+            let mut programs = lock(&begin_programs, "loaded library programs")?;
+            let mut templates = Vec::with_capacity(library.blocks.len());
+            let mut lines = Vec::with_capacity(library.blocks.len());
+            for block in library.blocks {
+                templates.push(block.prose);
+                lines.push(block.line.map(NonZeroU32::get));
+                if !programs.contains(&block.program) {
+                    programs.push(block.program);
+                }
+            }
+            drop(programs);
+            let mut loading = match lock(&begin_loading, "library-load state") {
+                Ok(loading) => loading,
+                Err(error) => {
+                    begin_emitter.library_load(&begin_section, &library.path, LibraryLoad::Failed);
+                    return Err(error);
+                }
+            };
+            loading.push(library.path);
+            begin_depth.fetch_add(1, Ordering::Relaxed);
+            Ok((blocks, templates, lines))
+        })
+        .map_err(error::make_lua_error)?;
+
+    let end_loading = Arc::clone(&loading);
+    let end_depth = Arc::clone(depth);
+    let end_emitter = emitter.clone();
+    let end_section = section.to_owned();
+    let end_load = lua
+        .create_function(move |_, finished: bool| {
+            let Some(path) = lock(&end_loading, "library-load state")?.pop() else {
+                return Err(mlua::Error::external(error::make_internal_error(
+                    "require ended a library load that never began",
+                )));
+            };
+            end_depth.fetch_sub(1, Ordering::Relaxed);
+            let phase = if finished {
+                LibraryLoad::Succeeded
+            } else {
+                LibraryLoad::Failed
+            };
+            end_emitter.library_load(&end_section, &path, phase);
+            Ok(())
+        })
+        .map_err(error::make_lua_error)?;
+
+    let render = Arc::new(render);
+    let sys_live = Arc::clone(sys_live);
+    let swap_prose = lua
+        .create_function(move |lua, (template, line): (String, Option<u32>)| {
+            let render = Arc::clone(&render);
+            let line = line.and_then(NonZeroU32::new);
+            crate::prose::swap(lua, &sys_live, move |state| render(&template, line, state))
+                .map_err(mlua::Error::external)
+        })
+        .map_err(error::make_lua_error)?;
+    let restore_prose = lua
+        .create_function(|lua, saved: Value| {
+            crate::prose::restore(lua, saved).map_err(mlua::Error::external)
+        })
+        .map_err(error::make_lua_error)?;
+
+    let error_value = lua
+        .create_function(|lua, message: mlua::LuaString| {
+            lua_error_table(lua, &message.to_string_lossy())
+        })
+        .map_err(error::make_lua_error)?;
     let require: Function = REQUIRE_PROGRAM
         .as_ref()
         .map_err(Error::clone)?
@@ -106,161 +253,6 @@ where
         ))
         .map_err(error::make_lua_error)?;
     set_global_function(lua, "require", &require).map_err(error::make_lua_error)
-}
-
-/// Builds `resolve(path)`: resolves `path` to its library identity and
-/// canonical path from the top without cloning the library's blocks.
-fn resolve_capture<R, E>(lua: &Lua, resolver: R) -> Result<Function>
-where
-    R: Fn(String) -> std::result::Result<(LibraryKey, String), E> + Send + Sync + 'static,
-    E: std::error::Error + Send + Sync + 'static,
-{
-    lua.create_function(move |_, path: Value| {
-        let path = match path {
-            Value::String(path) => path.to_str()?.to_owned(),
-            other => {
-                return Err(mlua::Error::external(format!(
-                    "require takes a section path such as '/helpers', got {}",
-                    other.type_name()
-                )));
-            }
-        };
-        let (key, library_path) = resolver(path).map_err(mlua::Error::external)?;
-        Ok((key.into_identity(), library_path))
-    })
-    .map_err(error::make_lua_error)
-}
-
-/// Builds `begin_load(identity)`: calls `loader` on a cache miss, reports the
-/// load's start, loads the library's blocks, keeps their programs on the VM,
-/// and marks the library as the one loading, returning the blocks, their
-/// prose templates, and the prompt lines the templates start on, in order. A
-/// block that fails to load reports the load as failed and leaves nothing
-/// marked.
-fn begin_load_capture<L, E>(
-    lua: &Lua,
-    loader: L,
-    loading: &Loading,
-    vm: &VmShare<'_>,
-    emitter: &Emitter,
-    section: &str,
-) -> Result<Function>
-where
-    L: Fn(&LibraryKey) -> std::result::Result<Library, E> + Send + Sync + 'static,
-    E: std::error::Error + Send + Sync + 'static,
-{
-    let loading = Arc::clone(loading);
-    let depth = Arc::clone(vm.depth);
-    let programs = Arc::clone(vm.programs);
-    let emitter = emitter.clone();
-    let section = section.to_owned();
-    lua.create_function(move |lua, identity: String| {
-        let key = LibraryKey::new(identity);
-        let library = loader(&key).map_err(mlua::Error::external)?;
-        emitter.library_load(&section, &library.path, LibraryLoad::Started);
-        // Every block loads with the library's environment, so the block
-        // and each function it defines resolve a relative section path
-        // from the library's own section.
-        let blocks = crate::library_env::build(lua, &library.key)
-            .map_err(error::make_lua_error)
-            .and_then(|env| {
-                library
-                    .blocks
-                    .iter()
-                    .map(|block| block.program.load_in(lua, env.clone()))
-                    .collect::<Result<Vec<Function>>>()
-            });
-        let blocks = match blocks {
-            Ok(blocks) => blocks,
-            Err(error) => {
-                emitter.library_load(&section, &library.path, LibraryLoad::Failed);
-                return Err(mlua::Error::external(error));
-            }
-        };
-        let mut programs = lock(&programs, "loaded library programs")?;
-        let mut templates = Vec::with_capacity(library.blocks.len());
-        let mut lines = Vec::with_capacity(library.blocks.len());
-        for block in library.blocks {
-            templates.push(block.prose);
-            lines.push(block.line.map(NonZeroU32::get));
-            if !programs.contains(&block.program) {
-                programs.push(block.program);
-            }
-        }
-        drop(programs);
-        let mut loading = match lock(&loading, "library-load state") {
-            Ok(loading) => loading,
-            Err(error) => {
-                emitter.library_load(&section, &library.path, LibraryLoad::Failed);
-                return Err(error);
-            }
-        };
-        loading.push(library.path);
-        depth.fetch_add(1, Ordering::Relaxed);
-        Ok((blocks, templates, lines))
-    })
-    .map_err(error::make_lua_error)
-}
-
-/// Builds `swap_prose(template, line)`, which installs a library block's
-/// own lazy `prose` over `template`, starting on prompt `line` when one is
-/// given, rendered through `render`, and returns the read it replaced, and
-/// `restore_prose(saved)`, which puts that read back.
-fn prose_captures<P>(
-    lua: &Lua,
-    render: P,
-    sys_live: &Arc<Mutex<Json>>,
-) -> Result<(Function, Function)>
-where
-    P: Fn(&str, Option<NonZeroU32>, ProseState<'_>) -> mlua::Result<String> + Send + Sync + 'static,
-{
-    let render = Arc::new(render);
-    let sys_live = Arc::clone(sys_live);
-    let swap = lua
-        .create_function(move |lua, (template, line): (String, Option<u32>)| {
-            let render = Arc::clone(&render);
-            let line = line.and_then(NonZeroU32::new);
-            crate::prose::swap(lua, &sys_live, move |state| render(&template, line, state))
-                .map_err(mlua::Error::external)
-        })
-        .map_err(error::make_lua_error)?;
-    let restore = lua
-        .create_function(|lua, saved: Value| {
-            crate::prose::restore(lua, saved).map_err(mlua::Error::external)
-        })
-        .map_err(error::make_lua_error)?;
-    Ok((swap, restore))
-}
-
-/// Builds `end_load(finished)`: takes back the innermost load's mark and
-/// reports it as succeeded or failed.
-fn end_load_capture(
-    lua: &Lua,
-    loading: &Loading,
-    depth: &Arc<AtomicU32>,
-    emitter: &Emitter,
-    section: &str,
-) -> Result<Function> {
-    let loading = Arc::clone(loading);
-    let depth = Arc::clone(depth);
-    let emitter = emitter.clone();
-    let section = section.to_owned();
-    lua.create_function(move |_, finished: bool| {
-        let Some(path) = lock(&loading, "library-load state")?.pop() else {
-            return Err(mlua::Error::external(error::make_internal_error(
-                "require ended a library load that never began",
-            )));
-        };
-        depth.fetch_sub(1, Ordering::Relaxed);
-        let phase = if finished {
-            LibraryLoad::Succeeded
-        } else {
-            LibraryLoad::Failed
-        };
-        emitter.library_load(&section, &path, phase);
-        Ok(())
-    })
-    .map_err(error::make_lua_error)
 }
 
 /// Locks one of `require`'s shared slots, `what`, mapping a poisoned lock

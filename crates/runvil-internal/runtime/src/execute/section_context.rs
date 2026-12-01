@@ -1,4 +1,6 @@
-//! The per-section frame: one section entry's owned state within a run.
+//! The per-section frame: one section entry's owned state within a run,
+//! including its Lua VM setup from Engine injection through the `require`
+//! install.
 //!
 //! [`SectionContext`] is born at a section entry and dies at its teardown.
 //! It owns the section VM plus the state the block walk reads and writes -
@@ -20,21 +22,22 @@ use std::fmt::Write as _;
 use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex};
 
+use runvil_lua::{
+    Library, LibraryKey, ProseState, ScriptReport, SectionRead, SectionVm, ToolCallCounts,
+    Uninjected, install_preludes,
+};
+use runvil_model_client::model::ModelBinding;
+use runvil_prompt::BodyText;
+use runvil_types::emitter::Emitter;
 use runvil_types::event_lifecycle;
 use runvil_types::ids::TaskId;
+use runvil_types::packs::Prelude;
 use runvil_types::tools::ToolId;
 
-use crate::lua::{
-    Library, LibraryKey, ProseState, ScriptReport, SectionVm, ToolCallCounts, Uninjected,
-};
-use crate::model::ModelBinding;
-use crate::prompt::{BodyText, Prompt};
-use crate::section_pos::SectionPos;
-use crate::{Result, error, subst};
+use crate::section_path::{self, SectionPos};
+use crate::{Error, Result, error, subst};
 
 use super::context::{ChainState, ReportingHandles};
-use super::section_vm::{self, VmSeed};
-use super::walk_target;
 
 /// The seeds a spawned task chain's first section entry receives beyond the
 /// shared Engine values: `tasks.spawn`'s `opts.item` (installed as the
@@ -157,9 +160,8 @@ pub(super) struct SectionContext {
 impl SectionContext {
     /// Constructs the frame for one section entry and runs its setup:
     /// the section's `sys`, the section-started observation, VM
-    /// construction and limits, and the VM setup
-    /// ([`section_vm::setup_section_vm`]), with the `prompt` reads of the
-    /// section's own code resolved from the section.
+    /// construction and limits, and the VM setup, with the `prompt` reads of
+    /// the section's own code resolved from the section.
     ///
     /// `pos` is the section's place in the caller's walk. Each `prompt`
     /// read resolves its path against the shared prompt: a relative path
@@ -175,8 +177,7 @@ impl SectionContext {
     ///
     /// # Errors
     /// Returns an `Internal` failure when `pos` is past its slice, and
-    /// otherwise the failure of whichever step failed (see [`section_vm`]
-    /// for which failures tear the VM down).
+    /// otherwise the failure of whichever step failed.
     pub(crate) fn new(
         ctx: &ChainState,
         selection: &Arc<Mutex<Option<ModelBinding>>>,
@@ -191,40 +192,57 @@ impl SectionContext {
         })?;
         ctx.emitter()
             .report(section.name(), event_lifecycle::SECTION_STARTED);
-        let vm = limited_vm(ctx, section.name(), &section_id)?;
-        let mut sys = ctx.section_sys(section_id, task_id, section.name());
-        // A spawned chain's `sys.index` is the spawn's own value, verbatim;
-        // absent otherwise, so any other entry reading `sys.index` raises
-        // the sealed-sys unknown-field error.
-        sys.index = seed.index;
+        let vm = SectionVm::new_for_section(
+            ctx.nonce(),
+            ctx.tool_set(),
+            ctx.model_set(),
+            ctx.emitter(),
+            section.name(),
+        )?;
+        vm.set_cancel(ctx.cancel().clone());
+        vm.seed_random(ctx.lua_random().entry_seed(&section_id))?;
+        vm.apply_lua_limits(ctx.limits().lua_memory_bytes.get())?;
+        let sys = SectionSys {
+            when: Arc::clone(ctx.when()),
+            id: section_id,
+            taskid: task_id.clone(),
+            section_name: section.name().to_owned(),
+            section_count: ctx.section_count(),
+            index: seed.index,
+            model: None,
+        };
         let item = seed.item.map(Arc::new);
-        let resolve = library_resolver(Arc::clone(ctx.prompt()));
-        let load = library_loader(Arc::clone(ctx.prompt()));
-        let render = prose_renderer(ctx, item.clone());
-        // The `prompt` reads resolve from the section, or from the library
-        // whose code makes the read; the suspending calls (`call`,
-        // `tasks.fanout`, `models.infer`) are the yield shims the setup
-        // installs.
-        let prompt = Arc::clone(ctx.prompt());
-        let pos = pos.clone();
+        let prompt_for_resolve = Arc::clone(ctx.prompt());
+        let resolve =
+            move |path: String| section_path::resolve_library_key(&prompt_for_resolve, &path);
+        let prompt_for_load = Arc::clone(ctx.prompt());
+        let load = move |key: &LibraryKey| section_path::load_library(&prompt_for_load, key);
+        let render = prose_renderer(ctx, item.as_ref());
+        let prompt_for_read = Arc::clone(ctx.prompt());
+        let pos_for_read = pos.clone();
         let read = move |path: String, from: Option<LibraryKey>| {
-            walk_target::read_section(&path, &prompt, &pos, from.as_ref())
+            section_path::read_section(&path, &prompt_for_read, &pos_for_read, from.as_ref())
         };
         let sys_json = sys.to_json();
-        let setup = ctx.vm_setup(
+        let vm = setup_section_vm(
+            vm,
+            ctx.args(),
             &sys_json,
-            VmSeed {
-                var: Some(var),
-                item: item.as_deref(),
-            },
+            Some(var),
+            item.as_deref(),
             selection,
+            ctx.emitter(),
             section.name(),
-        );
-        // Setup runs on the bare VM and tears it down itself on failure:
-        // the frame does not exist yet, so its `Drop` cannot own this path.
-        let vm = section_vm::setup_section_vm(vm, &setup, read, resolve, load, render)?;
-        // The live frame: not yet completed, with no tool-call counts and
-        // no open adhoc call.
+            ctx.prompt().file(),
+            ctx.max_tool_iterations(),
+            ctx.preludes(),
+            #[cfg(test)]
+            ctx.raw_shims(),
+            read,
+            resolve,
+            load,
+            render,
+        )?;
         Ok(Self {
             vm: Some(vm),
             completed: false,
@@ -286,7 +304,7 @@ impl SectionContext {
         ctx: &ChainState,
         pending: Option<(BodyText, NonZeroU32)>,
     ) -> Result<()> {
-        let render = prose_renderer(ctx, self.item.clone());
+        let render = prose_renderer(ctx, self.item.as_ref());
         self.vm().install_lazy_prose(move |state: ProseState<'_>| {
             let (template, line) = pending
                 .as_ref()
@@ -371,6 +389,66 @@ impl SectionContext {
     }
 }
 
+/// Runs one section VM's setup sequence against a constructed, limited VM.
+///
+/// # Errors
+/// Returns the [`Error`] of whichever step failed, after tearing the VM
+/// down under `section_name`.
+pub(crate) fn setup_section_vm<R, K, L, P>(
+    vm: SectionVm<Uninjected>,
+    args: &serde_json::Value,
+    sys: &serde_json::Value,
+    var: Option<&serde_json::Value>,
+    item: Option<&serde_json::Value>,
+    selection: &Arc<Mutex<Option<ModelBinding>>>,
+    emitter: &Emitter,
+    section_name: &str,
+    file: &str,
+    max_tool_iterations: usize,
+    preludes: &[Prelude],
+    #[cfg(test)] raw_shims: bool,
+    read: R,
+    resolve: K,
+    load: L,
+    render: P,
+) -> Result<SectionVm>
+where
+    R: Fn(String, Option<LibraryKey>) -> std::result::Result<SectionRead, Error>
+        + Send
+        + Sync
+        + 'static,
+    K: Fn(String) -> std::result::Result<(LibraryKey, String), Error> + Send + Sync + 'static,
+    L: Fn(&LibraryKey) -> std::result::Result<Library, Error> + Send + Sync + 'static,
+    P: Fn(&str, Option<NonZeroU32>, ProseState<'_>) -> mlua::Result<String> + Send + Sync + 'static,
+{
+    vm.set_prompt_file(file);
+    let mut vm = vm
+        .inject_values(args, sys, var, selection)
+        .map_err(|failure| failure.teardown(emitter, section_name))?;
+    let installed: Result<()> = (|| {
+        vm.install_engine_globals(emitter, section_name)?;
+        if let Some(item) = item {
+            vm.set_global_json("item", item)?;
+        }
+        vm.install_control_globals(read)?;
+        vm.install_coro_shims(max_tool_iterations)?;
+        install_preludes(vm.lua(), preludes)?;
+        vm.install_require(resolve, load, render, emitter, section_name)?;
+        #[cfg(test)]
+        if raw_shims {
+            runvil_lua::test_support::install_model_tool_call_shim(vm.lua())?;
+        }
+        Ok(())
+    })();
+    match installed {
+        Ok(()) => Ok(vm),
+        Err(error) => {
+            vm.teardown(emitter, section_name);
+            Err(error)
+        }
+    }
+}
+
 /// The live VM a frame's slot holds: `Some` from construction until the
 /// frame's own [`Drop`] takes it for the teardown boundary, which is the
 /// only place the slot clears. Every accessor reads the slot through here,
@@ -383,49 +461,6 @@ fn live_vm(vm: Option<&SectionVm>) -> &SectionVm {
     vm.expect("a live frame holds its VM until drop")
 }
 
-/// The resolver behind a frame's `require`: each path resolves from the
-/// top of `prompt` to its library key and canonical path without cloning
-/// block data.
-fn library_resolver(
-    prompt: Arc<Prompt>,
-) -> impl Fn(String) -> Result<(LibraryKey, String)> + Send + Sync + 'static {
-    move |path: String| walk_target::resolve_library_key(&prompt, &path)
-}
-
-/// The loader behind a frame's `require`: builds the [`Library`] for a key
-/// only on a cache miss.
-fn library_loader(
-    prompt: Arc<Prompt>,
-) -> impl Fn(&LibraryKey) -> Result<Library> + Send + Sync + 'static {
-    move |key: &LibraryKey| walk_target::load_library(&prompt, key)
-}
-
-/// Builds the section VM for `name` over the sets of the chain's prompt,
-/// with the run's cancel flag and Lua limits applied, and its `math.random`
-/// generator seeded for `entry_id`, the section entry's id.
-///
-/// # Errors
-/// Returns the failure of the VM construction, the seeding, or the limits
-/// install.
-fn limited_vm(ctx: &ChainState, name: &str, entry_id: &str) -> Result<SectionVm<Uninjected>> {
-    let vm = SectionVm::new_for_section(
-        ctx.nonce(),
-        ctx.tool_set(),
-        ctx.model_set(),
-        ctx.emitter(),
-        name,
-    )?;
-    // The run's cancel flag reaches every block coroutine's hook.
-    vm.set_cancel(ctx.cancel().clone());
-    // Before the Pack preludes and every block, so no Lua the VM runs
-    // draws from the fixed seed it was built with.
-    vm.seed_random(ctx.lua_random().entry_seed(entry_id))?;
-    // A limits failure propagates bare: no teardown runs here, so no
-    // LUA_TEARDOWN_* observation fires on this path.
-    vm.apply_lua_limits(ctx.limits().lua_memory_bytes.get())?;
-    Ok(vm)
-}
-
 /// The `{{ }}` renderer for one frame's prose templates, its own blocks'
 /// and the libraries `require` loads alike: each render substitutes from
 /// the chain's `args`, shared with the chain rather than copied,
@@ -434,34 +469,29 @@ fn limited_vm(ctx: &ChainState, name: &str, entry_id: &str) -> Result<SectionVm<
 /// the template starts on.
 fn prose_renderer(
     ctx: &ChainState,
-    item: Option<Arc<serde_json::Value>>,
+    item: Option<&Arc<serde_json::Value>>,
 ) -> impl Fn(&str, Option<NonZeroU32>, ProseState<'_>) -> mlua::Result<String> + Send + Sync + 'static
 {
     let args = Arc::clone(ctx.args());
     let prompt = Arc::clone(ctx.prompt());
+    let item = item.map(Arc::clone);
     move |template: &str, line: Option<NonZeroU32>, state: ProseState<'_>| -> mlua::Result<String> {
-        let sources = subst::Sources {
-            args: &args,
-            item: item.as_deref(),
-            var: &state.var,
-            sys: &state.sys,
-            globals: state.globals,
-            file: prompt.file(),
+        subst::substitute(
+            template,
+            &args,
+            item.as_deref(),
+            &state.var,
+            state.sys,
+            state.globals,
+            prompt.file(),
             line,
-        };
-        subst::substitute(template, &sources).map_err(mlua::Error::external)
+        )
+        .map_err(mlua::Error::external)
     }
 }
 
 /// Installs what a section's first tool call fixes: the counts behind
 /// `tools.stats` and the current model (`sys.model`).
-///
-/// The counts install backs the Lua `tools.stats` table, seeded with
-/// `ids`, and the model read takes the section's current model and
-/// sets `sys.model` to its name. The caller stores the
-/// returned counts, so its slot is set only once every step has
-/// succeeded, and a failed install runs again on the section's next tool
-/// call. `sys` changes only once the VM's re-seal succeeds.
 ///
 /// # Errors
 /// Returns the failure of the counts install, the model resolution, or

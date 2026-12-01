@@ -1,15 +1,154 @@
-//! Walks a prompt body's markdown headings and builds its [`Section`] tree.
+//! Walks a prompt body's markdown headings, tracks source positions, and builds
+//! its [`Section`] tree.
 
+use std::num::NonZeroU32;
 use std::ops::Range;
 use std::sync::Arc;
 
-use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
-use runvil_types::error::{Error, ErrorCode};
+use pulldown_cmark::{CodeBlockKind, CowStr, Event, Options, Parser, Tag, TagEnd};
+use runvil_types::error::ErrorCode;
 
-use crate::fence::{self, RawBlock};
-use crate::position::{body_text, file_line_of, line_add, newlines_before, nz_source_line};
-use crate::{Block, Result, Section, error};
-use runvil_lua::LuaProgram;
+use crate::{Block, BodyText, Result, Section, error, fence};
+
+/// Wraps a computed 1-based source line for the Lua compiler.
+///
+/// Line numbers computed during parsing are always at least 1, so a zero means
+/// a broken source-position invariant.
+pub(crate) fn nz_source_line(line: u32) -> Result<NonZeroU32> {
+    NonZeroU32::new(line)
+        .ok_or_else(|| error::make_internal_error("parser: computed 1-based source line was zero"))
+}
+
+/// Adds two line components, at most one of them 1-based, with overflow
+/// checking.
+pub(crate) fn line_add(a: u32, b: u32) -> Result<u32> {
+    a.checked_add(b)
+        .ok_or_else(|| error::make_internal_error("parser: source line arithmetic overflowed"))
+}
+
+/// Counts the number of `\n` characters in `text[..byte_offset]`.
+pub(crate) fn newlines_before(text: &str, byte_offset: usize) -> Result<u32> {
+    let prefix = text
+        .get(..byte_offset)
+        .ok_or_else(|| error::make_internal_error("parser: source byte offset invariant broken"))?;
+    u32::try_from(prefix.matches('\n').count())
+        .map_err(|_| error::make_internal_error("parser: newline count exceeded u32 range"))
+}
+
+/// Shared context and single-pass CommonMark index for a prompt body.
+pub(crate) struct PromptBody<'a> {
+    pub(crate) shared: &'a Arc<str>,
+    pub(crate) frontmatter_lines: u32,
+    pub(crate) file: &'a str,
+    pub(crate) lua_openings: Vec<usize>,
+    pub(crate) rules: Vec<Range<usize>>,
+}
+
+impl<'a> PromptBody<'a> {
+    /// Scans `shared` in one CommonMark pass, validates the strict Lua fence
+    /// rules over the whole body before any Lua compiles, and returns the
+    /// body context alongside the top-level headings.
+    pub(crate) fn scan(
+        shared: &'a Arc<str>,
+        frontmatter_lines: u32,
+        file: &'a str,
+    ) -> Result<(Self, Vec<Heading<'a>>)> {
+        let body: &str = shared;
+        let mut headings: Vec<Heading<'a>> = Vec::new();
+        let mut current: Option<(u8, Range<usize>, String)> = None;
+        let mut container_depth: usize = 0;
+        let mut fence_extents: Vec<(Range<usize>, CowStr<'a>)> = Vec::new();
+        let mut lua_openings: Vec<usize> = Vec::new();
+        let mut rules: Vec<Range<usize>> = Vec::new();
+
+        for (event, range) in Parser::new_ext(body, Options::empty()).into_offset_iter() {
+            match event {
+                Event::Start(Tag::BlockQuote(_) | Tag::Item) => container_depth += 1,
+                Event::End(TagEnd::BlockQuote(_) | TagEnd::Item) => {
+                    container_depth = container_depth.saturating_sub(1);
+                }
+                Event::Start(Tag::Heading { level, .. }) if container_depth == 0 => {
+                    if let Some(prev) = headings.last_mut() {
+                        prev.content = &body[prev.span.end..range.start];
+                    }
+                    current = Some((level as u8, range, String::new()));
+                }
+                Event::End(TagEnd::Heading(_)) => {
+                    if let Some((level, span, title)) = current.take() {
+                        let content_body_line = line_add(newlines_before(body, span.end)?, 1)?;
+                        let body_line = line_add(newlines_before(body, span.start)?, 1)?;
+                        headings.push(Heading {
+                            level,
+                            title: title.trim().to_owned(),
+                            content: "",
+                            content_body_line,
+                            body_line,
+                            span,
+                        });
+                    }
+                }
+                Event::Text(t) | Event::Code(t) => {
+                    if let Some((_, _, ref mut title)) = current {
+                        title.push_str(&t);
+                    }
+                }
+                Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(label))) => {
+                    let line_start = body[..range.start]
+                        .rfind('\n')
+                        .map_or(0, |newline| newline + 1);
+                    let extent = line_start..range.end;
+                    if body[extent.start..].lines().next() == Some("```lua") {
+                        lua_openings.push(extent.start);
+                    }
+                    fence_extents.push((extent, label));
+                }
+                Event::Rule => rules.push(range),
+                _ => {}
+            }
+        }
+        if let Some(last) = headings.last_mut() {
+            last.content = &body[last.span.end..body.len()];
+        }
+        if let Some(violation) =
+            fence::first_fence_violation(body, frontmatter_lines, &fence_extents)
+        {
+            return Err(violation);
+        }
+        Ok((
+            Self {
+                shared,
+                frontmatter_lines,
+                file,
+                lua_openings,
+                rules,
+            },
+            headings,
+        ))
+    }
+
+    /// Locates `part` inside `shared`, the text it was sliced from.
+    pub(crate) fn body_text(&self, part: &str) -> Result<BodyText> {
+        BodyText::within(self.shared, part).ok_or_else(|| {
+            error::make_internal_error("parser: section text is not a slice of the prompt body")
+        })
+    }
+
+    /// The 1-based file line that `part`, a slice of `shared`, starts on.
+    pub(crate) fn file_line_of(&self, part: &str) -> Result<NonZeroU32> {
+        let body: &str = self.shared;
+        let start = part
+            .as_ptr()
+            .addr()
+            .checked_sub(body.as_ptr().addr())
+            .ok_or_else(|| {
+                error::make_internal_error("parser: section text is not a slice of the prompt body")
+            })?;
+        nz_source_line(line_add(
+            line_add(self.frontmatter_lines, newlines_before(body, start)?)?,
+            1,
+        )?)
+    }
+}
 
 /// A heading with its title and the prose/Lua that follows it (before the next
 /// heading of any level).
@@ -27,72 +166,6 @@ pub(crate) struct Heading<'a> {
     span: Range<usize>,
 }
 
-/// Walks the markdown body and collects every heading with the content that
-/// follows it, up to the next heading of any level.
-///
-/// A heading inside a block quote or list item is not a section boundary; its
-/// text stays in the enclosing heading's content.
-pub(crate) fn collect_headings(body: &str) -> Result<Vec<Heading<'_>>> {
-    // First pass: find each heading's level, title, and source byte range.
-    struct Raw {
-        level: u8,
-        title: String,
-        range: Range<usize>,
-    }
-    let mut raws: Vec<Raw> = Vec::new();
-    let mut current: Option<(u8, Range<usize>, String)> = None;
-    let mut container_depth: usize = 0;
-
-    for (event, range) in Parser::new_ext(body, Options::empty()).into_offset_iter() {
-        match event {
-            Event::Start(Tag::BlockQuote(_) | Tag::Item) => container_depth += 1,
-            Event::End(TagEnd::BlockQuote(_) | TagEnd::Item) => {
-                container_depth = container_depth.saturating_sub(1);
-            }
-            Event::Start(Tag::Heading { level, .. }) if container_depth == 0 => {
-                current = Some((level as u8, range.clone(), String::new()));
-            }
-            Event::End(TagEnd::Heading(_)) => {
-                if let Some((level, range, title)) = current.take() {
-                    raws.push(Raw {
-                        level,
-                        title: title.trim().to_string(),
-                        range,
-                    });
-                }
-            }
-            Event::Text(t) | Event::Code(t) => {
-                if let Some((_, _, ref mut title)) = current {
-                    title.push_str(&t);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    // Second pass: the content of each heading runs from the end of its
-    // heading to the start of the next heading (or the end of the body).
-    let mut headings = Vec::with_capacity(raws.len());
-    let mut raws = raws.into_iter().peekable();
-    while let Some(raw) = raws.next() {
-        let start = raw.range.end;
-        let end = raws.peek().map_or(body.len(), |next| next.range.start);
-        // +1 because newlines_before gives 0-based offset, and we want
-        // the 1-based line number of the first content line.
-        let content_body_line = line_add(newlines_before(body, start)?, 1)?;
-        let body_line = line_add(newlines_before(body, raw.range.start)?, 1)?;
-        headings.push(Heading {
-            level: raw.level,
-            title: raw.title,
-            content: &body[start..end],
-            content_body_line,
-            body_line,
-            span: raw.range,
-        });
-    }
-    Ok(headings)
-}
-
 /// The location that names the preamble in its Lua blocks' locations and in
 /// a fence failure, where a heading's section has ``section `name` ``.
 const PREAMBLE_LOCATION: &str = "preamble";
@@ -102,55 +175,41 @@ const PREAMBLE_LOCATION: &str = "preamble";
 /// [`SectionWalker::build_sections`] consumes `headings` from `pos` onward, so
 /// one walker builds one tree.
 pub(crate) struct SectionWalker<'a> {
-    /// The prompt body that every heading and block is sliced from.
-    shared: &'a Arc<str>,
+    /// The prompt body context.
+    body: PromptBody<'a>,
     /// The body's headings, in document order.
     headings: &'a [Heading<'a>],
-    /// The file lines before the body, added to a body line to give its file
-    /// line.
-    frontmatter_lines: u32,
-    /// The file the prompt came from, which a block's compile failure names.
-    file: &'a str,
     /// Index in `headings` of the next heading to build.
     pos: usize,
 }
 
 impl<'a> SectionWalker<'a> {
     /// Returns a walker positioned at the first of `headings`.
-    pub(crate) fn new(
-        shared: &'a Arc<str>,
-        headings: &'a [Heading<'a>],
-        frontmatter_lines: u32,
-        file: &'a str,
-    ) -> Self {
+    pub(crate) fn new(body: PromptBody<'a>, headings: &'a [Heading<'a>]) -> Self {
         Self {
-            shared,
+            body,
             headings,
-            frontmatter_lines,
-            file,
             pos: 0,
         }
     }
 
     /// Builds the preamble: the content before the body's first heading, as
     /// a section at `level`, the top level, with an empty name and no
-    /// children. A heading's name is never empty and a path step is never
-    /// empty, so no heading shares the name and no path names the preamble.
-    ///
-    /// Returns `None` when that content holds no `lua` fence: it is then
-    /// commentary, and the prompt has no preamble.
-    ///
-    /// # Errors
-    /// Returns what [`build_sections`](Self::build_sections) returns for a
-    /// section's blocks.
+    /// children.
     pub(crate) fn build_preamble(&self, level: u8) -> Result<Option<Section>> {
-        let body: &str = self.shared;
+        let body: &str = self.body.shared;
         let end = self
             .headings
             .first()
             .map_or(body.len(), |heading| heading.span.start);
         let content = &body[..end];
-        let blocks = self.build_blocks(content, 1, PREAMBLE_LOCATION)?;
+        let content_abs_line = line_add(self.body.frontmatter_lines, 1)?;
+        let blocks = fence::compile_section_blocks(
+            &self.body,
+            content,
+            PREAMBLE_LOCATION,
+            content_abs_line,
+        )?;
         if !blocks.iter().any(|block| matches!(block, Block::Lua(_))) {
             return Ok(None);
         }
@@ -160,39 +219,16 @@ impl<'a> SectionWalker<'a> {
             level,
             blocks,
             children: Vec::new(),
-            markdown: body_text(self.shared, markdown)?,
-            markdown_line: file_line_of(self.shared, markdown, self.frontmatter_lines)?,
+            markdown: self.body.body_text(markdown)?,
+            markdown_line: self.body.file_line_of(markdown)?,
         }))
     }
 
     /// Builds a section tree from the walker's flat, document-ordered headings.
-    ///
-    /// Recursion consumes headings whose level is deeper than `parent_level`; a
-    /// heading at or above `parent_level` belongs to an ancestor and stops the
-    /// current level. A heading that skips a level (an orphan deep heading, such
-    /// as an H4 directly under an H2, or a first heading deeper than the
-    /// body's shallowest one) is rejected: every heading must be exactly one
-    /// level deeper than its parent, and a top-level heading one level
-    /// deeper than the `parent_level` the first call is given.
-    ///
-    /// Each section's checks run in a fixed order that decides which error a
-    /// malformed prompt reports: its level, its name, its blocks, its children,
-    /// and last its name against earlier siblings.
-    ///
-    /// # Errors
-    /// Returns a `StructureInvalid` failure at the heading for an orphan
-    /// heading, an empty heading, or duplicate sibling names, and the
-    /// failure for a malformed `lua` fence. Propagates a Lua compile
-    /// failure, and an `Internal` failure from invalid or overflowing
-    /// source-line calculations, from a fence split that disagrees with the
-    /// Markdown parser, or from section text that is not a slice of
-    /// `shared`.
     pub(crate) fn build_sections(&mut self, parent_level: u8) -> Result<Vec<Section>> {
         let headings = self.headings;
         let mut result = Vec::new();
-        // Parallel to `result`: each sibling's name and its 1-based heading line, so
-        // a duplicate can name both the first and the offending location.
-        let mut sibling_lines: Vec<(String, u32)> = Vec::new();
+        let mut sibling_lines: Vec<(&'a str, u32)> = Vec::new();
         while self.pos < headings.len() {
             let h = &headings[self.pos];
             let level = h.level;
@@ -200,173 +236,87 @@ impl<'a> SectionWalker<'a> {
                 break;
             }
             self.check_child_level(h, parent_level)?;
-            let name = self.section_name(h)?;
-            let heading_abs_line = line_add(self.frontmatter_lines, h.body_line)?;
-            let location = self.section_location(&name, heading_abs_line);
-            let blocks = self.build_blocks(h.content, h.content_body_line, &location)?;
+            self.check_non_empty_heading(h)?;
+            let name = h.title.as_str();
+            let heading_abs_line = line_add(self.body.frontmatter_lines, h.body_line)?;
+            let location = self.section_location(name, heading_abs_line);
+            let content_abs_line = line_add(self.body.frontmatter_lines, h.content_body_line)?;
+            let blocks =
+                fence::compile_section_blocks(&self.body, h.content, &location, content_abs_line)?;
             self.pos += 1;
             let children = self.build_sections(level)?;
-            self.check_unique_sibling(&sibling_lines, &name, h, heading_abs_line)?;
-            sibling_lines.push((name.clone(), heading_abs_line));
+            self.check_unique_sibling(&sibling_lines, name, h, heading_abs_line)?;
+            sibling_lines.push((name, heading_abs_line));
 
             let markdown = fence::trim_leading_blank_lines(h.content).trim_end();
             result.push(Section {
-                name,
+                name: name.to_owned(),
                 level,
                 blocks,
                 children,
-                markdown: body_text(self.shared, markdown)?,
-                markdown_line: file_line_of(self.shared, markdown, self.frontmatter_lines)?,
+                markdown: self.body.body_text(markdown)?,
+                markdown_line: self.body.file_line_of(markdown)?,
             });
         }
         Ok(result)
     }
 
     /// Rejects an orphan deep heading, one that skips a level.
-    ///
-    /// Examples are an H4 under an H2 with no intervening H3, or an H2 that
-    /// opens a body whose later headings include an H1. Such a heading has
-    /// no well-defined parent, so reject it rather than silently reparenting
-    /// it to a shallower ancestor.
     fn check_child_level(&self, heading: &Heading<'_>, parent_level: u8) -> Result<()> {
         let level = heading.level;
         if level > parent_level + 1 {
-            return Err(self.make_structure_failure_error(
-                heading,
+            return Err(error::make_failure_at_error(
+                ErrorCode::StructureInvalid,
                 format!(
                     "section `{}` is an orphan H{level} heading with no parent H{}",
                     heading.title,
                     parent_level + 1
                 ),
+                self.body.shared,
+                heading.span.clone(),
+                self.body.frontmatter_lines,
             ));
         }
         Ok(())
     }
 
-    /// Returns the heading's section name.
-    ///
-    /// A section's name is its runtime address (jumps, lookups, fanout), so an
-    /// empty/whitespace heading is unaddressable and must be rejected at parse.
-    fn section_name(&self, heading: &Heading<'_>) -> Result<String> {
-        let name = heading.title.clone();
-        if name.is_empty() {
-            return Err(self.make_structure_failure_error(
-                heading,
+    /// Rejects an empty heading.
+    fn check_non_empty_heading(&self, heading: &Heading<'_>) -> Result<()> {
+        if heading.title.is_empty() {
+            return Err(error::make_failure_at_error(
+                ErrorCode::StructureInvalid,
                 format!("an H{} section heading must not be empty", heading.level),
+                self.body.shared,
+                heading.span.clone(),
+                self.body.frontmatter_lines,
             ));
         }
-        Ok(name)
+        Ok(())
     }
 
     /// Rejects a section whose name an earlier sibling already took.
-    ///
-    /// Sections are addressed by name (jumps, lookups), so two siblings sharing a
-    /// name would make the target ambiguous. The error names BOTH heading
-    /// locations so the author can find each one.
     fn check_unique_sibling(
         &self,
-        siblings: &[(String, u32)],
+        siblings: &[(&str, u32)],
         name: &str,
         heading: &Heading<'_>,
         heading_abs_line: u32,
     ) -> Result<()> {
-        if let Some((_, first_line)) = siblings.iter().find(|(n, _)| n == name) {
-            return Err(self.make_structure_failure_error(
-                heading,
+        if let Some((_, first_line)) = siblings.iter().find(|&&(n, _)| n == name) {
+            return Err(error::make_failure_at_error(
+                ErrorCode::StructureInvalid,
                 format!(
                     "duplicate sibling section name `{name}`: first declared at line {first_line}, again at line {heading_abs_line}; sibling section names must be unique"
                 ),
+                self.body.shared,
+                heading.span.clone(),
+                self.body.frontmatter_lines,
             ));
         }
         Ok(())
     }
 
-    /// Builds a structure failure located at `heading`.
-    fn make_structure_failure_error(&self, heading: &Heading<'_>, message: String) -> Error {
-        error::make_failure_at_error(
-            ErrorCode::StructureInvalid,
-            message,
-            self.shared,
-            heading.span.clone(),
-            self.frontmatter_lines,
-        )
-    }
-
-    /// Builds one section's executable blocks while preserving source
-    /// positions: the one builder a heading's section and the preamble
-    /// share.
-    ///
-    /// `content` is the section's own content, a slice of `shared` that
-    /// starts on the 1-based body line `content_body_line`. `location`
-    /// names the section in each Lua block's location and in a fence
-    /// failure.
-    ///
-    /// # Errors
-    /// Returns the failure for a `lua` fence that is not closed, and what
-    /// [`compile_blocks`](Self::compile_blocks) returns.
-    fn build_blocks(
-        &self,
-        content: &str,
-        content_body_line: u32,
-        location: &str,
-    ) -> Result<Vec<Block>> {
-        let content_abs_line = line_add(self.frontmatter_lines, content_body_line)?;
-        let raw_blocks = fence::split_section_blocks(content, location, content_abs_line)?;
-        self.compile_blocks(raw_blocks, content_abs_line, location)
-    }
-
-    /// Compiles split content into blocks, in source order.
-    ///
-    /// Every prose block must be a slice of `shared`, which it reads from in
-    /// place, and its file line is where that slice starts.
-    /// `content_abs_line` is the 1-based file line where the content begins,
-    /// and each Lua block's compile location is `location` and its role.
-    ///
-    /// # Errors
-    /// Returns a Lua compile failure for a block that does not compile, and
-    /// an `Internal` failure for a compiler that cannot start, for an
-    /// overflowing or zero source line, or for prose that is not a slice of
-    /// `shared`.
-    fn compile_blocks(
-        &self,
-        raw_blocks: Vec<RawBlock<'_>>,
-        content_abs_line: u32,
-        location: &str,
-    ) -> Result<Vec<Block>> {
-        let mut blocks = Vec::with_capacity(raw_blocks.len());
-        for raw in raw_blocks {
-            match raw {
-                RawBlock::Prose(text) => blocks.push(Block::Prose {
-                    text: body_text(self.shared, text)?,
-                    line: file_line_of(self.shared, text, self.frontmatter_lines)?,
-                }),
-                RawBlock::Lua {
-                    source,
-                    line_offset,
-                    role,
-                } => {
-                    let abs_line = line_add(content_abs_line, line_offset)?;
-                    let program = LuaProgram::compile(
-                        &source,
-                        self.file,
-                        &fence::lua_block_location(location, &role),
-                        nz_source_line(abs_line)?,
-                    )
-                    .map_err(error::make_lua_error)?;
-                    blocks.push(Block::Lua(program));
-                }
-            }
-        }
-        Ok(blocks)
-    }
-
     /// Names a section in its Lua block locations.
-    ///
-    /// The name is the title alone, or the title and its heading line when
-    /// another section in `headings` shares the title, so a reader can tell the
-    /// two sections' errors apart. The locations are display names; each block's
-    /// line-based chunk name, not its location, decides which program maps an
-    /// error.
     fn section_location(&self, name: &str, heading_abs_line: u32) -> String {
         if self
             .headings

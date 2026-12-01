@@ -107,6 +107,30 @@ fn compare_integer_float(integer: i64, float: f64) -> Ordering {
     }
 }
 
+/// The integer `number` has the exact value of, when there is one.
+pub(crate) fn f64_to_i64(number: f64) -> Option<i64> {
+    /// -2^63, the least integer, and the least float with an integer's value.
+    const MIN: f64 = -9_223_372_036_854_775_808.0;
+    /// 2^63, one past the greatest integer.
+    const ABOVE_MAX: f64 = 9_223_372_036_854_775_808.0;
+    let whole = number.fract() == 0.0 && (MIN..ABOVE_MAX).contains(&number);
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "the float has no fraction and is inside i64's range"
+    )]
+    whole.then_some(number as i64)
+}
+
+/// The integer `value` holds, when it is an integer or a float with an
+/// integral value inside `i64`'s range.
+pub(crate) fn whole_i64(value: &Value) -> Option<i64> {
+    match value {
+        Value::Integer(integer) => Some(*integer),
+        Value::Number(number) => f64_to_i64(*number),
+        _ => None,
+    }
+}
+
 /// Why a Lua value cannot be a sortable hash key.
 #[derive(Debug)]
 pub(crate) enum KeyError {

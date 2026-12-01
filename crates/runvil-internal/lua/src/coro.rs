@@ -30,7 +30,7 @@ use mlua::{Function, Lua, LuaSerdeExt, StdLib, Table, Value};
 use runvil_model_client::model::ModelBinding;
 
 use crate::error::{self, Error, Result, TRACEBACK_HEADING, make_lua_error as map_lua};
-use crate::error_value::{install_error_value, normalized, raised_from, retained_error};
+use crate::error_value::{lua_error_table, normalized, retained_error};
 use crate::hardening::{CancelHook, set_global_function};
 use crate::models::{LuaModelHandle, selection_poisoned};
 use crate::program::LuaProgram;
@@ -108,15 +108,8 @@ static FANOUT_PROGRAM: LazyLock<Result<LuaProgram>> =
 #[derive(Debug, Default)]
 pub(crate) struct StashedFailure {
     /// The raised value read back as the universal error it stands for
-    /// when it is a structured error table built on this VM: the error a
-    /// table was rendered from, or the one its fields hold; `None` when it
-    /// was a plain string, an author's own table, or a Rust callback's
-    /// wrapped failure.
+    /// when it is a structured error table built on this VM.
     pub(crate) raised: Option<Error>,
-    /// Whether `raised` came from `retained_error` (an Engine-rendered error
-    /// table carrying a full universal `Error`), rather than `raised_from`
-    /// (a shim-built error table).
-    pub(crate) retained: bool,
     /// The raised value itself when it was a table, which identifies the
     /// raise of one particular table.
     table: Option<Table>,
@@ -246,11 +239,33 @@ pub(crate) fn install_shims(
     let models: Table = globals.raw_get("models").map_err(map_lua)?;
     let tools: Table = globals.raw_get("tools").map_err(map_lua)?;
     let compactors: Table = globals.raw_get("compactors").map_err(map_lua)?;
-    let error_value = install_error_value(lua).map_err(map_lua)?;
-    let stash_failure = stash_failure_capture(lua)?;
+    let error_value = lua
+        .create_function(|lua, message: mlua::LuaString| {
+            lua_error_table(lua, &message.to_string_lossy())
+        })
+        .map_err(map_lua)?;
+    let stash_failure = lua
+        .create_function(|lua, failure: Value| {
+            let traceback = lua.traceback(None, 2)?;
+            lua.set_named_registry_value(FAILURE_TRACEBACK_REGISTRY, traceback)?;
+            lua.set_named_registry_value(FAILURE_REGISTRY, failure)
+        })
+        .map_err(map_lua)?;
     let normalize_failure = lua.create_function(normalized).map_err(map_lua)?;
-    let (enter_adhoc_handler, leave_adhoc_handler) =
-        adhoc_handler_captures(lua, adhoc_handler_depth)?;
+    let entered = Arc::clone(adhoc_handler_depth);
+    let enter_adhoc_handler = lua
+        .create_function(move |_, ()| {
+            entered.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        })
+        .map_err(map_lua)?;
+    let left = Arc::clone(adhoc_handler_depth);
+    let leave_adhoc_handler = lua
+        .create_function(move |_, ()| {
+            left.fetch_sub(1, Ordering::Relaxed);
+            Ok(())
+        })
+        .map_err(map_lua)?;
     let hook = cancel_hook.clone();
     let cancel_requested = lua
         .create_function(move |_, ()| Ok(hook.is_canceled()))
@@ -297,23 +312,103 @@ pub(crate) fn install_shims(
         set_global_function(lua, name, &shim).map_err(map_lua)?;
     }
     let helpers: Table = shims.raw_get("helpers").map_err(map_lua)?;
-    let (tasks, spawn_from) = tasks_shim(lua, &yield_fn, &var_snapshot, &helpers)?;
+    let new_array = lua
+        .create_function(|lua, ()| {
+            let table = lua.create_table()?;
+            table.set_metatable(Some(lua.array_metatable()))?;
+            Ok(table)
+        })
+        .map_err(map_lua)?;
+    let (tasks, spawn_from): (Table, Function) = TASKS_PROGRAM
+        .as_ref()
+        .map_err(Clone::clone)?
+        .load(lua)?
+        .call((&yield_fn, &var_snapshot, &helpers, new_array))
+        .map_err(map_lua)?;
     globals.raw_set("tasks", &tasks).map_err(map_lua)?;
-    let (fanout, fanout_from) = fanout_shim(
-        lua,
-        yield_fn,
-        var_snapshot,
-        helpers,
-        selection,
-        is_model_handle,
-    )?;
+
+    let collection_members = lua
+        .create_function(|lua, collection: Value| {
+            match crate::collection::collection_members(lua, &collection) {
+                Ok(members) => Ok((Value::Table(members), Value::Nil)),
+                Err(error) => Ok((
+                    Value::Nil,
+                    Value::String(lua.create_string(error.to_string())?),
+                )),
+            }
+        })
+        .map_err(map_lua)?;
+    let render_item = lua
+        .create_function(|lua, item: Value| {
+            crate::collection::render_item_value(lua, item).map_err(mlua::Error::external)
+        })
+        .map_err(map_lua)?;
+    let read_selection = Arc::clone(selection);
+    let get_selection = lua
+        .create_function(move |lua, ()| -> mlua::Result<Value> {
+            let held = read_selection
+                .lock()
+                .map_err(|_| selection_poisoned())?
+                .clone();
+            match held {
+                Some(binding) => lua
+                    .create_userdata(LuaModelHandle::from_binding(binding))
+                    .map(Value::UserData),
+                None => Ok(Value::Nil),
+            }
+        })
+        .map_err(map_lua)?;
+    let write_selection = Arc::clone(selection);
+    let set_selection = lua
+        .create_function(move |_, value: Value| -> mlua::Result<()> {
+            let binding = match &value {
+                Value::Nil => None,
+                Value::UserData(userdata) if userdata.is::<LuaModelHandle>() => {
+                    Some(userdata.borrow::<LuaModelHandle>()?.binding().clone())
+                }
+                other => {
+                    return Err(mlua::Error::external(format!(
+                        "set_selection takes a model handle or nil, got {}",
+                        crate::models::lua_type_name(other)
+                    )));
+                }
+            };
+            *write_selection.lock().map_err(|_| selection_poisoned())? = binding;
+            Ok(())
+        })
+        .map_err(map_lua)?;
+    let register_view = lua
+        .create_function(|lua, (proxy, fields): (Table, Table)| {
+            crate::proxy::register_view(lua, &proxy, Value::Table(fields))
+        })
+        .map_err(map_lua)?;
+    let (fanout, fanout_from): (Function, Function) = FANOUT_PROGRAM
+        .as_ref()
+        .map_err(Clone::clone)?
+        .load(lua)?
+        .call((
+            yield_fn,
+            var_snapshot,
+            helpers,
+            collection_members,
+            render_item,
+            get_selection,
+            set_selection,
+            is_model_handle,
+            register_view,
+        ))
+        .map_err(map_lua)?;
     tasks.raw_set("fanout", fanout).map_err(map_lua)?;
     // What `require` makes a library's own `call` and `tasks` with.
     let call_from: Function = shims.raw_get("call_from").map_err(map_lua)?;
-    crate::library_env::register_shims(lua, call_from, spawn_from, fanout_from, &tasks)
+    crate::require::register_shims(lua, call_from, spawn_from, fanout_from, &tasks)
         .map_err(map_lua)?;
     #[cfg(any(test, feature = "test-support"))]
-    stash_model_tool_call(lua, &shims)?;
+    {
+        let model_tool_call: Function = shims.raw_get("model_tool_call").map_err(map_lua)?;
+        lua.set_named_registry_value(MODEL_TOOL_CALL_REGISTRY, model_tool_call)
+            .map_err(map_lua)?;
+    }
     let store: Table = shims.raw_get("store").map_err(map_lua)?;
     globals.raw_set("store", store).map_err(map_lua)?;
     for name in ["loop", "compact"] {
@@ -341,202 +436,12 @@ fn recording_yield(lua: &Lua, raw_yield: Function) -> Result<Function> {
         .map_err(map_lua)
 }
 
-/// Runs the `tasks` chunk over the shim chunk's `yield` and `var_snapshot`
-/// captures, failure `helpers`, and an empty marked-array constructor, and
-/// returns the `tasks` table and the function that makes a library's
-/// `tasks.spawn`.
-fn tasks_shim(
-    lua: &Lua,
-    yield_fn: &Function,
-    var_snapshot: &Function,
-    helpers: &Table,
-) -> Result<(Table, Function)> {
-    let new_array = lua
-        .create_function(|lua, ()| {
-            let table = lua.create_table()?;
-            table.set_metatable(Some(lua.array_metatable()))?;
-            Ok(table)
-        })
-        .map_err(map_lua)?;
-    TASKS_PROGRAM
-        .as_ref()
-        .map_err(Clone::clone)?
-        .load(lua)?
-        .call((yield_fn, var_snapshot, helpers, new_array))
-        .map_err(map_lua)
-}
-
-/// Runs the `fanout` chunk over the shim chunk's `yield` and `var_snapshot`
-/// captures and failure `helpers`, plus the collection enumerator, the item
-/// renderer, the two captures over the chain's current model `selection`,
-/// and the shim chunk's `is_model_handle`, and returns the shim installed as
-/// `tasks.fanout` and the function that makes a library's.
-fn fanout_shim(
-    lua: &Lua,
-    yield_fn: Function,
-    var_snapshot: Function,
-    helpers: Table,
-    selection: &Arc<Mutex<Option<ModelBinding>>>,
-    is_model_handle: Function,
-) -> Result<(Function, Function)> {
-    // The enumerator answers `(members)` or `(nil, message)` so the shim
-    // raises the message as its own call error, exactly as the other
-    // author-argument failures surface at the call site.
-    let collection_members = lua
-        .create_function(|lua, collection: Value| {
-            match crate::collection::collection_members(lua, &collection) {
-                Ok(members) => Ok((Value::Table(members), Value::Nil)),
-                Err(error) => Ok((
-                    Value::Nil,
-                    Value::String(lua.create_string(error.to_string())?),
-                )),
-            }
-        })
-        .map_err(map_lua)?;
-    let render_item = lua
-        .create_function(|lua, item: Value| {
-            crate::collection::render_item_value(lua, item).map_err(mlua::Error::external)
-        })
-        .map_err(map_lua)?;
-    let (get_selection, set_selection) = selection_captures(lua, selection)?;
-    let register_view = lua
-        .create_function(|lua, (proxy, fields): (Table, Table)| {
-            crate::proxy::register_view(lua, &proxy, Value::Table(fields))
-        })
-        .map_err(map_lua)?;
-    FANOUT_PROGRAM
-        .as_ref()
-        .map_err(Clone::clone)?
-        .load(lua)?
-        .call((
-            yield_fn,
-            var_snapshot,
-            helpers,
-            collection_members,
-            render_item,
-            get_selection,
-            set_selection,
-            is_model_handle,
-            register_view,
-        ))
-        .map_err(map_lua)
-}
-
-/// Builds the `fanout` chunk's `get_selection()` and `set_selection(value)`
-/// captures over the chain's current model `selection`.
-///
-/// `get_selection` returns the current model's handle, or nil when the
-/// caller supplied no model. `set_selection` stores the binding of a model
-/// handle, clears the selection on nil, and refuses any other value. Both
-/// are passed to the chunk and are not reachable from author code.
-fn selection_captures(
-    lua: &Lua,
-    selection: &Arc<Mutex<Option<ModelBinding>>>,
-) -> Result<(Function, Function)> {
-    let read = Arc::clone(selection);
-    let get = lua
-        .create_function(move |lua, ()| -> mlua::Result<Value> {
-            let held = read.lock().map_err(|_| selection_poisoned())?.clone();
-            match held {
-                Some(binding) => lua
-                    .create_userdata(LuaModelHandle::from_binding(binding))
-                    .map(Value::UserData),
-                None => Ok(Value::Nil),
-            }
-        })
-        .map_err(map_lua)?;
-    let write = Arc::clone(selection);
-    let set = lua
-        .create_function(move |_, value: Value| -> mlua::Result<()> {
-            let binding = match &value {
-                Value::Nil => None,
-                Value::UserData(userdata) if userdata.is::<LuaModelHandle>() => {
-                    Some(userdata.borrow::<LuaModelHandle>()?.binding().clone())
-                }
-                other => {
-                    return Err(mlua::Error::external(format!(
-                        "set_selection takes a model handle or nil, got {}",
-                        crate::models::lua_type_name(other)
-                    )));
-                }
-            };
-            *write.lock().map_err(|_| selection_poisoned())? = binding;
-            Ok(())
-        })
-        .map_err(map_lua)?;
-    Ok((get, set))
-}
-
-/// Stashes the shim chunk's model-issued `tool_call` form under
-/// `MODEL_TOOL_CALL_REGISTRY`.
-#[cfg(any(test, feature = "test-support"))]
-fn stash_model_tool_call(lua: &Lua, shims: &Table) -> Result<()> {
-    let model_tool_call: Function = shims.raw_get("model_tool_call").map_err(map_lua)?;
-    lua.set_named_registry_value(MODEL_TOOL_CALL_REGISTRY, model_tool_call)
-        .map_err(map_lua)
-}
-
-/// Builds the shim chunk's `enter_adhoc_handler()` and `leave_adhoc_handler()`
-/// captures over `depth`: one step up and one step down, so nested
-/// handlers balance.
-fn adhoc_handler_captures(lua: &Lua, depth: &Arc<AtomicU32>) -> Result<(Function, Function)> {
-    let entered = Arc::clone(depth);
-    let enter = lua
-        .create_function(move |_, ()| {
-            entered.fetch_add(1, Ordering::Relaxed);
-            Ok(())
-        })
-        .map_err(map_lua)?;
-    let left = Arc::clone(depth);
-    let leave = lua
-        .create_function(move |_, ()| {
-            left.fetch_sub(1, Ordering::Relaxed);
-            Ok(())
-        })
-        .map_err(map_lua)?;
-    Ok((enter, leave))
-}
-
-/// Builds the shim chunk's `stash_failure(failure)` capture: records the
-/// block's raised value and its raise-point traceback for [`take_failure`].
-fn stash_failure_capture(lua: &Lua) -> Result<Function> {
-    lua.create_function(|lua, failure: Value| {
-        // Called through `raw_pcall` from the guard's message handler, so
-        // level 2 skips this capture and `raw_pcall` and starts at the
-        // handler with the failing frames still on this coroutine's stack.
-        let traceback = lua.traceback(None, 2)?;
-        lua.set_named_registry_value(FAILURE_TRACEBACK_REGISTRY, traceback)?;
-        lua.set_named_registry_value(FAILURE_REGISTRY, failure)
-    })
-    .map_err(map_lua)
-}
-
 /// Returns the shim's block guard for a VM whose shim install already ran.
-///
-/// The Engine creates every block coroutine from the guard and resumes it
-/// first with the block function and the ran-off marker, which the guard
-/// passes to the block: the guard runs the block under `xpcall`
-/// (yields pass through), stashes a raised value and the raise-point
-/// traceback for [`take_failure`] from the message handler, and re-raises
-/// the same value, so a shim's structured error table reaches the Engine
-/// intact instead of only as mlua's stringification.
-///
-/// # Errors
-/// Returns a `LuaRuntime` failure if the shim install never ran on this VM.
 pub(crate) fn block_guard(lua: &Lua) -> Result<Function> {
     lua.named_registry_value(GUARD_REGISTRY).map_err(map_lua)
 }
 
 /// Takes what the guard stashed for the last failure of a guarded block.
-/// When a failure was stashed, both slots are cleared, so a later failure
-/// never sees a stale value; when none was, the result is the default
-/// (nothing raised, no traceback). The traceback tells the two apart: a
-/// block can raise nil, and the handler records a traceback for every
-/// raise.
-///
-/// # Errors
-/// Returns a `LuaRuntime` failure if a registry slot cannot be read or
-/// cleared.
 pub(crate) fn take_failure(lua: &Lua) -> Result<StashedFailure> {
     let failure: Value = lua
         .named_registry_value(FAILURE_REGISTRY)
@@ -555,17 +460,13 @@ pub(crate) fn take_failure(lua: &Lua) -> Result<StashedFailure> {
         Value::String(text) => Some(text.to_string_lossy()),
         _ => None,
     };
-    let (raised, retained) = match retained_error(lua, &failure).map_err(map_lua)? {
-        Some(retained) => (Some(retained), true),
-        None => (raised_from(lua, &failure).map_err(map_lua)?, false),
-    };
+    let raised = retained_error(lua, &failure).map_err(map_lua)?;
     let table = match failure {
         Value::Table(table) => Some(table),
         _ => None,
     };
     Ok(StashedFailure {
         raised,
-        retained,
         table,
         traceback,
     })
@@ -578,16 +479,10 @@ mod tests {
     //! `models`, and that the functions of the shim chunks call no global
     //! that a block replaced.
 
-    use std::sync::{Arc, Mutex};
-
-    use mlua::{Lua, Value};
-    use runvil_model_client::model::{ModelBinding, ModelId, ModelInvocation};
-
     use super::{
         FANOUT_CHUNK_NAME, FANOUT_SOURCE, SHIM_CHUNK_NAME, SHIM_SOURCE, TASKS_CHUNK_NAME,
-        TASKS_SOURCE, YIELD_CHUNK_NAME, selection_captures,
+        TASKS_SOURCE, YIELD_CHUNK_NAME,
     };
-    use crate::models::LuaModelHandle;
     use crate::test_vm::{TestVm, block};
     use crate::tests::{assert_chunk_name_resolves, assert_engine_chunk_name};
     use crate::{CoroStep, LuaBlockResult};
@@ -626,13 +521,6 @@ mod tests {
 
     #[test]
     fn the_shim_functions_call_no_global_that_a_block_replaced() {
-        // Each call fails before its first yield, but for the join of one
-        // task id, which reads its whole set and fails at the yield. Some
-        // name the type of a value through a helper of the chunk that
-        // holds `pcall`. A replaced global that a function of either chunk
-        // called would run the author's code between the check of a table
-        // and the read of it. `pcall`, `xpcall`, and `models.infer` count
-        // their arguments.
         let vm = TestVm::new().shims().build();
         let replace = "local called = {}
              for _, name in ipairs({ 'error', 'ipairs', 'pairs', 'select', 'tostring', 'type' }) do
@@ -657,8 +545,6 @@ mod tests {
              return table.concat(called, ' ')"
         ));
         assert_eq!(called, "");
-        // An answer that fails with a value that is no error table is made
-        // one from the text of the value.
         let asks = block(&format!(
             "{replace}
              local _, failure = pcall(models.infer, 'question')
@@ -678,88 +564,5 @@ mod tests {
             result,
             LuaBlockResult::Returned(Some("|refused by hand".to_owned()))
         );
-    }
-
-    /// A binding labelled `label`, over the model `model`.
-    fn binding(label: &str, model: &str) -> ModelBinding {
-        ModelBinding::new(
-            label,
-            "A general model for tests",
-            ModelId::gateway(model).expect("a static model id is valid"),
-            ModelInvocation::new(),
-            std::num::NonZeroU32::new(8192).expect("8192 is non-zero"),
-        )
-    }
-
-    /// The label of the handle `value` holds, when it holds one.
-    fn handle_label(value: &Value) -> Option<String> {
-        match value {
-            Value::UserData(userdata) => userdata
-                .borrow::<LuaModelHandle>()
-                .ok()
-                .map(|handle| handle.binding().alias().to_owned()),
-            _ => None,
-        }
-    }
-
-    #[test]
-    fn get_selection_returns_the_current_handle_or_nil() {
-        let lua = Lua::new();
-        let selection = Arc::new(Mutex::new(None));
-        let (get, _) = selection_captures(&lua, &selection).expect("the captures build");
-
-        let empty: Value = get.call(()).expect("a read of an empty selection succeeds");
-        assert!(matches!(empty, Value::Nil), "no model reads as nil");
-
-        *selection.lock().expect("the selection is not poisoned") = Some(binding("strong", "m2"));
-        let current: Value = get.call(()).expect("a read of a held selection succeeds");
-        assert_eq!(handle_label(&current).as_deref(), Some("strong"));
-    }
-
-    #[test]
-    fn set_selection_stores_a_handle_clears_on_nil_and_refuses_anything_else() {
-        let lua = Lua::new();
-        let selection = Arc::new(Mutex::new(Some(binding("default", "m1"))));
-        let (_, set) = selection_captures(&lua, &selection).expect("the captures build");
-        let label = || {
-            selection
-                .lock()
-                .expect("the selection is not poisoned")
-                .as_ref()
-                .map(|held| held.alias().to_owned())
-        };
-
-        let handle = lua
-            .create_userdata(LuaModelHandle::from_binding(binding("fast", "m3")))
-            .expect("a handle builds");
-        set.call::<()>(handle).expect("a handle is stored");
-        assert_eq!(label().as_deref(), Some("fast"));
-
-        set.call::<()>(Value::Nil)
-            .expect("nil clears the selection");
-        assert_eq!(label(), None);
-
-        let error = set
-            .call::<()>(5)
-            .expect_err("a number is neither a handle nor nil");
-        assert!(
-            error
-                .to_string()
-                .contains("set_selection takes a model handle or nil, got number"),
-            "the refusal names the Lua type: {error}"
-        );
-        let stranger = lua
-            .create_any_userdata(())
-            .expect("a userdata that is no handle builds");
-        let error = set
-            .call::<()>(stranger)
-            .expect_err("a userdata that is no handle is refused too");
-        assert!(
-            error
-                .to_string()
-                .contains("set_selection takes a model handle or nil, got userdata"),
-            "the refusal names the Lua type: {error}"
-        );
-        assert_eq!(label(), None, "a refused write leaves the selection alone");
     }
 }

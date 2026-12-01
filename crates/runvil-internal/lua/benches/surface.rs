@@ -19,9 +19,9 @@ use std::sync::Arc;
 
 use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
 use runvil_lua::{
-    LuaProgram, MessageContent, MessageRecord, RecordRole, SectionVm, ToolCallRecord, ToolSet,
-    project_messages,
+    LuaProgram, MessageContent, MessageRecord, SectionVm, ToolCallRecord, ToolSet, project_messages,
 };
+use runvil_model_client::client::Role;
 use runvil_model_client::model::ModelSet;
 use runvil_types::emitter::{Emitter, EventSink};
 use runvil_types::seed::RunSeed;
@@ -84,32 +84,31 @@ fn message_building(c: &mut Criterion) {
 /// Projects one conversation covering the active shapes: leading system,
 /// alternating user and assistant text, and one complete tool exchange.
 fn projection(c: &mut Criterion) {
-    let text = |role: RecordRole, body: &str| MessageRecord {
+    let text = |role: Role, body: &str| MessageRecord {
         role,
         content: MessageContent::Text(body.to_owned()),
         tool_calls: Vec::new(),
+        tool_call_id: None,
         meta: None,
     };
     let messages = vec![
-        text(RecordRole::System, "you are careful"),
-        text(RecordRole::User, "summarize this"),
-        text(RecordRole::Assistant, "a summary"),
-        text(RecordRole::User, "now with tools"),
+        text(Role::System, "you are careful"),
+        text(Role::User, "summarize this"),
+        text(Role::Assistant, "a summary"),
+        text(Role::User, "now with tools"),
         MessageRecord {
             tool_calls: vec![ToolCallRecord {
                 id: "call_1".to_owned(),
                 name: "echo".to_owned(),
                 arguments: json!({ "value": "polish" }),
             }],
-            ..text(RecordRole::Assistant, "")
+            ..text(Role::Assistant, "")
         },
-        text(
-            RecordRole::Tool {
-                tool_call_id: "call_1".to_owned(),
-            },
-            "echoed: polish",
-        ),
-        text(RecordRole::Assistant, "refined text"),
+        MessageRecord {
+            tool_call_id: Some("call_1".to_owned()),
+            ..text(Role::Tool, "echoed: polish")
+        },
+        text(Role::Assistant, "refined text"),
     ];
     c.bench_function("projection", |b| {
         b.iter(|| {

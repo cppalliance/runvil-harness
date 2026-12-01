@@ -1,55 +1,210 @@
-//! The `chat` arm: one stateless tool-capable model round yielded by a
-//! section VM.
-//!
-//! Dispatch first refuses an empty list. It then resolves the round's
-//! binding and the section entry's frozen sets - merged from the section's
-//! offers and attached to the list by the first round to reach the merge,
-//! then reused by every later round - projects the Static Set's schemas,
-//! prechecks the projected conversation, with room kept for the reply,
-//! against the model's context window (counting from the provider's usage
-//! for the chain's last measured round when the request extends it), and
-//! issues the single gateway round as a `Chat` effect - the same effect a
-//! nested `infer` issues, over the section's `messages` and those schemas.
-//! A first round whose offers name a catalog tool issues a `Render`
-//! effect before the merge instead, and dispatches again under the same
-//! binding once the render's answer is merged
-//! ([`ChainOps::merge_render`]).
-//! The driver classifies the answered completion into the round's answer
-//! when it arrives ([`ChainOps::accept_chat`]), emitting the round's
-//! events (the turn advance, then `report_model_turn`'s sequence, which
-//! ends in a text reply's report, or the tool-call batch after it) through
-//! the chain's own task-scoped emitter, and rejecting a tool name
-//! outside both frozen sets of the section the chain is parked in. The
-//! shim that yielded the round emits nothing; the scheduler owns every
-//! event.
+//! The `chat` and `infer` arms: model round dispatch, completion reporting,
+//! turn counter advancement, and answer classification.
 
-use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
+use runvil_lua::{
+    Answer, ChatOutcome, ChatResult, MessageList, OverflowReason, RenderedTools, output_reserve,
+    precheck, project_messages, reply_message, wire_name_of,
+};
+use runvil_model_client::client::{Completion, CompletionResult, Message, ToolSchema};
+use runvil_model_client::detail;
+use runvil_model_client::model::{ModelBinding, make_completion_error, phrase};
+use runvil_types::emitter::Emitter;
 use runvil_types::error::{ErrorCode, ErrorFact};
-use runvil_types::event::ReplyOrigin;
+use runvil_types::event::{Event, ReplyOrigin};
 use runvil_types::event_lifecycle;
 use runvil_types::ids::RoundId;
-use runvil_types::metrics::ToolCallEvent;
+use runvil_types::metrics::{CallMetrics, ToolCallEvent};
 use runvil_types::tools::ToolInfo;
+use serde_json::{Value, json};
 
 use crate::execute::context::ReportingHandles;
 use crate::execute::run::{Effect, PackToolSets};
 use crate::execute::scope::{SectionOffers, freeze_tool_sets, offered_packs, tool_schema};
-use crate::execute::turn::{Served, advance_turn, report_model_turn};
-use crate::lua::{
-    Answer, ChatOutcome, ChatResult, MessageList, OverflowReason, RenderedTools, ToolSet,
-    output_reserve, precheck, project_messages, wire_name_of,
-};
-use crate::model::{Completion, CompletionResult, ModelBinding, ToolCall, detail};
 use crate::{Error, Result, error};
 
-use super::dispatch::Dispatched;
-use super::{ChainOps, Continuation};
+use super::chain::Chain;
+use super::{ChainIndex, Continuation, Scheduler};
 
-/// The answer for a round refused as too large by `reason`'s gate: either
-/// the precheck, where no round ran, or a provider's overflow refusal,
-/// where the round ran and reported no finish reason. So no finish reason is
-/// present either way, and `turn` is the unadvanced counter.
+/// Builds a JSON summary of an outbound model request when `emitter` has
+/// debug capture enabled, returning `None` otherwise so normal runs pay no
+/// serialization cost.
+pub(super) fn debug_request_body(
+    emitter: &Emitter,
+    binding: &ModelBinding,
+    messages: &[Message],
+    tools: &[ToolSchema],
+) -> Option<Box<Value>> {
+    if !emitter.captures_debug() {
+        return None;
+    }
+    let body = if tools.is_empty() {
+        json!({
+            "model": binding.id().name(),
+            "messages": messages,
+        })
+    } else {
+        json!({
+            "model": binding.id().name(),
+            "messages": messages,
+            "tools": tools,
+        })
+    };
+    Some(Box::new(body))
+}
+
+/// Emits the debug `Request` and `Response` pair for a model round that
+/// returned `Err(error)` (including `EmptyReply`), when debug capture is on.
+pub(super) fn report_failed_debug(
+    emitter: &Emitter,
+    section: &str,
+    turn: u32,
+    request: Option<Box<Value>>,
+    error: &Error,
+) {
+    if !emitter.captures_debug() {
+        return;
+    }
+    let finish_reason = error
+        .facts
+        .get(&ErrorFact::FinishReason)
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let response = json!({
+        "error": {
+            "code": error.code.tag(),
+            "message": error.message,
+        }
+    });
+    emitter.request(section, turn, request.map_or(Value::Null, |boxed| *boxed));
+    emitter.response(section, turn, response, finish_reason, None);
+}
+
+/// Advances the shared turn counter, returning the 1-based index of the
+/// turn just started. The counter saturates at `u32::MAX`.
+pub(in crate::execute) fn advance_turn(turns: &AtomicU32) -> u32 {
+    turns
+        .update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+            current.saturating_add(1)
+        })
+        .saturating_add(1)
+}
+
+/// Reports one served completion's round-level events and returns its
+/// outcome beside `(finish_reason, model, metrics)`.
+pub(super) fn report_model_turn(
+    emitter: &Emitter,
+    section: &str,
+    turn: u32,
+    round: RoundId,
+    completion: Completion,
+    origin: ReplyOrigin,
+) -> (
+    CompletionResult,
+    Option<String>,
+    String,
+    Option<CallMetrics>,
+) {
+    let detail::CompletionParts {
+        result: outcome,
+        model,
+        finish_reason,
+        reasoning_content,
+        metrics,
+        raw,
+        metadata_diagnostics,
+    } = detail::completion_into_parts(completion);
+    if emitter.captures_debug() {
+        let (request, response) = raw.map_or((Value::Null, Value::Null), |raw| {
+            detail::raw_exchange_into_parts(raw)
+        });
+        emitter.request(section, turn, request);
+        emitter.response(
+            section,
+            turn,
+            response,
+            finish_reason.clone(),
+            reasoning_content.clone(),
+        );
+    }
+    emitter.report(section, event_lifecycle::MODEL_TURN_COMPLETED);
+    for message in metadata_diagnostics {
+        emitter.emit(section, |section, provenance| {
+            Event::ModelMetadataDegraded {
+                section,
+                provenance,
+                turn,
+                message,
+            }
+        });
+    }
+    if let Some(thinking) = reasoning_content.as_deref().filter(|text| !text.is_empty()) {
+        emitter.thinking(section, turn, round, &model, thinking);
+    }
+    if let CompletionResult::Text(text) = &outcome {
+        if finish_reason.as_deref() == Some("length") {
+            emitter.report(section, event_lifecycle::MODEL_TURN_TRUNCATED);
+        }
+        emitter.assistant_reply(
+            section,
+            turn,
+            round,
+            text,
+            finish_reason.as_deref(),
+            &model,
+            metrics.as_ref(),
+            origin,
+        );
+    }
+    (outcome, finish_reason, model, metrics)
+}
+
+/// Applies one infer round's answer.
+pub(super) fn accept_infer(
+    result: std::result::Result<Box<Completion>, Error>,
+    round: RoundId,
+    debug_request: Option<Box<Value>>,
+    reporting: &ReportingHandles,
+    section: &str,
+) -> Result<String> {
+    let completion = match result {
+        Ok(completion) => *completion,
+        Err(error) => {
+            let turn = reporting.turns.load(Ordering::Relaxed).saturating_add(1);
+            report_failed_debug(&reporting.emitter, section, turn, debug_request, &error);
+            reporting
+                .emitter
+                .report(section, event_lifecycle::MODEL_TURN_FAILED);
+            return Err(error);
+        }
+    };
+    let turn = advance_turn(&reporting.turns);
+    let (outcome, _, _, _) = report_model_turn(
+        &reporting.emitter,
+        section,
+        turn,
+        round,
+        completion,
+        ReplyOrigin::Infer,
+    );
+    let malformed = |specific: &str| {
+        let code = ErrorCode::MalformedResponse;
+        make_completion_error(code, format!("{}: {specific}", phrase(code)))
+    };
+    match outcome {
+        CompletionResult::Text(text) => Ok(text),
+        CompletionResult::ToolCalls(_) => Err(malformed(
+            "the round sent tool calls, but no tools were advertised",
+        )),
+        _ => Err(malformed(
+            "the round sent an unrecognized outcome, and no tools were advertised",
+        )),
+    }
+}
+
+/// The answer for a round refused as too large by `reason`'s gate.
 fn overflow_result(reason: OverflowReason, turn: u32) -> ChatResult {
     ChatResult {
         outcome: ChatOutcome::Overflow(reason),
@@ -58,64 +213,117 @@ fn overflow_result(reason: OverflowReason, turn: u32) -> ChatResult {
     }
 }
 
-impl ChainOps<'_> {
-    /// Dispatches a `chat` request: one tool-capable model round over the
-    /// author's message list. An issued round parks the chain in the
-    /// effect table; a precheck overflow answers the round on the spot
-    /// with the overflow flag. Its preparation fails on the empty list,
-    /// the binding, the scope, or the projection.
-    pub(super) fn dispatch_chat(
+impl Chain {
+    /// Applies a section entry's render: merges the rendered tools into
+    /// the entry's frozen sets and attaches them to the VM's one list.
+    pub(super) fn merge_render(
+        &self,
+        rendered: Vec<PackToolSets<ToolInfo>>,
+    ) -> Result<(MessageList, Arc<RenderedTools>)> {
+        let frame = self.frame()?;
+        let vm = frame.vm();
+        let tool_set = self.ctx.tool_set();
+        let frozen = freeze_tool_sets(
+            &SectionOffers::read(tool_set, vm)?,
+            rendered,
+            tool_set.catalog(),
+            frame.reporting_handles().emitter.as_ref(),
+            self.section_name(),
+        )?;
+        let list = vm.messages().clone();
+        let attached = list.attach_rendered_tools(frozen);
+        Ok((list, attached))
+    }
+}
+
+impl Scheduler {
+    /// Dispatches an `infer` request.
+    pub(super) fn dispatch_infer(
         &mut self,
-        list: &MessageList,
+        id: ChainIndex,
+        prompt: &str,
         binding: Option<ModelBinding>,
     ) -> Result<()> {
-        match self.prepare_chat(list, binding) {
-            Ok(Dispatched::Issued) => Ok(()),
-            Ok(Dispatched::Answered(answer)) => self.answer(Ok(answer)),
-            Err(error) => self.answer(Err(error)),
+        let prepared: Result<()> = (|| {
+            let chain = &self.chains[id];
+            let binding = if let Some(binding) = binding {
+                binding
+            } else {
+                chain
+                    .frame()?
+                    .vm()
+                    .current_model()?
+                    .ok_or_else(|| error::make_model_required_error(chain.section_name()))?
+            };
+            let messages = vec![Message::user(prompt)];
+            let debug_request = debug_request_body(chain.ctx.emitter(), &binding, &messages, &[]);
+            let round = self.effects.number_round(ReplyOrigin::Infer);
+            let effect = Effect::Chat {
+                binding,
+                messages,
+                after: None,
+                tools: Vec::new(),
+                round,
+            };
+            self.issue(
+                id,
+                effect,
+                Continuation::Infer {
+                    round: round.id,
+                    debug_request,
+                },
+            );
+            Ok(())
+        })();
+        match prepared {
+            Ok(()) => Ok(()),
+            Err(error) => self.answer_inline(id, Err(error)),
         }
     }
 
-    /// The fallible half of chat dispatch: the emptiness check, the
-    /// binding (the handle whose `loop` ran, when one did, else the
-    /// section's current model), the section entry's frozen sets and the
-    /// Static Set's schemas, the per-dispatch projection, the context
-    /// precheck, and the issued effect: the round, or the render before
-    /// it. Only a precheck overflow is answered without leaving, with the
-    /// overflow flag. The first round to reach the merge freezes the sets
-    /// and attaches them before the projection and the precheck, so a
-    /// refused first round still fixes them; a round refused earlier
-    /// attaches nothing, and so does a failed merge. When that round's
-    /// offers name a catalog tool, it issues the render instead and parks
-    /// the chain on it with the binding, and the render's answer merges
-    /// ([`ChainOps::merge_render`]) and dispatches the round again, so the
-    /// round is projected, prechecked, numbered, and recorded once. The
-    /// send is recorded on the list only once the precheck passes, so a
-    /// refused round leaves the list's last send in place.
-    fn prepare_chat(
+    /// Dispatches a `chat` request: one tool-capable model round over the
+    /// author's message list.
+    pub(super) fn dispatch_chat(
         &mut self,
+        id: ChainIndex,
         list: &MessageList,
         binding: Option<ModelBinding>,
-    ) -> Result<Dispatched> {
+        frozen: Option<Arc<RenderedTools>>,
+    ) -> Result<()> {
+        match self.prepare_chat(id, list, binding, frozen) {
+            Ok(None) => Ok(()),
+            Ok(Some(answer)) => self.answer_inline(id, Ok(answer)),
+            Err(error) => self.answer_inline(id, Err(error)),
+        }
+    }
+
+    /// The fallible half of chat dispatch. Returns `Ok(None)` when an
+    /// effect was issued and `Ok(Some(answer))` when a precheck overflow
+    /// answered the round inline.
+    fn prepare_chat(
+        &mut self,
+        id: ChainIndex,
+        list: &MessageList,
+        binding: Option<ModelBinding>,
+        frozen: Option<Arc<RenderedTools>>,
+    ) -> Result<Option<Answer>> {
         let messages = list.to_records();
         if messages.is_empty() {
             return Err(error::make_lua_runtime_error("messages must not be empty"));
         }
-        let chain = &*self.chain;
+        let chain = &self.chains[id];
         let section = chain.section_name();
         let frame = chain.frame()?;
         let vm = frame.vm();
         let binding = if let Some(binding) = binding {
             binding
         } else {
-            let current = vm.current_model()?;
-            current.ok_or_else(|| error::make_model_required_error(section))?
+            vm.current_model()?
+                .ok_or_else(|| error::make_model_required_error(section))?
         };
         let handles = frame.reporting_handles();
         let emitter = handles.emitter.as_ref();
-        // The section entry's first round freezes its sets, and every offer
-        // raises after that, so each later round sends the same tools.
-        let rendered = if let Some(rendered) = list.rendered_tools() {
+        let rendered = if let Some(rendered) = frozen.or_else(|| list.rendered_tools()) {
             rendered
         } else {
             let tool_set = chain.ctx.tool_set();
@@ -127,8 +335,8 @@ impl ChainOps<'_> {
                     binding: binding.clone(),
                     offered,
                 };
-                self.issue(effect, Continuation::Render(binding));
-                return Ok(Dispatched::Issued);
+                self.issue(id, effect, Continuation::Render(binding));
+                return Ok(None);
             }
             let frozen = freeze_tool_sets(&offers, offered, tool_set.catalog(), emitter, section)?;
             list.attach_rendered_tools(frozen)
@@ -138,8 +346,6 @@ impl ChainOps<'_> {
             .iter()
             .map(tool_schema)
             .collect::<Result<Vec<_>>>()?;
-        // The projection failure reports a failed turn before its call-site
-        // error resumes into Lua, the loop's precedent.
         let conversation = match project_messages(&messages) {
             Ok(conversation) => conversation,
             Err(failure) => {
@@ -149,25 +355,19 @@ impl ChainOps<'_> {
         };
         let context = binding.context();
         let reserve = output_reserve(context, binding.invocation().max_tokens);
-        // The pre-dispatch precheck: a request that leaves the reply no
-        // room never leaves. The refusal is the round's answer - the
-        // overflow flag - and is observed as a failed turn, exactly as the
-        // loop reported it. The count starts from the provider's numbers
-        // for the chain's last measured round when this request extends it
-        // and goes to the same model.
         let anchor = chain.anchor.measured(binding.id());
         if let Err(reason) = precheck(&conversation, context, reserve, anchor) {
             emitter.report(section, event_lifecycle::MODEL_TURN_FAILED);
-            return Ok(Dispatched::Answered(Answer::Chat(Box::new(
-                overflow_result(reason, handles.turns.load(Ordering::Relaxed)),
-            ))));
+            return Ok(Some(Answer::Chat(Box::new(overflow_result(
+                reason,
+                handles.turns.load(Ordering::Relaxed),
+            )))));
         }
-        let debug_request =
-            crate::execute::turn::debug_request_body(emitter, &binding, &conversation, &tools);
-        self.chain
+        let debug_request = debug_request_body(emitter, &binding, &conversation, &tools);
+        self.chains[id]
             .anchor
             .sending(binding.id().clone(), conversation.clone());
-        let round = self.number_round(ReplyOrigin::Chat);
+        let round = self.effects.number_round(ReplyOrigin::Chat);
         let after = list.commit(round.id, binding.id().name(), &conversation);
         let effect = Effect::Chat {
             binding,
@@ -177,315 +377,181 @@ impl ChainOps<'_> {
             round,
         };
         self.issue(
+            id,
             effect,
             Continuation::Chat {
                 round: round.id,
                 debug_request,
             },
         );
-        Ok(Dispatched::Issued)
-    }
-
-    /// Applies a section entry's render: merges the rendered tools into
-    /// the entry's frozen sets, over the offers read back from the parked
-    /// frame's VM, which runs no Lua while the chain is parked, so they are
-    /// the offers the render was asked about, and attaches them to the
-    /// VM's one list, the list the round named. Returns that list, for the
-    /// round that issued the render to be dispatched again; a failed merge
-    /// attaches nothing.
-    ///
-    /// # Errors
-    /// Returns the merge's error, or an `Internal` failure when the parked
-    /// chain has lost its frame.
-    pub(super) fn merge_render(
-        &self,
-        rendered: Vec<PackToolSets<ToolInfo>>,
-    ) -> Result<MessageList> {
-        let chain = &*self.chain;
-        let frame = chain.frame()?;
-        let vm = frame.vm();
-        let tool_set = chain.ctx.tool_set();
-        let frozen = freeze_tool_sets(
-            &SectionOffers::read(tool_set, vm)?,
-            rendered,
-            tool_set.catalog(),
-            frame.reporting_handles().emitter.as_ref(),
-            chain.section_name(),
-        )?;
-        let list = vm.messages().clone();
-        let _ = list.attach_rendered_tools(frozen);
-        Ok(list)
+        Ok(None)
     }
 
     /// Classifies one arrived chat round into the chain's answer, emitting
-    /// the round's events through the chain's task-scoped emitter, each
-    /// content event stamped with `round`.
-    ///
-    /// A failure classifies as `ArrivedRound::failed` describes. A served
-    /// completion advances the turn and reports through
-    /// `report_model_turn`, a text reply's report included; a tool-call
-    /// batch reports after it, and a requested tool outside both frozen
-    /// sets of the section the chain is parked in fails the call as out of
-    /// scope after a failed-tool-call observation. A chain has one parked
-    /// round, and its frame's sets are
-    /// read before the round settles, so they are that round's sets. A
-    /// round that reported usage becomes the chain's measurement for the
-    /// next dispatch's precheck to the same model, whatever the round's
-    /// outcome; any other round only releases the messages it sent.
-    ///
-    /// # Errors
-    /// Returns an `Internal` failure when the parked chain has lost its
-    /// frame or its section's frozen sets.
+    /// the round's events through the chain's task-scoped emitter.
     pub(super) fn accept_chat(
         &mut self,
+        id: ChainIndex,
         round: RoundId,
-        debug_request: Option<Box<serde_json::Value>>,
+        debug_request: Option<Box<Value>>,
         result: Result<Box<Completion>>,
     ) -> Result<Result<Answer>> {
-        let chain = &*self.chain;
-        let round = ArrivedRound {
-            id: round,
-            section: chain.section_name(),
-            reporting: chain.frame()?.reporting_handles(),
-        };
         let completion = match result {
-            Ok(completion) => completion,
-            Err(error) => {
-                let failure = round.failed(error, debug_request);
-                self.chain.anchor.settle(None, None);
+            Ok(completion) => *completion,
+            Err(mut error) => {
+                let failure = {
+                    let chain = &self.chains[id];
+                    let section = chain.section_name();
+                    let reporting = chain.frame()?.reporting_handles();
+                    match error.code {
+                        ErrorCode::ContextOverflow => {
+                            let turn = reporting.turns.load(Ordering::Relaxed);
+                            report_failed_debug(
+                                &reporting.emitter,
+                                section,
+                                turn.saturating_add(1),
+                                debug_request,
+                                &error,
+                            );
+                            reporting
+                                .emitter
+                                .report(section, event_lifecycle::MODEL_TURN_FAILED);
+                            Ok(Box::new(overflow_result(OverflowReason::Provider, turn)))
+                        }
+                        ErrorCode::EmptyReply => {
+                            let turn = advance_turn(&reporting.turns);
+                            report_failed_debug(
+                                &reporting.emitter,
+                                section,
+                                turn,
+                                debug_request,
+                                &error,
+                            );
+                            reporting
+                                .emitter
+                                .report(section, event_lifecycle::MODEL_TURN_COMPLETED);
+                            let finish_reason = match error.facts.remove(&ErrorFact::FinishReason) {
+                                Some(Value::String(reason)) => Some(reason),
+                                _ => None,
+                            };
+                            Ok(Box::new(ChatResult {
+                                outcome: ChatOutcome::Empty(Some(error.prose)),
+                                finish_reason,
+                                turn,
+                            }))
+                        }
+                        _ => {
+                            let turn = reporting.turns.load(Ordering::Relaxed).saturating_add(1);
+                            report_failed_debug(
+                                &reporting.emitter,
+                                section,
+                                turn,
+                                debug_request,
+                                &error,
+                            );
+                            reporting
+                                .emitter
+                                .report(section, event_lifecycle::MODEL_TURN_FAILED);
+                            Err(error)
+                        }
+                    }
+                };
+                self.chains[id].anchor.settle(None, None);
                 return Ok(failure.map(Answer::Chat));
             }
         };
-        // A round trip that produced a reply is a turn, whether the reply
-        // is text or a batch of tool calls.
-        let turn = advance_turn(&round.reporting.turns);
-        let (
-            outcome,
-            Served {
-                finish_reason,
-                model,
-                metrics,
-            },
-        ) = round.served(*completion, turn);
-        let result = match outcome {
-            CompletionResult::Text(text) => Ok(ArrivedRound::text_reply(finish_reason, text, turn)),
-            CompletionResult::ToolCalls(calls) => {
-                // The sets are frozen before the round is issued; their
-                // absence is a scheduler fault, never an author-visible
-                // out-of-scope refusal.
-                let vm = chain.frame()?.vm();
-                let frozen = vm.messages().rendered_tools().ok_or_else(|| {
-                    error::make_internal_error(
-                        "a parked chat round's section holds its frozen sets",
-                    )
-                })?;
-                let scope = Scope {
-                    frozen: &frozen,
-                    tool_set: chain.ctx.tool_set(),
-                };
-                round.tool_calls(&model, finish_reason, turn, &calls, &scope)
-            }
-            // `CompletionResult` is `#[non_exhaustive]` across the crate
-            // boundary: an outcome this build does not recognize can be
-            // neither resumed nor promoted to an answer.
-            _ => Err(error::make_internal_error(
-                "unrecognized completion outcome",
-            )),
+        let (result, usage) = {
+            let chain = &self.chains[id];
+            let section = chain.section_name();
+            let frame = chain.frame()?;
+            let reporting = frame.reporting_handles();
+            let turn = advance_turn(&reporting.turns);
+            let (outcome, finish_reason, model, metrics) = report_model_turn(
+                &reporting.emitter,
+                section,
+                turn,
+                round,
+                completion,
+                ReplyOrigin::Chat,
+            );
+            let result = match outcome {
+                CompletionResult::Text(text) => Ok(ChatResult {
+                    outcome: ChatOutcome::Reply(text),
+                    finish_reason,
+                    turn,
+                }),
+                CompletionResult::ToolCalls(calls) => {
+                    let vm = frame.vm();
+                    let frozen = vm.messages().rendered_tools().ok_or_else(|| {
+                        error::make_internal_error(
+                            "a parked chat round's section holds its frozen sets",
+                        )
+                    })?;
+                    let tool_set = chain.ctx.tool_set();
+                    let events: Vec<ToolCallEvent> = calls
+                        .iter()
+                        .map(|call| {
+                            let tool = frozen.binding(call.name()).map(|(binding, _)| binding.id());
+                            let vendor = tool.and_then(|id| tool_set.vendor_for(id));
+                            ToolCallEvent::new(
+                                call.id(),
+                                call.name(),
+                                detail::tool_call_arguments(call),
+                            )
+                            .with_tool(tool.cloned())
+                            .with_vendor(vendor.map(str::to_owned))
+                        })
+                        .collect();
+                    reporting
+                        .emitter
+                        .assistant_tool_calls(section, turn, round, &model, &events);
+                    if let Some(rogue) = calls
+                        .iter()
+                        .find(|call| frozen.binding(call.name()).is_none())
+                    {
+                        reporting
+                            .emitter
+                            .report(section, event_lifecycle::TOOL_CALL_FAILED);
+                        let static_aliases: Vec<&str> = frozen
+                            .static_set
+                            .iter()
+                            .map(runvil_lua::ToolBinding::alias)
+                            .collect();
+                        let global_exists = tool_set
+                            .catalog()
+                            .tools()
+                            .iter()
+                            .any(|info| wire_name_of(info) == rogue.name());
+                        Err(error::make_out_of_scope_tool_error(
+                            rogue.name(),
+                            global_exists,
+                            &static_aliases,
+                            !frozen.dynamic_set.is_empty(),
+                        ))
+                    } else {
+                        Ok(ChatResult {
+                            outcome: ChatOutcome::ToolCalls(events),
+                            finish_reason,
+                            turn,
+                        })
+                    }
+                }
+                _ => Err(error::make_internal_error(
+                    "unrecognized completion outcome",
+                )),
+            };
+            let usage = metrics.and_then(|metrics| metrics.usage);
+            (result, usage)
         };
-        let usage = metrics.as_ref().and_then(|metrics| metrics.usage.as_ref());
         let reply = result
             .as_ref()
             .ok()
-            .and_then(|chat_result| crate::lua::reply_message(&chat_result.outcome));
-        self.chain.anchor.settle(reply, usage);
+            .and_then(|chat_result| reply_message(&chat_result.outcome));
+        self.chains[id].anchor.settle(reply, usage.as_ref());
         Ok(result.map(|result| Answer::Chat(Box::new(result))))
     }
 }
 
-/// What the scope gate reads for one arrived round: the frozen sets of
-/// the section the chain is parked in, and the tool set of the chain's
-/// prompt.
-struct Scope<'a> {
-    frozen: &'a RenderedTools,
-    tool_set: &'a ToolSet,
-}
-
-impl Scope<'_> {
-    /// Whether `name` is a catalog tool's wire name, whatever the section
-    /// offered. An adhoc tool's name never counts, because the error's
-    /// hint names a catalog tool.
-    fn global_exists(&self, name: &str) -> bool {
-        self.tool_set
-            .catalog()
-            .tools()
-            .iter()
-            .any(|info| wire_name_of(info) == name)
-    }
-}
-
-/// One arrived round's reporting context: the round's id, the chain's
-/// section label, and its task's reporting handles.
-#[derive(Debug)]
-struct ArrivedRound<'a> {
-    id: RoundId,
-    section: &'a str,
-    reporting: &'a ReportingHandles,
-}
-
-impl ArrivedRound<'_> {
-    /// Classifies a round that produced no completion. A `ContextOverflow`
-    /// failure is the overflow answer under a failed turn. An `EmptyReply`
-    /// is a completed round with the reply absent - the turn advances and
-    /// completes - because whether it is the model's clean exit or a
-    /// failure depends on the rounds before it, which only the loop's state
-    /// machine (`models_loop`) knows. When debug capture is enabled, each
-    /// failure arm emits `Request` (from `debug_request`) and `Response`
-    /// (with the error code, message, and any `FinishReason` fact) before
-    /// its turn-boundary observation. Every other failure is a failed turn
-    /// and the call's error.
-    fn failed(
-        &self,
-        mut error: Error,
-        debug_request: Option<Box<serde_json::Value>>,
-    ) -> std::result::Result<Box<ChatResult>, Error> {
-        match error.code {
-            ErrorCode::ContextOverflow => {
-                let turn = self.reporting.turns.load(Ordering::Relaxed);
-                crate::execute::turn::report_failed_debug(
-                    &self.reporting.emitter,
-                    self.section,
-                    turn.saturating_add(1),
-                    debug_request,
-                    &error,
-                );
-                self.reporting
-                    .emitter
-                    .report(self.section, event_lifecycle::MODEL_TURN_FAILED);
-                Ok(Box::new(overflow_result(OverflowReason::Provider, turn)))
-            }
-            ErrorCode::EmptyReply => {
-                let turn = advance_turn(&self.reporting.turns);
-                crate::execute::turn::report_failed_debug(
-                    &self.reporting.emitter,
-                    self.section,
-                    turn,
-                    debug_request,
-                    &error,
-                );
-                self.reporting
-                    .emitter
-                    .report(self.section, event_lifecycle::MODEL_TURN_COMPLETED);
-                let finish_reason = match error.facts.remove(&ErrorFact::FinishReason) {
-                    Some(serde_json::Value::String(reason)) => Some(reason),
-                    _ => None,
-                };
-                Ok(Box::new(ChatResult {
-                    outcome: ChatOutcome::Empty(Some(error.prose)),
-                    finish_reason,
-                    turn,
-                }))
-            }
-            _ => {
-                let turn = self
-                    .reporting
-                    .turns
-                    .load(Ordering::Relaxed)
-                    .saturating_add(1);
-                crate::execute::turn::report_failed_debug(
-                    &self.reporting.emitter,
-                    self.section,
-                    turn,
-                    debug_request,
-                    &error,
-                );
-                self.reporting
-                    .emitter
-                    .report(self.section, event_lifecycle::MODEL_TURN_FAILED);
-                Err(error)
-            }
-        }
-    }
-
-    /// Reports a served completion's round-level events through
-    /// [`report_model_turn`] and dissolves the completion into its outcome
-    /// and the metadata the answer arms carry beside it.
-    fn served(&self, completion: Completion, turn: u32) -> (CompletionResult, Served) {
-        report_model_turn(
-            &self.reporting.emitter,
-            self.section,
-            turn,
-            self.id,
-            completion,
-            ReplyOrigin::Chat,
-        )
-    }
-
-    /// Builds a text reply's answer. Its `assistant_reply` content report,
-    /// with the truncation observation on a `length` finish, fired from
-    /// [`report_model_turn`].
-    fn text_reply(finish_reason: Option<String>, text: String, turn: u32) -> ChatResult {
-        ChatResult {
-            outcome: ChatOutcome::Reply(text),
-            finish_reason,
-            turn,
-        }
-    }
-
-    /// Reports a tool-call batch and builds its answer, after the scope
-    /// gate: every requested name must be one either frozen set holds,
-    /// else the call fails as out of scope under a failed tool-call
-    /// observation. Each call's event names the tool its name binds and
-    /// that tool's vendor. The batch resumes unexecuted; the shim
-    /// dispatches each call, and the discovery route answers a Dynamic
-    /// Set name with text.
-    fn tool_calls(
-        &self,
-        model: &str,
-        finish_reason: Option<String>,
-        turn: u32,
-        calls: &[ToolCall],
-        scope: &Scope<'_>,
-    ) -> Result<ChatResult> {
-        let events: Vec<ToolCallEvent> = calls
-            .iter()
-            .map(|call| {
-                let tool = scope
-                    .frozen
-                    .binding(call.name())
-                    .map(|(binding, _)| binding.id());
-                let vendor = tool.and_then(|id| scope.tool_set.vendor_for(id));
-                ToolCallEvent::new(call.id(), call.name(), detail::tool_call_arguments(call))
-                    .with_tool(tool.cloned())
-                    .with_vendor(vendor.map(str::to_owned))
-            })
-            .collect();
-        self.reporting
-            .emitter
-            .assistant_tool_calls(self.section, turn, self.id, model, &events);
-        if let Some(rogue) = calls
-            .iter()
-            .find(|call| scope.frozen.binding(call.name()).is_none())
-        {
-            self.reporting
-                .emitter
-                .report(self.section, event_lifecycle::TOOL_CALL_FAILED);
-            let static_aliases: Vec<String> = scope
-                .frozen
-                .static_set
-                .iter()
-                .map(|binding| binding.alias().to_owned())
-                .collect();
-            return Err(error::make_out_of_scope_tool_error(
-                rogue.name(),
-                scope.global_exists(rogue.name()),
-                &static_aliases,
-                !scope.frozen.dynamic_set.is_empty(),
-            ));
-        }
-        Ok(ChatResult {
-            outcome: ChatOutcome::ToolCalls(events),
-            finish_reason,
-            turn,
-        })
-    }
-}
+#[cfg(test)]
+#[path = "chat-tests.rs"]
+mod tests;

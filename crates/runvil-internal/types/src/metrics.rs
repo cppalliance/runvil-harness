@@ -201,8 +201,10 @@ pub struct LlamaTimings {
     /// Prediction rate in tokens per second.
     pub predicted_per_second: f64,
     /// Draft tokens proposed by speculative decoding.
+    #[serde(default)]
     pub draft_n: u32,
     /// Draft tokens the target model accepted.
+    #[serde(default)]
     pub draft_n_accepted: u32,
 }
 

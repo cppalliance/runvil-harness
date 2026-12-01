@@ -3,12 +3,12 @@
 use mlua::{Lua, Value};
 use serde_json::json;
 
+use runvil_model_client::client::Role;
 use runvil_types::error::ErrorCode;
 
 use super::project_messages;
 use crate::protocol::{
-    ContentPart, MessageContent, MessageRecord, NonEmpty, RecordRole, Request, ToolCallRecord,
-    YieldParse,
+    ContentPart, MessageContent, MessageRecord, NonEmpty, Request, ToolCallRecord, YieldParse,
 };
 use crate::tests::{assistant, system, tool_result as tool, user};
 
@@ -102,12 +102,13 @@ fn multiple_leading_system_messages_compose_into_one_without_mutating_the_source
 #[test]
 fn a_single_leading_system_message_passes_through_verbatim() {
     let parts = MessageRecord {
-        role: RecordRole::System,
+        role: Role::System,
         content: MessageContent::Parts(NonEmpty::new(
             ContentPart::Text("look".to_owned()),
             vec![ContentPart::ImageUrl("data:image/png;base64,AA".to_owned())],
         )),
         tool_calls: Vec::new(),
+        tool_call_id: None,
         meta: None,
     };
     let records = vec![parts, user("hi")];

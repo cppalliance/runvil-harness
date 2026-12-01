@@ -12,12 +12,11 @@ use runvil_types::event_lifecycle;
 use runvil_types::packs::PackId;
 use runvil_types::tools::ToolInfo;
 
-use crate::bindings::{RosterEntry, ToolBinding, ToolSet};
+use crate::bindings::{Offers, RosterEntry, ToolBinding, ToolSet};
 use crate::coro::MODEL_TOOL_CALL_REGISTRY;
 use crate::error::{self, Error, Result, UNNAMED_FILE};
 use crate::program::{LuaProgram, ran_off_marker};
 use crate::protocol::{Answer, render_envelope};
-use crate::scope::Offers;
 use crate::section::{LuaBlockResult, block_result};
 use crate::vm::{InjectFailure, SectionVm, Uninjected};
 
@@ -212,7 +211,7 @@ impl SectionVm {
     }
 
     fn run_loaded(&self, program: &LuaProgram) -> Result<LuaBlockResult> {
-        self.clear_jump()?;
+        let _ = self.take_jump()?;
         let result = program.load(self.lua())?.call(ran_off_marker());
         if let Some((path, line)) = self.take_jump()? {
             return Ok(LuaBlockResult::Jump(path, line));

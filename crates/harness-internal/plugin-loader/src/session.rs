@@ -9,7 +9,10 @@ use std::ptr::{self, NonNull};
 use std::slice;
 
 use runvil_plugin::{Error, ToolOutput, VfsOp};
-use runvil_plugin_sys::{RV_ERR_MISUSE, RV_ERR_REFUSED, RV_MAX_LINE, RvStatus, RvStr};
+use runvil_plugin_sys::{
+    RV_ERR_MISUSE, RV_ERR_REFUSED, RV_MAX_LINE, RV_PACK_NEW, RV_PACK_RENDER, RV_PLUGIN_LOAD,
+    RvStatus, RvStr, RvVerb,
+};
 use serde_json::Value;
 
 #[cfg(test)]
@@ -24,32 +27,19 @@ thread_local! {
     static OPEN: Cell<Option<NonNull<Session>>> = const { Cell::new(None) };
 }
 
-/// The verb of an open call, which decides the functions that answer it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Verb {
-    /// `RV_PLUGIN_LOAD`.
-    Load,
-    /// `RV_PACK_NEW`.
-    PackNew,
-    /// `RV_PACK_RENDER`.
-    PackRender,
-    /// `RV_TOOL_CALL`.
-    ToolCall,
-}
-
 /// What one call into a Plugin has reported so far; the call's `ctx`
 /// points at it.
 pub(crate) struct Session {
     /// The call's verb.
-    verb: Verb,
+    verb: RvVerb,
     /// The first way the Plugin broke the contract during the call.
     pub(crate) misuse: Option<&'static str>,
     /// The reason the Plugin declined with.
     pub(crate) refusal: Option<String>,
     /// The name and version a load described the Plugin with.
-    pub(crate) described: Option<Described>,
-    /// The Packs a load inserted, in order.
-    pub(crate) packs: Vec<InsertedPack>,
+    pub(crate) described: Option<(String, String)>,
+    /// The Packs `(name, description)` a load inserted, in order.
+    pub(crate) packs: Vec<(String, String)>,
     /// The tools an `RV_PACK_NEW` or an `RV_PACK_RENDER` added, in order.
     pub(crate) tools: Vec<AddedTool>,
     /// The result a step finished its call with.
@@ -59,17 +49,19 @@ pub(crate) struct Session {
     pub(crate) request: Option<VfsOp>,
 }
 
-/// The name and version a Plugin gave `describe_plugin`, copied.
-pub(crate) struct Described {
-    pub(crate) name: String,
-    pub(crate) version: String,
-}
-
-/// A Pack a Plugin gave `insert_pack`, copied.
-pub(crate) struct InsertedPack {
-    /// A vendor and a Pack id joined by `/`.
-    pub(crate) name: String,
-    pub(crate) description: String,
+impl Session {
+    pub(crate) const fn new(verb: RvVerb) -> Session {
+        Session {
+            verb,
+            misuse: None,
+            refusal: None,
+            described: None,
+            packs: Vec::new(),
+            tools: Vec::new(),
+            result: None,
+            request: None,
+        }
+    }
 }
 
 /// A tool a Pack instance gave `add_tool`, copied.
@@ -88,34 +80,33 @@ pub(crate) struct AddedTool {
     pub(crate) changes_files: bool,
 }
 
-/// Sends one call of `verb` with a fresh session open on this thread.
-/// `send` gets the session's `ctx` and returns the Plugin's status. The
-/// session is closed before this returns that status and what the Plugin
-/// reported, so no slot holds the session and nothing else reaches it.
-pub(crate) fn open(
-    verb: Verb,
+/// Sends one call with `session` open on this thread. `send` gets the
+/// session's `ctx` and returns the Plugin's status. The session is closed
+/// before this returns.
+pub(crate) fn open_in(
+    session: &mut Session,
     send: impl FnOnce(*mut c_void) -> RvStatus,
-) -> (RvStatus, Box<Session>) {
-    let session = NonNull::from(Box::leak(Box::new(Session {
-        verb,
-        misuse: None,
-        refusal: None,
-        described: None,
-        packs: Vec::new(),
-        tools: Vec::new(),
-        result: None,
-        request: None,
-    })));
+) -> RvStatus {
+    let ptr = NonNull::from(session);
     // A call inside a call, on one thread, keeps the outer session.
-    let outer = OPEN.with(|cell| cell.replace(Some(session)));
-    let status = send(session.as_ptr().cast());
+    let outer = OPEN.with(|cell| cell.replace(Some(ptr)));
+    let status = send(ptr.as_ptr().cast());
     // Everything that touches the slot while `send` runs (`answer`, `open`,
     // and `closed`) puts back what it replaced, so this swap closes the
     // session opened above.
     OPEN.with(|cell| cell.set(outer));
-    // SAFETY: `session` came from `Box::leak` above, and with the call
-    // closed no slot holds it, so this is its only owner.
-    (status, unsafe { Box::from_raw(session.as_ptr()) })
+    status
+}
+
+/// Sends one call of `verb` with a stack-allocated session open on this
+/// thread, and returns the Plugin's status and what the Plugin reported.
+pub(crate) fn open(
+    verb: RvVerb,
+    send: impl FnOnce(*mut c_void) -> RvStatus,
+) -> (RvStatus, Session) {
+    let mut session = Session::new(verb);
+    let status = open_in(&mut session, send);
+    (status, session)
 }
 
 /// Sends a call that has no arguments, with no session open on this
@@ -132,69 +123,50 @@ pub(crate) fn closed(send: impl FnOnce() -> RvStatus) -> RvStatus {
     status
 }
 
-/// The functions of one verb's arguments struct, and what a breach of the
-/// `ctx` rules by one of them is called.
-pub(crate) struct Family {
-    verb: Verb,
-    wrong_ctx: &'static str,
-    wrong_call: &'static str,
-}
-
-/// The functions in an `RvLoadArgs`.
-pub(crate) const LOAD: Family = Family {
-    verb: Verb::Load,
-    wrong_ctx: "a load function was handed a ctx other than the open RV_PLUGIN_LOAD call's",
-    wrong_call: "a load function was called outside RV_PLUGIN_LOAD",
-};
-
-/// The functions in an `RvPackNewArgs`.
-pub(crate) const PACK_NEW: Family = Family {
-    verb: Verb::PackNew,
-    wrong_ctx: "a Pack function was handed a ctx other than the open RV_PACK_NEW call's",
-    wrong_call: "a Pack function was called outside RV_PACK_NEW",
-};
-
-/// The functions in an `RvPackRenderArgs`.
-pub(crate) const PACK_RENDER: Family = Family {
-    verb: Verb::PackRender,
-    wrong_ctx: "a render function was handed a ctx other than the open RV_PACK_RENDER call's",
-    wrong_call: "a render function was called outside RV_PACK_RENDER",
-};
-
-/// The functions in an `RvToolCallArgs`.
-pub(crate) const TOOL_CALL: Family = Family {
-    verb: Verb::ToolCall,
-    wrong_ctx: "a tool call function was handed a ctx other than the open RV_TOOL_CALL step's",
-    wrong_call: "a tool call function was called outside RV_TOOL_CALL",
-};
-
-/// Answers a function of `family`. `f` runs on the session only when this
-/// thread has a call of the family's verb open and `ctx` is its `ctx`;
-/// otherwise the answer is RV_ERR_MISUSE. A fault `f` returns is answered
-/// the same way, and an open call records the first misuse. Nothing here
-/// reads through `ctx` itself, so a stale, freed, or made-up `ctx` is only
-/// compared.
+/// Answers a callback for `verb`. `f` runs on the session only when this
+/// thread has a call of `verb` open and `ctx` is its `ctx`; otherwise the
+/// answer is RV_ERR_MISUSE. A fault `f` returns is answered the same way,
+/// and an open call records the first misuse. Nothing here reads through
+/// `ctx` itself, so a stale, freed, or made-up `ctx` is only compared.
 ///
 /// The session is out of its slot while `f` runs, so a function that `f`
 /// somehow reached would find no open call and answer RV_ERR_MISUSE.
 pub(crate) fn answer(
     ctx: *mut c_void,
-    family: &Family,
+    verb: RvVerb,
     f: impl FnOnce(&mut Session) -> Result<RvStatus, &'static str>,
 ) -> RvStatus {
+    let (wrong_ctx, wrong_call) = match verb {
+        RV_PLUGIN_LOAD => (
+            "a load function was handed a ctx other than the open RV_PLUGIN_LOAD call's",
+            "a load function was called outside RV_PLUGIN_LOAD",
+        ),
+        RV_PACK_NEW => (
+            "a Pack function was handed a ctx other than the open RV_PACK_NEW call's",
+            "a Pack function was called outside RV_PACK_NEW",
+        ),
+        RV_PACK_RENDER => (
+            "a render function was handed a ctx other than the open RV_PACK_RENDER call's",
+            "a render function was called outside RV_PACK_RENDER",
+        ),
+        _ => (
+            "a tool call function was handed a ctx other than the open RV_TOOL_CALL step's",
+            "a tool call function was called outside RV_TOOL_CALL",
+        ),
+    };
     OPEN.try_with(|cell| {
         let Some(open) = cell.take() else {
             return RV_ERR_MISUSE;
         };
-        // SAFETY: only `open` fills the slot, with the live session of the
+        // SAFETY: only `open_in` fills the slot, with the live session of the
         // call it has open on this thread, and it empties the slot before
         // that session can be freed. The slot is empty while this runs, so
         // nothing else reaches the session meanwhile.
         let session = unsafe { &mut *open.as_ptr() };
         let outcome = if !ptr::eq(open.as_ptr().cast::<c_void>(), ctx) {
-            Err(family.wrong_ctx)
-        } else if session.verb != family.verb {
-            Err(family.wrong_call)
+            Err(wrong_ctx)
+        } else if session.verb != verb {
+            Err(wrong_call)
         } else {
             f(session)
         };
@@ -208,15 +180,18 @@ pub(crate) fn answer(
     .unwrap_or(RV_ERR_MISUSE)
 }
 
-/// Records the Plugin's refusal of the open call of `family`, validated;
+/// Records the Plugin's refusal of the open call of `VERB`, validated;
 /// returns RV_ERR_REFUSED, or RV_ERR_MISUSE for a `ctx` it doesn't answer
 /// or a second refusal.
 ///
 /// # Safety
 /// When `reason.ptr` is non-NULL and `reason.len` is nonzero, `reason.ptr`
 /// must point to `reason.len` readable bytes for the duration of this call.
-pub(crate) unsafe fn refuse(ctx: *mut c_void, family: &Family, reason: RvStr) -> RvStatus {
-    answer(ctx, family, |session| {
+pub(crate) unsafe extern "C" fn refuse<const VERB: RvVerb>(
+    ctx: *mut c_void,
+    reason: RvStr,
+) -> RvStatus {
+    answer(ctx, VERB, |session| {
         if session.refusal.is_some() {
             return Err("refuse was called twice");
         }

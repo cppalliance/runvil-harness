@@ -11,10 +11,10 @@ use super::fixtures::echo_tool;
 use super::models_loop::loop_scenario;
 use super::*;
 use crate::execute::run::{Effect, EffectAnswer, Round};
-use crate::model::{Completion, CompletionResult, ToolCall};
 use crate::test_support::drive;
 use crate::test_support::rig::Rig;
 use crate::test_support::scenario::{pass_through, text_of};
+use runvil_model_client::client::{Completion, CompletionResult, ToolCall};
 
 /// Offers `echo`, infers once, then loops over one tool round and its
 /// closing reply.

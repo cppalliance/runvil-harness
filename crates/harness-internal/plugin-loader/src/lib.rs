@@ -100,16 +100,11 @@ mod call;
 #[cfg(test)]
 mod fakes;
 mod file;
-mod host;
-mod load;
 mod pack;
-mod park;
 mod plugin;
-mod resources;
 mod session;
 
 pub use plugin::{
-    Plugin, PluginReport, PluginSource, insert_plugin, insert_plugin_dir, insert_plugin_file,
-    make_report,
+    HostResources, Plugin, PluginReport, PluginSource, insert_plugin, insert_plugin_dir,
+    insert_plugin_file, make_report,
 };
-pub use resources::HostResources;

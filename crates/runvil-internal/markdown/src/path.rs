@@ -8,7 +8,7 @@
 
 use std::fmt;
 
-use crate::index::at_lines;
+use crate::selector::at_lines;
 
 /// One step of a path: a section's title, and how the step finds it.
 #[derive(Clone, Debug, PartialEq, Eq)]

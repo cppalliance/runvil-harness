@@ -225,3 +225,40 @@ fn a_found_source_that_fails_to_parse_is_located_in_the_named_prompt() {
     };
     assert_eq!(file, "research.md", "{error:?}");
 }
+
+#[test]
+fn newlines_before_reports_broken_byte_offset_invariants() {
+    for offset in [1, 4] {
+        let error = crate::sections::newlines_before("é\n", offset)
+            .expect_err("a non-boundary or out-of-range offset must return an error");
+        assert_eq!(error.code, ErrorCode::Internal);
+        assert_eq!(
+            error.message,
+            "internal invariant violated: parser: source byte offset invariant broken"
+        );
+    }
+}
+
+#[test]
+fn body_text_reads_in_place_refuses_outside_slices_and_compares_by_text() {
+    use std::sync::Arc;
+    let text: Arc<str> = Arc::from("# Tété\n\nFirst prose.\n\n## S\n");
+    let start = text.find("First").unwrap();
+    let part = &text[start..start + "First prose.".len()];
+    let body = BodyText::within(&text, part).expect("a stretch of the shared text");
+    assert_eq!(body.as_str(), "First prose.");
+    assert_eq!(body.as_str().as_ptr(), part.as_ptr());
+
+    let copy = String::from("# Tété\n\nFirst prose.\n\n## S\n");
+    assert!(BodyText::within(&text, &copy).is_none());
+    assert!(BodyText::within(&text, "First").is_none());
+
+    let dup: Arc<str> = Arc::from("alpha\nalpha\nbeta");
+    let first = BodyText::within(&dup, &dup[0..5]).unwrap();
+    let second = BodyText::within(&dup, &dup[6..11]).unwrap();
+    let third = BodyText::within(&dup, &dup[12..16]).unwrap();
+    assert_eq!(first, second);
+    assert_ne!(first, third);
+    assert_eq!(first, "alpha");
+    assert_eq!(format!("{second:?}"), format!("{:?}", "alpha"));
+}

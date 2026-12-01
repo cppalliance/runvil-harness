@@ -18,7 +18,7 @@ use runvil_types::ids::TaskId;
 
 pub(crate) use runvil_types::error::Error;
 
-use crate::chunk_line::{STRING_CHUNK_OPENING, prompt_line, without_engine_position};
+use crate::program::{STRING_CHUNK_OPENING, prompt_line, without_engine_position};
 
 /// An Engine quota on Lua that a block can exhaust.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -402,23 +402,6 @@ pub(crate) fn author_line(lua: &Lua) -> Option<NonZeroU32> {
         .next()
 }
 
-/// Whether a failure with `code` is one the prompt's Lua causes as it
-/// runs, whose prose names what failed: a Lua failure, an exhausted quota,
-/// the call-depth cap, a failed substitution, or a misused task.
-fn is_authored(code: ErrorCode) -> bool {
-    matches!(
-        code,
-        ErrorCode::LuaRuntime
-            | ErrorCode::LuaCompile
-            | ErrorCode::LuaQuota
-            | ErrorCode::CallDepthExceeded
-            | ErrorCode::Substitution
-            | ErrorCode::TasksLive
-            | ErrorCode::TaskNotOwned
-            | ErrorCode::TaskConsumed
-    )
-}
-
 /// The author prose of a failure with `code`: `{what}. {default}`, where
 /// `what` is what failed and `default` the code's prose.
 pub(crate) fn author_prose(what: &str, code: ErrorCode) -> String {
@@ -436,7 +419,18 @@ pub(crate) fn authored_at(
     what: Option<&str>,
 ) -> Error {
     let mut error = place(error, file, line);
-    if is_authored(error.code) && error.prose == error.code.prose() {
+    if matches!(
+        error.code,
+        ErrorCode::LuaRuntime
+            | ErrorCode::LuaCompile
+            | ErrorCode::LuaQuota
+            | ErrorCode::CallDepthExceeded
+            | ErrorCode::Substitution
+            | ErrorCode::TasksLive
+            | ErrorCode::TaskNotOwned
+            | ErrorCode::TaskConsumed
+    ) && error.prose == error.code.prose()
+    {
         let what = what.unwrap_or_else(|| failure_text(&error.message));
         error.prose = author_prose(what, error.code);
     }
@@ -588,15 +582,6 @@ pub(crate) fn failure_text(message: &str) -> &str {
 
 /// Crate-internal result alias over [`Error`].
 pub(crate) type Result<T> = std::result::Result<T, Error>;
-
-/// Renders `tags` as the accepted-value list a parse error names: each tag
-/// in backticks, joined by commas.
-pub(crate) fn accepted_tags(tags: impl IntoIterator<Item = &'static str>) -> String {
-    tags.into_iter()
-        .map(|tag| format!("`{tag}`"))
-        .collect::<Vec<_>>()
-        .join(", ")
-}
 
 #[cfg(test)]
 #[path = "error-tests.rs"]

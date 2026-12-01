@@ -263,3 +263,21 @@ fn a_read_range_slices_on_the_memory_backend() -> Result<(), VfsError> {
     assert!(access.read_range("/f.txt", 100, 5)?.is_empty());
     Ok(())
 }
+
+#[test]
+fn a_negative_bound_is_zero_and_a_bound_too_large_for_the_type_is_its_largest_value() {
+    use crate::handle::{bound_in, line_bound};
+
+    assert_eq!(line_bound(i64::MIN), 0);
+    assert_eq!(line_bound(-1), 0);
+    assert_eq!(line_bound(0), 0);
+    assert_eq!(line_bound(1), 1);
+    assert_eq!(line_bound(4_096), 4_096);
+
+    let narrow = |bound| bound_in(bound, u32::MAX);
+    assert_eq!(narrow(-1), 0);
+    assert_eq!(narrow(4_096), 4_096);
+    assert_eq!(narrow(4_294_967_295), u32::MAX);
+    assert_eq!(narrow(4_294_967_296), u32::MAX);
+    assert_eq!(narrow(i64::MAX), u32::MAX);
+}

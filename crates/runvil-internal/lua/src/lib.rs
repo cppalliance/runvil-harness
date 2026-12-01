@@ -92,43 +92,33 @@
 //!   prompt line; the `file:line` goes into that `message` only, never
 //!   into the prose.
 
-mod adhoc;
-mod args;
 mod bindings;
-mod chunk_line;
 mod collection;
 mod compactors;
 mod coro;
 mod data;
 mod dispatch;
-mod engine_globals;
-mod engine_globals_store;
 mod error;
 mod error_value;
 mod globals;
 mod hardening;
 mod iteration;
 mod json;
-mod library_env;
 mod markdown;
 mod messages;
 mod models;
 mod models_loop;
 mod order;
 mod packs;
-mod plain_json;
 mod prelude;
 mod program;
 mod projection;
-mod prompt_reads;
 mod prose;
 mod protocol;
 mod proxy;
 mod require;
-mod scope;
 mod section;
 mod stdlib;
-mod sys;
 mod tools;
 mod var;
 mod vm;
@@ -142,16 +132,13 @@ pub(crate) mod test_vm;
 mod tests;
 
 // The executor-facing surface: every item `runvil-runtime` names crosses here.
-pub use crate::adhoc::AdhocTools;
 pub use crate::bindings::{
-    DiscoveryTool, RosterEntry, ToolBinding, ToolOutputKind, ToolSet, wire_name_of,
+    AdhocTools, DiscoveryTool, OfferMode, OfferedTool, Offers, RenderedTools, RosterEntry,
+    ToolBinding, ToolCallCounts, ToolOutputKind, ToolSet, wire_name_of,
 };
 pub use crate::collection::render_item;
 pub use crate::compactors::{OverflowReason, UsageAnchor, output_reserve, precheck};
 pub use crate::dispatch::{ScriptReport, ToolDispatch, prepare_dispatch, prepare_model_dispatch};
-pub use crate::engine_globals_store::{
-    make_store_failure_error, store_error_message, store_error_message_for_glob,
-};
 pub use crate::error::{
     QuotaResource, make_context_exhausted_error, make_internal_at_error, make_internal_error,
     make_lua_quota_error, make_lua_runtime_error, make_task_canceled_error,
@@ -160,7 +147,10 @@ pub use crate::error::{
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use crate::error_value::store_error_value_fields;
-pub use crate::error_value::{ErrorField, ErrorKind, error_fields, error_kind, make_store_error};
+pub use crate::error_value::{
+    ErrorField, ErrorKind, error_fields, error_kind, make_store_error, make_store_failure_error,
+    store_error_message, store_error_message_for_glob,
+};
 pub use crate::globals::{RESERVED_NAMES, Reserved, reserved_name};
 pub use crate::messages::MessageList;
 pub use crate::prelude::install_preludes;
@@ -169,10 +159,9 @@ pub use crate::projection::{project_messages, reply_message};
 pub use crate::prose::{GlobalLookup, ProseState};
 pub use crate::protocol::{
     AdhocToolOutcome, Answer, Blocked, ChatOutcome, ChatResult, ContentPart, MessageContent,
-    MessageRecord, ModelCall, NonEmpty, RecordRole, Request, TaskDelivery, TaskPhase, TaskStatus,
+    MessageRecord, ModelCall, NonEmpty, Request, TaskDelivery, TaskPhase, TaskStatus,
     ToolCallOutcome, ToolCallRecord, YieldParse,
 };
-pub use crate::scope::{OfferMode, OfferedTool, Offers, RenderedTools, ToolCallCounts};
 pub use crate::section::{
     Library, LibraryBlock, LibraryKey, LuaBlockResult, SectionRead, SectionText,
 };

@@ -143,31 +143,9 @@ fn yaml_line_number_span(message: &str, rel: usize) -> Option<Range<usize>> {
     bare_match
 }
 
-/// Builds the failure for a Lua block that did not compile, or for a
-/// compiler that could not start, which is internal: the compiler's code
-/// and message.
-///
-/// A compile failure is located on the file line its diagnostic names, as
-/// the compiler located it.
-pub(crate) fn make_lua_error(cause: Error) -> Error {
-    let mut error = make_failure_error(cause.code, cause.message);
-    error.at = cause.at;
-    error
-}
-
 /// Gives a failure the parse returns its file, its prompt name, and its
 /// prose; the Engine reaches it through [`crate::detail::with_prompt_context`]
 /// for a failure it raises about a parsed prompt.
-///
-/// The failure is placed in `file`: a location with no file yet gets it,
-/// and an internal failure keeps its Rust location. `name`, the prompt's
-/// frontmatter name, is `None` for a failure found before the name is
-/// known; otherwise it becomes the `Name` fact of every failure but an
-/// internal one. The prose of an internal failure is the code's default.
-/// Every other prose names the location's file and start line when the
-/// failure has a location, and `file` otherwise, then the message and the
-/// default: `{file}:{line}: {message}. {default}`, or without a location
-/// `{file}: {message}. {default}`.
 pub(crate) fn with_prompt_context(error: Error, name: Option<&str>, file: &str) -> Error {
     let mut error = place(error, file, None);
     let code = error.code;
@@ -200,9 +178,6 @@ fn span_location(body: &str, span: Range<usize>, frontmatter_lines: u32) -> Opti
 
 /// Returns the 1-based file line and byte column of `byte_offset` within
 /// `body`, offset past the frontmatter lines.
-///
-/// `None` when the offset is out of bounds or either value's arithmetic
-/// overflows.
 fn body_line_column(
     body: &str,
     byte_offset: usize,

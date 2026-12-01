@@ -287,14 +287,14 @@ pub(crate) fn offers(vm: &SectionVm) -> Vec<String> {
         .expect("the offers mutex is not poisoned")
         .offers
         .iter()
-        .map(|offer| {
-            let mode = match offer.mode {
+        .map(|(target, mode)| {
+            let mode = match mode {
                 crate::OfferMode::Static => "static",
                 crate::OfferMode::Dynamic => "dynamic",
             };
-            match &offer.target {
-                crate::scope::OfferTarget::Tool(id) => format!("{mode}:{id}"),
-                crate::scope::OfferTarget::Pack(pack) => format!("{mode}:{pack}"),
+            match target {
+                crate::bindings::OfferTarget::Tool(id) => format!("{mode}:{id}"),
+                crate::bindings::OfferTarget::Pack(pack) => format!("{mode}:{pack}"),
             }
         })
         .collect()

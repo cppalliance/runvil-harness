@@ -1,29 +1,29 @@
 //! The loop's one end that no Harness run reaches: a run left with
-//! nothing to await, the fault a lost effect would leave, ends its send
-//! queue as it ends, so a message the loop accepted and never delivered
-//! comes back unread and every later send is refused.
+//! nothing to await, the fault a lost effect would leave, ends recorded
+//! with an `Internal` error and ends its send queue as it ends, so a
+//! message the loop accepted and never delivered comes back unread and
+//! every later send is refused.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use runvil_engine::cancel::CancelHandle;
-use runvil_engine::effect::{Round, ToolCallOrigin};
+use runvil_engine::effect::Round;
 use runvil_engine::model::{
     Completion, CompletionOptions, Message, ModelBinding, ModelCatalog, ToolSchema,
 };
 use runvil_engine::{
     BoxFuture, Error, ErrorCode, Prompt, Run, RunParams, RunSeed, Step, Timestamp,
 };
-use runvil_engine::{ToolCatalog, ToolId, ToolInfo, ToolOutput};
-use runvil_plugin::ToolFiles;
-use serde_json::{Value, json};
+use runvil_engine::{ToolCatalog, ToolId, ToolInfo};
+use serde_json::json;
 
-use super::{STALLED, drive};
-use crate::harness::RunControl;
-use crate::performers::{InferenceBroker, PieceSink, Timer, ToolPerformer};
+use super::{RunControl, STALLED, drive};
+use crate::harness::RunSetup;
+use crate::packs::RunPacks;
+use crate::performers::{InferenceBroker, PieceSink, Timer};
 use crate::recorder::{MemoryRecorder, Record, RunId, RunMeta, RunRecorder};
-use crate::setup::RunSetup;
 
 /// The fixed seed the run and its recorded meta take.
 const SEED: RunSeed = RunSeed::from_bytes([7; 32]);
@@ -110,23 +110,44 @@ impl InferenceBroker for Unused {
     }
 }
 
-impl ToolPerformer for Unused {
-    fn call(
-        &self,
-        _tool: ToolId,
-        _alias: String,
-        _origin: ToolCallOrigin,
-        _args: Value,
-        _files: Arc<dyn ToolFiles>,
-    ) -> BoxFuture<'static, Result<ToolOutput, Error>> {
-        unreachable!("the loop never sees the lost run's tool call")
-    }
-}
-
 impl Timer for Unused {
     fn sleep(&self, _duration: Duration) -> BoxFuture<'static, ()> {
         unreachable!("the lost run issues no Timer effect")
     }
+}
+
+#[tokio::test]
+async fn a_run_left_with_nothing_to_await_ends_recorded_with_an_internal_error() {
+    let recorder = Arc::new(MemoryRecorder::new());
+    let meta = RunMeta {
+        seed: SEED,
+        flags: 0,
+        started_at: Timestamp::UNIX_EPOCH,
+    };
+    let run_id = recorder.begin_run(meta).await.unwrap();
+    let control = RunControl::new(CancelHandle::new());
+
+    let report = drive(
+        lost_run(),
+        &RunSetup::new(recorder.clone(), Unused, Unused),
+        RunPacks::default(),
+        run_id,
+        &control,
+    )
+    .await
+    .expect("the recorder accepts the stalled run's end");
+    let error = report.result.as_ref().expect_err("a stall ends the run");
+    assert_eq!(error.code, ErrorCode::Internal);
+    assert_eq!(error.located_message(), STALLED);
+    assert_eq!(
+        recorder.result(run_id),
+        Some(report.result.clone()),
+        "the recorder ends the stalled run with its result"
+    );
+    assert!(
+        recorder.records(run_id).is_empty(),
+        "the stalled step reported nothing and issued nothing"
+    );
 }
 
 #[tokio::test]
@@ -150,21 +171,22 @@ async fn a_run_left_with_nothing_to_await_reports_the_message_it_never_delivered
     // The loop delivers `first` before its first step, and `second`
     // arrives as the loop records that delivery. The step then finds
     // nothing to await, so the loop never delivers `second`.
-    let (result, unread) = drive(
+    let report = drive(
         lost_run(),
         &RunSetup::new(recorder.clone(), Unused, Unused),
-        Arc::new(Unused),
+        RunPacks::default(),
         run_id,
         &control,
     )
-    .await;
+    .await
+    .expect("the recorder accepts the stalled run's end");
 
-    let error = result.as_ref().expect_err("a stall ends the run");
+    let error = report.result.as_ref().expect_err("a stall ends the run");
     assert_eq!(error.code, ErrorCode::Internal);
     assert_eq!(error.located_message(), STALLED);
-    assert_eq!(recorder.inner.result(run_id), Some(result.clone()));
+    assert_eq!(recorder.inner.result(run_id), Some(report.result.clone()));
     assert_eq!(
-        unread,
+        report.unread,
         ["second"],
         "the message the loop accepted and never delivered"
     );

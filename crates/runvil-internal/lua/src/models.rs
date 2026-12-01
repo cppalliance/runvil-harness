@@ -44,79 +44,32 @@ impl LuaModelHandle {
     pub(crate) fn binding(&self) -> &ModelBinding {
         &self.binding
     }
-
-    /// Returns the role label the handle was obtained by; the `name` and
-    /// `label` fields both read it.
-    #[must_use]
-    fn name(&self) -> &str {
-        self.binding.alias()
-    }
-
-    /// Returns the name of the bound model, without the server namespace
-    /// its id also holds.
-    #[must_use]
-    fn model_id(&self) -> &str {
-        self.binding.id().name()
-    }
-
-    /// Returns the description of the bound model.
-    #[must_use]
-    fn description(&self) -> &str {
-        self.binding.description()
-    }
-
-    /// Returns the catalog context window size in tokens.
-    #[must_use]
-    fn context(&self) -> u32 {
-        self.binding.context().get()
-    }
-
-    /// Returns the model's provider id, when the catalog names one.
-    #[must_use]
-    fn provider(&self) -> Option<&str> {
-        self.binding.provider()
-    }
-
-    /// Returns the frozen thinking switch, when the role set one.
-    #[must_use]
-    fn thinking(&self) -> Option<bool> {
-        self.binding.invocation().thinking
-    }
-
-    /// Returns the frozen sampling temperature, when one was set.
-    #[must_use]
-    fn temperature(&self) -> Option<f64> {
-        self.binding
-            .invocation()
-            .temperature
-            .map(runvil_model_client::model::Temperature::get)
-    }
-
-    /// Returns the frozen max generation tokens, when one was set.
-    #[must_use]
-    fn max_tokens(&self) -> Option<u32> {
-        self.binding
-            .invocation()
-            .max_tokens
-            .map(std::num::NonZeroU32::get)
-    }
 }
 
 impl UserData for LuaModelHandle {
     fn add_fields<F: UserDataFields<Self>>(fields: &mut F) {
-        fields.add_field_method_get("name", |lua, this| lua.create_string(this.name()));
-        fields.add_field_method_get("label", |lua, this| lua.create_string(this.name()));
-        fields.add_field_method_get("model_id", |lua, this| lua.create_string(this.model_id()));
+        fields.add_field_method_get("name", |lua, this| lua.create_string(this.binding.alias()));
+        fields.add_field_method_get("label", |lua, this| lua.create_string(this.binding.alias()));
+        fields.add_field_method_get("model_id", |lua, this| {
+            lua.create_string(this.binding.id().name())
+        });
         fields.add_field_method_get("description", |lua, this| {
-            lua.create_string(this.description())
+            lua.create_string(this.binding.description())
         });
-        fields.add_field_method_get("context", |_, this| Ok(this.context()));
+        fields.add_field_method_get("context", |_, this| Ok(this.binding.context().get()));
         fields.add_field_method_get("provider", |lua, this| {
-            this.provider().map(|p| lua.create_string(p)).transpose()
+            this.binding
+                .provider()
+                .map(|p| lua.create_string(p))
+                .transpose()
         });
-        fields.add_field_method_get("thinking", |_, this| Ok(this.thinking()));
-        fields.add_field_method_get("temperature", |_, this| Ok(this.temperature()));
-        fields.add_field_method_get("max_tokens", |_, this| Ok(this.max_tokens()));
+        fields.add_field_method_get("thinking", |_, this| Ok(this.binding.invocation().thinking));
+        fields.add_field_method_get("temperature", |_, this| {
+            Ok(this.binding.invocation().temperature.map(Temperature::get))
+        });
+        fields.add_field_method_get("max_tokens", |_, this| {
+            Ok(this.binding.invocation().max_tokens.map(NonZeroU32::get))
+        });
     }
 }
 
@@ -145,58 +98,26 @@ pub(crate) fn lua_type_name(value: &Value) -> &'static str {
     }
 }
 
-/// The five role names as a sentence tail: `default, strong, small, fast or
-/// creative`.
-fn role_list() -> String {
-    let names: Vec<&str> = ModelRole::ALL.iter().map(|role| role.as_str()).collect();
-    match names.split_last() {
-        Some((last, rest)) => format!("{} or {last}", rest.join(", ")),
-        None => String::new(),
-    }
-}
-
-/// The role `label` names, if it names one.
-fn find_role(label: &str) -> Option<ModelRole> {
-    ModelRole::ALL
-        .into_iter()
-        .find(|role| role.as_str() == label)
-}
-
-/// The `function` rejection of a label that is not a role, listing the five.
-fn not_a_role(function: &str, label: &str) -> mlua::Error {
-    mlua::Error::external(format!(
-        "{function} label {label:?} is not a model role: expected {}",
-        role_list()
-    ))
-}
+/// The five role names as a sentence tail.
+const ROLE_LIST: &str = "default, strong, small, fast or creative";
 
 /// The binding that fills `role`, or the error saying the caller supplied
 /// no model for it.
-fn role_binding(set: &ModelSet, role: ModelRole) -> mlua::Result<ModelBinding> {
+fn role_binding(set: &ModelSet, function: &str, label: &str) -> mlua::Result<ModelBinding> {
+    let Some(role) = ModelRole::ALL
+        .into_iter()
+        .find(|role| role.as_str() == label)
+    else {
+        return Err(mlua::Error::external(format!(
+            "{function} label {label:?} is not a model role: expected {ROLE_LIST}"
+        )));
+    };
     set.binding(role.as_str()).cloned().ok_or_else(|| {
         mlua::Error::external(format!(
             "the caller supplied no model for the {} role",
             role.as_str()
         ))
     })
-}
-/// The sampling options a `models.use` call sets on its selection. An
-/// omitted field keeps the value of the binding the call starts from: the
-/// role's for a role name, the handle's for a handle.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-struct UseOptions {
-    temperature: Option<Temperature>,
-    max_tokens: Option<NonZeroU32>,
-}
-
-impl UseOptions {
-    /// Overrides the binding's invocation with the fields these options set.
-    fn apply(self, binding: ModelBinding) -> ModelBinding {
-        let mut invocation = binding.invocation().clone();
-        invocation.temperature = self.temperature.or(invocation.temperature);
-        invocation.max_tokens = self.max_tokens.or(invocation.max_tokens);
-        binding.with_invocation(invocation)
-    }
 }
 
 /// A `models.use` option rejection stating required versus actual.
@@ -206,134 +127,8 @@ fn invalid_option(option: &str, required: &str, actual: impl std::fmt::Display) 
     ))
 }
 
-/// Decodes `temperature`: a Lua integer or number, bounded only by
-/// [`Temperature::new`].
-fn decode_temperature(value: &Value) -> mlua::Result<Temperature> {
-    let number = match value {
-        Value::Number(number) => Ok(*number),
-        Value::Integer(number) =>
-        {
-            #[expect(
-                clippy::cast_precision_loss,
-                reason = "any magnitude that loses precision fails the [0.0, 2.0] check"
-            )]
-            Ok(*number as f64)
-        }
-        other => Err(invalid_option("temperature", "a number", other.type_name())),
-    }?;
-    Temperature::new(number).map_err(|error| {
-        if number.is_finite() {
-            mlua::Error::external(format!("models.use option {error}"))
-        } else {
-            invalid_option("temperature", "finite", number)
-        }
-    })
-}
-
-/// Decodes `max_tokens`: a positive integer that fits a [`NonZeroU32`],
-/// given as a Lua integer or an integral float.
-fn decode_max_tokens(value: &Value) -> mlua::Result<NonZeroU32> {
-    let count = match value {
-        Value::Integer(number) => u32::try_from(*number).ok(),
-        Value::Number(number)
-            if number.fract() == 0.0 && (0.0..=f64::from(u32::MAX)).contains(number) =>
-        {
-            #[expect(
-                clippy::cast_possible_truncation,
-                clippy::cast_sign_loss,
-                reason = "integral and range checked against u32"
-            )]
-            Some(*number as u32)
-        }
-        _ => None,
-    };
-    count.and_then(NonZeroU32::new).ok_or_else(|| {
-        let actual = match value {
-            Value::Integer(number) => number.to_string(),
-            Value::Number(number) => number.to_string(),
-            other => other.type_name().to_owned(),
-        };
-        invalid_option("max_tokens", "an integer in [1, 4294967295]", actual)
-    })
-}
-
-/// Decodes the `models.use` arguments after the label: an optional options
-/// table (unsealing Engine views such as `var.opts` or `args.opts`) and
-/// nothing more.
-fn parse_use_options(lua: &Lua, options: Value, rest: &MultiValue) -> mlua::Result<UseOptions> {
-    if !rest.is_empty() {
-        return Err(mlua::Error::external(format!(
-            "models.use takes at most 2 arguments, got {}",
-            rest.len() + 2
-        )));
-    }
-    let table = match options {
-        Value::Nil => return Ok(UseOptions::default()),
-        Value::Table(table) => match crate::proxy::unseal(lua, &table)? {
-            crate::proxy::Unsealed::Data(data) => data,
-            crate::proxy::Unsealed::Unreadable(label) => {
-                return Err(mlua::Error::external(format!(
-                    "models.use options cannot be read ({label})"
-                )));
-            }
-        },
-        other => {
-            return Err(mlua::Error::external(format!(
-                "models.use options must be a table, got {}",
-                other.type_name()
-            )));
-        }
-    };
-    // The entries are read one at a time and none is kept, so a table of
-    // any size costs no Lua reference. Of several options to refuse, the
-    // one whose key comes first in the shared order of keys is.
-    let mut parsed = UseOptions::default();
-    let mut refused = FirstRefusal::default();
-    for pair in table.pairs::<Value, Value>() {
-        let (key, value) = pair?;
-        if let Err(error) = set_option(&mut parsed, &key, &value) {
-            refused.refuse(&key, error);
-        }
-    }
-    refused.into_result()?;
-    Ok(parsed)
-}
-
-/// Sets the option `key` names on `parsed` to `value`.
-fn set_option(parsed: &mut UseOptions, key: &Value, value: &Value) -> mlua::Result<()> {
-    let Value::String(key) = key else {
-        return Err(mlua::Error::external(format!(
-            "models.use option names must be strings, got {}",
-            key.type_name()
-        )));
-    };
-    if let Ok(name) = key.to_str() {
-        match &*name {
-            "temperature" => parsed.temperature = Some(decode_temperature(value)?),
-            "max_tokens" => parsed.max_tokens = Some(decode_max_tokens(value)?),
-            other => {
-                return Err(mlua::Error::external(format!(
-                    "models.use option {other:?} is unknown: expected temperature or max_tokens"
-                )));
-            }
-        }
-    } else {
-        let other = key.to_string_lossy();
-        return Err(mlua::Error::external(format!(
-            "models.use option {other:?} is unknown: expected temperature or max_tokens"
-        )));
-    }
-    Ok(())
-}
-
 /// Installs the `models` table the module doc describes into one section VM;
 /// every section installs it through this one path.
-/// `models.use` stores its selection in `selection` and, once `sys.model` has
-/// been exposed in `sys_live`, keeps `sys.model` in sync with the new binding.
-///
-/// # Errors
-/// Returns a `LuaRuntime` failure if a Lua table or callback cannot be created or
-/// installed.
 pub(crate) fn install_models(
     lua: &Lua,
     globals: &Table,
@@ -353,13 +148,8 @@ pub(crate) fn install_models(
                   -> mlua::Result<LuaModelHandle> {
                 let binding = match &target {
                     Value::String(text) => {
-                        let role = if let Ok(label) = text.to_str() {
-                            find_role(&label).ok_or_else(|| not_a_role("models.use", &label))?
-                        } else {
-                            let label = text.to_string_lossy();
-                            return Err(not_a_role("models.use", &label));
-                        };
-                        role_binding(&frozen, role)?
+                        let label = text.to_string_lossy();
+                        role_binding(&frozen, "models.use", &label)?
                     }
                     Value::UserData(userdata) if userdata.is::<LuaModelHandle>() => {
                         userdata.borrow::<LuaModelHandle>()?.binding().clone()
@@ -371,11 +161,115 @@ pub(crate) fn install_models(
                         )));
                     }
                 };
-                let options = parse_use_options(lua, options, &rest)?;
-                let binding = options.apply(binding);
+                if !rest.is_empty() {
+                    return Err(mlua::Error::external(format!(
+                        "models.use takes at most 2 arguments, got {}",
+                        rest.len() + 2
+                    )));
+                }
+                let mut temperature = None;
+                let mut max_tokens = None;
+                match options {
+                    Value::Nil => {}
+                    Value::Table(table) => {
+                        let data = match crate::proxy::unseal(lua, &table)? {
+                            crate::proxy::Unsealed::Data(data) => data,
+                            crate::proxy::Unsealed::Unreadable(label) => {
+                                return Err(mlua::Error::external(format!(
+                                    "models.use options cannot be read ({label})"
+                                )));
+                            }
+                        };
+                        let mut refused = FirstRefusal::default();
+                        for pair in data.pairs::<Value, Value>() {
+                            let (key, value) = pair?;
+                            let step = (|| -> mlua::Result<()> {
+                                let Value::String(name) = &key else {
+                                    return Err(mlua::Error::external(format!(
+                                        "models.use option names must be strings, got {}",
+                                        key.type_name()
+                                    )));
+                                };
+                                match name.to_str().ok().as_deref() {
+                                    Some("temperature") => {
+                                        let number = match &value {
+                                            Value::Number(number) => *number,
+                                            Value::Integer(number) => {
+                                                #[expect(
+                                                    clippy::cast_precision_loss,
+                                                    reason = "any magnitude that loses precision fails the [0.0, 2.0] check"
+                                                )]
+                                                let cast = *number as f64;
+                                                cast
+                                            }
+                                            other => {
+                                                return Err(invalid_option(
+                                                    "temperature",
+                                                    "a number",
+                                                    other.type_name(),
+                                                ));
+                                            }
+                                        };
+                                        temperature = Some(Temperature::new(number).map_err(
+                                            |error| {
+                                                if number.is_finite() {
+                                                    mlua::Error::external(format!(
+                                                        "models.use option {error}"
+                                                    ))
+                                                } else {
+                                                    invalid_option("temperature", "finite", number)
+                                                }
+                                            },
+                                        )?);
+                                    }
+                                    Some("max_tokens") => {
+                                        let count = crate::order::whole_i64(&value)
+                                            .and_then(|n| u32::try_from(n).ok())
+                                            .and_then(NonZeroU32::new);
+                                        max_tokens = Some(count.ok_or_else(|| {
+                                            let actual = match &value {
+                                                Value::Integer(number) => number.to_string(),
+                                                Value::Number(number) => number.to_string(),
+                                                other => other.type_name().to_owned(),
+                                            };
+                                            invalid_option(
+                                                "max_tokens",
+                                                "an integer in [1, 4294967295]",
+                                                actual,
+                                            )
+                                        })?);
+                                    }
+                                    _ => {
+                                        let other = name.to_string_lossy();
+                                        return Err(mlua::Error::external(format!(
+                                            "models.use option {other:?} is unknown: expected temperature or max_tokens"
+                                        )));
+                                    }
+                                }
+                                Ok(())
+                            })();
+                            if let Err(error) = step {
+                                refused.refuse(&key, error);
+                            }
+                        }
+                        refused.into_result()?;
+                    }
+                    other => {
+                        return Err(mlua::Error::external(format!(
+                            "models.use options must be a table, got {}",
+                            other.type_name()
+                        )));
+                    }
+                }
+                let mut invocation = binding.invocation().clone();
+                invocation.temperature = temperature.or(invocation.temperature);
+                invocation.max_tokens = max_tokens.or(invocation.max_tokens);
+                let binding = binding.with_invocation(invocation);
                 *current.lock().map_err(|_| selection_poisoned())? = Some(binding.clone());
                 let mut live = sys_live.lock().map_err(|_| {
-                    mlua::Error::external(error::make_internal_error(crate::sys::SYS_LIVE_POISONED))
+                    mlua::Error::external(error::make_internal_error(
+                        crate::globals::SYS_LIVE_POISONED,
+                    ))
                 })?;
                 if let Some(slot) = live.as_object_mut().and_then(|map| map.get_mut("model")) {
                     *slot = serde_json::Value::String(binding.id().name().to_owned());
@@ -390,8 +284,11 @@ pub(crate) fn install_models(
     let get_fn = lua
         .create_function(
             move |_, label: BorrowedStr| -> mlua::Result<LuaModelHandle> {
-                let role = find_role(&label).ok_or_else(|| not_a_role("models.get", &label))?;
-                Ok(LuaModelHandle::from_binding(role_binding(&frozen, role)?))
+                Ok(LuaModelHandle::from_binding(role_binding(
+                    &frozen,
+                    "models.get",
+                    &label,
+                )?))
             },
         )
         .map_err(error::make_lua_error)?;

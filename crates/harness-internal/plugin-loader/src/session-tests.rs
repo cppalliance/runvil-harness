@@ -5,12 +5,12 @@
 use std::ffi::c_void;
 use std::ptr;
 
-use runvil_plugin_sys::{RV_ERR_MISUSE, RV_ERR_REFUSED, RV_OK, RvPluginInfo, RvStr};
-
-use super::{
-    Field, LOAD, PACK_NEW, Shape, TOOL_CALL, Verb, answer, closed, field, open, refuse, rv_str,
-    shape,
+use runvil_plugin_sys::{
+    RV_ERR_MISUSE, RV_ERR_REFUSED, RV_OK, RV_PACK_NEW, RV_PLUGIN_LOAD, RV_TOOL_CALL, RvPluginInfo,
+    RvStr,
 };
+
+use super::{Field, Shape, answer, closed, field, open, refuse, rv_str, shape};
 
 const WORD: Field = field!("the word", 4);
 const INFO: Shape = shape!("describe_plugin", "info", "RvPluginInfo");
@@ -107,22 +107,37 @@ fn a_shape_names_each_way_a_struct_is_handed_over_wrongly() {
 
 #[test]
 fn a_function_answers_only_the_open_call_of_its_own_verb_through_its_own_ctx() {
-    for (verb, family, other) in [
-        (Verb::Load, &LOAD, &PACK_NEW),
-        (Verb::PackNew, &PACK_NEW, &TOOL_CALL),
-        (Verb::ToolCall, &TOOL_CALL, &LOAD),
+    for (verb, wrong_ctx, other, wrong_call) in [
+        (
+            RV_PLUGIN_LOAD,
+            "a load function was handed a ctx other than the open RV_PLUGIN_LOAD call's",
+            RV_PACK_NEW,
+            "a Pack function was called outside RV_PACK_NEW",
+        ),
+        (
+            RV_PACK_NEW,
+            "a Pack function was handed a ctx other than the open RV_PACK_NEW call's",
+            RV_TOOL_CALL,
+            "a tool call function was called outside RV_TOOL_CALL",
+        ),
+        (
+            RV_TOOL_CALL,
+            "a tool call function was handed a ctx other than the open RV_TOOL_CALL step's",
+            RV_PLUGIN_LOAD,
+            "a load function was called outside RV_PLUGIN_LOAD",
+        ),
     ] {
-        let (status, session) = open(verb, |ctx| answer(ctx, family, |_| Ok(RV_OK)));
+        let (status, session) = open(verb, |ctx| answer(ctx, verb, |_| Ok(RV_OK)));
         assert_eq!(status, RV_OK, "{verb:?}");
         assert_eq!(session.misuse, None, "{verb:?}");
 
         let (status, session) = open(verb, |ctx| answer(ctx, other, |_| Ok(RV_OK)));
         assert_eq!(status, RV_ERR_MISUSE, "{verb:?}");
-        assert_eq!(session.misuse, Some(other.wrong_call), "{verb:?}");
+        assert_eq!(session.misuse, Some(wrong_call), "{verb:?}");
 
-        let (status, session) = open(verb, |_| answer(ptr::null_mut(), family, |_| Ok(RV_OK)));
+        let (status, session) = open(verb, |_| answer(ptr::null_mut(), verb, |_| Ok(RV_OK)));
         assert_eq!(status, RV_ERR_MISUSE, "{verb:?}");
-        assert_eq!(session.misuse, Some(family.wrong_ctx), "{verb:?}");
+        assert_eq!(session.misuse, Some(wrong_ctx), "{verb:?}");
     }
 }
 
@@ -130,9 +145,9 @@ fn a_function_answers_only_the_open_call_of_its_own_verb_through_its_own_ctx() {
 fn a_function_called_with_no_call_open_answers_misuse_and_reads_nothing() {
     let mut stale = 0_u64;
     let stale: *mut c_void = (&raw mut stale).cast();
-    assert_eq!(answer(stale, &LOAD, |_| Ok(RV_OK)), RV_ERR_MISUSE);
-    let (status, session) = open(Verb::Load, |ctx| {
-        closed(|| answer(ctx, &LOAD, |_| Ok(RV_OK)))
+    assert_eq!(answer(stale, RV_PLUGIN_LOAD, |_| Ok(RV_OK)), RV_ERR_MISUSE);
+    let (status, session) = open(RV_PLUGIN_LOAD, |ctx| {
+        closed(|| answer(ctx, RV_PLUGIN_LOAD, |_| Ok(RV_OK)))
     });
     assert_eq!(
         status, RV_ERR_MISUSE,
@@ -143,24 +158,27 @@ fn a_function_called_with_no_call_open_answers_misuse_and_reads_nothing() {
 
 #[test]
 fn only_the_first_misuse_of_a_call_is_kept() {
-    let (_, session) = open(Verb::Load, |ctx| {
-        answer(ctx, &LOAD, |_| Err("first"));
-        answer(ctx, &LOAD, |_| Err("second"))
+    let (_, session) = open(RV_PLUGIN_LOAD, |ctx| {
+        answer(ctx, RV_PLUGIN_LOAD, |_| Err("first"));
+        answer(ctx, RV_PLUGIN_LOAD, |_| Err("second"))
     });
     assert_eq!(session.misuse, Some("first"));
 }
 
 #[test]
 fn a_call_inside_a_call_keeps_the_outer_session_open() {
-    let (status, outer) = open(Verb::Load, |outer_ctx| {
-        let (inner_status, inner) = open(Verb::PackNew, |inner_ctx| {
+    let (status, outer) = open(RV_PLUGIN_LOAD, |outer_ctx| {
+        let (inner_status, inner) = open(RV_PACK_NEW, |inner_ctx| {
             // The outer call's `ctx` is not the open call's meanwhile.
-            answer(outer_ctx, &LOAD, |_| Ok(RV_OK));
-            answer(inner_ctx, &PACK_NEW, |_| Ok(RV_OK))
+            answer(outer_ctx, RV_PLUGIN_LOAD, |_| Ok(RV_OK));
+            answer(inner_ctx, RV_PACK_NEW, |_| Ok(RV_OK))
         });
         assert_eq!(inner_status, RV_OK);
-        assert_eq!(inner.misuse, Some(LOAD.wrong_ctx));
-        answer(outer_ctx, &LOAD, |_| Ok(RV_OK))
+        assert_eq!(
+            inner.misuse,
+            Some("a load function was handed a ctx other than the open RV_PLUGIN_LOAD call's")
+        );
+        answer(outer_ctx, RV_PLUGIN_LOAD, |_| Ok(RV_OK))
     });
     assert_eq!(status, RV_OK, "the outer call is open again");
     assert_eq!(outer.misuse, None);
@@ -168,12 +186,12 @@ fn a_call_inside_a_call_keeps_the_outer_session_open() {
 
 #[test]
 fn a_refusal_is_recorded_once_with_its_reason() {
-    let (status, session) = open(Verb::PackNew, |ctx| {
+    let (status, session) = open(RV_PACK_NEW, |ctx| {
         // SAFETY: `rv_str` borrows live string literals for the call.
-        let first = unsafe { refuse(ctx, &PACK_NEW, rv_str("no network")) };
+        let first = unsafe { refuse::<RV_PACK_NEW>(ctx, rv_str("no network")) };
         assert_eq!(first, RV_ERR_REFUSED);
         // SAFETY: `rv_str` borrows a live string literal for the call.
-        unsafe { refuse(ctx, &PACK_NEW, rv_str("again")) }
+        unsafe { refuse::<RV_PACK_NEW>(ctx, rv_str("again")) }
     });
     assert_eq!(status, RV_ERR_MISUSE);
     assert_eq!(session.refusal.as_deref(), Some("no network"));

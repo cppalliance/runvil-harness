@@ -44,27 +44,21 @@
 //!   `cargo test -p build-xtask` enforces the product and container
 //!   boundaries.
 
-mod body_text;
-mod contract;
+mod args;
 pub mod detail;
 mod error;
 mod fence;
-mod finder;
 mod frontmatter;
-mod parse;
-mod position;
 mod prompt;
 mod sections;
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 
-pub use body_text::BodyText;
-pub use contract::{Annotations, ArgsSchema, RoleRequirements};
+pub use args::ArgsSchema;
 use error::Result;
-pub use finder::PromptFinder;
-pub use frontmatter::{Frontmatter, MAX_TOOL_ITERATIONS};
-pub use prompt::{Block, Prompt, Section};
+pub use frontmatter::{Annotations, Frontmatter, MAX_TOOL_ITERATIONS, RoleRequirements};
+pub use prompt::{Block, BodyText, Prompt, PromptFinder, Section};
 
 #[cfg(test)]
 mod tests;

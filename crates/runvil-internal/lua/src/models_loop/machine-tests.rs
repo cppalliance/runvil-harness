@@ -4,19 +4,101 @@
 //! under their arrival line, and the loop reads its inbox once more before
 //! it returns, unless its round cap is spent.
 
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
 use runvil_types::error::ErrorFact;
 
-use super::{Input, Machine, Phase, Then};
+use super::super::{Machine, Phase, Then, UNEXPECTED_INPUT};
+use super::{echo_call, round};
 use crate::compactors::OverflowReason;
+use crate::error;
 use crate::error_value::error_kind;
+use crate::hardening::CancelHook;
 use crate::messages::MessageList;
-use crate::models_loop::tests::{echo_call, round};
 use crate::protocol::{ChatOutcome, ChatResult, MessageContent, MessageRecord};
 
 #[path = "machine-tests-compaction.rs"]
 mod compaction;
 
 type V = &'static str;
+
+#[derive(Debug)]
+pub(super) enum Input<V> {
+    Answered(std::result::Result<Box<ChatResult>, V>),
+    Batched(std::result::Result<Vec<String>, V>),
+    Dispatched(std::result::Result<String, V>),
+    Adhoc {
+        handler: V,
+        args: V,
+    },
+    Called {
+        outcome: std::result::Result<V, V>,
+        canceled: bool,
+    },
+    Reported(std::result::Result<String, V>),
+    Arrived(Vec<String>),
+}
+
+impl<V: Clone> Machine<V> {
+    fn begin_test(
+        max_rounds: usize,
+        list: MessageList,
+        messages: V,
+        handle: Option<V>,
+        compactor: V,
+        on_task: bool,
+    ) -> (Self, Then<V>) {
+        Self::begin(
+            max_rounds,
+            list,
+            messages,
+            handle,
+            compactor,
+            on_task,
+            CancelHook::default(),
+            Arc::new(AtomicBool::new(false)),
+        )
+    }
+
+    pub(super) fn phase(&self) -> &Phase<V> {
+        &self.phase
+    }
+
+    pub(super) fn step(&mut self, input: Input<V>) -> Then<V> {
+        match (std::mem::replace(&mut self.phase, Phase::Done), input) {
+            (Phase::Chatting(compacted), Input::Answered(Ok(round))) => {
+                self.judge(*round, compacted)
+            }
+            (Phase::Chatting(_), Input::Answered(Err(failure)))
+            | (Phase::Batching, Input::Batched(Err(failure)))
+            | (Phase::Calling, Input::Dispatched(Err(failure))) => Then::Raise(failure),
+            (Phase::Chatting(compacted), Input::Arrived(texts)) => {
+                self.on_chat_arrived(compacted, texts)
+            }
+            (Phase::Checking, Input::Arrived(texts)) => self.on_checked(texts),
+            (Phase::Compacting(reason, snapshot), Input::Called { outcome, canceled }) => {
+                self.on_compacted(reason, snapshot, outcome, canceled)
+            }
+            (Phase::Batching, Input::Batched(Ok(texts))) => self.take_batch(texts),
+            (Phase::Calling, Input::Dispatched(Ok(text))) => {
+                self.results.push(text);
+                self.next_call()
+            }
+            (Phase::Calling, Input::Adhoc { handler, args }) => {
+                self.phase = Phase::Handling;
+                Then::Handle { handler, args }
+            }
+            (Phase::Handling, Input::Called { outcome, canceled }) => {
+                self.on_handled(outcome, canceled)
+            }
+            (Phase::Reporting(failed), Input::Reported(reported)) => {
+                self.on_reported(failed, reported)
+            }
+            _ => Then::RaiseNew(error::make_internal_error(UNEXPECTED_INPUT)),
+        }
+    }
+}
 
 /// One step as a line: the action and the values it names.
 fn show(then: &Then<V>) -> String {
@@ -63,12 +145,8 @@ fn records(list: &MessageList) -> Vec<String> {
             .iter()
             .map(|call| call.id.clone())
             .collect();
-        let id = record.role.tool_call_id().unwrap_or("");
-        format!(
-            "{} {text}|{}|{id}",
-            record.role.kind().as_str(),
-            calls.join(",")
-        )
+        let id = record.tool_call_id.as_deref().unwrap_or("");
+        format!("{} {text}|{}|{id}", record.role.as_str(), calls.join(","))
     };
     list.to_records().iter().map(line).collect()
 }
@@ -130,7 +208,7 @@ pub(super) fn from_operator(text: &str) -> String {
 /// A `models.loop` call on the main chain capped at `cap` rounds over
 /// `list`, at its first chat.
 fn chatting(cap: usize, list: &MessageList) -> Machine<V> {
-    let (machine, first) = Machine::begin(cap, list.clone(), "list", None, "compactor", false);
+    let (machine, first) = Machine::begin_test(cap, list.clone(), "list", None, "compactor", false);
     assert_eq!(show(&first), "chat list -");
     machine
 }
@@ -145,7 +223,7 @@ pub(super) fn settle(machine: &mut Machine<V>) {
 #[test]
 fn a_zero_cap_raises_tool_loop_exhausted_before_any_chat() {
     let (machine, first) =
-        Machine::begin(0, MessageList::default(), "list", None, "compactor", false);
+        Machine::begin_test(0, MessageList::default(), "list", None, "compactor", false);
     assert_eq!(
         show(&first),
         "new tool_loop_exhausted|tool-call loop did not converge"
@@ -156,7 +234,8 @@ fn a_zero_cap_raises_tool_loop_exhausted_before_any_chat() {
 #[test]
 fn a_round_starts_with_the_chat_naming_the_handle_and_pushes_nothing() {
     let list = MessageList::default();
-    let (machine, first) = Machine::begin(2, list.clone(), "list", Some("h"), "compactor", false);
+    let (machine, first) =
+        Machine::begin_test(2, list.clone(), "list", Some("h"), "compactor", false);
     assert_eq!(show(&first), "chat list h");
     assert!(matches!(machine.phase(), Phase::Chatting(_)));
     assert!(
@@ -427,7 +506,7 @@ fn an_input_its_phase_does_not_await_raises_internal() {
     let unexpected = "new internal|internal invariant violated: the models.loop step received \
                       an input its phase does not await";
     let (mut machine, _) =
-        Machine::begin(2, MessageList::default(), "list", None, "compactor", false);
+        Machine::begin_test(2, MessageList::default(), "list", None, "compactor", false);
     assert_eq!(show(&machine.step(dispatched("early"))), unexpected);
     assert_eq!(
         show(&machine.step(reply("late"))),
@@ -487,7 +566,8 @@ fn messages_that_answer_a_chat_append_under_the_main_chains_line_and_send_again_
 #[test]
 fn on_a_task_a_message_appends_under_the_owners_line() {
     let list = MessageList::default();
-    let (mut machine, first) = Machine::begin(2, list.clone(), "list", None, "compactor", true);
+    let (mut machine, first) =
+        Machine::begin_test(2, list.clone(), "list", None, "compactor", true);
     assert_eq!(show(&first), "chat list -");
     assert_eq!(show(&machine.step(arrived(&["shorter"]))), "chat list -");
     assert_eq!(

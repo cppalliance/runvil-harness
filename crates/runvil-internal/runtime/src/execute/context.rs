@@ -1,4 +1,5 @@
-//! The execute subtree's ambient run state.
+//! The execute subtree's ambient run state, model role fill, and startup
+//! requirements check.
 //!
 //! [`ChainState`] is built once in [`run`](super::run), as the root
 //! chain's state, and travels through the execute subtree as parameter one
@@ -11,31 +12,30 @@
 //! when a fork replaces it. Per-call data (a section, a `var` snapshot)
 //! stays in parameters or on the per-section frame.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::fmt::Write as _;
 use std::sync::atomic::AtomicU32;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock};
 
+use runvil_lua::{RosterEntry, ToolSet};
+use runvil_model_client::model::{ModelBinding, ModelInvocation, ModelSet};
+use runvil_prompt::{Prompt, RoleRequirements};
 use runvil_types::cancel::CancelHandle;
 use runvil_types::emitter::{Emitter, EventSink};
+use runvil_types::error::place;
 use runvil_types::event::Event;
 use runvil_types::ids::{ChainId, TaskId};
+use runvil_types::models::{ModelInfo, ModelRole, ThinkingMode};
 use runvil_types::packs::{PackId, Prelude};
 use runvil_types::seed::LuaRandom;
 use runvil_types::tools::ToolCatalog;
 use runvil_types::untrusted::GuardNonce;
 use runvil_vfs::{Store, VfsRef};
 
-use crate::Error;
-use crate::lua::{RosterEntry, ToolSet};
-use crate::model::{ModelBinding, ModelInfo, ModelRole, ModelSet};
-use crate::prompt::Prompt;
+use crate::{Error, error};
 
-use super::fill;
 use super::params::{RunLimits, RunParams};
-use super::requirements::Requirements;
-use super::section_context::SectionSys;
-use super::section_vm::{SectionVmSetup, VmSeed};
 
 /// A task's reporting handles: its task-scoped event emitter and its
 /// model-turn counter.
@@ -120,88 +120,39 @@ struct PromptState {
     preludes: Arc<[Prelude]>,
 }
 
-/// What the params give every prompt of a run alike, which each
-/// [`PromptState`] is built over.
-struct RunSets<'a> {
-    /// The caller's role map.
-    models: &'a BTreeMap<ModelRole, ModelInfo>,
-    /// The run's tool catalog.
-    tools: &'a ToolCatalog,
-    /// The run's Pack roster, when the caller gave one.
-    roster: Option<&'a BTreeMap<PackId, RosterEntry>>,
-    /// The run's Pack preludes.
-    preludes: &'a [Prelude],
-}
-
 impl PromptState {
-    /// Builds the state of `prompt`, one of the run's prompts, over `run`,
-    /// and records in `requirements` what the prompt requires that `run`
-    /// lacks: each declared Pack the roster lacks or lists as unable to
-    /// serve, and each declared role requirement the role's model falls
-    /// short of. `linked` says whether `prompt` is one the run's own
-    /// prompt links, so its gaps name it.
+    /// Builds the state of `prompt`, one of the run's prompts, and records in
+    /// `requirements` what the prompt requires that the run lacks: each
+    /// declared Pack the roster lacks or lists as unable to serve, and each
+    /// declared role requirement the role's model falls short of. `linked`
+    /// says whether `prompt` is one the run's own prompt links, so its gaps
+    /// name it.
     ///
-    /// The prompt's preludes are those of `run` whose Pack the prompt
-    /// declares, in the prompt's declaration order, so a section installs
-    /// no prelude of a Pack that only another prompt declares.
-    fn new_owned(
-        prompt: Arc<Prompt>,
-        models: &BTreeMap<ModelRole, ModelInfo>,
-        tools: ToolCatalog,
-        roster: Option<BTreeMap<PackId, RosterEntry>>,
-        mut preludes: Vec<Prelude>,
-        requirements: &mut Requirements,
-    ) -> Self {
-        let model_set = fill::fill_model_set(&prompt, None, models, requirements);
-        requirements.check_packs(&prompt, None, roster.as_ref());
-        let uses = prompt.frontmatter().uses();
-        let tool_set = ToolSet::new(
-            uses.iter().map(|entry| entry.id().clone()).collect(),
-            roster.unwrap_or_default(),
-            tools,
-        );
-        // Preserve the prompt's `uses:` declaration order while moving matching
-        // preludes out of `preludes` instead of cloning them.
-        let mut selected = Vec::new();
-        for entry in uses {
-            let mut i = 0;
-            while i < preludes.len() {
-                if preludes[i].pack() == entry.id() {
-                    selected.push(preludes.remove(i));
-                } else {
-                    i += 1;
-                }
-            }
-        }
-        Self {
-            prompt,
-            tool_set: Arc::new(tool_set),
-            model_set: Arc::new(model_set),
-            preludes: selected.into(),
-        }
-    }
-
-    fn new(
+    /// The prompt's preludes are those whose Pack the prompt declares, in the
+    /// prompt's declaration order, so a section installs no prelude of a Pack
+    /// that only another prompt declares.
+    fn build(
         prompt: Arc<Prompt>,
         linked: bool,
-        run: &RunSets<'_>,
+        models: &BTreeMap<ModelRole, ModelInfo>,
+        tools: &ToolCatalog,
+        roster: Option<&BTreeMap<PackId, RosterEntry>>,
+        preludes: &[Prelude],
         requirements: &mut Requirements,
     ) -> Self {
         let by = linked.then(|| prompt.file());
-        let model_set = fill::fill_model_set(&prompt, by, run.models, requirements);
-        requirements.check_packs(&prompt, by, run.roster);
+        let model_set = fill_model_set(&prompt, by, models, requirements);
+        requirements.check_packs(&prompt, by, roster);
         let uses = prompt.frontmatter().uses();
-        // Nothing is bound here: each section entry binds the tools it
-        // offers when it freezes its sets.
         let tool_set = ToolSet::new(
             uses.iter().map(|entry| entry.id().clone()).collect(),
-            run.roster.cloned().unwrap_or_default(),
-            run.tools.clone(),
+            roster.cloned().unwrap_or_default(),
+            tools.clone(),
         );
         let preludes = uses
             .iter()
             .flat_map(|entry| {
-                run.preludes
+                preludes
                     .iter()
                     .filter(move |prelude| prelude.pack() == entry.id())
             })
@@ -230,7 +181,7 @@ impl PromptState {
     /// The prompt's top-level section count, the preamble included, which
     /// its sections read as `sys.section_count`.
     fn section_count(&self) -> usize {
-        crate::prompt::detail::sections(&self.prompt).len()
+        runvil_prompt::detail::sections(&self.prompt).len()
     }
 }
 
@@ -299,20 +250,7 @@ pub(crate) struct ChainState {
 
 impl ChainState {
     /// Builds the run's shared state and the root chain's state for one
-    /// run of `prompt` over `params`, which it consumes. The turn counter
-    /// is minted here (starting at zero), as are the root chain's store
-    /// and the state of each of the run's prompts, `prompt` and every
-    /// prompt it links - its tool set built from the catalog and the
-    /// roster, its model set filled from the role map (it stays empty for
-    /// an empty map), and its preludes - and the refusal for what those
-    /// prompts require that `params` lacks; the nonce derives from
-    /// `params`'s seed and `when` renders `params`'s `started_at`, so two
-    /// states over the same inputs agree on both.
-    ///
-    /// `args` is the caller's argument text. The state holds the object
-    /// the prompt's `args` declaration accepts it as, or, when the
-    /// declaration refuses it, the refusal the run's first step fails
-    /// with beside an empty object that no section reads.
+    /// run of `prompt` over `params`, which it consumes.
     #[must_use]
     pub(super) fn root(prompt: Arc<Prompt>, args: &str, params: RunParams) -> Self {
         let RunParams {
@@ -331,34 +269,29 @@ impl ChainState {
         requirements.check_run(&models, &tools, packs.as_ref());
         // The run's own prompt first, then each prompt it links in the
         // order of their names: the order the refusal notice lists their
-        // gaps in. When no prompts are linked, move `tools`, `packs`, and
-        // `preludes` directly into the single `PromptState` without cloning.
-        let (own, prompts) = if prompt.linked().next().is_none() {
-            let own = Arc::new(PromptState::new_owned(
-                prompt,
+        // gaps in.
+        let own = Arc::new(PromptState::build(
+            prompt,
+            false,
+            &models,
+            &tools,
+            packs.as_ref(),
+            &preludes,
+            &mut requirements,
+        ));
+        let mut prompts = BTreeMap::from([(own.prompt.file().to_owned(), Arc::clone(&own))]);
+        for linked in own.prompt.linked() {
+            let state = PromptState::build(
+                Arc::clone(linked),
+                true,
                 &models,
-                tools,
-                packs,
-                preludes,
+                &tools,
+                packs.as_ref(),
+                &preludes,
                 &mut requirements,
-            ));
-            let prompts = BTreeMap::from([(own.prompt.file().to_owned(), Arc::clone(&own))]);
-            (own, prompts)
-        } else {
-            let sets = RunSets {
-                models: &models,
-                tools: &tools,
-                roster: packs.as_ref(),
-                preludes: &preludes,
-            };
-            let own = Arc::new(PromptState::new(prompt, false, &sets, &mut requirements));
-            let mut prompts = BTreeMap::from([(own.prompt.file().to_owned(), Arc::clone(&own))]);
-            for linked in own.prompt.linked() {
-                let state = PromptState::new(Arc::clone(linked), true, &sets, &mut requirements);
-                prompts.insert(linked.file().to_owned(), Arc::new(state));
-            }
-            (own, prompts)
-        };
+            );
+            prompts.insert(linked.file().to_owned(), Arc::new(state));
+        }
         let prompt = &own.prompt;
         let refusal = requirements.refusal(prompt);
         let events = EventSink::default();
@@ -368,12 +301,9 @@ impl ChainState {
             TaskId::from(ChainId::root()),
             report_debug,
         ));
-        let (args, args_refusal) = match crate::prompt::detail::accept_args(prompt, args) {
-            Ok(args) => (args, None),
-            Err(refusal) => (
-                serde_json::Value::Object(serde_json::Map::new()),
-                Some(refusal),
-            ),
+        let (args, args_refusal) = match runvil_prompt::detail::accept_args(prompt, args) {
+            Ok(args) => (Arc::new(args), None),
+            Err(refusal) => (empty_args(), Some(refusal)),
         };
         Self {
             shared: Arc::new(SharedState {
@@ -396,7 +326,7 @@ impl ChainState {
                 emitter,
                 turns: Arc::new(AtomicU32::new(0)),
             },
-            args: Arc::new(args),
+            args,
         }
     }
 
@@ -461,6 +391,33 @@ impl ChainState {
     /// The run's VFS handle.
     pub(super) fn vfs(&self) -> &VfsRef {
         &self.shared.vfs
+    }
+
+    /// The run's `started_at` rendered as RFC 3339.
+    pub(super) fn when(&self) -> &Arc<str> {
+        &self.shared.when
+    }
+
+    /// The preludes of the Packs this chain's prompt declares.
+    pub(super) fn preludes(&self) -> &[Prelude] {
+        &self.prompt.preludes
+    }
+
+    /// The resolved tool-loop cap per `models.loop` call in this prompt's
+    /// sections.
+    pub(super) fn max_tool_iterations(&self) -> usize {
+        self.prompt.max_tool_iterations(&self.shared.limits)
+    }
+
+    /// The top-level section count of this chain's prompt.
+    pub(super) fn section_count(&self) -> usize {
+        self.prompt.section_count()
+    }
+
+    /// Test-only: whether raw shims are enabled for this run.
+    #[cfg(test)]
+    pub(super) fn raw_shims(&self) -> bool {
+        self.shared.raw_shims
     }
 
     /// The store this chain's `store` calls operate on, with the id of the
@@ -536,11 +493,8 @@ impl ChainState {
     /// The binding of the `default` role in the model set of the prompt
     /// this chain runs: the model a chain that starts that prompt starts
     /// on. It is `None` when the caller supplied no model.
-    pub(super) fn default_binding(&self) -> Option<ModelBinding> {
-        self.prompt
-            .model_set
-            .binding(ModelRole::Default.as_str())
-            .cloned()
+    pub(super) fn default_binding(&self) -> Option<&ModelBinding> {
+        self.prompt.model_set.binding(ModelRole::Default.as_str())
     }
 
     /// The model set of the prompt this chain runs, shared with every
@@ -572,14 +526,14 @@ impl ChainState {
     pub(super) fn with_args(&self, args: serde_json::Value) -> Self {
         let args = match args {
             serde_json::Value::String(text) => {
-                serde_json::json!({ crate::prompt::detail::TEXT_FIELD: text })
+                serde_json::json!({ runvil_prompt::detail::TEXT_FIELD: text })
             }
             object => object,
         };
         Self {
             shared: Arc::clone(&self.shared),
             prompt: Arc::clone(&self.prompt),
-            store: self.store.clone(),
+            store: self.store.as_ref().map(Arc::clone),
             reporting: self.reporting.clone(),
             args: Arc::new(args),
         }
@@ -591,10 +545,6 @@ impl ChainState {
     /// the chain `made_for`, in place of this chain's. The reporting
     /// handles stay, as does everything the run shares. `None` when the
     /// run holds no prompt under `name`.
-    ///
-    /// Nothing here checks `args` against that prompt's `args`
-    /// declaration, and nothing checks that this chain's prompt lists
-    /// `name`: the `execute` dispatch does both first.
     #[must_use]
     pub(super) fn with_prompt(
         &self,
@@ -621,7 +571,7 @@ impl ChainState {
         Self {
             shared: Arc::clone(&self.shared),
             prompt: Arc::clone(&self.prompt),
-            store: self.store.clone(),
+            store: self.store.as_ref().map(Arc::clone),
             reporting: ReportingHandles {
                 emitter: Arc::new(self.reporting.emitter.for_task(task)),
                 turns,
@@ -629,59 +579,11 @@ impl ChainState {
             args: Arc::clone(&self.args),
         }
     }
-
-    /// The borrowed VM-setup inputs of one section entry, sourcing
-    /// the run-wide inputs from this context; the frame constructor supplies
-    /// the entry's own: the `sys` JSON, the seed, the section's
-    /// current-model selection, and the section name.
-    pub(super) fn vm_setup<'a>(
-        &'a self,
-        sys: &'a serde_json::Value,
-        seed: VmSeed<'a>,
-        selection: &'a Arc<Mutex<Option<ModelBinding>>>,
-        section_name: &'a str,
-    ) -> SectionVmSetup<'a> {
-        SectionVmSetup {
-            args: &self.args,
-            sys,
-            selection,
-            seed,
-            emitter: &self.reporting.emitter,
-            section_name,
-            file: self.prompt.prompt.file(),
-            max_tool_iterations: self.prompt.max_tool_iterations(&self.shared.limits),
-            preludes: &self.prompt.preludes,
-            #[cfg(test)]
-            raw_shims: self.shared.raw_shims,
-        }
-    }
-
-    /// The `sys` for one section entry of this run: the five shared fields
-    /// in one construction, with the constructor supplying only the
-    /// section entry's hierarchical id, the entering chain's task id, and
-    /// the section name. A task's first entry sets `index` at its own call
-    /// site.
-    pub(super) fn section_sys(
-        &self,
-        id: String,
-        task_id: &TaskId,
-        section_name: &str,
-    ) -> SectionSys {
-        SectionSys {
-            when: Arc::clone(&self.shared.when),
-            id,
-            taskid: task_id.clone(),
-            section_name: section_name.to_owned(),
-            section_count: self.prompt.section_count(),
-            index: None,
-            model: None,
-        }
-    }
 }
 
 /// One shared empty JSON object installed in place of an ended chain's
-/// `args` so dropping the chain's payload allocates nothing.
-fn empty_args() -> Arc<serde_json::Value> {
+/// `args` or a fresh chain's `var` so no new empty map is allocated.
+pub(super) fn empty_args() -> Arc<serde_json::Value> {
     static EMPTY: LazyLock<Arc<serde_json::Value>> =
         LazyLock::new(|| Arc::new(serde_json::Value::Object(serde_json::Map::new())));
     Arc::clone(&EMPTY)
@@ -736,433 +638,309 @@ impl fmt::Debug for PromptState {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    //! Tests for `ChainState` construction, forking, task sequence seeding,
-    //! the model set a run binds from its filled roles, and the sets each
-    //! prompt of a run gets.
-
-    use std::collections::BTreeMap;
-    use std::num::NonZeroU32;
-
-    use runvil_types::packs::PackId;
-    use runvil_types::tools::ToolId;
-
-    use serde_json::json;
-
-    use super::*;
-    use crate::execute::section_vm::VmSeed;
-    use crate::lua::RosterEntry;
-    use crate::model::{ModelRole, ThinkingMode};
-    use crate::test_support::scenario::{TEST_SEED, fresh_store_view, test_model, test_model_with};
-
-    fn test_prompt() -> Prompt {
-        let source = "---\nname: t\ndescription: d\nrunvil: 0\n---\n\n## Only\n\ndone\n";
-        Prompt::parse(&|_: &str| Ok(source.to_owned()), "prompt").expect("the test prompt parses")
-    }
-
-    /// The prompt `prompt`, whose frontmatter adds `front` and lists
-    /// `review.md`, a prompt of two sections whose frontmatter adds
-    /// `review`.
-    fn linking_prompt(front: &str, review: &str) -> Prompt {
-        let main = format!(
-            "---\nname: t\ndescription: d\nrunvil: 0\n{front}prompts: [review.md]\n---\n\n\
-             ## Only\n\ndone\n"
-        );
-        let review = format!(
-            "---\nname: review\ndescription: d\nrunvil: 0\n{review}---\n\n\
-             ## First\n\none\n\n## Second\n\ntwo\n"
-        );
-        let finder = move |name: &str| -> Result<String, Error> {
-            Ok(if name == "review.md" {
-                review.clone()
-            } else {
-                main.clone()
-            })
-        };
-        Prompt::parse(&finder, "prompt").expect("the two test prompts parse")
-    }
-
-    fn pack(id: &str) -> PackId {
-        PackId::parse(id).expect("a static valid Pack id")
-    }
-
-    /// The store `ctx` holds, with the id of the chain it was made for.
-    #[track_caller]
-    fn held(ctx: &ChainState) -> &ChainStore {
-        ctx.store()
-            .expect("a state that has not ended holds a store")
-    }
-
-    /// The Pack of each prelude a section VM of `ctx`'s prompt installs,
-    /// in install order.
-    fn prelude_packs(ctx: &ChainState) -> Vec<String> {
-        let sys = json!({});
-        let selection = Arc::new(Mutex::new(None));
-        let setup = ctx.vm_setup(&sys, VmSeed::default(), &selection, "Only");
-        setup
-            .preludes
-            .iter()
-            .map(|prelude| prelude.pack().to_string())
-            .collect()
-    }
-
-    /// The tool-loop cap a section VM of `ctx`'s prompt gets.
-    fn loop_cap(ctx: &ChainState) -> usize {
-        let sys = json!({});
-        let selection = Arc::new(Mutex::new(None));
-        ctx.vm_setup(&sys, VmSeed::default(), &selection, "Only")
-            .max_tool_iterations
-    }
-
-    /// The `sys.section_count` a section of `ctx`'s prompt reads.
-    fn section_count(ctx: &ChainState) -> usize {
-        ctx.section_sys("0.0".to_owned(), &TaskId::from(ChainId::root()), "Only")
-            .section_count
-    }
-
-    fn test_state(prompt: &Prompt) -> ChainState {
-        state_over(
-            prompt,
-            RunParams::new(TEST_SEED, runvil_types::timestamp::Timestamp::UNIX_EPOCH),
-        )
-    }
-
-    /// The state a run of `prompt` assembles from `params`, as `Run::new`
-    /// assembles it.
-    fn state_over(prompt: &Prompt, params: RunParams) -> ChainState {
-        ChainState::root(Arc::new(prompt.clone()), "{}", params)
-    }
-
-    #[test]
-    fn root_builds_a_context_over_the_prompt() {
-        let prompt = test_prompt();
-        let ctx = test_state(&prompt);
-        assert_eq!(ctx.prompt().frontmatter().name(), "t");
-    }
-
-    #[test]
-    fn accessor_returns_the_run_prompt() {
-        let prompt = test_prompt();
-        let ctx = test_state(&prompt);
-        assert_eq!(**ctx.prompt(), prompt);
-    }
-
-    #[test]
-    fn clones_share_the_prompt_allocation() {
-        let ctx = test_state(&test_prompt());
-        let clone = ctx.clone();
-        assert!(Arc::ptr_eq(ctx.prompt(), clone.prompt()));
-    }
-
-    #[test]
-    fn derived_values_come_from_the_prompt_and_limits() {
-        let prompt = test_prompt();
-        let ctx = test_state(&prompt);
-        assert_eq!(
-            section_count(&ctx),
-            runvil_prompt::detail::sections(&prompt).len()
-        );
-        assert_eq!(loop_cap(&ctx), 24);
-    }
-
-    #[test]
-    fn the_ceiling_caps_the_limits_default_too() {
-        let limits = RunLimits {
-            max_tool_iterations: NonZeroU32::new(50).expect("50 is non-zero"),
-            tool_iterations_ceiling: NonZeroU32::new(10).expect("10 is non-zero"),
-            ..RunLimits::default()
-        };
-        let ctx = state_over(
-            &test_prompt(),
-            RunParams::new(TEST_SEED, runvil_types::timestamp::Timestamp::UNIX_EPOCH)
-                .with_limits(limits),
-        );
-        assert_eq!(loop_cap(&ctx), 10);
-    }
-
-    #[test]
-    fn root_holds_the_object_the_declaration_accepts() {
-        let prompt = test_prompt();
-        let params = RunParams::new(TEST_SEED, runvil_types::timestamp::Timestamp::UNIX_EPOCH);
-        let ctx = ChainState::root(Arc::new(prompt), r#"{"text":"papers"}"#, params);
-        assert_eq!(**ctx.args(), json!({ "text": "papers" }));
-        assert_eq!(ctx.args_refusal(), None, "the declaration accepts them");
-    }
-
-    #[test]
-    fn root_keeps_the_refusal_of_arguments_the_declaration_refuses() {
-        let prompt = test_prompt();
-        let params = RunParams::new(TEST_SEED, runvil_types::timestamp::Timestamp::UNIX_EPOCH);
-        let ctx = ChainState::root(Arc::new(prompt), r#"{"query":"papers"}"#, params);
-        let refusal = ctx.args_refusal().expect("the declaration refuses them");
-        assert_eq!(refusal.code, runvil_types::error::ErrorCode::ArgsInvalid);
-        assert_eq!(refusal.at, None, "the caller's gap points at no line");
-        assert_eq!(**ctx.args(), json!({}), "the state holds an empty object");
-    }
-
-    #[test]
-    fn vm_setup_hands_the_vm_the_chains_args() {
-        let prompt = test_prompt();
-        let ctx = test_state(&prompt).with_args(json!({ "query": "papers" }));
-        let sys = json!({});
-        let selection = Arc::new(Mutex::new(None));
-        let setup = ctx.vm_setup(&sys, VmSeed::default(), &selection, "Only");
-        assert_eq!(
-            setup.args,
-            &json!({ "query": "papers" }),
-            "the setup holds the args the chain was passed"
-        );
-    }
-
-    #[test]
-    fn a_string_passed_as_a_chains_args_is_their_one_text_field() {
-        let ctx = test_state(&test_prompt()).with_args(json!("chain text"));
-        assert_eq!(**ctx.args(), json!({ "text": "chain text" }));
-    }
-
-    #[test]
-    fn forks_swap_only_their_own_fields() {
-        let ctx = test_state(&test_prompt());
-        let chain = ctx.with_args(json!({ "n": 1 }));
-        assert_eq!(**chain.args(), json!({ "n": 1 }));
-        assert!(Arc::ptr_eq(&ctx.shared, &chain.shared));
-        assert_eq!(**ctx.args(), json!({}));
-
-        let turns = Arc::new(AtomicU32::new(7));
-        let task: TaskId = "0.4".parse().expect("a task id parses");
-        let arm = ctx.with_task(task.clone(), Arc::clone(&turns));
-        assert!(Arc::ptr_eq(arm.turns(), &turns));
-        assert!(Arc::ptr_eq(&ctx.shared, &arm.shared));
-        assert_eq!(arm.emitter().task(), &task);
-        assert_eq!(ctx.emitter().task(), &TaskId::from(ChainId::root()));
-    }
-
-    #[test]
-    fn each_prompt_of_a_run_gets_its_own_tool_set_model_set_and_preludes() {
-        let prompt = linking_prompt(
-            "uses: [web]\nmodels: { strong: { thinking: true } }\n",
-            "uses: [kit, web]\nmodels: { strong: { thinking: false } }\nmax_tool_iterations: 3\n",
-        );
-        // The preludes come in no prompt's order, and `stray` is of a Pack
-        // neither prompt declares.
-        let preludes = ["web", "stray", "kit"]
-            .map(|id| Prelude::new(pack(id), format!("{id}_loaded = true")))
-            .to_vec();
-        let ctx = state_over(
-            &prompt,
-            RunParams::new(TEST_SEED, runvil_types::timestamp::Timestamp::UNIX_EPOCH)
-                .with_models(BTreeMap::from([(ModelRole::Default, test_model("m"))]))
-                .with_preludes(preludes),
-        );
-        let review = ctx
-            .with_prompt("review.md", json!({}), ChainId::root().child(0))
-            .expect("the run holds the prompt its prompt links");
-        assert_eq!(ctx.prompt().file(), "prompt");
-        assert_eq!(review.prompt().file(), "review.md");
-        assert_eq!(ctx.tool_set().declared(), [pack("web")]);
-        assert_eq!(review.tool_set().declared(), [pack("kit"), pack("web")]);
-        let thinking = |ctx: &ChainState| {
-            let set = ctx.model_set();
-            let strong = set.binding("strong").expect("the role map fills the role");
-            strong.invocation().thinking
-        };
-        assert_eq!(thinking(&ctx), Some(true));
-        assert_eq!(thinking(&review), Some(false));
-        assert_eq!(
-            ctx.default_binding()
-                .expect("the role map fills the role")
-                .invocation()
-                .thinking,
-            None,
-            "neither prompt declares a thinking switch for `default`"
-        );
-        assert_eq!(prelude_packs(&ctx), ["web"]);
-        assert_eq!(
-            prelude_packs(&review),
-            ["kit", "web"],
-            "each prompt's own Packs' preludes, in the order it declares them"
-        );
-        assert_eq!((section_count(&ctx), section_count(&review)), (1, 2));
-        assert_eq!((loop_cap(&ctx), loop_cap(&review)), (24, 3));
-        assert_eq!(ctx.refusal(), None, "the params lack nothing");
-    }
-
-    #[test]
-    fn a_prompt_fork_swaps_the_prompt_the_arguments_and_the_store_and_keeps_the_rest() {
-        let ctx = test_state(&linking_prompt("", ""));
-        let made_for = ChainId::root().child(3);
-        let child = ctx
-            .with_prompt("review.md", json!({ "topic": "tea" }), made_for.clone())
-            .expect("the run holds the prompt its prompt links");
-        assert!(Arc::ptr_eq(&ctx.shared, &child.shared));
-        assert!(Arc::ptr_eq(ctx.turns(), child.turns()));
-        assert!(Arc::ptr_eq(ctx.emitter(), child.emitter()));
-        assert_eq!(**child.args(), json!({ "topic": "tea" }));
-        assert_eq!(**ctx.args(), json!({}), "the fork leaves its source alone");
-        assert_eq!(held(&ctx).made_for, ChainId::root());
-        assert_eq!(held(&child).made_for, made_for);
-
-        // A file in one store is no file of the other.
-        let write = |ctx: &ChainState, path: &str| {
-            fresh_store_view(&held(ctx).store, "the fork test's write")
-                .and_then(|view| view.write(path, b"x"))
-                .expect("a fresh view writes");
-        };
-        let exists = |ctx: &ChainState, path: &str| {
-            fresh_store_view(&held(ctx).store, "the fork test's read")
-                .and_then(|view| view.exists(path))
-                .expect("a fresh view reads")
-        };
-        write(&ctx, "own.md");
-        write(&child, "child.md");
-        assert!(exists(&ctx, "own.md") && !exists(&ctx, "child.md"));
-        assert!(exists(&child, "child.md") && !exists(&child, "own.md"));
-
-        // The other forks keep the prompt and the store.
-        let task: TaskId = "0.3.1".parse().expect("a task id parses");
-        for fork in [
-            child.with_args(json!("text")),
-            child.with_task(task, Arc::new(AtomicU32::new(0))),
-        ] {
-            assert_eq!(fork.prompt().file(), "review.md");
-            assert!(std::ptr::eq(held(&fork), held(&child)));
+/// Builds the model set of `prompt` from the caller's role map and checks
+/// what the prompt declares against the models that fill the roles. `by`
+/// is the name of `prompt` when it is a linked prompt, and `None` for the
+/// run's own.
+fn fill_model_set(
+    prompt: &Prompt,
+    by: Option<&str>,
+    models: &BTreeMap<ModelRole, ModelInfo>,
+    requirements: &mut Requirements,
+) -> ModelSet {
+    let mut set = ModelSet::default();
+    let Some(default) = models.get(&ModelRole::Default) else {
+        return set;
+    };
+    for role in ModelRole::ALL {
+        let info = models.get(&role).unwrap_or(default).clone();
+        let declared = prompt.frontmatter().role_requirements(role);
+        let minimum = declared.and_then(RoleRequirements::min_context);
+        let thinking = declared.and_then(RoleRequirements::thinking);
+        if let Some(minimum) = minimum
+            && info.context() < minimum
+        {
+            requirements.push_model(UnmetRequirement {
+                by: by.map(str::to_owned),
+                role,
+                check: RequirementCheck::ContextMinimum,
+                required: minimum.to_string(),
+                actual: info.context().to_string(),
+            });
         }
-
-        // A fork back onto the run's own prompt gets a store of its own
-        // too, and a name the run holds no prompt under gets nothing.
-        let back = child
-            .with_prompt("prompt", json!({}), made_for.child(0))
-            .expect("the run holds its own prompt under its name");
-        assert_eq!(back.prompt().file(), "prompt");
-        assert!(Arc::ptr_eq(ctx.prompt(), back.prompt()));
-        assert!(!exists(&back, "own.md"));
-        assert!(
-            ctx.with_prompt("absent.md", json!({}), made_for).is_none(),
-            "the run holds no prompt under that name"
-        );
+        if let Some((required, actual)) = failed_thinking(thinking, &info) {
+            requirements.push_model(UnmetRequirement {
+                by: by.map(str::to_owned),
+                role,
+                check: RequirementCheck::Thinking,
+                required: required.to_owned(),
+                actual: actual.to_owned(),
+            });
+        }
+        let binding = ModelBinding::new(
+            role.as_str(),
+            info.description(),
+            info.id().clone(),
+            ModelInvocation::new().with_thinking(thinking),
+            info.context(),
+        )
+        .with_catalog_info(info);
+        set.push(binding);
     }
+    set
+}
 
-    #[test]
-    fn a_store_goes_when_the_last_state_that_shares_it_lets_go() {
-        let ctx = test_state(&linking_prompt("", ""));
-        let mut child = ctx
-            .with_prompt("review.md", json!({}), ChainId::root().child(0))
-            .expect("the run holds the prompt its prompt links");
-        let mut sharer = child.with_args(json!({ "n": 1 }));
-        let store = Arc::downgrade(child.store.as_ref().expect("the fork made a store"));
-
-        sharer.release_ended();
-        assert!(
-            sharer.store().is_err(),
-            "a state that let go holds no store"
-        );
-        assert!(
-            store.upgrade().is_some(),
-            "the state the store was made for still holds it"
-        );
-        child.release_ended();
-        assert!(store.upgrade().is_none(), "the last holder let go");
-        assert!(
-            ctx.store().is_ok(),
-            "the state the child forked from keeps its own store"
-        );
-    }
-
-    #[test]
-    fn release_ended_drops_the_chains_strong_reference_to_its_args() {
-        let ctx = test_state(&test_prompt());
-        let mut child = ctx.with_args(json!({ "blob": "large" }));
-        let weak = Arc::downgrade(child.args());
-        child.release_ended();
-        assert!(
-            weak.upgrade().is_none(),
-            "releasing args drops the only strong reference to the child's args"
-        );
-        assert_eq!(**child.args(), json!({}));
-    }
-
-    /// The file of the prompt `ctx`'s run holds under `name`.
-    fn prompt_named<'a>(ctx: &'a ChainState, name: &str) -> Option<&'a str> {
-        ctx.prompt_named(name).map(|prompt| prompt.file())
-    }
-
-    #[test]
-    fn a_run_holds_its_own_prompt_and_each_prompt_it_links_under_their_names() {
-        let ctx = test_state(&linking_prompt("", ""));
-        assert_eq!(prompt_named(&ctx, "prompt"), Some("prompt"));
-        assert_eq!(prompt_named(&ctx, "review.md"), Some("review.md"));
-        assert_eq!(prompt_named(&ctx, "absent.md"), None);
-    }
-
-    #[test]
-    fn a_test_model_set_replaces_the_set_of_the_runs_own_prompt_alone() {
-        let ctx = test_state(&linking_prompt("", "")).with_models_for_test(ModelSet::default());
-        assert!(ctx.model_set().bindings().is_empty());
-        let back = ctx
-            .with_prompt("prompt", json!({}), ChainId::root().child(0))
-            .expect("the run holds its own prompt under its name");
-        assert!(
-            Arc::ptr_eq(ctx.model_set(), back.model_set()),
-            "a fork onto the run's own prompt finds the replaced set"
-        );
-    }
-
-    #[test]
-    fn a_task_fork_reports_into_the_shared_buffer_under_its_own_task() {
-        let ctx = test_state(&test_prompt());
-        let task: TaskId = "0.1".parse().expect("a task id parses");
-        let arm = ctx.with_task(task.clone(), Arc::new(AtomicU32::new(0)));
-        ctx.emitter()
-            .report("Only", runvil_types::event_lifecycle::SECTION_STARTED);
-        arm.emitter()
-            .report("Only", runvil_types::event_lifecycle::SECTION_STARTED);
-        // Both emitters share one buffer, drained through either context.
-        let events = arm.take_events();
-        assert_eq!(events.len(), 2);
-        assert_eq!(events[0].provenance().task, TaskId::from(ChainId::root()));
-        assert_eq!(events[1].provenance().task, task);
-        assert_eq!(events[1].provenance().seq, 0);
-    }
-
-    #[test]
-    fn a_filled_role_binds_with_the_catalog_info_its_render_receives() {
-        let prompt = test_prompt();
-        let info = test_model_with("catalog-model", 65_536, ThinkingMode::Switchable)
-            .with_provider("acme");
-        let ctx = RunParams::new(TEST_SEED, runvil_types::timestamp::Timestamp::UNIX_EPOCH)
-            .with_models(BTreeMap::from([(ModelRole::Default, info.clone())]));
-        let state = state_over(&prompt, ctx);
-        let set = state.model_set();
-        let binding = set.binding("default").expect("the filled role binds");
-        assert_eq!(binding.render_info(), info);
-        assert_eq!(state.refusal(), None, "the prompt requires nothing");
-    }
-
-    #[test]
-    fn an_unavailable_roster_pack_records_no_vendor_and_a_pack_listed_twice_keeps_its_last_entry() {
-        let web = PackId::parse("web").expect("a static valid Pack id");
-        let usable = RosterEntry::Usable {
-            vendor: "acme".to_owned(),
-        };
-        let down = RosterEntry::Unavailable {
-            reason: "the server is down".to_owned(),
-        };
-        let state = state_over(
-            &test_prompt(),
-            RunParams::new(TEST_SEED, runvil_types::timestamp::Timestamp::UNIX_EPOCH)
-                .with_packs([(web.clone(), usable), (web.clone(), down.clone())]),
-        );
-        let tool = ToolId::parse("web/fetch").expect("a static valid tool id");
-        assert_eq!(
-            state.tool_set().vendor_for(&tool),
-            None,
-            "an unavailable Pack has no vendor"
-        );
-        assert_eq!(
-            state.tool_set().roster_for_test().get(&web),
-            Some(&down),
-            "one roster entry per Pack, the last one given, carrying its reason"
-        );
+/// The thinking requirement `info`'s thinking mode fails, as what the
+/// prompt required and what the model provides, or `None` when the mode
+/// meets it: `thinking: true` needs a model that can think, and
+/// `thinking: false` needs one that can run without thinking.
+fn failed_thinking(
+    thinking: Option<bool>,
+    info: &ModelInfo,
+) -> Option<(&'static str, &'static str)> {
+    match thinking {
+        Some(true) if info.thinking() == ThinkingMode::Never => Some(("thinking: true", "Never")),
+        Some(false) if info.thinking() == ThinkingMode::Always => {
+            Some(("thinking: false", "Always"))
+        }
+        _ => None,
     }
 }
+
+/// The first line of every refusal notice.
+const NOTICE_HEADER: &str = "the environment cannot satisfy this prompt:";
+
+/// What the run's params lack for the run's prompts, its own and every
+/// prompt that one links, gathered when the run is built. The run's first
+/// step fails with its notice unless it is empty.
+#[derive(Debug, Default)]
+struct Requirements {
+    /// The model requirements that the models filling the roles fall short
+    /// of, and the `default` role a non-empty role map leaves unfilled.
+    unmet_models: Vec<UnmetRequirement>,
+    /// The declared Packs the roster lacks or lists as unable to serve,
+    /// each prompt's in declaration order. A Pack two prompts declare is
+    /// here once, for the first of them.
+    unmet_packs: Vec<UnmetPack>,
+    /// The reserved Pack ids, such as `adhoc`, that the run's tool catalog
+    /// or Pack roster names. The Engine holds the tools under a reserved
+    /// Pack id itself, so no Pack may take one.
+    reserved: BTreeSet<PackId>,
+}
+
+impl Requirements {
+    /// Checks what the params give every prompt of the run alike: records
+    /// each reserved Pack id that a tool of `catalog` or a Pack of
+    /// `roster`, usable or not, has, and the `default` role when `models`
+    /// holds entries but none for it.
+    fn check_run(
+        &mut self,
+        models: &BTreeMap<ModelRole, ModelInfo>,
+        catalog: &ToolCatalog,
+        roster: Option<&BTreeMap<PackId, RosterEntry>>,
+    ) {
+        self.reserved = catalog
+            .tools()
+            .iter()
+            .map(|tool| tool.id.pack())
+            .chain(roster.into_iter().flat_map(BTreeMap::keys).cloned())
+            .filter(PackId::is_reserved)
+            .collect();
+        if !models.is_empty() && !models.contains_key(&ModelRole::Default) {
+            self.unmet_models.push(UnmetRequirement {
+                by: None,
+                role: ModelRole::Default,
+                check: RequirementCheck::Unbound,
+                required: "a model".to_owned(),
+                actual: "none".to_owned(),
+            });
+        }
+    }
+
+    /// Checks each Pack `prompt` declares against `roster`, when the run
+    /// has one. `by` is the name of `prompt` when it is a linked prompt,
+    /// and `None` for the run's own. A Pack that an earlier prompt's check
+    /// already recorded is not recorded again.
+    fn check_packs(
+        &mut self,
+        prompt: &Prompt,
+        by: Option<&str>,
+        roster: Option<&BTreeMap<PackId, RosterEntry>>,
+    ) {
+        let Some(roster) = roster else {
+            return;
+        };
+        for entry in prompt.frontmatter().uses() {
+            let id = entry.id();
+            let reason = match roster.get(id) {
+                None => None,
+                Some(RosterEntry::Unavailable { reason }) => Some(reason.clone()),
+                Some(RosterEntry::Usable { .. }) => continue,
+            };
+            if self.unmet_packs.iter().all(|unmet| unmet.id != *id) {
+                self.unmet_packs.push(UnmetPack {
+                    by: by.map(str::to_owned),
+                    id: id.clone(),
+                    reason,
+                });
+            }
+        }
+    }
+
+    /// Records a model requirement that the model filling a role falls
+    /// short of.
+    fn push_model(&mut self, unmet: UnmetRequirement) {
+        self.unmet_models.push(unmet);
+    }
+
+    /// Returns the `RequirementsUnmet` failure the run's first step ends
+    /// with, whose message and prose are the refusal notice, or `None` when
+    /// nothing blocks the run. `prompt` is the run's own prompt.
+    fn refusal(&self, prompt: &Prompt) -> Option<Error> {
+        let notice = self.notice()?;
+        let error = error::make_requirements_unmet_error(notice);
+        let own = std::iter::once((prompt, None));
+        let linked = prompt
+            .linked()
+            .map(|linked| (&**linked, Some(linked.file())));
+        let placed = own.chain(linked).find_map(|(prompt, by)| {
+            let key = self.gap_key(by)?;
+            Some((prompt, runvil_prompt::detail::key_line(prompt, key)))
+        });
+        Some(match placed {
+            Some((prompt, line)) => place(error, prompt.file(), line),
+            None => error,
+        })
+    }
+
+    /// The frontmatter key of the first gap in the notice that the prompt
+    /// `by` names caused, or `None` when it caused none.
+    fn gap_key(&self, by: Option<&str>) -> Option<&'static str> {
+        if self
+            .unmet_packs
+            .iter()
+            .any(|unmet| unmet.by.as_deref() == by)
+        {
+            return Some("uses");
+        }
+        self.unmet_models
+            .iter()
+            .any(|unmet| {
+                unmet.by.as_deref() == by
+                    && matches!(
+                        unmet.check,
+                        RequirementCheck::ContextMinimum | RequirementCheck::Thinking
+                    )
+            })
+            .then_some("models")
+    }
+
+    /// Returns the refusal notice, which explains what blocks the run, or
+    /// `None` when nothing does.
+    fn notice(&self) -> Option<String> {
+        if self.unmet_models.is_empty() && self.unmet_packs.is_empty() && self.reserved.is_empty() {
+            return None;
+        }
+        let write_prefix = |out: &mut String, by: &Option<String>| {
+            if let Some(linked) = by {
+                let _ = write!(out, "{linked}: ");
+            }
+        };
+        let mut notice = String::from(NOTICE_HEADER);
+        for UnmetPack { by, id, reason } in &self.unmet_packs {
+            if reason.is_none() {
+                notice.push_str("\n- ");
+                write_prefix(&mut notice, by);
+                let _ = write!(notice, "missing required Pack: {id}");
+            }
+        }
+        for UnmetPack { by, id, reason } in &self.unmet_packs {
+            if let Some(reason) = reason {
+                notice.push_str("\n- ");
+                write_prefix(&mut notice, by);
+                let _ = write!(notice, "{id} is unavailable: {reason}");
+            }
+        }
+        for id in &self.reserved {
+            let _ = write!(
+                notice,
+                "\n- the run's tool catalog or Pack roster names the Pack id {id}, \
+                 which the Engine reserves"
+            );
+        }
+        for unmet in &self.unmet_models {
+            let role = unmet.role.as_str();
+            notice.push_str("\n- ");
+            write_prefix(&mut notice, &unmet.by);
+            let _ = match unmet.check {
+                RequirementCheck::ContextMinimum => write!(
+                    notice,
+                    "role '{role}': requires a context of at least {} tokens; \
+                     the model filling it provides {}",
+                    unmet.required, unmet.actual
+                ),
+                RequirementCheck::Thinking => write!(
+                    notice,
+                    "role '{role}': requires '{}'; \
+                     the thinking capability of the model filling it is {}",
+                    unmet.required, unmet.actual
+                ),
+                RequirementCheck::Unbound => write!(
+                    notice,
+                    "role '{role}': requires {}; \
+                     the caller's role map has no '{role}' entry",
+                    unmet.required
+                ),
+            };
+        }
+        Some(notice)
+    }
+}
+
+/// A declared Pack the roster cannot give the run.
+#[derive(Debug)]
+struct UnmetPack {
+    /// The name of the linked prompt that declares the Pack, or `None`
+    /// when the run's own prompt declares it.
+    by: Option<String>,
+    /// The Pack's id.
+    id: PackId,
+    /// Why the roster lists the Pack as unable to serve, or `None` for a
+    /// Pack the roster lacks.
+    reason: Option<String>,
+}
+
+/// A model requirement that the model filling a role falls short of, or a
+/// role the caller left without a model.
+#[derive(Debug)]
+struct UnmetRequirement {
+    /// The name of the linked prompt that declares the requirement, or
+    /// `None` when the run's own prompt declares it or no prompt does.
+    by: Option<String>,
+    /// The role whose requirement failed.
+    role: ModelRole,
+    /// Which requirement check failed.
+    check: RequirementCheck,
+    /// What the prompt required.
+    required: String,
+    /// What the filling model provides.
+    actual: String,
+}
+
+/// Which model requirement check failed.
+#[derive(Debug, Clone, Copy)]
+enum RequirementCheck {
+    /// The role's context minimum exceeds the context of the model that
+    /// fills the role.
+    ContextMinimum,
+    /// The role's thinking requirement is one the filling model's info
+    /// fails to satisfy.
+    Thinking,
+    /// The caller's role map holds entries but none for the `default`
+    /// role.
+    Unbound,
+}
+
+#[cfg(test)]
+#[path = "context-tests.rs"]
+mod tests;

@@ -6,8 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use super::files::atomic_write;
-use super::{RealBackend, Writability, map_io};
+use super::{RealBackend, Writability, atomic_write, map_io};
 use crate::error::VfsError;
 use crate::stat::FileType;
 use crate::test_support::{context, path};
@@ -373,7 +372,7 @@ fn a_drive_prefixed_segment_cannot_replace_a_rooted_mounts_root() -> Result<(), 
     // `/C:/x` splits into the segments `C:` and `x`. Pushing `C:` onto a
     // root replaces it with the drive-relative path `C:`, so the join must
     // refuse instead of answering a path outside the root.
-    let err = super::resolve::join_virtual(root, "/C:/x", &path("/C:/x")?)
+    let err = super::join_virtual(root, "/C:/x", &path("/C:/x")?)
         .expect_err("a drive-prefixed segment replaces the root when pushed");
     assert!(
         matches!(
@@ -421,7 +420,7 @@ fn a_segment_that_is_not_one_plain_name_is_refused_by_the_join() -> Result<(), V
     let root = temp.path();
     let original = path("/C:/x")?;
     for segment_text in ["C:", "C:x", "C:D:Users"] {
-        let err = super::resolve::join_virtual(root, segment_text, &original)
+        let err = super::join_virtual(root, segment_text, &original)
             .expect_err("a drive prefix must not be pushed onto a root");
         assert!(
             matches!(
@@ -433,8 +432,7 @@ fn a_segment_that_is_not_one_plain_name_is_refused_by_the_join() -> Result<(), V
     }
     // A plain name still joins, so the refusal is not blanket.
     let plain = path("/plain/name")?;
-    let joined =
-        super::resolve::join_virtual(root, "/plain/name", &plain).expect("plain names join");
+    let joined = super::join_virtual(root, "/plain/name", &plain).expect("plain names join");
     assert_eq!(joined, root.join("plain").join("name"));
     Ok(())
 }

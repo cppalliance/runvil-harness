@@ -1,52 +1,27 @@
-//! The task arena and the `spawn` arm. A task is a chain the scheduler
-//! runs beside its spawner instead of in place of it, with an entry in the
-//! arena keyed by the chain's own hierarchical id. `tasks.spawn` (and the
-//! `fanout` shim, once per arm) resumes the spawner at once with the id;
-//! the child waits in the admission queue, holding no Lua VM, until the
-//! run's concurrency limits admit it.
-//!
-//! The entry outlives the chain, and it holds two things apart: the
-//! task's state, whether its backing chain is live and how it ended, and
-//! its outcome, the result the owner's waits take. When the chain ends,
-//! its outcome lands in the entry and the entry moves to `Ended`. A live
-//! task publishes a result through `tasks.reply`, and idles on its inbox
-//! until its owner's next message runs it again. The owner takes each
-//! result once, through a wait, which marks the outcome delivered.
-//! Cancellation and abandonment (the owner ending first) are the two other
-//! ways a task ends, kept apart because the log and `tasks.status` must
-//! tell "stopped on purpose" from "lost its owner". An ended entry is never
-//! removed: the arena is append-only as the chain arena is, so a late
-//! `status` can still report how a task ended.
-//!
-//! The [`TaskArena`] owns every entry and enforces the lifecycle: a live
-//! task moves between `Running` and `Idle`, and from either to `Canceled`
-//! or `Abandoned`; a running task ends on its own, and an idle one when the
-//! idle cap closes it, both to `Ended`. Its outcome moves from unpublished
-//! or delivered to waiting as the task publishes a result, and from
-//! waiting to delivered as a wait takes it. The arena checks ownership,
-//! and a chain's view of the task it runs inside, and it lists an owner's
-//! tasks in spawn order two ways: the author-visible tasks, and every live
-//! task with the internal timers included.
+//! The task arena, the `spawn` arm, the wait, inspection, note,
+//! concurrency, cancel, and timer arms, and the chain-end task rules.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
-use std::num::{NonZeroU32, NonZeroUsize};
+use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
-use std::sync::atomic::AtomicU32;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
 
-use runvil_types::ids::TaskId;
-use runvil_vfs::ExecId;
+use runvil_lua::{Answer, Blocked, LibraryKey, NonEmpty, TaskDelivery, TaskPhase, TaskStatus};
+use runvil_types::error::{ErrorCode, place};
+use runvil_types::event::Event;
+use runvil_types::ids::{AbandonReason, Provenance, TaskId};
 use runvil_vfs::detail::ClockSnapshot;
+use runvil_vfs::{Access, ExecId, ScopeHandle};
 
-use crate::execute::run::EffectId;
+use crate::execute::run::{Effect, EffectId};
 use crate::execute::section_context::TaskSeed;
-use crate::lua::{Answer, LibraryKey};
-use crate::{Result, error};
+use crate::{Error, Result, error};
 
-use super::admission::SpawnRecord;
-use super::chain::ChainStart;
-use super::chain_record::{ChainKind, Parked};
-use super::{ChainIndex, Counters, Scheduler, prompt_origin};
+use super::admission::{ChainTree, SpawnRecord};
+use super::chain::{ChainKind, Parked};
+use super::{ChainIndex, Continuation, Scheduler, prompt_origin};
 
 /// Where a task's work runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,9 +30,7 @@ pub(super) enum TaskBacking {
     Chain {
         /// The backing chain.
         chain: ChainIndex,
-        /// The task's happens-before identity: the [`ExecId`] its access
-        /// was spawned under, recorded at spawn so a delivery can join the
-        /// task after its chain has dropped the access.
+        /// The task's happens-before identity.
         exec: ExecId,
     },
     /// An in-flight leaf effect: the internal timer behind a wait's
@@ -65,21 +38,14 @@ pub(super) enum TaskBacking {
     Effect(EffectId),
 }
 
-/// One task's lifecycle state as its entry holds it: whether its backing
-/// chain or request is live, and how it ended once it has. The result a
-/// wait takes is the entry's [`Outcome`], held apart.
+/// One task's lifecycle state as its entry holds it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum EntryState {
     /// The backing chain or request is live and running.
     Running,
-    /// The backing chain is live and idle: it replied through
-    /// `tasks.reply` and waits on the task's inbox for its owner's next
-    /// message. `since` orders the run's idle tasks by when each went
-    /// idle, so the idle cap can tell which one is idle longest.
+    /// The backing chain is live and idle after a reply.
     Idle { since: u64 },
-    /// The backing chain or request ended and left its outcome: the chain
-    /// returned or failed, a timer fired, or the idle cap closed an idle
-    /// task, whose latest reply stays its result.
+    /// The backing chain or request ended and left its outcome.
     Ended,
     /// The owner canceled the task.
     Canceled,
@@ -89,7 +55,7 @@ pub(super) enum EntryState {
 
 impl EntryState {
     /// True while the task's backing chain or request is still live,
-    /// running or idle: the states a chain end must act on.
+    /// running or idle.
     pub(super) fn is_live(&self) -> bool {
         matches!(self, EntryState::Running | EntryState::Idle { .. })
     }
@@ -105,13 +71,13 @@ pub(super) enum Outcome {
     /// A result no wait has taken: the task's latest reply, its backing
     /// chain's final text or failure, or an empty text for a fired timer.
     Waiting(Result<String>),
-    /// A wait took the task's latest result. `ok` is the result's, kept so
-    /// `status` still reports it after the wait took it.
+    /// A wait took the task's latest result.
     Delivered { ok: bool },
 }
 
 /// One task's lifecycle state, with whether it ended well once it has
-/// ended: the `Copy` view of an entry's [`EntryState`] and [`Outcome`].
+/// ended, for test assertions.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TaskState {
     /// The backing chain or request is live and running.
@@ -120,11 +86,8 @@ pub(crate) enum TaskState {
     /// inbox.
     Idle,
     /// The backing chain or request ended; its outcome waits in the entry.
-    /// `ok` is whether it returned rather than failed, always `true` for a
-    /// fired timer and for a task the idle cap closed.
     Done { ok: bool },
-    /// The owner took the outcome through a wait. Whether the task ended
-    /// well, carried so `status` can report it after the outcome is gone.
+    /// The owner took the outcome through a wait.
     Delivered { ok: bool },
     /// The owner canceled the task.
     Canceled,
@@ -137,14 +100,9 @@ pub(crate) enum TaskState {
 pub(super) struct TaskEntry {
     /// Where the task's work runs.
     pub(super) backing: TaskBacking,
-    /// The chain that owns the task: its spawner. The only chain allowed to wait on,
-    /// inspect, or cancel the task, and the chain whose end ends it.
-    /// Recorded only here: admission reads it as the task chain's
-    /// enclosing chain.
+    /// The chain that owns the task: its spawner.
     pub(super) owner: ChainIndex,
-    /// The name of the section the task's chain started at, which its
-    /// terminal observations report under; the placeholder `timer` for an
-    /// internal timer, which reports none.
+    /// The name of the section the task's chain started at.
     pub(super) target: String,
     /// The task's lifecycle state.
     pub(super) state: EntryState,
@@ -153,21 +111,16 @@ pub(super) struct TaskEntry {
     /// The latest progress note published through `tasks.note` from inside
     /// the task, reported by `tasks.status`.
     pub(super) note: Option<String>,
-    /// The prompt line of the author's call that spawned the task, which a
-    /// the `tasks_live` code failure that names it first is placed on: `None` for
-    /// an internal timer, and for a spawn whose yield found no author
-    /// frame.
+    /// The prompt line of the author's call that spawned the task.
     pub(super) spawn_line: Option<NonZeroU32>,
     /// The happens-before clock snapshot captured when a live task called
-    /// `tasks.reply`, so a late delivery joins only work up to that reply.
+    /// `tasks.reply`.
     pub(super) reply_clock: Option<ClockSnapshot>,
 }
 
 impl TaskEntry {
     /// True for an entry the author never sees: the effect-backed timer
-    /// behind a timed wait. Internal entries are omitted from `pending` and
-    /// a status table's `tasks`, report no task observations, and never
-    /// count as leaked.
+    /// behind a timed wait.
     fn is_internal(&self) -> bool {
         matches!(self.backing, TaskBacking::Effect(_))
     }
@@ -178,14 +131,35 @@ impl TaskEntry {
     }
 
     /// What `tasks.ready` reports: true once the task has ended, delivered
-    /// or not, and while a result it published waits undelivered, so a
-    /// wait would return at once.
+    /// or not, and while a result it published waits undelivered.
     pub(super) fn is_ready(&self) -> bool {
         !self.state.is_live() || matches!(self.outcome, Outcome::Waiting(_))
     }
 
-    /// The state with whether the task ended well, as `status` and the
-    /// suites read it.
+    /// The phase `tasks.status` reports: a delivered task reads `done`,
+    /// since delivery is the owner's bookkeeping, not a lifecycle change,
+    /// and an idle task reads `running`, since it is live.
+    pub(super) fn phase(&self) -> TaskPhase {
+        match self.state {
+            EntryState::Running | EntryState::Idle { .. } => TaskPhase::Running {
+                section: None,
+                blocked: None,
+            },
+            EntryState::Canceled => TaskPhase::Canceled,
+            EntryState::Abandoned => TaskPhase::Abandoned,
+            EntryState::Ended => {
+                let ok = match &self.outcome {
+                    Outcome::Waiting(outcome) => outcome.is_ok(),
+                    Outcome::Delivered { ok } => *ok,
+                    Outcome::Unpublished => false,
+                };
+                TaskPhase::Done { ok }
+            }
+        }
+    }
+
+    /// The state with whether the task ended well, as test suites read it.
+    #[cfg(test)]
     pub(super) fn view(&self) -> TaskState {
         match self.state {
             EntryState::Running => TaskState::Running,
@@ -197,7 +171,6 @@ impl TaskEntry {
                     ok: outcome.is_ok(),
                 },
                 Outcome::Delivered { ok } => TaskState::Delivered { ok: *ok },
-                // Every path to `Ended` leaves the task an outcome.
                 Outcome::Unpublished => TaskState::Done { ok: false },
             },
         }
@@ -210,12 +183,12 @@ pub(super) enum Stop {
     /// The owner canceled the task.
     Canceled,
     /// The owner ended while the task was live.
+    #[cfg(test)]
     Abandoned,
 }
 
 /// The task arena: one entry per task the run has started, keyed by the
-/// task's id. Entries leave the arena by shared reference only, so every
-/// state change goes through the arena's rules.
+/// task's id.
 #[derive(Default)]
 pub(super) struct TaskArena {
     /// Ids order as paths, and one owner's tasks are its direct children,
@@ -259,9 +232,7 @@ impl TaskArena {
         }
     }
 
-    /// The entry of a task `caller` owns or runs inside: `caller_task` is
-    /// the caller's `sys.taskid`, which a `call` child of the task chain
-    /// shares.
+    /// The entry of a task `caller` owns or runs inside.
     pub(super) fn visible(
         &self,
         caller: ChainIndex,
@@ -278,34 +249,34 @@ impl TaskArena {
     /// The live tasks `owner` owns that an author can see, in spawn order;
     /// an internal timer is never listed.
     pub(super) fn live_author_tasks(&self, owner: ChainIndex) -> Vec<TaskId> {
-        self.live_entries(owner)
-            .filter(|(_, entry)| !entry.is_internal())
-            .map(|(task, _)| task.clone())
-            .collect()
-    }
-
-    /// Every live task `owner` owns, internal timers included, in spawn
-    /// order: the tasks the owner's end ends.
-    pub(super) fn live_all(&self, owner: ChainIndex) -> Vec<TaskId> {
-        self.live_entries(owner)
-            .map(|(task, _)| task.clone())
-            .collect()
-    }
-
-    fn live_entries(&self, owner: ChainIndex) -> impl Iterator<Item = (&TaskId, &TaskEntry)> {
         self.entries
             .iter()
-            .filter(move |(_, entry)| entry.owner == owner && entry.state.is_live())
+            .filter(move |(_, entry)| {
+                entry.owner == owner && entry.state.is_live() && !entry.is_internal()
+            })
+            .map(|(task, _)| task.clone())
+            .collect()
+    }
+
+    /// Stops every live task `owner` owns as `Abandoned` in spawn order,
+    /// returning `(task, idle, backing)` for each stopped entry.
+    pub(super) fn abandon_live(&mut self, owner: ChainIndex) -> Vec<(TaskId, bool, TaskBacking)> {
+        let mut stopped = Vec::new();
+        for (task, entry) in &mut self.entries {
+            if entry.owner == owner && entry.state.is_live() {
+                let idle = entry.is_idle();
+                entry.state = EntryState::Abandoned;
+                entry.outcome = Outcome::Unpublished;
+                entry.reply_clock = None;
+                stopped.push((task.clone(), idle, entry.backing));
+            }
+        }
+        stopped
     }
 
     /// Validates a wait set and returns the index of its first member in set
     /// order that a wait takes at once, or `None` when no member has a result
-    /// for it yet. Every member must be a task `caller` owns, and none may be
-    /// consumed: a wait took its latest result, and it has ended or idles
-    /// with no message since, so no other result will come. A member is
-    /// taken at once when a result it published waits undelivered, or when
-    /// it was canceled. An `Abandoned` member cannot pass the ownership
-    /// check, since its owner has ended.
+    /// for it yet.
     pub(super) fn first_deliverable(
         &self,
         caller: ChainIndex,
@@ -328,8 +299,7 @@ impl TaskArena {
     }
 
     /// Whether `task` is an internal effect-backed timer whose entry moved
-    /// to `Canceled` (for example, when the caller dropped the timer effect
-    /// while the owner was between `tasks.join` rounds).
+    /// to `Canceled`.
     pub(super) fn is_canceled_timer(&self, task: &TaskId) -> bool {
         self.entries.get(task).is_some_and(|entry| {
             matches!(entry.backing, TaskBacking::Effect(_)) && entry.state == EntryState::Canceled
@@ -337,8 +307,7 @@ impl TaskArena {
     }
 
     /// Moves a live task to `Ended`, holding `outcome`, and returns its
-    /// entry. A task that isn't live, or has no entry, is left as it is and
-    /// yields `None`.
+    /// entry.
     pub(super) fn complete(
         &mut self,
         task: &TaskId,
@@ -354,24 +323,27 @@ impl TaskArena {
         Some(entry)
     }
 
-    /// Publishes `text` as a running task's latest result, in place of one
-    /// no wait took, and returns its entry. A task that isn't running, or
-    /// has no entry, is left as it is and yields `None`.
-    pub(super) fn reply(&mut self, task: &TaskId, text: String) -> Option<&TaskEntry> {
+    /// Publishes `text` as a running task's latest result, snapshots its
+    /// reply clock when `scope` is present, and returns its owner.
+    pub(super) fn reply(
+        &mut self,
+        task: &TaskId,
+        text: String,
+        scope: Option<&ScopeHandle>,
+    ) -> Option<ChainIndex> {
         let entry = self.entries.get_mut(task)?;
         if entry.state != EntryState::Running {
             return None;
         }
         entry.outcome = Outcome::Waiting(Ok(text));
-        entry.reply_clock = None;
-        Some(entry)
-    }
-
-    /// Attaches the clock snapshot captured at a task's latest `tasks.reply`.
-    pub(super) fn set_reply_clock(&mut self, task: &TaskId, clock: Option<ClockSnapshot>) {
-        if let Some(entry) = self.entries.get_mut(task) {
-            entry.reply_clock = clock;
-        }
+        let exec = match entry.backing {
+            TaskBacking::Chain { exec, .. } => Some(exec),
+            TaskBacking::Effect(_) => None,
+        };
+        entry.reply_clock = scope
+            .zip(exec)
+            .and_then(|(scope, exec)| runvil_vfs::detail::snapshot_scope(scope, exec));
+        Some(entry.owner)
     }
 
     /// Takes any clock snapshot captured at the task's waiting `tasks.reply`.
@@ -380,7 +352,7 @@ impl TaskArena {
     }
 
     /// Moves a running task to `Idle`, idle since after every task that
-    /// went idle before it. Any other task is left as it is.
+    /// went idle before it.
     pub(super) fn idle(&mut self, task: &TaskId) {
         let Some(entry) = self.entries.get_mut(task) else {
             return;
@@ -394,8 +366,7 @@ impl TaskArena {
     }
 
     /// Moves an idle task back to `Running`, as its owner's message
-    /// resumes its reply, and reports whether it was idle. Any other task
-    /// is left as it is.
+    /// resumes its reply, and reports whether it was idle.
     pub(super) fn wake(&mut self, task: &TaskId) -> bool {
         match self.entries.get_mut(task) {
             Some(entry) if entry.is_idle() => {
@@ -406,12 +377,7 @@ impl TaskArena {
         }
     }
 
-    /// The task the idle cap closes once more than `cap` tasks are idle:
-    /// among the idle tasks other than `except`, the one idle longest that
-    /// owns no live task, or the one idle longest when each of them owns
-    /// one. `task_of` names the task an owner chain runs inside, so a task
-    /// owns what its `call` children spawned too. `None` while the run is
-    /// within the cap.
+    /// The task the idle cap closes once more than `cap` tasks are idle.
     pub(super) fn idle_longest_past<'a>(
         &self,
         cap: NonZeroUsize,
@@ -443,11 +409,7 @@ impl TaskArena {
             .map(|(_, task)| (*task).clone())
     }
 
-    /// Closes an idle task for the idle cap: its entry moves to `Ended`
-    /// with its outcome as it is, so its latest reply is its result as if
-    /// it had returned it, and its backing comes back for the scheduler to
-    /// end. A task that isn't idle, or has no entry, is left as it is and
-    /// yields `None`.
+    /// Closes an idle task for the idle cap.
     pub(super) fn close(&mut self, task: &TaskId) -> Option<TaskBacking> {
         let entry = self.entries.get_mut(task)?;
         if !entry.is_idle() {
@@ -458,12 +420,7 @@ impl TaskArena {
         Some(entry.backing)
     }
 
-    /// Takes a task's waiting outcome as its delivery: the outcome moves out
-    /// and is marked delivered, so each result is taken once, and the
-    /// task's state stays as it is, so a live task stays live. A canceled
-    /// entry yields the `canceled` error value and stays, having no result
-    /// to consume. An abandoned entry has no live owner to wait on it, so
-    /// its delivery is a scheduler bug.
+    /// Takes a task's waiting outcome as its delivery.
     pub(super) fn take_delivery(&mut self, task: &TaskId) -> Result<String> {
         let Some(entry) = self.entries.get_mut(task) else {
             return Err(error::make_internal_error("a delivered task has an entry"));
@@ -489,10 +446,7 @@ impl TaskArena {
         outcome
     }
 
-    /// Stops a live task: its entry moves to `Canceled` or `Abandoned`, a
-    /// result it published is dropped, and its backing comes back for the
-    /// scheduler to end. A task that isn't live, or has no entry, is left
-    /// as it is and yields `None`.
+    /// Stops a live task: its entry moves to `Canceled` or `Abandoned`.
     pub(super) fn stop(&mut self, task: &TaskId, stop: Stop) -> Option<TaskBacking> {
         let entry = self.entries.get_mut(task)?;
         if !entry.state.is_live() {
@@ -500,6 +454,7 @@ impl TaskArena {
         }
         entry.state = match stop {
             Stop::Canceled => EntryState::Canceled,
+            #[cfg(test)]
             Stop::Abandoned => EntryState::Abandoned,
         };
         entry.outcome = Outcome::Unpublished;
@@ -521,8 +476,7 @@ impl TaskArena {
         owners
     }
 
-    /// Records `text` as `task`'s latest note. A task with no entry records
-    /// nothing.
+    /// Records `text` as `task`'s latest note.
     pub(super) fn set_note(&mut self, task: &TaskId, text: String) {
         if let Some(entry) = self.entries.get_mut(task) {
             entry.note = Some(text);
@@ -555,6 +509,12 @@ impl TaskArena {
         self.entries.get(task).map(|entry| entry.owner)
     }
 
+    /// The chain that owns `task` and the section `task` reports under.
+    pub(super) fn owner_and_target(&self, task: &TaskId) -> Option<(ChainIndex, &str)> {
+        let entry = self.entries.get(task)?;
+        Some((entry.owner, entry.target.as_str()))
+    }
+
     /// The section `task`'s observations report under.
     pub(super) fn target_of(&self, task: &TaskId) -> Option<&str> {
         self.entries.get(task).map(|entry| entry.target.as_str())
@@ -574,10 +534,7 @@ impl TaskArena {
 
 impl Scheduler {
     /// Dispatches a `spawn` request: constructs the task's chain, registers
-    /// its entry, and resumes the spawner with the task's id; the child is
-    /// enqueued behind the spawner, so `spawn` returns before the child
-    /// runs. Its preparation fails on the depth cap, target resolution, the
-    /// resolved worker's lookup, the access fork, or chain construction.
+    /// its entry, and resumes the spawner with the task's id.
     pub(in crate::execute::scheduler) fn dispatch_spawn(
         &mut self,
         id: ChainIndex,
@@ -587,11 +544,66 @@ impl Scheduler {
         var: Arc<serde_json::Value>,
         from: Option<&LibraryKey>,
     ) -> Result<()> {
-        match self.prepare_spawn(id, target, args, seed, var, from) {
+        let prepared: Result<(TaskId, ChainIndex, SpawnRecord)> = (|| {
+            let chain = &self.chains[id];
+            let depth = chain.call_depth.deeper()?;
+            let spawner_section = chain.section_name().to_owned();
+            let spawn_line = chain.frame()?.vm().call_line();
+            let has_own_args = args.is_some();
+            let child_ctx = match args {
+                Some(args) => chain.ctx.with_args(args),
+                None => chain.ctx.clone(),
+            };
+            let child_concurrency = chain.concurrency;
+            let model = chain.current_model()?;
+            let spawner_access = Arc::clone(chain.access()?);
+            let resolved = chain.resolve_chain_target(target, from)?;
+            let prompt = chain.ctx.prompt();
+            let worker = resolved.pos.section(prompt).ok_or_else(|| {
+                error::make_internal_error("a resolved worker is absent from its slice")
+            })?;
+            let worker_name = worker.name().to_owned();
+            let origin = prompt_origin(prompt, &worker_name, worker.blocks());
+            let access = self
+                .run_scope()?
+                .spawn(&spawner_access, origin)
+                .map_err(|cause| error::make_files_error(&cause))?;
+            let exec = access.id();
+            let lineage = self.chains[id].next_child_id()?;
+            let task = TaskId::from(lineage.clone());
+            let child_ctx = child_ctx.with_task(task.clone(), Arc::new(AtomicU32::new(0)));
+            let child = self.start_chain(
+                lineage,
+                child_ctx,
+                model,
+                Arc::new(access),
+                resolved.pos,
+                ChainKind::Task,
+                var,
+                depth,
+                child_concurrency,
+            )?;
+            let spawned = &mut self.chains[child];
+            spawned.seed = seed;
+            spawned.parked = Some(Parked::Simple(Blocked::Queued));
+            self.tasks.insert(
+                task.clone(),
+                TaskBacking::Chain { chain: child, exec },
+                id,
+                worker_name,
+                spawn_line,
+            );
+            Ok((
+                task,
+                child,
+                SpawnRecord {
+                    has_own_args,
+                    section: spawner_section,
+                },
+            ))
+        })();
+        match prepared {
             Ok((task, child, record)) => {
-                // The child waits for admission, queued behind the
-                // spawner; the drain admits it when a slot frees up at
-                // its owner and every ancestor.
                 self.admission.enqueue_spawn(child, record);
                 self.answer_inline(id, Ok(Answer::Spawn(task)))
             }
@@ -599,129 +611,401 @@ impl Scheduler {
         }
     }
 
-    /// The fallible half of spawn dispatch: `call`'s depth cap against the
-    /// spawner's call-depth field, `call`'s target resolution over the
-    /// spawner's visible set, then the task chain one level deeper under the
-    /// spawn's `args` and `var` snapshot, with its own access capability (a
-    /// concurrent thread of execution, forked from the spawner's so the
-    /// spawn is the happens-before edge; every delivery of the task joins
-    /// it back) and a fresh turn counter. The task's entry keeps the
-    /// spawner's call line, the prompt line it spawned from. The child
-    /// leaves this call holding no Lua VM yet, with its `var` snapshot
-    /// moved into the chain, and its spawn record comes back for the
-    /// admission queue; the drain admits it when an admission slot frees
-    /// up.
-    fn prepare_spawn(
+    /// Dispatches a `join_any` request.
+    pub(super) fn dispatch_join_any(
         &mut self,
         id: ChainIndex,
-        target: &str,
-        args: Option<serde_json::Value>,
-        seed: TaskSeed,
-        var: Arc<serde_json::Value>,
-        from: Option<&LibraryKey>,
-    ) -> Result<(TaskId, ChainIndex, SpawnRecord)> {
-        let chain = &self.chains[id];
-        let depth = chain.call_depth.deeper()?;
-        // The spawning section, captured now: the start event reports it
-        // at admission, which may come after the spawner's walk moved to
-        // another section.
-        let spawner_section = chain.section_name().to_owned();
-        let spawn_line = chain.frame()?.vm().call_line();
-        // A spawn that passes arguments gives the chain its own `args`,
-        // as a `call` that passes them does; otherwise the chain takes
-        // the spawner's context whole, but for the turn counter, which
-        // `with_task` replaces below. The start event reads `args` out of
-        // `child_ctx` at admission only when `has_own_args` is set.
-        let has_own_args = args.is_some();
-        let child_ctx = match args {
-            Some(args) => chain.ctx.with_args(args),
-            None => chain.ctx.clone(),
+        tasks: NonEmpty<TaskId>,
+    ) -> Result<()> {
+        match self.tasks.first_deliverable(id, &tasks) {
+            Ok(Some(index)) => {
+                let task = tasks.into_vec().swap_remove(index);
+                if self.tasks.is_canceled_timer(&task) {
+                    return self.answer_inline(id, Err(Error::canceled()));
+                }
+                let delivery = self.deliver(task);
+                self.answer_inline(id, Ok(Answer::JoinAny(delivery)))
+            }
+            Ok(None) => {
+                let waits_on_tasks = tasks.iter().any(|task| self.tasks.exec_of(task).is_some());
+                self.chains[id].parked = Some(Parked::Tasks(tasks.into_vec()));
+                let tree = ChainTree {
+                    chains: &self.chains,
+                    tasks: &self.tasks,
+                };
+                self.admission.park(id, &tree, waits_on_tasks);
+                Ok(())
+            }
+            Err(error) => self.answer_inline(id, Err(error)),
+        }
+    }
+
+    /// Delivers a task's waiting result to its owner.
+    pub(super) fn deliver(&mut self, task: TaskId) -> TaskDelivery {
+        let reply_clock = self.tasks.take_reply_clock(&task);
+        if let Some(owner) = self.tasks.owner_of(&task) {
+            if let Some(snapshot) = reply_clock {
+                self.join_task_snapshot(owner, &snapshot);
+            } else {
+                self.join_task(owner, &task);
+            }
+        }
+        let outcome = self.tasks.take_delivery(&task);
+        TaskDelivery { task, outcome }
+    }
+
+    /// Wakes `task`'s owner if it is parked on a set containing `task`.
+    pub(super) fn wake_waiter(&mut self, owner: ChainIndex, task: &TaskId) -> Result<()> {
+        if !self.chains[owner].end_wait_for(task) {
+            return Ok(());
+        }
+        let delivery = self.deliver(task.clone());
+        self.wake_from_wait(owner, Ok(Answer::JoinAny(delivery)))
+    }
+
+    /// Reads one task's status.
+    pub(super) fn task_status(&self, id: ChainIndex, task: &TaskId) -> Result<TaskStatus> {
+        let entry = self.tasks.visible(id, &self.chains[id].task, task)?;
+        let mut status = TaskStatus {
+            target: entry.target.clone(),
+            state: entry.phase(),
+            turns: 0,
+            tasks: Vec::new(),
+            depth: 0,
+            note: entry.note.clone(),
         };
-        // A spawned chain's effective limit starts with its spawner's:
-        // its tasks run within the spawner's share and every ancestor's.
-        let child_concurrency = chain.concurrency;
-        // The task starts on a copy of its spawner's current model, taken
-        // now, at dispatch: a queued task holds no VM until it is admitted,
-        // so a copy taken then would see a later switch.
-        let model = chain.current_model()?;
-        let spawner_access = Arc::clone(chain.access()?);
-        // `chain`'s arena borrow ends here; the resolution names the
-        // target's slice by path, resolved against the shared tree of the
-        // spawner's prompt.
-        let prompt = self.prompt_of(id);
-        let resolved = self.with_chain(id, |ops| ops.resolve_chain_target(target, from))?;
-        let worker = resolved.pos.section(&prompt).ok_or_else(|| {
-            error::make_internal_error("a resolved worker is absent from its slice")
-        })?;
-        // The access spawns before the chain exists: a refused fork here
-        // is the last fallible step that can leave nothing behind, so it
-        // runs ahead of the id allocation and the arena push rather than
-        // orphaning a started chain that is neither enqueued nor entered
-        // in the arena.
-        let access = self
-            .run_scope()?
-            .spawn(
-                &spawner_access,
-                prompt_origin(&prompt, worker.name(), worker.blocks()),
-            )
-            .map_err(|cause| error::make_files_error(&cause))?;
-        // The task's happens-before identity, recorded before the access
-        // moves into the chain: every delivery joins it, and the chain
-        // end joins it last.
-        let exec = access.id();
-        // The task's id is the spawner's next child id; the task is its
-        // chain, named from the other side.
-        let lineage = self.chains[id].next_child_id()?;
-        let task = TaskId::from(lineage.clone());
-        // The task's context reports under its own task id with its own
-        // turn counter, so its events report its provenance and its turn
-        // numbers, and `tasks.status`'s `turns`, count only its own rounds.
-        let child_ctx = child_ctx.with_task(task.clone(), Arc::new(AtomicU32::new(0)));
-        let child = self.start_chain(ChainStart {
-            lineage,
-            counters: Counters::default(),
-            ctx: child_ctx,
-            model,
-            access: Arc::new(access),
-            start: resolved.pos,
-            kind: ChainKind::Task,
-            var,
-            call_depth: depth,
-            concurrency: child_concurrency,
-        })?;
-        let spawned = &mut self.chains[child];
-        spawned.seed = seed;
-        // `blocked` reads `queued` in `tasks.status` while the entry's
-        // state is still `Running`.
-        spawned.parked = Some(Parked::Queued);
+        if let TaskBacking::Chain { chain: backing, .. } = entry.backing {
+            let chain = &self.chains[backing];
+            status.turns = chain.ctx.turns().load(Ordering::Relaxed);
+            status.depth = u32::try_from(chain.call_depth.get()).unwrap_or(u32::MAX);
+            if entry.state.is_live() {
+                let reader = if entry.is_idle() {
+                    self.chains.inbox_reader(task)
+                } else {
+                    None
+                };
+                let position = &self.chains[reader.unwrap_or(backing)];
+                let section = position
+                    .entered
+                    .is_some()
+                    .then(|| position.section_name().to_owned());
+                status.state = TaskPhase::Running {
+                    section,
+                    blocked: position.blocked(),
+                };
+                status.tasks = self.tasks.live_author_tasks(backing);
+            }
+        }
+        Ok(status)
+    }
+
+    /// Dispatches a `concurrency` request.
+    pub(super) fn dispatch_concurrency(
+        &mut self,
+        id: ChainIndex,
+        limit: Option<NonZeroU64>,
+    ) -> Result<()> {
+        let effective = if let Some(limit) = limit {
+            let tree = ChainTree {
+                chains: &self.chains,
+                tasks: &self.tasks,
+            };
+            let parent_limit = match tree.enclosing(id) {
+                Some(parent) => tree.limit(parent),
+                None => self.ctx.limits().max_concurrency,
+            };
+            let limit = NonZeroUsize::try_from(limit).unwrap_or(NonZeroUsize::MAX);
+            let effective = limit.min(parent_limit);
+            self.chains[id].concurrency = effective;
+            effective
+        } else {
+            self.chains[id].concurrency
+        };
+        self.answer_inline(id, Ok(Answer::Concurrency(effective.get())))
+    }
+
+    /// Cancels a live task `caller` owns.
+    pub(super) fn cancel_task(&mut self, caller: ChainIndex, task: &TaskId) -> Result<()> {
+        self.tasks.owned(caller, task)?;
+        if let Some(backing) = self.tasks.stop(task, Stop::Canceled) {
+            self.end_backing(backing, task, |section, provenance| Event::TaskCanceled {
+                section,
+                provenance,
+                task: task.clone(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Allocates an internal timer under `id`, issues the sleep effect, and
+    /// registers its effect-backed task entry.
+    pub(super) fn prepare_timer(&mut self, id: ChainIndex, duration: Duration) -> Result<TaskId> {
+        let task = TaskId::from(self.chains[id].next_child_id()?);
+        let effect = self.issue(
+            id,
+            Effect::Timer { duration },
+            Continuation::Timer(task.clone()),
+        );
         self.tasks.insert(
             task.clone(),
-            TaskBacking::Chain { chain: child, exec },
+            TaskBacking::Effect(effect),
             id,
-            worker.name().to_owned(),
-            spawn_line,
+            "timer".to_owned(),
+            None,
         );
-        // The task waits for admission from here, and the spawn record
-        // holds what the start event reports once the task first runs.
-        let record = SpawnRecord {
-            has_own_args,
-            section: spawner_section,
+        Ok(task)
+    }
+
+    /// Applies a timer's firing.
+    pub(super) fn fire_timer(&mut self, task: &TaskId) -> Result<()> {
+        let Some(entry) = self.tasks.complete(task, Ok(String::new())) else {
+            return Err(error::make_internal_error("a fired timer has a live entry"));
         };
-        Ok((task, child, record))
+        let owner = entry.owner;
+        self.wake_waiter_for_timer(owner, task, true)
+    }
+
+    /// Applies a dropped timer.
+    pub(super) fn drop_timer(&mut self, task: &TaskId) -> Result<()> {
+        let Some(owner) = self.tasks.owner_of(task) else {
+            return Ok(());
+        };
+        if self.tasks.stop(task, Stop::Canceled).is_none() {
+            return Ok(());
+        }
+        if self.ctx.cancel().is_canceled() {
+            return Ok(());
+        }
+        self.wake_waiter_for_timer(owner, task, false)
+    }
+
+    /// Wakes `owner` for a fired (`fired = true`) or dropped (`fired = false`)
+    /// timer, reclaiming admission slots unconditionally so a timed wait never
+    /// deadlocks behind a saturated concurrency limit.
+    fn wake_waiter_for_timer(
+        &mut self,
+        owner: ChainIndex,
+        task: &TaskId,
+        fired: bool,
+    ) -> Result<()> {
+        if self.chains[owner].end_wait_for(task) {
+            let answer = if fired {
+                Ok(Answer::JoinAny(self.deliver(task.clone())))
+            } else {
+                Err(Error::canceled())
+            };
+            self.chains[owner].deliver(answer)?;
+            let tree = ChainTree {
+                chains: &self.chains,
+                tasks: &self.tasks,
+            };
+            self.admission.reclaim_for_timer(owner, &tree);
+            self.ready.push_back(owner);
+            return Ok(());
+        }
+        let tree = ChainTree {
+            chains: &self.chains,
+            tasks: &self.tasks,
+        };
+        if self.admission.reclaim_resuming_for_timer(owner, &tree) {
+            self.chains[owner].parked = None;
+            self.ready.push_back(owner);
+        }
+        Ok(())
+    }
+
+    /// Applies a task chain's end to its entry.
+    pub(super) fn complete_task(&mut self, id: ChainIndex, outcome: Result<String>) -> Result<()> {
+        let succeeded = outcome.is_ok();
+        let owner = {
+            let chain = &self.chains[id];
+            let Some(entry) = self.tasks.complete(&chain.task, outcome) else {
+                return Err(error::make_internal_error(
+                    "a task chain's end implies its entry",
+                ));
+            };
+            let owner = entry.owner;
+            chain
+                .ctx
+                .emitter()
+                .emit(&entry.target, |section, provenance| {
+                    let task = chain.task.clone();
+                    if succeeded {
+                        Event::TaskSucceeded {
+                            section,
+                            provenance,
+                            task,
+                        }
+                    } else {
+                        Event::TaskFailed {
+                            section,
+                            provenance,
+                            task,
+                        }
+                    }
+                });
+            self.inboxes.discard(&chain.task);
+            owner
+        };
+        if !self.chains.end_wait_for_chain(owner, id) {
+            return Ok(());
+        }
+        let task = self.chains[id].task.clone();
+        let delivery = self.deliver(task);
+        self.wake_from_wait(owner, Ok(Answer::JoinAny(delivery)))
+    }
+
+    /// Holds the run to its idle cap once `replied` went idle.
+    pub(super) fn close_past_idle_cap(&mut self, replied: &TaskId) {
+        let cap = self.ctx.limits().max_idle_tasks;
+        let Some(task) = self.tasks.idle_longest_past(cap, replied, |owner| {
+            Cow::Borrowed(&self.chains[owner].task)
+        }) else {
+            return;
+        };
+        let Some(backing) = self.tasks.close(&task) else {
+            return;
+        };
+        tracing::debug!(
+            closed = %task,
+            %replied,
+            max_idle_tasks = cap.get(),
+            "idle cap closed an idle task, its latest reply its result"
+        );
+        let chains: Vec<ChainIndex> = self
+            .chains
+            .iter()
+            .filter(|(_, chain)| chain.task == task)
+            .map(|(id, _)| id)
+            .collect();
+        for chain in chains.into_iter().rev() {
+            self.abandon_owned_tasks(chain, AbandonReason::OwnerReturned);
+        }
+        self.end_backing(backing, &task, |section, provenance| Event::TaskSucceeded {
+            section,
+            provenance,
+            task: task.clone(),
+        });
+    }
+
+    /// Applies the chain-end rules for tasks to `owner`'s `outcome`.
+    pub(super) fn settle_owned_tasks<T>(
+        &mut self,
+        owner: ChainIndex,
+        outcome: Result<T>,
+    ) -> Result<T> {
+        let reason = match &outcome {
+            Ok(_) => AbandonReason::OwnerReturned,
+            Err(error) if error.code == ErrorCode::ToolLoopExhausted => {
+                AbandonReason::ToolLoopExhausted
+            }
+            Err(_) => AbandonReason::OwnerFailed,
+        };
+        let leaked = self.abandon_owned_tasks(owner, reason);
+        match outcome {
+            Ok(_) if !leaked.is_empty() => {
+                let line = leaked
+                    .first()
+                    .and_then(|task| self.tasks.spawn_line_of(task));
+                Err(place(
+                    error::make_tasks_live_error(&leaked),
+                    self.chains[owner].ctx.prompt().file(),
+                    line,
+                ))
+            }
+            outcome => outcome,
+        }
+    }
+
+    /// Joins `task` into `owner`.
+    pub(super) fn join_task(&self, owner: ChainIndex, task: &TaskId) {
+        let Some(exec) = self.tasks.exec_of(task) else {
+            return;
+        };
+        let Ok(access) = self.chains[owner].access() else {
+            return;
+        };
+        if let Some(scope) = &self.scope {
+            scope.join(access.id(), exec);
+        }
+    }
+
+    /// Merges a reply-time clock snapshot into `owner`'s access.
+    pub(super) fn join_task_snapshot(&self, owner: ChainIndex, snapshot: &ClockSnapshot) {
+        let Ok(access) = self.chains[owner].access() else {
+            return;
+        };
+        if let Some(scope) = &self.scope {
+            runvil_vfs::detail::join_snapshot(scope, access.id(), snapshot);
+        }
+    }
+
+    /// Joins every task `owner` owns into `access`.
+    pub(super) fn join_owned_tasks(&self, owner: ChainIndex, access: &Access) {
+        let Some(scope) = &self.scope else {
+            return;
+        };
+        for exec in self.tasks.execs_owned_by(owner) {
+            scope.join(access.id(), exec);
+        }
+    }
+
+    /// Ends every live task `owner` owns because `owner` is ending.
+    pub(super) fn abandon_owned_tasks(
+        &mut self,
+        owner: ChainIndex,
+        reason: AbandonReason,
+    ) -> Vec<TaskId> {
+        let mut leaked = Vec::new();
+        for (task, idle, backing) in self.tasks.abandon_live(owner) {
+            let chain_backed =
+                self.end_backing(backing, &task, |section, provenance| Event::TaskAbandoned {
+                    section,
+                    provenance,
+                    task: task.clone(),
+                    reason,
+                });
+            if chain_backed && !idle {
+                leaked.push(task);
+            }
+        }
+        leaked
+    }
+
+    /// Ends the backing of a task the arena just stopped or closed.
+    pub(super) fn end_backing(
+        &mut self,
+        backing: TaskBacking,
+        task: &TaskId,
+        terminal: impl FnOnce(String, Provenance) -> Event,
+    ) -> bool {
+        let chain = match backing {
+            TaskBacking::Chain { chain, .. } => chain,
+            TaskBacking::Effect(effect) => {
+                self.abort_effect(effect);
+                return false;
+            }
+        };
+        let admitted = !self.admission.is_queued(chain);
+        self.inboxes.discard(&self.chains[chain].task);
+        self.abort_subtree(chain);
+        if admitted && let Some(target) = self.tasks.target_of(task) {
+            self.chains[chain].ctx.emitter().emit(target, terminal);
+        }
+        true
+    }
+
+    /// Ends every live task in the arena because the run itself is ending.
+    pub(super) fn settle_all_tasks(&mut self, reason: AbandonReason) {
+        for owner in self.tasks.live_owners() {
+            self.abandon_owned_tasks(owner, reason);
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    //! Tests for the task arena alone, one rule each: a stop ends only a live
-    //! task, a completed task's outcome is delivered once, a reply's outcome
-    //! is delivered once while its task stays live, a wait on an idle task
-    //! whose reply was taken is refused, the idle cap names the task idle
-    //! longest that owns no live task or else the one idle longest, a close
-    //! keeps an idle task's reply as its result, entries are never removed,
-    //! `owned` admits only the owner, `visible` adds the chain running inside
-    //! the task, and `live_author_tasks` lists an owner's live tasks in spawn
-    //! order without internal timers.
+    //! Tests for the task arena alone, one rule each.
 
     use std::num::NonZeroUsize;
 
@@ -762,9 +1046,7 @@ mod tests {
         (task(index), backing)
     }
 
-    /// The task a test chain runs inside: the chain at arena index
-    /// `100 + index` backs child task `index` of the root walk, as `spawn`
-    /// registers it, and every other chain runs the root walk.
+    /// The task a test chain runs inside.
     fn task_of(owner: ChainIndex) -> std::borrow::Cow<'static, TaskId> {
         let id = match owner.index().checked_sub(100) {
             Some(index) => task(u32::try_from(index).expect("a test index fits u32")),
@@ -851,11 +1133,14 @@ mod tests {
                 .ok(),
             Some(None)
         );
-        let replied = arena
-            .reply(&task, "draft".to_owned())
+        let owner = arena
+            .reply(&task, "draft".to_owned(), None)
             .expect("a running task replies");
-        assert_eq!(replied.owner, chain(0));
-        assert!(replied.is_ready(), "the reply waits undelivered");
+        assert_eq!(owner, chain(0));
+        assert!(
+            arena.owned(chain(0), &task).expect("owned").is_ready(),
+            "the reply waits undelivered"
+        );
         assert_eq!(
             arena
                 .first_deliverable(chain(0), std::slice::from_ref(&task))
@@ -879,11 +1164,11 @@ mod tests {
     fn a_wait_on_an_idle_task_whose_reply_was_taken_is_consumed_until_it_wakes() {
         let mut arena = TaskArena::default();
         let (task, _) = spawn(&mut arena, chain(0), 0);
-        assert!(arena.reply(&task, "draft".to_owned()).is_some());
+        assert!(arena.reply(&task, "draft".to_owned(), None).is_some());
         arena.idle(&task);
         assert_eq!(arena.state_of(&task), Some(TaskState::Idle));
         assert!(
-            arena.reply(&task, "again".to_owned()).is_none(),
+            arena.reply(&task, "again".to_owned(), None).is_none(),
             "an idle task cannot reply"
         );
         assert_eq!(arena.take_delivery(&task).expect("the reply"), "draft");
@@ -904,7 +1189,7 @@ mod tests {
         let (second, _) = spawn(&mut arena, chain(0), 1);
         let (third, _) = spawn(&mut arena, chain(0), 2);
         for task in [&second, &first, &third] {
-            assert!(arena.reply(task, "reply".to_owned()).is_some());
+            assert!(arena.reply(task, "reply".to_owned(), None).is_some());
             arena.idle(task);
         }
         let cap = |n| NonZeroUsize::new(n).expect("the cap is non-zero");
@@ -932,7 +1217,7 @@ mod tests {
         let (second, _) = spawn(&mut arena, chain(0), 1);
         let (third, _) = spawn(&mut arena, chain(0), 2);
         for task in [&first, &second, &third] {
-            assert!(arena.reply(task, "reply".to_owned()).is_some());
+            assert!(arena.reply(task, "reply".to_owned(), None).is_some());
             arena.idle(task);
         }
         let worker = |index: u32| TaskId::from(ChainId::root().child(index).child(0));
@@ -974,7 +1259,7 @@ mod tests {
         let mut arena = TaskArena::default();
         let (task, backing) = spawn(&mut arena, chain(0), 0);
         assert_eq!(arena.close(&task), None, "a running task is not idle");
-        assert!(arena.reply(&task, "draft".to_owned()).is_some());
+        assert!(arena.reply(&task, "draft".to_owned(), None).is_some());
         arena.idle(&task);
         assert_eq!(arena.close(&task), Some(backing));
         assert_eq!(arena.target_of(&task), Some("worker 0"));
@@ -998,7 +1283,7 @@ mod tests {
     fn stopping_an_idle_task_drops_its_reply() {
         let mut arena = TaskArena::default();
         let (task, _) = spawn(&mut arena, chain(0), 0);
-        assert!(arena.reply(&task, "draft".to_owned()).is_some());
+        assert!(arena.reply(&task, "draft".to_owned(), None).is_some());
         arena.idle(&task);
         assert!(arena.stop(&task, Stop::Canceled).is_some());
         assert_eq!(arena.state_of(&task), Some(TaskState::Canceled));

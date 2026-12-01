@@ -7,28 +7,25 @@
 //! `pending`, `receive`, and `arrivals` parse here; the other per-op
 //! parsers sit in the child modules `chat`, `store`, `tasks`, and `tools`.
 
-mod chat;
-mod store;
-mod tasks;
-mod tools;
+use std::num::NonZeroU64;
+use std::time::Duration;
 
-use mlua::{Lua, Value};
+use mlua::{Lua, MultiValue, Value};
 use runvil_model_client::model::ModelBinding;
+use runvil_types::ids::TaskId;
+use runvil_vfs::VfsOp;
 
+use super::NonEmpty;
+use super::record::ToolCallRecord;
+use super::request::{AdhocToolOutcome, ModelCall, Request};
+use crate::data::data_of;
 use crate::error::{self, Error, make_lua_runtime_error};
-use crate::json::to_json;
+use crate::json::{json_of, to_json};
+use crate::messages::MessageList;
 use crate::models::LuaModelHandle;
-use crate::plain_json::json_of;
-use crate::section::{LibraryKey, resolve_section_target};
-
-use super::request::Request;
-use chat::parse_chat;
-use store::parse_store;
-use tasks::{
-    parse_cancel, parse_concurrency, parse_join_any, parse_note, parse_ready, parse_reply,
-    parse_send, parse_spawn, parse_status, parse_timer,
-};
-use tools::{parse_adhoc_tool_done, parse_tool_call, parse_tool_calls};
+use crate::order::whole_i64;
+use crate::section::{LibraryKey, resolve_section_target, scalar_return};
+use crate::tools::{model_tool_name, tool_id};
 
 /// The fixed failure for a yield that is not a well-formed request table.
 ///
@@ -312,4 +309,398 @@ fn parse_execute(lua: &Lua, table: &mlua::Table) -> std::result::Result<Request,
 /// the library whose code made the call, absent for a section's own code.
 fn shim_from(table: &mlua::Table) -> std::result::Result<Option<LibraryKey>, FieldFailure> {
     Ok(shim_optional_string(table, "from")?.map(LibraryKey::new))
+}
+
+/// Parses a `chat` request: the optional `handle` and the `messages` list.
+fn parse_chat(table: &mlua::Table) -> std::result::Result<Request, FieldFailure> {
+    let binding = call_handle(table, "models.loop")?;
+    let list = match table.raw_get::<Value>("messages") {
+        Ok(Value::UserData(userdata)) => userdata
+            .borrow::<MessageList>()
+            .map(|list| MessageList::clone(&list))
+            .map_err(|_| FieldFailure::Malformed)?,
+        Ok(_) | Err(_) => return Err(FieldFailure::Malformed),
+    };
+    Ok(Request::Chat { list, binding })
+}
+
+/// Reads one author-supplied optional line bound: absent or nil is `None`,
+/// an integer (or a float with an integral value) is `Some`, any other shape
+/// is the call's error.
+fn call_optional_line(
+    table: &mlua::Table,
+    name: &str,
+) -> std::result::Result<Option<i64>, FieldFailure> {
+    match table.raw_get::<Value>(name) {
+        Ok(Value::Nil) => Ok(None),
+        Ok(other) => whole_i64(&other).map(Some).ok_or_else(|| {
+            call_error(format!(
+                "{name} must be an integer, got {}",
+                other.type_name()
+            ))
+        }),
+        Err(_) => Err(FieldFailure::Malformed),
+    }
+}
+
+/// Parses a `store` request: the operation name and its author-supplied
+/// arguments.
+fn parse_store(table: &mlua::Table) -> std::result::Result<Request, FieldFailure> {
+    let op = call_string(table, "store_op")?;
+    let op = match op.as_str() {
+        "write" => VfsOp::Write {
+            path: call_string(table, "path")?,
+            contents: call_string(table, "contents")?.into_bytes(),
+        },
+        "append" => VfsOp::Append {
+            path: call_string(table, "path")?,
+            contents: call_string(table, "contents")?.into_bytes(),
+        },
+        "read" => VfsOp::Read {
+            path: call_string(table, "path")?,
+            start: call_optional_line(table, "start")?,
+            end: call_optional_line(table, "end")?,
+        },
+        "read_numbered" => VfsOp::ReadNumbered {
+            path: call_string(table, "path")?,
+            start: call_optional_line(table, "start")?,
+            end: call_optional_line(table, "end")?,
+        },
+        "str_replace" => VfsOp::StrReplace {
+            path: call_string(table, "path")?,
+            old: call_string(table, "old")?,
+            new: call_string(table, "new")?,
+        },
+        "delete" => VfsOp::Delete {
+            path: call_string(table, "path")?,
+        },
+        "glob" => VfsOp::Glob {
+            pattern: call_string(table, "pattern")?,
+        },
+        "exists" => VfsOp::Exists {
+            path: call_string(table, "path")?,
+        },
+        other => {
+            return Err(call_error(format!("unknown store operation {other:?}")));
+        }
+    };
+    Ok(Request::Store { op })
+}
+
+/// Parses one task id string.
+fn parse_task_id(text: &str) -> std::result::Result<TaskId, FieldFailure> {
+    match text.parse() {
+        Ok(task) => Ok(task),
+        Err(error) => Err(call_error(format!(
+            "`{text}` is not a task id such as `0.1`: {error}"
+        ))),
+    }
+}
+
+/// Reads the author-supplied `task` id off the request table.
+fn call_task(table: &mlua::Table) -> std::result::Result<TaskId, FieldFailure> {
+    parse_task_id(&call_string(table, "task")?)
+}
+
+/// Parses a `spawn` request.
+fn parse_spawn(lua: &Lua, table: &mlua::Table) -> std::result::Result<Request, FieldFailure> {
+    let target = call_target(table)?;
+    let args = call_args(lua, table)?;
+    let item = match table.raw_get::<Value>("item") {
+        Ok(Value::Nil) => None,
+        Ok(value @ (Value::Function(_) | Value::UserData(_) | Value::Thread(_))) => {
+            return Err(call_error(format!(
+                "item must be JSON data, got {}",
+                value.type_name()
+            )));
+        }
+        Ok(value) => match data_of(lua, value) {
+            Ok(item) => Some(item),
+            Err(error) => {
+                return Err(call_error(format!(
+                    "item must be a JSON-representable value: {error}"
+                )));
+            }
+        },
+        Err(_) => return Err(FieldFailure::Malformed),
+    };
+    let index = match table.raw_get::<Value>("index") {
+        Ok(Value::Nil) => None,
+        Ok(Value::Integer(index)) => match u64::try_from(index) {
+            Ok(index) => Some(index),
+            Err(_) => {
+                return Err(call_error(format!(
+                    "index must be a non-negative integer, got {index}"
+                )));
+            }
+        },
+        Ok(other) => {
+            return Err(call_error(format!(
+                "index must be a non-negative integer, got {}",
+                other.type_name()
+            )));
+        }
+        Err(_) => return Err(FieldFailure::Malformed),
+    };
+    let var = shim_var(lua, table)?;
+    let from = shim_from(table)?;
+    Ok(Request::Spawn {
+        target,
+        args,
+        item,
+        index,
+        var,
+        from,
+    })
+}
+
+/// Parses a `timer` request.
+fn parse_timer(table: &mlua::Table) -> std::result::Result<Request, FieldFailure> {
+    let seconds = match table.raw_get::<Value>("seconds") {
+        Ok(Value::Number(seconds)) => seconds,
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "a duration in seconds needs no more than f64 precision"
+        )]
+        Ok(Value::Integer(seconds)) => seconds as f64,
+        Ok(other) => {
+            return Err(call_error(format!(
+                "timeout must be a number, got {}",
+                other.type_name()
+            )));
+        }
+        Err(_) => return Err(FieldFailure::Malformed),
+    };
+    match Duration::try_from_secs_f64(seconds) {
+        Ok(duration) => Ok(Request::Timer { duration }),
+        Err(_) => Err(call_error(format!(
+            "timeout must be a non-negative finite number of seconds, got {seconds}"
+        ))),
+    }
+}
+
+/// Parses a `join_any` request.
+fn parse_join_any(table: &mlua::Table) -> std::result::Result<Request, FieldFailure> {
+    let Ok(Value::Table(set)) = table.raw_get::<Value>("tasks") else {
+        return Err(FieldFailure::Malformed);
+    };
+    let mut tasks = Vec::new();
+    for member in set.sequence_values::<Value>() {
+        let Ok(Value::String(text)) = member else {
+            return Err(FieldFailure::Malformed);
+        };
+        let Ok(text) = text.to_str() else {
+            return Err(FieldFailure::Malformed);
+        };
+        tasks.push(parse_task_id(&text)?);
+    }
+    let Some(tasks) = NonEmpty::from_vec(tasks) else {
+        return Err(FieldFailure::Malformed);
+    };
+    Ok(Request::JoinAny { tasks })
+}
+
+/// Parses a `ready` request: the one task id.
+fn parse_ready(table: &mlua::Table) -> std::result::Result<Request, FieldFailure> {
+    Ok(Request::Ready {
+        task: call_task(table)?,
+    })
+}
+
+/// Parses a `status` request: the one task id.
+fn parse_status(table: &mlua::Table) -> std::result::Result<Request, FieldFailure> {
+    Ok(Request::Status {
+        task: call_task(table)?,
+    })
+}
+
+/// Parses a `cancel` request: the one task id.
+fn parse_cancel(table: &mlua::Table) -> std::result::Result<Request, FieldFailure> {
+    Ok(Request::Cancel {
+        task: call_task(table)?,
+    })
+}
+
+/// Parses a `note` request: the author-supplied `text`.
+fn parse_note(table: &mlua::Table) -> std::result::Result<Request, FieldFailure> {
+    Ok(Request::Note {
+        text: call_string(table, "text")?,
+    })
+}
+
+/// Parses a `send` request: the one task id, then the author-supplied `text`.
+fn parse_send(table: &mlua::Table) -> std::result::Result<Request, FieldFailure> {
+    Ok(Request::Send {
+        task: call_task(table)?,
+        text: call_string(table, "text")?,
+    })
+}
+
+/// Parses a `reply` request.
+fn parse_reply(table: &mlua::Table) -> std::result::Result<Request, FieldFailure> {
+    let Ok(value) = table.raw_get::<Value>("value") else {
+        return Err(FieldFailure::Malformed);
+    };
+    match scalar_return(MultiValue::from_vec(vec![value])) {
+        Ok(text) => Ok(Request::Reply {
+            text: text.unwrap_or_default(),
+        }),
+        Err(error) => Err(FieldFailure::Argument(error)),
+    }
+}
+
+/// Parses a `concurrency` request.
+fn parse_concurrency(table: &mlua::Table) -> std::result::Result<Request, FieldFailure> {
+    let limit = match table.raw_get::<Value>("limit") {
+        Ok(Value::Nil) => None,
+        Ok(Value::Integer(limit)) => match u64::try_from(limit).ok().and_then(NonZeroU64::new) {
+            Some(limit) => Some(limit),
+            None => return Err(FieldFailure::Malformed),
+        },
+        Ok(Value::Number(limit)) => {
+            if limit.fract() != 0.0 || limit < 1.0 {
+                return Err(FieldFailure::Malformed);
+            }
+            if limit >= 18_446_744_073_709_551_616.0 {
+                return Err(call_error(format!(
+                    "concurrency limit must be a positive whole number in 64-bit range, got {limit}"
+                )));
+            }
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "the value is checked integral, at least 1, and below 2^64 before the cast"
+            )]
+            let converted = limit as u64;
+            NonZeroU64::new(converted)
+        }
+        Ok(_) | Err(_) => return Err(FieldFailure::Malformed),
+    };
+    Ok(Request::Concurrency { limit })
+}
+
+/// The fields of one parsed `tool_call` table.
+struct ToolCallFields {
+    alias: String,
+    args: serde_json::Value,
+    call_id: Option<String>,
+    turn: Option<u32>,
+}
+
+/// Parses a `tools.call` request.
+fn parse_tool_call(lua: &Lua, table: &mlua::Table) -> std::result::Result<Request, FieldFailure> {
+    let call_id = shim_optional_string(table, "call_id")?;
+    let ToolCallFields {
+        alias,
+        args,
+        call_id,
+        turn,
+    } = read_tool_call(lua, table, call_id)?;
+    let model = match (call_id, turn) {
+        (Some(call_id), Some(turn)) => Some(ModelCall { call_id, turn }),
+        (None, None) => None,
+        (Some(_), None) | (None, Some(_)) => return Err(FieldFailure::Malformed),
+    };
+    Ok(Request::ToolCall { alias, args, model })
+}
+
+/// Reads a `tool_call` table.
+fn read_tool_call(
+    lua: &Lua,
+    table: &mlua::Table,
+    call_id: Option<String>,
+) -> std::result::Result<ToolCallFields, FieldFailure> {
+    let decode = if call_id.is_some() {
+        model_tool_name
+    } else {
+        tool_id
+    };
+    let alias = match table.raw_get::<Value>("alias") {
+        Ok(value) => decode(&value).map_err(|error| call_error(error.to_string()))?,
+        Err(_) => return Err(FieldFailure::Malformed),
+    };
+    let args = match table.raw_get::<Value>("args") {
+        Ok(Value::Nil) => serde_json::Value::Object(serde_json::Map::new()),
+        Ok(Value::UserData(userdata)) if call_id.is_some() => {
+            match userdata.take::<crate::models_loop::ModelToolArgs>() {
+                Ok(crate::models_loop::ModelToolArgs(args)) => args,
+                Err(_) => {
+                    return Err(call_error("args must be a table, got userdata".to_owned()));
+                }
+            }
+        }
+        Ok(value @ Value::Table(_)) => match data_of(lua, value) {
+            Ok(args) => args,
+            Err(error) => {
+                return Err(call_error(format!(
+                    "args must be a JSON-representable table: {error}"
+                )));
+            }
+        },
+        Ok(other) => {
+            return Err(call_error(format!(
+                "args must be a table, got {}",
+                other.type_name()
+            )));
+        }
+        Err(_) => return Err(FieldFailure::Malformed),
+    };
+    let turn = shim_optional_u32(table, "turn")?;
+    Ok(ToolCallFields {
+        alias,
+        args,
+        call_id,
+        turn,
+    })
+}
+
+/// Parses a `tool_calls` request.
+fn parse_tool_calls(lua: &Lua, table: &mlua::Table) -> std::result::Result<Request, FieldFailure> {
+    let Some(turn) = shim_optional_u32(table, "turn")? else {
+        return Err(FieldFailure::Malformed);
+    };
+    let Ok(Value::Table(entries)) = table.raw_get::<Value>("calls") else {
+        return Err(FieldFailure::Malformed);
+    };
+    let calls = (1..=entries.raw_len())
+        .map(|index| {
+            let Ok(Value::Table(entry)) = entries.raw_get::<Value>(index) else {
+                return Err(FieldFailure::Malformed);
+            };
+            let Some(call_id) = shim_optional_string(&entry, "call_id")? else {
+                return Err(FieldFailure::Malformed);
+            };
+            let ToolCallFields {
+                alias,
+                args,
+                call_id: Some(id),
+                ..
+            } = read_tool_call(lua, &entry, Some(call_id))?
+            else {
+                return Err(FieldFailure::Malformed);
+            };
+            Ok(ToolCallRecord {
+                id,
+                name: alias,
+                arguments: args,
+            })
+        })
+        .collect::<std::result::Result<_, _>>()?;
+    Ok(Request::ToolCalls { calls, turn })
+}
+
+/// Parses an `adhoc_tool_done` request.
+fn parse_adhoc_tool_done(table: &mlua::Table) -> Option<Request> {
+    let outcome = match table.raw_get::<Value>("ok").ok()? {
+        Value::Boolean(true) => {
+            let value = table.raw_get::<Value>("value").ok()?;
+            match scalar_return(MultiValue::from_vec(vec![value])) {
+                Ok(text) => AdhocToolOutcome::Returned(text.unwrap_or_default()),
+                Err(error) => AdhocToolOutcome::BadReturn(error),
+            }
+        }
+        Value::Boolean(false) => AdhocToolOutcome::Raised,
+        _ => return None,
+    };
+    Some(Request::AdhocToolDone { outcome })
 }

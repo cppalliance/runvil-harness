@@ -31,7 +31,6 @@
 //!   and raises it as the universal error.
 
 mod block;
-mod index;
 mod parse;
 mod path;
 mod render;
@@ -40,8 +39,7 @@ mod selector;
 mod test_support;
 
 pub use block::{Block, Kind};
-pub use index::{nth, position};
 pub use parse::{parse, parse_body};
 pub use path::{Path, Step, Steps, escape_title, split};
 pub use render::{Writer, render};
-pub use selector::{Pick, Selector, pick};
+pub use selector::{Pick, Selector, nth, pick, position};

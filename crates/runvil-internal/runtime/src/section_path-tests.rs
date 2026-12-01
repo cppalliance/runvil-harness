@@ -1,9 +1,13 @@
 //! Tests of the section path lookup: which section each form names from
 //! each place, and what a path that names none reports.
 
-use super::{Lookup, find, path_from_top, resolve_from_top, resolve_neighbor};
-use crate::prompt::Prompt;
-use crate::section_pos::{SectionIndex, SectionPos};
+use super::{
+    Lookup, SectionIndex, SectionPos, find, path_from_top, resolve_from_top, resolve_neighbor,
+};
+use runvil_prompt::Prompt;
+
+#[path = "section_path-tests-targets.rs"]
+mod targets;
 
 const FRONT: &str = "---\nname: t\ndescription: d\nrunvil: 0\n---\n\n";
 

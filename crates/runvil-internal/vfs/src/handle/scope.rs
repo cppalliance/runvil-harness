@@ -1,16 +1,18 @@
-//! Scopes and identities: the vector-clock state every claims check
-//! reads, and the fork and join that order one identity's accesses
-//! before another's.
+//! Scopes, identities, and [`ScopeHandle`]: the vector-clock state every
+//! claims check reads, and the fork and join that order one identity's
+//! accesses before another's.
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
+use super::Access;
 #[cfg(doc)]
-use super::{Access, VfsRef};
+use super::VfsRef;
 use crate::error::VfsError;
+use crate::observe::Origin;
 use crate::path::VfsPath;
 use crate::traits::ExecId;
 
@@ -238,10 +240,6 @@ impl Scope {
     /// Adds one access's reference to `id`: the identity registers fresh
     /// on its first access, and a mounted-handle forward or a store view
     /// of an existing identity joins its scope with one more reference.
-    ///
-    /// # Errors
-    /// Returns [`VfsError::ScopeEnded`], naming `path`, when the scope is
-    /// closed or `id`'s tool call has ended.
     pub(super) fn attach(&self, id: ExecId, path: &VfsPath) -> Result<(), VfsError> {
         self.refuse_if_closed(path)?;
         let mut inner = self.lock();
@@ -267,12 +265,7 @@ impl Scope {
 
     /// Forks `child` from `parent`: the child shares the parent's seen
     /// snapshot read-only and records the parent's entry as one frozen
-    /// fork step, and the parent's entry advances, so the parent's
-    /// later accesses are not ordered before the child's.
-    ///
-    /// # Errors
-    /// Returns [`VfsError::ScopeEnded`], naming `path`, when `parent`'s
-    /// tool call has ended.
+    /// fork step, and the parent's entry advances.
     pub(super) fn fork(
         &self,
         parent: ExecId,
@@ -296,7 +289,7 @@ impl Scope {
             Some(Arc::new(ForkEdge {
                 parent,
                 clock: parent_identity.own,
-                prev: parent_identity.forked.clone(),
+                prev: parent_identity.forked.as_ref().map(Arc::clone),
             })),
         );
         parent_identity.own = parent_identity.own.next();
@@ -308,8 +301,7 @@ impl Scope {
 
     /// Drops one access's reference to `id`; at zero the identity stops
     /// counting as live and, when it was the scope's last, the scope ends
-    /// with it. The identity's record stays with its final clock, which
-    /// holds no seen snapshot once [`Scope::end`] has ended it.
+    /// with it.
     pub(super) fn release(&self, id: ExecId) {
         let mut inner = self.lock();
         if let Some(identity) = inner.identities.get_mut(&id) {
@@ -320,17 +312,12 @@ impl Scope {
         }
     }
 
-    /// Merges `child`'s final clock into `owner`'s: everything the child
-    /// did is ordered before the owner's next step. An identity this scope
-    /// never registered, such as a timer's or another scope's, merges
-    /// nothing, and a live child contributes the clock it has reached so far.
+    /// Merges `child`'s final clock into `owner`'s.
     pub(super) fn join(&self, owner: ExecId, child: ExecId) {
         self.lock().merge(owner, child);
     }
 
-    /// Captures `id`'s current clock and advances `id`'s own entry so work
-    /// after the snapshot stays unordered with any caller that joins the
-    /// snapshot later.
+    /// Captures `id`'s current clock and advances `id`'s own entry.
     pub(crate) fn snapshot(&self, id: ExecId) -> Option<ClockSnapshot> {
         let mut inner = self.lock();
         let identity = inner.identities.get_mut(&id)?;
@@ -339,7 +326,7 @@ impl Scope {
             ordinal: identity.ordinal,
             own: identity.own,
             seen: Arc::clone(&identity.seen),
-            forked: identity.forked.clone(),
+            forked: identity.forked.as_ref().map(Arc::clone),
         };
         identity.own = identity.own.next();
         Some(ClockSnapshot(Box::new(view)))
@@ -350,11 +337,7 @@ impl Scope {
         self.lock().merge_view(owner, &snapshot.0);
     }
 
-    /// Ends `child`, the identity of one tool call: merges its clock into
-    /// `owner`'s, as [`Scope::join`] does, when `owner` is `Some`, then
-    /// drops its seen snapshot. Its own entry and fork record stay, since
-    /// they describe what the child already did. One lock acquisition, so
-    /// no operation for `child` is admitted after this returns.
+    /// Ends `child`, the identity of one tool call.
     pub(crate) fn end(&self, owner: Option<ExecId>, child: ExecId) {
         let mut inner = self.lock();
         if let Some(owner) = owner
@@ -366,9 +349,6 @@ impl Scope {
             let child_own = child_identity.own;
             child_identity.own = child_own.next();
             let child_seen = std::mem::take(&mut child_identity.seen);
-            // Drop the child's shared `Arc` before `Arc::make_mut` when both
-            // still point to the same map so `owner_identity.seen` mutates in
-            // place without cloning the entire `HashMap`.
             let extra_seen = if Arc::ptr_eq(&owner_identity.seen, &child_seen) {
                 drop(child_seen);
                 None
@@ -391,13 +371,7 @@ impl Scope {
         }
     }
 
-    /// The identity's happens-before view, taken together so one claim
-    /// checks and records against one epoch. Every operation is admitted
-    /// here, so the ended check shares this lock with [`Scope::end`].
-    ///
-    /// # Errors
-    /// Returns [`VfsError::ScopeEnded`], naming `path`, when `id`'s tool
-    /// call has ended.
+    /// The identity's happens-before view.
     pub(super) fn view(&self, id: ExecId, path: &VfsPath) -> Result<View, VfsError> {
         let inner = self.lock();
         #[expect(
@@ -414,12 +388,11 @@ impl Scope {
             ordinal: identity.ordinal,
             own: identity.own,
             seen: Arc::clone(&identity.seen),
-            forked: identity.forked.clone(),
+            forked: identity.forked.as_ref().map(Arc::clone),
         })
     }
 
-    /// Advances `id`'s own entry past its recorded epoch, so its next
-    /// access records a fresh one.
+    /// Advances `id`'s own entry past its recorded epoch.
     pub(super) fn advance(&self, id: ExecId, tick: Clock) {
         let mut inner = self.lock();
         if let Some(identity) = inner.identities.get_mut(&id) {
@@ -429,9 +402,6 @@ impl Scope {
 }
 
 impl ScopeInner {
-    /// The join's merge, under the caller's lock: snapshots `child`'s clock,
-    /// advances `child`'s own entry so later work by a live child stays
-    /// unordered until joined again, and merges the snapshot into `owner`.
     fn merge(&mut self, owner: ExecId, child: ExecId) {
         if owner == child {
             return;
@@ -453,8 +423,6 @@ impl ScopeInner {
         );
     }
 
-    /// Merges `child_view`'s own entry, frozen fork chain, and seen map into
-    /// `owner`'s seen map.
     fn merge_view(&mut self, owner: ExecId, child_view: &View) {
         if owner == child_view.id {
             return;
@@ -473,9 +441,6 @@ impl ScopeInner {
     }
 }
 
-/// Merges `child`'s own entry, frozen fork chain, and optional seen map into
-/// `owner_identity`'s seen map, skipping the seen-map walk when both point to
-/// the same `Arc`.
 fn merge_into(
     owner: ExecId,
     owner_identity: &mut Identity,
@@ -486,11 +451,8 @@ fn merge_into(
 ) {
     let same_seen = child_seen.is_some_and(|seen| Arc::ptr_eq(&owner_identity.seen, seen));
     let owner_seen = Arc::make_mut(&mut owner_identity.seen);
-    // The child's own entry...
     let slot = owner_seen.entry(child).or_insert(Clock::ZERO);
     *slot = (*slot).max(child_own);
-    // ...its frozen fork chain - the owner's own entry in the chain
-    // is never newer than the owner's, so it is skipped - ...
     let mut edge = child_forked;
     while let Some(record) = edge {
         if record.parent != owner {
@@ -499,7 +461,6 @@ fn merge_into(
         }
         edge = record.prev.as_deref();
     }
-    // ...and its shared seen map when distinct from the owner's own map.
     if !same_seen && let Some(seen) = child_seen {
         for (&other, &other_clock) in seen.iter() {
             if other == owner {
@@ -512,3 +473,82 @@ fn merge_into(
         }
     }
 }
+
+/// The authority over one scope, which [`VfsRef::acquire_scope`] returns
+/// beside the scope's root [`Access`].
+#[derive(Clone)]
+pub struct ScopeHandle(Weak<Scope>);
+
+impl fmt::Debug for ScopeHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("ScopeHandle").finish_non_exhaustive()
+    }
+}
+
+impl ScopeHandle {
+    /// The scope handle on `scope`, for the acquisition that started it.
+    pub(super) fn new(scope: &Arc<Scope>) -> ScopeHandle {
+        ScopeHandle(Arc::downgrade(scope))
+    }
+
+    /// Returns the capability for a new concurrent thread of execution,
+    /// forked from `parent`.
+    ///
+    /// # Errors
+    /// Returns [`VfsError::ScopeEnded`] when the scope or `parent`'s tool
+    /// call has ended, or an error when the backend refuses to acquire the
+    /// child's identity.
+    ///
+    /// # Panics
+    /// Panics when `parent` belongs to another scope.
+    #[track_caller]
+    pub fn spawn(&self, parent: &Access, origin: Origin) -> Result<Access, VfsError> {
+        self.assert_governs(parent);
+        parent.spawn(origin)
+    }
+
+    /// Merges `child`'s final clock into `owner`'s.
+    pub fn join(&self, owner: ExecId, child: ExecId) {
+        if let Some(scope) = self.0.upgrade() {
+            scope.join(owner, child);
+        }
+    }
+
+    pub(crate) fn snapshot(&self, id: ExecId) -> Option<ClockSnapshot> {
+        self.0.upgrade().and_then(|scope| scope.snapshot(id))
+    }
+
+    pub(crate) fn join_snapshot(&self, owner: ExecId, snapshot: &ClockSnapshot) {
+        if let Some(scope) = self.0.upgrade() {
+            scope.join_snapshot(owner, snapshot);
+        }
+    }
+
+    /// Ends `child`, the identity of one tool call.
+    pub fn end_access(&self, owner: Option<ExecId>, child: ExecId) {
+        if let Some(scope) = self.0.upgrade() {
+            scope.end(owner, child);
+        }
+    }
+
+    /// Ends the scope.
+    pub fn end(&self) {
+        if let Some(scope) = self.0.upgrade() {
+            scope.close();
+        }
+    }
+
+    #[track_caller]
+    fn assert_governs(&self, access: &Access) {
+        assert!(
+            self.0
+                .upgrade()
+                .is_some_and(|scope| Arc::ptr_eq(&scope, &access.scope)),
+            "the access belongs to another scope than this scope handle's"
+        );
+    }
+}
+
+#[cfg(test)]
+#[path = "scope_handle-tests.rs"]
+mod tests;

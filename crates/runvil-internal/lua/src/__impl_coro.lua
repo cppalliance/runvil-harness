@@ -71,8 +71,8 @@ end
 -- the kind's fields. Level 0 suppresses the position prefix (a table never
 -- gets one, but a string fallback would), so a shim-raised error shows
 -- exactly the Engine's message.
-local function raise(kind, fields)
-  error(error_value(kind, fields), 0)
+local function raise(_, fields)
+  error(error_value(fields.message), 0)
 end
 
 -- The (ok, result) envelope's failure path. The Engine renders its typed

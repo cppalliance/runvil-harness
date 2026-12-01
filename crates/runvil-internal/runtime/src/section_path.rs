@@ -1,5 +1,8 @@
-//! Section paths in a prompt: the forms a path takes, and the one lookup
-//! every function that names a section resolves through.
+//! Section positions and paths in a prompt: [`SectionPos`] with its
+//! [`SlicePath`] and [`SectionIndex`], the forms a path takes, the one
+//! lookup every function that names a section resolves through, and
+//! walk-target resolution (where a control transfer lands, what a prompt
+//! read sees, and the library a `require` loads).
 //!
 //! A section's Lua names another section by a path of titles. `name` is
 //! the direct child with that title and `../name` is the sibling, both
@@ -20,11 +23,135 @@
 
 use std::fmt::Write as _;
 
+use runvil_lua::{Library, LibraryBlock, LibraryKey, SectionRead, SectionText};
 use runvil_markdown::{Steps, escape_title, split};
+use runvil_prompt::{Block, Prompt, Section, detail};
 
-use crate::prompt::{Prompt, Section, detail};
-use crate::section_pos::{SectionIndex, SectionPos};
 use crate::{Error, Result, error};
+
+/// Where a sibling slice sits in the prompt tree: the index of each
+/// ancestor section from the top level down to the slice's parent. The
+/// empty path is the top-level slice. A chain names its walk position by
+/// path so it borrows nothing from the tree the run shares through its
+/// `Arc<Prompt>`; the path resolves to the slice on demand.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SlicePath(Vec<usize>);
+
+impl SlicePath {
+    /// The top-level slice.
+    pub(crate) fn root() -> Self {
+        Self::default()
+    }
+
+    /// The slice of `parent`'s children, where `parent` is the section at
+    /// `index` of this slice.
+    pub(crate) fn child(&self, index: SectionIndex) -> Self {
+        let mut path = self.0.clone();
+        path.push(index.0);
+        Self(path)
+    }
+
+    /// Builds a slice path directly from its top-down ancestor indices.
+    pub(crate) fn from_indices(indices: Vec<usize>) -> Self {
+        Self(indices)
+    }
+
+    /// Each ancestor's index, from the top level down.
+    pub(crate) fn indices(&self) -> &[usize] {
+        &self.0
+    }
+
+    /// Resolves the path against `prompt`. A path the scheduler built is
+    /// always in range; an out-of-range index resolves to the empty slice,
+    /// which the walk treats as exhausted rather than panicking.
+    pub(crate) fn resolve<'p>(&self, prompt: &'p Prompt) -> &'p [Section] {
+        let mut slice = detail::sections(prompt);
+        for &index in &self.0 {
+            slice = slice.get(index).map_or(&[], Section::children);
+        }
+        slice
+    }
+}
+
+/// A section's position in its sibling slice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SectionIndex(usize);
+
+impl SectionIndex {
+    /// The slice's first section.
+    pub(crate) const FIRST: SectionIndex = SectionIndex(0);
+
+    /// The section at `index` in its slice.
+    pub(crate) fn new(index: usize) -> SectionIndex {
+        SectionIndex(index)
+    }
+
+    /// The position as a slice index.
+    pub(crate) fn get(self) -> usize {
+        self.0
+    }
+
+    /// The section after this one in the same slice.
+    pub(crate) fn next(self) -> SectionIndex {
+        SectionIndex(self.0 + 1)
+    }
+}
+
+/// A section's place in the prompt tree: the path of its sibling slice and
+/// its index in that slice. A position the walk moves to may sit past its
+/// slice's last section, where it names no section.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SectionPos {
+    /// The path of the section's sibling slice.
+    pub(crate) slice: SlicePath,
+    /// The section's index in that slice.
+    pub(crate) index: SectionIndex,
+}
+
+impl SectionPos {
+    /// The top-level section at `index`.
+    pub(crate) fn top(index: SectionIndex) -> SectionPos {
+        SectionPos {
+            slice: SlicePath::root(),
+            index,
+        }
+    }
+
+    /// The next sibling.
+    #[cfg(test)]
+    pub(crate) fn next(&self) -> SectionPos {
+        SectionPos {
+            slice: self.slice.clone(),
+            index: self.index.next(),
+        }
+    }
+
+    /// This section's child at `index`.
+    pub(crate) fn child(&self, index: SectionIndex) -> SectionPos {
+        SectionPos {
+            slice: self.slice.child(self.index),
+            index,
+        }
+    }
+
+    /// The section's sibling slice, resolved against `prompt`.
+    pub(crate) fn siblings<'p>(&self, prompt: &'p Prompt) -> &'p [Section] {
+        self.slice.resolve(prompt)
+    }
+
+    /// The section, or `None` when the index is past its slice.
+    pub(crate) fn section<'p>(&self, prompt: &'p Prompt) -> Option<&'p Section> {
+        self.siblings(prompt).get(self.index.0)
+    }
+
+    /// The section's name, or the prompt's frontmatter `name` when the
+    /// index is past its slice: a chain's section name before its first
+    /// entry.
+    pub(crate) fn name<'p>(&self, prompt: &'p Prompt) -> &'p str {
+        self.section(prompt)
+            .map_or(prompt.frontmatter().name(), Section::name)
+    }
+}
 
 /// The direct child of the section at `origin` titled `title`.
 fn child(origin: &SectionPos, prompt: &Prompt, title: &str) -> Option<SectionPos> {
@@ -87,14 +214,14 @@ pub(crate) fn resolve_neighbor(
     prompt: &Prompt,
     origin: &SectionPos,
 ) -> Result<SectionPos> {
-    let path = titles(given)?;
-    if path.from_top {
+    let (from_top, titles) = titles(given)?;
+    if from_top {
         return Err(error::make_lua_runtime_error(format!(
             "section path \"{given}\" starts with \"/\"; only require, prompt.section, and \
              prompt.section_or take a path from the top"
         )));
     }
-    neighbor(given, &path.titles, prompt, origin)?.required()
+    neighbor(given, &titles, prompt, origin)?.required()
 }
 
 /// Looks up a path a `prompt` read takes: either relative form from
@@ -106,11 +233,11 @@ pub(crate) fn resolve_neighbor(
 /// [`Lookup::Missing`], not an error, so the caller decides whether a miss
 /// raises.
 pub(crate) fn find(given: &str, prompt: &Prompt, origin: &SectionPos) -> Result<Lookup> {
-    let path = titles(given)?;
-    if path.from_top {
-        from_top(given, &path.titles, prompt)
+    let (from_top, titles) = titles(given)?;
+    if from_top {
+        from_top_lookup(given, &titles, prompt)
     } else {
-        neighbor(given, &path.titles, prompt, origin)
+        neighbor(given, &titles, prompt, origin)
     }
 }
 
@@ -121,14 +248,14 @@ pub(crate) fn find(given: &str, prompt: &Prompt, origin: &SectionPos) -> Result<
 /// Returns a `LuaRuntime` failure when the path is malformed, does not
 /// start with `/`, or names no section.
 pub(crate) fn resolve_from_top(given: &str, prompt: &Prompt) -> Result<SectionPos> {
-    let path = titles(given)?;
-    if !path.from_top {
+    let (from_top, titles) = titles(given)?;
+    if !from_top {
         return Err(error::make_lua_runtime_error(format!(
             "section path \"{given}\" does not start with \"/\"; require takes a path from the \
              top, such as \"/helpers\""
         )));
     }
-    from_top(given, &path.titles, prompt)?.required()
+    from_top_lookup(given, &titles, prompt)?.required()
 }
 
 /// The path from the top that names the section at `pos`, such as
@@ -147,20 +274,12 @@ pub(crate) fn path_from_top(prompt: &Prompt, pos: &SectionPos) -> String {
     path
 }
 
-/// A path's titles, after the checks every path in a prompt shares.
-struct Titles {
-    /// Whether the path starts with `/`.
-    from_top: bool,
-    /// The title of each step, in order. There is at least one.
-    titles: Vec<String>,
-}
-
-/// Splits `given` into its titles.
+/// Splits `given` into `(from_top, titles)`.
 ///
 /// # Errors
 /// Returns a `LuaRuntime` failure for a path the grammar refuses, and for
 /// the two forms only a path over parsed text has: `//` and an index.
-fn titles(given: &str) -> Result<Titles> {
+fn titles(given: &str) -> Result<(bool, Vec<String>)> {
     let Steps { from_top, steps } = split(given)
         .map_err(|message| error::make_lua_runtime_error(format!("section {message}")))?;
     if steps.iter().any(|step| step.deep) {
@@ -173,10 +292,7 @@ fn titles(given: &str) -> Result<Titles> {
             "section path \"{given}\" has an index; a path in a prompt takes none"
         )));
     }
-    Ok(Titles {
-        from_top,
-        titles: steps.into_iter().map(|step| step.title).collect(),
-    })
+    Ok((from_top, steps.into_iter().map(|step| step.title).collect()))
 }
 
 /// What a lookup wanted of the section it searched.
@@ -236,7 +352,7 @@ fn neighbor(
 /// # Errors
 /// Returns a `LuaRuntime` failure when a title is `..`, and an `Internal`
 /// failure for a path with no step.
-fn from_top(given: &str, titles: &[String], prompt: &Prompt) -> Result<Lookup> {
+fn from_top_lookup(given: &str, titles: &[String], prompt: &Prompt) -> Result<Lookup> {
     if titles.iter().any(|title| title == "..") {
         return Err(error::make_lua_runtime_error(format!(
             "section path \"{given}\" uses \"..\"; a path from the top takes none"
@@ -324,6 +440,184 @@ fn available_sections<'a>(
             Some(SectionIndex::new(*index)) != skip && !section.name().is_empty()
         })
         .map(|(_, section)| section.name())
+}
+
+/// What a prompt read sees of the section `path` names: its own raw
+/// Markdown, read in place from the shared prompt text, with the file line
+/// it starts on, or the not-found error when
+/// the path names no section. A relative path starts at the library `from`
+/// names, when a library's code made the read, and otherwise at `origin`,
+/// the section that is running.
+///
+/// # Errors
+/// Returns a `LuaRuntime` failure when the path is malformed (see
+/// [`find`]), and an `Internal` failure for a key that names
+/// no section position.
+pub(crate) fn read_section(
+    path: &str,
+    prompt: &Prompt,
+    origin: &SectionPos,
+    from: Option<&LibraryKey>,
+) -> Result<SectionRead> {
+    let library = from.map(library_position).transpose()?;
+    let origin = library.as_ref().unwrap_or(origin);
+    let pos = match find(path, prompt, origin)? {
+        Lookup::Found(pos) => pos,
+        Lookup::Missing(error) => return Ok(SectionRead::Missing(error)),
+    };
+    let section = pos
+        .section(prompt)
+        .ok_or_else(|| error::make_internal_error("a resolved section path names no section"))?;
+    let (text, range) = section.markdown_text().shared();
+    Ok(SectionRead::Found(SectionText::new(
+        text,
+        range,
+        section.markdown_line(),
+    )))
+}
+
+/// Where a jump, a `call`, or a spawn lands: the target's position, and
+/// whether reaching it descends into the caller's child slice.
+#[derive(Debug)]
+pub(crate) struct JumpTarget {
+    /// The target's position.
+    pub(crate) pos: SectionPos,
+    /// Whether the target is a direct child of the caller, so a jump
+    /// to it starts a child-level walk.
+    pub(crate) descends: bool,
+}
+
+/// Resolves the relative `path` and classifies the target: a direct child
+/// of the caller starts a child-level walk, and a sibling is a
+/// section of the caller's own slice.
+///
+/// The path starts at the library `from` names, when a library's code
+/// made the request, and otherwise at `origin`, the section that is
+/// running.
+///
+/// # Errors
+/// Returns a `LuaRuntime` failure when the path is malformed, is not one
+/// of the two relative forms, or names no section (see
+/// [`resolve_neighbor`]), and an `Internal` failure for a
+/// key that names no section position.
+pub(crate) fn resolve_jump_target(
+    path: &str,
+    prompt: &Prompt,
+    origin: &SectionPos,
+    from: Option<&LibraryKey>,
+) -> Result<JumpTarget> {
+    let library = from.map(library_position).transpose()?;
+    let origin = library.as_ref().unwrap_or(origin);
+    let pos = resolve_neighbor(path, prompt, origin)?;
+    let descends = origin.slice != pos.slice;
+    Ok(JumpTarget { pos, descends })
+}
+
+/// The key naming the section at `pos`: every index along its path, then
+/// its own, dot-joined, so each position has its own.
+fn library_key(pos: &SectionPos) -> LibraryKey {
+    let mut key = String::new();
+    for ancestor in pos.slice.indices() {
+        let _ = write!(&mut key, "{ancestor}.");
+    }
+    let _ = write!(&mut key, "{}", pos.index.get());
+    LibraryKey::new(key)
+}
+
+/// The position of the library section `key` names: where a relative path
+/// in that library's code starts.
+///
+/// # Errors
+/// Returns an `Internal` failure when `key` is not one [`library_key`]
+/// built.
+pub(crate) fn library_position(key: &LibraryKey) -> Result<SectionPos> {
+    let mut indices = key
+        .identity()
+        .split('.')
+        .map(str::parse)
+        .collect::<std::result::Result<Vec<usize>, _>>()
+        .map_err(|cause| {
+            error::make_internal_with_cause_error("a library key names no section position", &cause)
+        })?;
+    let index = indices
+        .pop()
+        .ok_or_else(|| error::make_internal_error("a library key names no section position"))?;
+    Ok(SectionPos {
+        slice: SlicePath::from_indices(indices),
+        index: SectionIndex::new(index),
+    })
+}
+
+/// Resolves `path` for a `require` to its stable library identity and
+/// canonical path from the top, without building or cloning its blocks.
+///
+/// # Errors
+/// Returns a `LuaRuntime` failure when the path is malformed, does not
+/// start with `/`, or names no section.
+pub(crate) fn resolve_library_key(prompt: &Prompt, path: &str) -> Result<(LibraryKey, String)> {
+    let pos = resolve_from_top(path, prompt)?;
+    Ok((library_key(&pos), path_from_top(prompt, &pos)))
+}
+
+/// Loads the library named by `key` on a `require` cache miss.
+///
+/// # Errors
+/// Returns an `Internal` failure when `key` names no section position or
+/// holds a block kind the Engine cannot run.
+pub(crate) fn load_library(prompt: &Prompt, key: &LibraryKey) -> Result<Library> {
+    let pos = library_position(key)?;
+    let section = pos
+        .section(prompt)
+        .ok_or_else(|| error::make_internal_error("a resolved section path names no section"))?;
+    build_library(section, key.clone(), path_from_top(prompt, &pos))
+}
+
+/// Resolves `path` for a `require` and builds the library it names. The
+/// path starts at the top of the prompt, so it names the same library
+/// wherever the `require` is written.
+///
+/// # Errors
+/// Returns a `LuaRuntime` failure when the path is malformed, does not
+/// start with `/`, or names no section, and an `Internal` failure for a
+/// block kind the Engine cannot run.
+#[cfg(test)]
+fn resolve_library(prompt: &Prompt, path: &str) -> Result<Library> {
+    let (key, _) = resolve_library_key(prompt, path)?;
+    load_library(prompt, &key)
+}
+
+/// The library `section` makes under `key`, reported by `path`: each Lua
+/// block in order, paired with the prose block right before it and the
+/// line that prose starts on, or with an empty template and no line when
+/// no prose block comes right before it. Prose after the last Lua block
+/// pairs with nothing.
+///
+/// # Errors
+/// Returns an `Internal` failure for a block kind the Engine cannot run.
+fn build_library(section: &Section, key: LibraryKey, path: String) -> Result<Library> {
+    let mut blocks = Vec::with_capacity(section.blocks().len());
+    let mut pending = None;
+    for block in section.blocks() {
+        match block {
+            Block::Prose { text, line, .. } => pending = Some((text.as_str(), *line)),
+            Block::Lua(program) => {
+                let (prose, line) = pending.take().unzip();
+                blocks.push(LibraryBlock {
+                    program: program.clone(),
+                    prose: prose.unwrap_or_default().to_owned(),
+                    line,
+                });
+            }
+            // `Block` is `#[non_exhaustive]` across the crate seam; an
+            // unlisted variant has no library form.
+            _ => {
+                return Err(error::make_internal_error(
+                    "an unrecognized block kind cannot load",
+                ));
+            }
+        }
+    }
+    Ok(Library { key, path, blocks })
 }
 
 #[cfg(test)]

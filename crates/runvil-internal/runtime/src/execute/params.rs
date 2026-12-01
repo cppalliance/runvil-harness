@@ -4,16 +4,15 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::num::{NonZero, NonZeroU32, NonZeroUsize};
 
+use runvil_lua::RosterEntry;
 use runvil_prompt::MAX_TOOL_ITERATIONS;
 use runvil_types::cancel::CancelHandle;
+use runvil_types::models::{ModelInfo, ModelRole};
 use runvil_types::packs::{PackId, Prelude};
 use runvil_types::seed::RunSeed;
 use runvil_types::timestamp::Timestamp;
 use runvil_types::tools::ToolCatalog;
 use runvil_vfs::VfsRef;
-
-use crate::lua::RosterEntry;
-use crate::model::{ModelInfo, ModelRole};
 
 /// The inputs for one run of a prompt.
 ///
@@ -54,7 +53,7 @@ pub struct RunParams {
     /// The run's tool catalog; set by `with_tools`.
     pub(super) tools: ToolCatalog,
     /// Each roster Pack by name, with its vendor when it can serve and the
-    /// reason when it can't; set by `with_packs`, and `None` without a
+    /// reason when it's unavailable; set by `with_packs`, and `None` without a
     /// roster.
     pub(super) packs: Option<BTreeMap<PackId, RosterEntry>>,
     /// The run's Pack preludes; set by `with_preludes`.

@@ -357,10 +357,6 @@ mod tests {
     use super::{PathReason, VfsError};
 
     /// One of every variant, each with its tag and its display text.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one table holds every variant beside its tag and its text"
-    )]
     fn every_variant() -> Vec<(VfsError, &'static str, &'static str)> {
         let path = || "/x".to_owned();
         vec![

@@ -8,6 +8,9 @@ use super::*;
 use crate::detail::{message_from_validated_parts, tool_call_arguments, tool_schema_new};
 use crate::test_support::{assert_json, pong};
 
+const EMPTY_REPLY_PHRASE: &str = "the model replied with no text and no tool calls";
+const INVALID_PARTS_PHRASE: &str = "the completion was built from invalid parts";
+
 #[test]
 fn from_validated_parts_serializes_role_and_content_verbatim() {
     // The Engine's chat-round seam: a `system` role and a content-parts array
@@ -146,12 +149,42 @@ fn tool_call_arguments_hands_the_dispatcher_an_owned_value() {
 #[test]
 fn from_parts_refuses_a_blank_id_a_blank_name_and_non_object_arguments() {
     let object = || json!({ "url": "x" });
-    for (id, name, arguments, label) in [
-        (" ", "fetch", object(), "blank id"),
-        ("call_1", "\t", object(), "blank name"),
-        ("call_1", "fetch", Value::Null, "null arguments"),
-        ("call_1", "fetch", json!("{}"), "string arguments"),
-        ("call_1", "fetch", json!([1]), "array arguments"),
+    for (id, name, arguments, label, expected) in [
+        (
+            " ",
+            "fetch",
+            object(),
+            "blank id",
+            format!("{INVALID_PARTS_PHRASE}: tool call id was blank"),
+        ),
+        (
+            "call_1",
+            "\t",
+            object(),
+            "blank name",
+            format!("{INVALID_PARTS_PHRASE}: tool call name was blank"),
+        ),
+        (
+            "call_1",
+            "fetch",
+            Value::Null,
+            "null arguments",
+            format!("{INVALID_PARTS_PHRASE}: tool call arguments were not a JSON object"),
+        ),
+        (
+            "call_1",
+            "fetch",
+            json!("{}"),
+            "string arguments",
+            format!("{INVALID_PARTS_PHRASE}: tool call arguments were not a JSON object"),
+        ),
+        (
+            "call_1",
+            "fetch",
+            json!([1]),
+            "array arguments",
+            format!("{INVALID_PARTS_PHRASE}: tool call arguments were not a JSON object"),
+        ),
     ] {
         let error = ToolCall::from_parts(id, name, arguments).expect_err(label);
         assert_eq!(
@@ -159,6 +192,7 @@ fn from_parts_refuses_a_blank_id_a_blank_name_and_non_object_arguments() {
             ErrorCode::InvalidParts,
             "{label} must be refused"
         );
+        assert_eq!(error.to_string(), expected);
     }
     let call = ToolCall::from_parts("call_1", "fetch", object()).expect("a whole call is accepted");
     assert_eq!((call.id(), call.name()), ("call_1", "fetch"));
@@ -169,16 +203,17 @@ fn from_result_refuses_an_empty_batch_and_duplicate_ids_and_accepts_text() {
     let empty = Completion::from_result(CompletionResult::ToolCalls(Vec::new()), "m")
         .expect_err("an empty batch is refused");
     assert_eq!(empty.code, ErrorCode::EmptyReply);
+    assert_eq!(empty.to_string(), EMPTY_REPLY_PHRASE);
     assert_eq!(empty.facts.get(&ErrorFact::FinishReason), None);
     let call = ToolCall::from_parts("call_1", "fetch", json_object()).expect("a whole call");
     let twice = CompletionResult::ToolCalls(vec![call.clone(), call.clone()]);
     let duplicate = Completion::from_result(twice, "m").expect_err("a duplicate id is refused");
     assert_eq!(duplicate.code, ErrorCode::InvalidParts);
-    assert!(
-        duplicate
-            .to_string()
-            .contains("duplicate tool call id at call 2 (matches call 1)"),
-        "the message names the colliding call positions: {duplicate}"
+    assert_eq!(
+        duplicate.to_string(),
+        format!(
+            "{INVALID_PARTS_PHRASE}: duplicate tool call id at call 2 (matches call 1) within one turn"
+        )
     );
     assert!(
         !duplicate.prose.contains("call_1"),

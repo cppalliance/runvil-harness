@@ -102,22 +102,16 @@
 //!   run's future: a prompt the run executes with `execute` is one that
 //!   parse linked.
 
-pub mod effect_loop;
-mod environment;
+mod effect_loop;
 mod harness;
 mod host;
 mod packs;
-mod packs_builtin;
 pub mod performers;
-mod performers_offline;
-mod prepare;
 mod prompt_finders;
 pub mod recorder;
-mod recorder_memory;
-mod setup;
 mod tool_files;
 
-pub use harness::{Harness, RunControl, RunReport};
+pub use effect_loop::RunControl;
+pub use harness::{Harness, HostSink, IntoShared, RunReport, RunSetup};
 pub use host::{Host, HostBuilder};
 pub use prompt_finders::{FindFilePrompt, FindTextPrompt, PromptSet};
-pub use setup::{HostSink, IntoShared, RunSetup};

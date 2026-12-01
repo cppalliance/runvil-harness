@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use runvil_lua::LuaProgram;
 use runvil_prompt::detail;
 
-use crate::prompt::Prompt;
+use runvil_prompt::Prompt;
 
 struct ValidFixture {
     name: &'static str,

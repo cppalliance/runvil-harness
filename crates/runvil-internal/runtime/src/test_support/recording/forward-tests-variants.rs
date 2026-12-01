@@ -47,10 +47,6 @@ macro_rules! unit_events {
 /// `runvil-types`, so no match here can be exhaustive and no
 /// compiler check can hold this list to the enum. A variant added to
 /// `Event` must be added here by hand.
-#[expect(
-    clippy::too_many_lines,
-    reason = "one flat table of every event variant; splitting it would hide the coverage it exists to show"
-)]
 fn one_of_every_event_variant() -> Vec<(Event, Seam)> {
     let mut events = unit_events![
         RunStarted,

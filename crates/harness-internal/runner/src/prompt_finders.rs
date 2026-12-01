@@ -231,16 +231,18 @@ impl PromptSet {
     /// so a find for a name from this list can fail.
     #[must_use]
     pub fn names(&self) -> Vec<String> {
-        let mut all = BTreeSet::new();
+        let mut all = Vec::new();
         for entry in &self.entries {
             match entry {
                 Entry::Text { name, .. } | Entry::File { name, .. } => {
-                    all.insert(name.clone());
+                    all.push(name.clone());
                 }
                 Entry::Dir { names, .. } => all.extend(lock(names).iter().cloned()),
             }
         }
-        all.into_iter().collect()
+        all.sort_unstable();
+        all.dedup();
+        all
     }
 }
 
@@ -265,12 +267,12 @@ enum Entry {
     /// The prompt files of the directory `path`.
     Dir {
         path: PathBuf,
-        /// The file name of each prompt file the last listing found,
-        /// sorted. A rescan holds the lock while it lists the directory,
-        /// so two rescans store their listings in the order they took
-        /// them. A find holds it only to look a name up, and reads the
-        /// file after releasing it.
-        names: Mutex<Vec<String>>,
+        /// The file name of each prompt file the last listing found.
+        /// A rescan holds the lock while it lists the directory, so two
+        /// rescans store their listings in the order they took them. A
+        /// find holds it only to look a name up, and reads the file after
+        /// releasing it.
+        names: Mutex<BTreeSet<String>>,
     },
 }
 
@@ -284,9 +286,7 @@ impl Entry {
             Entry::File { name: held, path } => (held == name).then(|| read_prompt(name, path)),
             Entry::Dir { path, names } => {
                 // The lock ends with this statement, before the read.
-                let listed = lock(names)
-                    .binary_search_by(|held| held.as_str().cmp(name))
-                    .is_ok();
+                let listed = lock(names).contains(name);
                 listed.then(|| read_prompt(name, &path.join(name)))
             }
         }
@@ -294,7 +294,7 @@ impl Entry {
 }
 
 /// Locks the listing of one directory.
-fn lock(names: &Mutex<Vec<String>>) -> MutexGuard<'_, Vec<String>> {
+fn lock(names: &Mutex<BTreeSet<String>>) -> MutexGuard<'_, BTreeSet<String>> {
     // A listing is always replaced whole, so a poisoned lock still holds
     // a usable one.
     names.lock().unwrap_or_else(PoisonError::into_inner)
@@ -310,10 +310,10 @@ fn read_prompt(name: &str, path: &Path) -> Result<String, Error> {
     })
 }
 
-/// The file name of each prompt file in `directory`, sorted.
-fn list_prompts(directory: &Path) -> Result<Vec<String>, Error> {
-    let list = || -> io::Result<Vec<String>> {
-        let mut names = Vec::new();
+/// The file name of each prompt file in `directory`.
+fn list_prompts(directory: &Path) -> Result<BTreeSet<String>, Error> {
+    let list = || -> io::Result<BTreeSet<String>> {
+        let mut names = BTreeSet::new();
         for entry in std::fs::read_dir(directory)? {
             let entry = entry?;
             let file_name = entry.file_name();
@@ -328,13 +328,14 @@ fn list_prompts(directory: &Path) -> Result<Vec<String>, Error> {
             // `metadata` follows a link. `NotFound` is an entry removed
             // since it was listed, or a link that leads nowhere.
             match std::fs::metadata(entry.path()) {
-                Ok(metadata) if metadata.is_file() => names.push(name.to_owned()),
+                Ok(metadata) if metadata.is_file() => {
+                    names.insert(name.to_owned());
+                }
                 Ok(_) => {}
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error),
             }
         }
-        names.sort();
         Ok(names)
     };
     list().map_err(|cause| {

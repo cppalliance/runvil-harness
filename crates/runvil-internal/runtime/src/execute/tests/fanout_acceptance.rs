@@ -341,7 +341,7 @@ fn three_arms_running_models_loop_hold_three_model_rounds_in_flight_at_once() {
         let roles: Vec<Role> = body
             .messages
             .iter()
-            .map(crate::model::Message::role)
+            .map(runvil_model_client::client::Message::role)
             .collect();
         assert_eq!(
             roles,

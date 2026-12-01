@@ -19,7 +19,7 @@
 //! the author's call there, as under the stock function. A failure Lua
 //! raises in the replacement itself, such as a read of a value that takes
 //! none, names no variable of the replacement and starts with `?:?:`,
-//! which [`engine_position_len`](crate::chunk_line::engine_position_len)
+//! which [`engine_position_len`](crate::program::engine_position_len)
 //! finds wherever the Engine reads a failure. `__impl_stdlib_stock.lua`
 //! holds the calls of the stock functions and keeps its debug info, which
 //! marks a failure Lua raises there.
@@ -56,6 +56,8 @@
 //! the metamethod's frame is gone and its variables are closed, and the
 //! Engine would read the failing line from the replacement's raise.
 
+use std::borrow::Cow;
+use std::io::Write as _;
 use std::sync::LazyLock;
 
 use mlua::{Function, Lua, LuaString, Table, Value, Variadic};
@@ -192,24 +194,34 @@ pub(crate) fn argument_error(lua: &Lua) -> mlua::Result<Function> {
                 let name = names.name.map(|name| name.into_owned().into_bytes());
                 (name, names.name_what == Some("method"), tail_call)
             });
-            let (name, method) = match called {
-                Some((Some(_), ..)) if stands_for_c(lua, level + 1)? => (function.to_vec(), false),
-                Some((Some(name), method, _)) => (name, method),
+            let (name, method): (Cow<'_, [u8]>, bool) = match called {
+                Some((Some(_), ..)) if stands_for_c(lua, level + 1)? => {
+                    (Cow::Borrowed(&function), false)
+                }
+                Some((Some(name), method, _)) => (Cow::Owned(name), method),
                 Some((None, _, true)) => {
                     let field = function.rsplit(|byte| *byte == b'.').next();
-                    (field.unwrap_or(&function).to_vec(), false)
+                    (Cow::Borrowed(field.unwrap_or(&function)), false)
                 }
-                _ => (function.to_vec(), false),
+                _ => (Cow::Borrowed(&function), false),
             };
             let argument = argument - i64::from(method);
             let reason = reason.as_bytes();
-            lua.create_string(if method && argument == 0 {
-                [b"calling '", &*name, b"' on bad self (", &*reason, b")"].concat()
+            let mut out = Vec::with_capacity(32 + name.len() + reason.len());
+            if method && argument == 0 {
+                out.extend_from_slice(b"calling '");
+                out.extend_from_slice(&name);
+                out.extend_from_slice(b"' on bad self (");
+                out.extend_from_slice(&reason);
+                out.push(b')');
             } else {
-                let argument = argument.to_string();
-                let front = [b"bad argument #", argument.as_bytes(), b" to '"].concat();
-                [&*front, &*name, b"' (", &*reason, b")"].concat()
-            })
+                let _ = write!(&mut out, "bad argument #{argument} to '");
+                out.extend_from_slice(&name);
+                out.extend_from_slice(b"' (");
+                out.extend_from_slice(&reason);
+                out.push(b')');
+            }
+            lua.create_string(&out)
         },
     )
 }
@@ -413,7 +425,7 @@ fn type_refusal(
     if taken {
         return Ok(None);
     }
-    argument_type_name(events, value).map(Some)
+    argument_type_name(events, value).map(|name| Some(name.into_owned()))
 }
 
 /// The text Lua refuses a call of `callee` with, `None` when it calls it:
@@ -430,9 +442,7 @@ fn call_refusal(events: &Events, mut callee: Value) -> mlua::Result<Option<Vec<u
         let next = metamethod(events, &callee, &events.call)?;
         if next == Value::Nil {
             let name = type_name(events, &callee)?;
-            return Ok(Some(
-                [b"attempt to call a ", name.as_slice(), b" value"].concat(),
-            ));
+            return Ok(Some([b"attempt to call a ", &*name, b" value"].concat()));
         }
         callee = next;
     }
@@ -454,10 +464,6 @@ fn metamethod(events: &Events, value: &Value, event: &LuaString) -> mlua::Result
             Some(metatable) => metatable.raw_get(event),
             None => Ok(Value::Nil),
         },
-        // mlua exposes no metatable for a userdata it did not create or one
-        // already destructed, so such a value has no metamethod here. It
-        // reads the metatable of a userdata by a Rust string alone, which
-        // it pushes under a protected call.
         Value::UserData(userdata) => match userdata.metatable() {
             Ok(metatable) => match event.to_str() {
                 Ok(name) => metatable.get(&*name),
@@ -474,33 +480,25 @@ fn metamethod(events: &Events, value: &Value, event: &LuaString) -> mlua::Result
 }
 
 /// The name of the type of `value` in a failure Lua raises about an
-/// operation on it: the `__name` of the metatable of a table or a userdata
-/// when that is a string, and the name `type` gives otherwise.
-///
-/// # Errors
-/// Returns the `mlua` error of a metatable read that fails.
-fn type_name(events: &Events, value: &Value) -> mlua::Result<Vec<u8>> {
+/// operation on it.
+fn type_name(events: &Events, value: &Value) -> mlua::Result<Cow<'static, [u8]>> {
     let name = match value {
         Value::Table(_) | Value::UserData(_) => metamethod(events, value, &events.name)?,
         _ => Value::Nil,
     };
     Ok(match name {
-        Value::String(name) => c_string(&name),
-        _ => base_type_name(value).to_vec(),
+        Value::String(name) => Cow::Owned(c_string(&name)),
+        _ => Cow::Borrowed(base_type_name(value)),
     })
 }
 
 /// The name of the type of `value` where a stock function refuses it as an
-/// argument: the `__name` of its metatable when that is a string, `light
-/// userdata` for one, and the name `type` gives otherwise.
-///
-/// # Errors
-/// Returns the `mlua` error of a metatable read that fails.
-fn argument_type_name(events: &Events, value: &Value) -> mlua::Result<Vec<u8>> {
+/// argument.
+fn argument_type_name(events: &Events, value: &Value) -> mlua::Result<Cow<'static, [u8]>> {
     Ok(match (metamethod(events, value, &events.name)?, value) {
-        (Value::String(name), _) => c_string(&name),
-        (_, Value::LightUserData(_)) => b"light userdata".to_vec(),
-        (_, value) => base_type_name(value).to_vec(),
+        (Value::String(name), _) => Cow::Owned(c_string(&name)),
+        (_, Value::LightUserData(_)) => Cow::Borrowed(b"light userdata"),
+        (_, value) => Cow::Borrowed(base_type_name(value)),
     })
 }
 

@@ -1,43 +1,250 @@
 //! One tool call of a Pack instance that a Plugin's entry point made: the
 //! future that sends its RV_TOOL_CALL steps, asks the call's files for
 //! each request a step makes, and parks the call when a step waits on
-//! something else, the function in an `RvToolCallArgs` that ends the
-//! call, and the sender of RV_TOOL_CANCEL.
+//! something else, the [`Parked`] slot and [`Slots`] pool that back each
+//! call's `RvWaker`, [`wake`], the function in an `RvToolCallArgs` that
+//! ends the call, and the sender of RV_TOOL_CANCEL.
 
 use std::ffi::c_void;
 use std::future::Future;
 use std::pin::Pin;
-use std::ptr;
-use std::sync::Arc;
-use std::task::{Context, Poll};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::task::{Context, Poll, Waker};
+use std::{mem, panic, ptr};
 
 use runvil_plugin::{
-    BoxFuture, Error, ErrorCode, ToolFiles, ToolOutput, VfsError, VfsOp, VfsOutcome,
-    make_tool_error,
+    BoxFuture, Error, ErrorCode, ToolFiles, ToolOutput, VfsError, VfsOutcome, make_tool_error,
 };
 use runvil_plugin_sys::{
     RV_MAX_RESULT, RV_OK, RV_PENDING, RV_RESULT_BACKEND, RV_RESULT_INVALID_ARGUMENTS,
     RV_RESULT_OTHER, RV_RESULT_TRANSPORT, RV_RESULT_TRUSTED, RV_RESULT_UNTRUSTED, RV_TOOL_CALL,
-    RV_TOOL_CANCEL, RvCall, RvStatus, RvToolCallArgs, RvToolResult,
+    RV_TOOL_CANCEL, RvCall, RvStatus, RvToolCallArgs, RvToolResult, RvWaker,
 };
 use serde_json::Value;
 
 use crate::file::{
-    Answer, FINISH_AFTER_REQUEST, Wanted, file_append, file_copy, file_list, file_mkdir, file_read,
-    file_remove, file_rename, file_stat, file_write,
+    Answer, FINISH_AFTER_REQUEST, Wanted, file_bytes, file_flag, file_pair, file_path, file_read,
 };
 use crate::pack::EntryPack;
-use crate::park::Parked;
-use crate::session::{
-    self, Field, Session, Shape, TOOL_CALL, Verb, answer, field, rv_str, shape, size_field,
-};
+use crate::session::{self, Field, Shape, answer, field, rv_str, shape, size_field};
 
 #[cfg(test)]
 #[path = "call-tests.rs"]
 mod tests;
 
+#[cfg(test)]
+#[path = "call-tests-park.rs"]
+mod park_tests;
+
 const RESULT: Shape = shape!("finish", "result", "RvToolResult");
 const TEXT: Field = field!("the result's text", 16_777_216, RV_MAX_RESULT);
+
+/// Locks `mutex`, opening a poisoned lock because neither `Parked` nor
+/// `Slots` holds data that a panic can leave half-written.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// What the `ctx` of one tool call's waker points at: whether the Plugin
+/// woke the call since its last step began, and otherwise the task to
+/// wake when it does.
+///
+/// A Plugin may call `wake` on any thread and at any time until it is
+/// unloaded: on the loader's own thread inside a step or inside
+/// RV_TOOL_CANCEL, on a thread of its own, and after the call has ended.
+/// So no method here holds the slot's lock across a call out of this
+/// module. To clone, wake, or drop a `Waker` runs the Host's code, so a
+/// method clones one before it takes the lock, moves plain data under
+/// the lock, and lets go of the lock before it wakes or drops one.
+#[derive(Default)]
+pub(crate) struct Parked {
+    state: Mutex<State>,
+}
+
+/// What one slot holds.
+#[derive(Default)]
+enum State {
+    /// No wake has come since the call's last step began, and no task
+    /// waits for one.
+    #[default]
+    Quiet,
+    /// No wake has come since the call's last step began, and the call is
+    /// parked: this wakes its task.
+    Waiting(Waker),
+    /// The Plugin woke the call since its last step began.
+    Woken,
+}
+
+impl Parked {
+    /// The contract's waker over this slot, the same one each time. Its
+    /// `ctx` points at the slot, so it is valid for as long as the
+    /// [`Slots`] that made the slot live.
+    pub(crate) fn waker(self: &Arc<Self>) -> RvWaker {
+        RvWaker {
+            ctx: Arc::as_ptr(self).cast_mut().cast(),
+            wake,
+        }
+    }
+
+    /// Forgets every wake so far, and the task that waited for one. A
+    /// step that begins calls it before the entry point is called: that
+    /// step is the one the wakes so far asked for, and a wake from here
+    /// on asks for the step after it.
+    pub(crate) fn clear(&self) {
+        let before = {
+            let mut state = lock(&self.state);
+            mem::take(&mut *state)
+        };
+        // The lock is let go by now.
+        drop(before);
+    }
+
+    /// Parks the call for `task`: keeps `task` to wake at the next wake,
+    /// unless a wake came since the call's last step began. Returns
+    /// whether one came, and the caller then wakes `task` itself.
+    ///
+    /// The check and the keeping are one act under the slot's lock. So a
+    /// wake that lands between a step's return and this call is not
+    /// lost: it came first and is reported here, or it comes after and
+    /// wakes `task`.
+    pub(crate) fn park(&self, task: &Waker) -> bool {
+        let fresh = State::Waiting(task.clone());
+        let (woken, spare) = {
+            let mut state = lock(&self.state);
+            if matches!(*state, State::Woken) {
+                (true, fresh)
+            } else {
+                (false, mem::replace(&mut *state, fresh))
+            }
+        };
+        // The lock is let go by now.
+        drop(spare);
+        woken
+    }
+
+    /// Notes a wake, and wakes the task of a call that is parked here.
+    fn note(&self) {
+        let before = {
+            let mut state = lock(&self.state);
+            mem::replace(&mut *state, State::Woken)
+        };
+        // The lock is let go by now.
+        if let State::Waiting(task) = before {
+            task.wake();
+        }
+    }
+}
+
+/// The `wake` of every `RvWaker` the loader hands a Plugin. The Plugin
+/// may call it on any thread, any number of times, from the first step
+/// of the waker's call until its RV_PLUGIN_UNLOAD returns.
+///
+/// It notes the wake in the slot behind `ctx` and wakes the task of a
+/// call that is parked there. It calls nothing of the Plugin's, and it
+/// holds no lock while it wakes that task, so it does not block. It
+/// never unwinds into the Plugin: the slot's lock is opened even when it
+/// is poisoned, and a panic in the task's waker ends here. A NULL `ctx`
+/// names no slot and wakes nothing.
+///
+/// # Safety
+/// `ctx` is NULL, or the `ctx` of an `RvWaker` that [`Parked::waker`]
+/// made for a Plugin whose RV_PLUGIN_UNLOAD has not returned.
+pub(crate) unsafe extern "C" fn wake(ctx: *mut c_void) {
+    // SAFETY: the caller passes NULL or the `ctx` of a waker that
+    // `Parked::waker` made, which points at a slot inside an `Arc` that
+    // the `Slots` of the waker's Plugin hold. The `Plugin` frees its
+    // `Slots` only after its RV_PLUGIN_UNLOAD has returned, and the
+    // caller makes no wake after that, so the slot is alive. Every use
+    // of a slot is through a shared reference, so this one may be made
+    // on any thread.
+    let Some(slot) = (unsafe { ctx.cast::<Parked>().as_ref() }) else {
+        return;
+    };
+    // The task's waker is the Host's own code. A panic in it ends here,
+    // because an unwind must not cross into the Plugin.
+    let _panicked = panic::catch_unwind(|| slot.note());
+}
+
+/// The slots of one Plugin's tool calls. It keeps every slot it ever
+/// made for as long as it lives, and the `Plugin` that owns it drops it
+/// only after RV_PLUGIN_UNLOAD has returned. So the `ctx` of every waker
+/// the Plugin was handed points at live memory until then, however long
+/// ago the waker's call ended.
+///
+/// A call takes a slot when it starts and gives it back when it ends, so
+/// there are as many slots as calls were ever in flight at once. A wake
+/// meant for a call that ended reaches the slot that call held, which is
+/// free or held by a later call. It costs that later call one step it
+/// did not need, and no more.
+#[derive(Default)]
+pub(crate) struct Slots {
+    pool: Mutex<Pool>,
+}
+
+/// The slots of one [`Slots`].
+#[derive(Default)]
+struct Pool {
+    /// Every slot made so far. No slot ever leaves it.
+    made: Vec<Arc<Parked>>,
+    /// The slots that no call holds now.
+    free: Vec<Arc<Parked>>,
+}
+
+impl Slots {
+    /// A slot for a call that starts: one that no call holds, or a new
+    /// one when every slot is held. It starts clean, whatever wake came
+    /// for the call that held it last.
+    pub(crate) fn take(&self) -> Arc<Parked> {
+        let slot = {
+            let mut pool = lock(&self.pool);
+            if let Some(free) = pool.free.pop() {
+                free
+            } else {
+                let made = Arc::new(Parked::default());
+                pool.made.push(Arc::clone(&made));
+                made
+            }
+        };
+        // The pool's lock is let go by now.
+        slot.clear();
+        slot
+    }
+
+    /// Takes `slot` back from the call that held it, once for each
+    /// [`take`](Slots::take), when that call has ended. The task of that
+    /// call is forgotten, so a late wake wakes no task of a call that
+    /// ended.
+    pub(crate) fn give_back(&self, slot: &Arc<Parked>) {
+        slot.clear();
+        let free = Arc::clone(slot);
+        lock(&self.pool).free.push(free);
+    }
+
+    /// How many slots were made so far, held or free.
+    #[cfg(test)]
+    pub(crate) fn made(&self) -> usize {
+        lock(&self.pool).made.len()
+    }
+}
+
+/// Lifecycle phase of a tool call in [`Steps`].
+enum Phase<'a> {
+    /// Ready to send the next `RV_TOOL_CALL` step (`pending` records whether
+    /// the last step returned `RV_PENDING`; `answer` is lent if the last step
+    /// made a file request whose outcome has arrived).
+    Next {
+        pending: bool,
+        answer: Option<Answer>,
+    },
+    /// Waiting on a file operation requested by a step that returned
+    /// `RV_PENDING`.
+    Asking {
+        wanted: Wanted,
+        outcome: BoxFuture<'a, Result<VfsOutcome, VfsError>>,
+    },
+    /// The call has finished or been canceled.
+    Ended,
+}
 
 /// One tool call in flight. A poll sends at most one RV_TOOL_CALL step.
 ///
@@ -63,7 +270,7 @@ pub(crate) struct Steps<'a> {
     /// The call's files, which each request of a step is asked of.
     files: &'a dyn ToolFiles,
     /// The tool's name within its Pack.
-    tool: String,
+    tool: &'a str,
     /// The JSON text of the call's arguments.
     arguments: String,
     /// The JSON text of the Host's resources as they were when the call
@@ -76,46 +283,19 @@ pub(crate) struct Steps<'a> {
     /// What the last step left in `call->tool_call`, which the loader
     /// passes back and never reads through.
     state: *mut c_void,
-    /// Whether the last step returned RV_PENDING, so the Plugin still
-    /// holds state for the call.
-    pending: bool,
-    /// Whether the call has ended.
-    ended: bool,
-    /// The request the last step made, while the call waits for its
-    /// outcome.
-    request: Option<Asked<'a>>,
-    /// The answer to the request the last step made, which the next step
-    /// is lent.
-    answer: Option<Answer>,
-}
-
-/// A request the call's files were asked for: what it asks for, and the
-/// future of its outcome.
-struct Asked<'a> {
-    wanted: Wanted,
-    outcome: BoxFuture<'a, Result<VfsOutcome, VfsError>>,
-}
-
-/// What one step left of its call.
-enum Stepped {
-    /// The call ended, with this result.
-    Ended(Result<ToolOutput, Error>),
-    /// The step returned RV_PENDING after it made this file request.
-    Asked(VfsOp),
-    /// The step returned RV_PENDING and made no request.
-    Waits,
+    phase: Phase<'a>,
 }
 
 // SAFETY: the `# Threads and lifetime` section of `runvil-plugin-sys` lets
 // the steps of one tool call, and its RV_TOOL_CANCEL, come on different
 // threads, and the loader never reads through `state`. Every other field
-// is `Send`, which the assertion below checks for the two borrows, the
-// slot of the call's waker, the request, and the answer.
+// is `Send`, which the assertion below checks for the borrows, the
+// slot of the call's waker, and the phase.
 unsafe impl Send for Steps<'_> {}
 
 const _: () = {
     const fn is_send<T: Send>() {}
-    is_send::<(&EntryPack, &dyn ToolFiles, Arc<Parked>, Asked<'_>, Answer)>();
+    is_send::<(&EntryPack, &dyn ToolFiles, &str, Arc<Parked>, Phase<'_>)>();
 };
 
 impl<'a> Steps<'a> {
@@ -125,137 +305,57 @@ impl<'a> Steps<'a> {
     /// takes a slot for its waker. Nothing is sent until the first poll.
     pub(crate) fn new(
         pack: &'a EntryPack,
-        tool: &str,
+        tool: &'a str,
         arguments: &Value,
         files: &'a dyn ToolFiles,
     ) -> Steps<'a> {
-        let plugin = pack.plugin();
+        let plugin = &pack.plugin;
         // The text is built before the slot is taken. Reading a resource
         // runs the Host's code, which may panic, and a call that never
         // comes to be gives no slot back.
-        let resources = plugin.resources().text();
+        let resources = plugin.resources.text();
         Steps {
             pack,
             files,
-            tool: tool.to_owned(),
+            tool,
             arguments: arguments.to_string(),
             resources,
-            parked: plugin.slots().take(),
+            parked: plugin.slots.take(),
             state: ptr::null_mut(),
-            pending: false,
-            ended: false,
-            request: None,
-            answer: None,
-        }
-    }
-
-    /// An `RvCall` that sends `verb` for this call.
-    fn new_call(&self, verb: u32) -> RvCall {
-        RvCall {
-            tool_call: self.state,
-            ..self.pack.new_call(verb)
-        }
-    }
-
-    /// Sends one RV_TOOL_CALL step, which is lent the answer to the
-    /// request the last step made, the Host's resources, and the call's
-    /// waker, and returns what the step left of the call. The request of
-    /// a step that ended the call is not performed.
-    fn step(&mut self) -> Stepped {
-        let mut call = self.new_call(RV_TOOL_CALL);
-        // The answer and what it points to stay valid until this function
-        // returns, which is after the step has.
-        let answer = self.answer.take();
-        let lent = answer.as_ref().map(Answer::raw);
-        // This step answers every wake so far, so the slot forgets them
-        // before the entry point is called, and a wake from here on asks
-        // for the step after this one. The slot's lock is let go before
-        // the Plugin runs, because a Plugin may wake the call on this
-        // thread during the step.
-        self.parked.clear();
-        let (status, mut session) = session::open(Verb::ToolCall, |ctx| {
-            let args = RvToolCallArgs {
-                size: size_field::<RvToolCallArgs>(),
-                reserved: 0,
-                ctx,
-                tool: rv_str(&self.tool),
-                arguments: rv_str(&self.arguments),
-                finish,
-                file_stat,
-                file_list,
-                file_read,
-                answer: lent.as_ref().map_or(ptr::null(), ptr::from_ref),
-                file_write,
-                file_append,
-                file_mkdir,
-                file_remove,
-                file_rename,
-                file_copy,
-                resources: rv_str(&self.resources),
-                waker: self.parked.waker(),
-            };
-            call.args = (&raw const args).cast();
-            // SAFETY: `call` carries this call's own pointers and a live
-            // `RvToolCallArgs`, whose `answer` is NULL or a live
-            // `RvFileAnswer`, whose `resources` is this call's own text,
-            // and whose `waker` is over a slot that the call's Plugin
-            // keeps until it is unloaded. No other step of the call
-            // runs, because a step needs `&mut self`.
-            unsafe { self.pack.send(&mut call) }
-        });
-        self.state = call.tool_call;
-        self.pending = status == RV_PENDING;
-        let request = session.request.take();
-        match (judge(status, &mut session), request) {
-            (Some(result), _) => {
-                self.end();
-                Stepped::Ended(result)
-            }
-            (None, Some(op)) => Stepped::Asked(op),
-            (None, None) => Stepped::Waits,
-        }
-    }
-
-    /// Asks the call's files for `op`, the request the last step made,
-    /// and polls the request at once, because a request is made at the
-    /// first poll of its future. A request whose outcome is there
-    /// already wakes the task for the step that is lent its answer.
-    fn ask(&mut self, op: VfsOp, cx: &mut Context<'_>) {
-        let files: &'a dyn ToolFiles = self.files;
-        let wanted = Wanted::by(&op);
-        let mut outcome = files.request(op);
-        match outcome.as_mut().poll(cx) {
-            Poll::Ready(outcome) => {
-                self.answer = Some(Answer::to(wanted, outcome));
-                cx.waker().wake_by_ref();
-            }
-            Poll::Pending => self.request = Some(Asked { wanted, outcome }),
+            phase: Phase::Next {
+                pending: false,
+                answer: None,
+            },
         }
     }
 
     /// Ends the call, the first time it is called: sends RV_TOOL_CANCEL
-    /// when the call's last step returned RV_PENDING, so the Plugin
-    /// frees the state it still holds, and then gives the slot of the
-    /// call's waker back to the call's Plugin. The slot goes back last,
-    /// after the last step or the cancel has returned, so no later call
-    /// holds it while this call still runs in the Plugin.
-    fn end(&mut self) {
-        if std::mem::replace(&mut self.ended, true) {
+    /// when `cancel` is true (the call's last step returned RV_PENDING),
+    /// so the Plugin frees the state it still holds, and then gives the
+    /// slot of the call's waker back to the call's Plugin. The slot goes
+    /// back last, after the last step or the cancel has returned, so no
+    /// later call holds it while this call still runs in the Plugin.
+    fn end(&mut self, cancel: bool) {
+        if matches!(self.phase, Phase::Ended) {
             return;
         }
-        if std::mem::take(&mut self.pending) {
+        self.phase = Phase::Ended;
+        if cancel {
             // The task that parked the call is forgotten first, so a
             // wake the Plugin makes as it frees the call's state wakes
             // no task. No lock is held during the cancel, because a
             // Plugin wakes from destructors on this thread.
             self.parked.clear();
-            let mut call = self.new_call(RV_TOOL_CANCEL);
+            let mut call = RvCall {
+                tool_call: self.state,
+                ..self.pack.new_call(RV_TOOL_CANCEL)
+            };
             // SAFETY: the call's last step returned RV_PENDING and no
             // step runs, so this is the one cancel the contract allows
             // it.
             let _status = session::closed(|| unsafe { self.pack.send(&mut call) });
         }
-        self.pack.plugin().slots().give_back(&self.parked);
+        self.pack.plugin.slots.give_back(&self.parked);
     }
 }
 
@@ -264,86 +364,143 @@ impl Future for Steps<'_> {
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
-        if this.ended {
-            return Poll::Ready(Err(failure(
-                "the tool call was polled after it ended".to_owned(),
-            )));
-        }
-        if let Some(asked) = this.request.as_mut() {
-            // The contract sends a call no step while its request waits
-            // for an answer, even when the Plugin wakes the call. The
-            // call's files wake this task when the outcome is there, so
-            // the future wakes nothing itself.
-            let Poll::Ready(outcome) = asked.outcome.as_mut().poll(cx) else {
-                return Poll::Pending;
-            };
-            this.answer = Some(Answer::to(asked.wanted, outcome));
-            this.request = None;
-        }
-        match this.step() {
-            Stepped::Ended(result) => Poll::Ready(result),
-            Stepped::Asked(op) => {
-                this.ask(op, cx);
-                Poll::Pending
+        let answer = match &mut this.phase {
+            Phase::Ended => {
+                return Poll::Ready(Err(make_tool_error(
+                    ErrorCode::ToolOther,
+                    "the tool call was polled after it ended",
+                )));
             }
-            Stepped::Waits => {
-                // The call is parked until the Plugin wakes it. A wake
-                // that came since the step began is seen here, so it is
-                // not lost, and the next poll sends the step it asked
-                // for.
-                if this.parked.park(cx.waker()) {
+            Phase::Asking { wanted, outcome } => {
+                // The contract sends a call no step while its request waits
+                // for an answer, even when the Plugin wakes the call. The
+                // call's files wake this task when the outcome is there, so
+                // the future wakes nothing itself.
+                let Poll::Ready(outcome) = outcome.as_mut().poll(cx) else {
+                    return Poll::Pending;
+                };
+                Some(Answer::to(*wanted, outcome))
+            }
+            Phase::Next { answer, .. } => answer.take(),
+        };
+
+        let mut call = RvCall {
+            tool_call: this.state,
+            ..this.pack.new_call(RV_TOOL_CALL)
+        };
+        let lent = answer.as_ref().map(Answer::raw);
+        // This step answers every wake so far, so the slot forgets them
+        // before the entry point is called, and a wake from here on asks
+        // for the step after this one. The slot's lock is let go before
+        // the Plugin runs, because a Plugin may wake the call on this
+        // thread during the step.
+        this.parked.clear();
+        let (status, mut session) = session::open(RV_TOOL_CALL, |ctx| {
+            let args = RvToolCallArgs {
+                size: size_field::<RvToolCallArgs>(),
+                reserved: 0,
+                ctx,
+                tool: rv_str(this.tool),
+                arguments: rv_str(&this.arguments),
+                finish,
+                file_stat: file_path::<false>,
+                file_list: file_path::<true>,
+                file_read,
+                answer: lent.as_ref().map_or(ptr::null(), ptr::from_ref),
+                file_write: file_bytes::<false>,
+                file_append: file_bytes::<true>,
+                file_mkdir: file_flag::<false>,
+                file_remove: file_flag::<true>,
+                file_rename: file_pair::<false>,
+                file_copy: file_pair::<true>,
+                resources: rv_str(&this.resources),
+                waker: this.parked.waker(),
+            };
+            call.args = (&raw const args).cast();
+            // SAFETY: `call` carries this call's own pointers and a live
+            // `RvToolCallArgs`, whose `answer` is NULL or a live
+            // `RvFileAnswer`, whose `resources` is this call's own text,
+            // and whose `waker` is over a slot that the call's Plugin
+            // keeps until it is unloaded. No other step of the call
+            // runs, because a step needs `&mut self`.
+            unsafe { this.pack.send(&mut call) }
+        });
+        this.state = call.tool_call;
+        let pending = status == RV_PENDING;
+        let request = session.request.take();
+        let ended = if let Some(misuse) = session.misuse.take() {
+            Some(Err(make_tool_error(
+                ErrorCode::ToolOther,
+                format!("the tool's Plugin misused the tool call: {misuse}"),
+            )))
+        } else {
+            match (status, session.result.take()) {
+                (RV_PENDING, None) => None,
+                (RV_PENDING, Some(_)) => Some(Err(make_tool_error(
+                    ErrorCode::ToolOther,
+                    "the tool's Plugin misused the tool call: a step called finish and then \
+                     returned RV_PENDING",
+                ))),
+                (RV_OK, Some(result)) => Some(result),
+                (RV_OK, None) => Some(Err(make_tool_error(
+                    ErrorCode::ToolOther,
+                    "the tool's Plugin answered RV_TOOL_CALL with RV_OK without finishing the call",
+                ))),
+                (status, _) => Some(Err(make_tool_error(
+                    ErrorCode::ToolOther,
+                    format!("the tool's Plugin answered RV_TOOL_CALL with status {status}"),
+                ))),
+            }
+        };
+        if let Some(result) = ended {
+            this.end(pending);
+            return Poll::Ready(result);
+        }
+        this.phase = Phase::Next {
+            pending: true,
+            answer: None,
+        };
+        if let Some(op) = request {
+            let wanted = Wanted::by(&op);
+            let mut outcome = this.files.request(op);
+            match outcome.as_mut().poll(cx) {
+                Poll::Ready(outcome) => {
+                    this.phase = Phase::Next {
+                        pending: true,
+                        answer: Some(Answer::to(wanted, outcome)),
+                    };
                     cx.waker().wake_by_ref();
                 }
-                Poll::Pending
+                Poll::Pending => {
+                    this.phase = Phase::Asking { wanted, outcome };
+                }
             }
+            return Poll::Pending;
         }
+        // The call is parked until the Plugin wakes it. A wake that came
+        // since the step began is seen here, so it is not lost, and the
+        // next poll sends the step it asked for.
+        if this.parked.park(cx.waker()) {
+            cx.waker().wake_by_ref();
+        }
+        Poll::Pending
     }
 }
 
 impl Drop for Steps<'_> {
     fn drop(&mut self) {
-        self.end();
-    }
-}
-
-/// A failed call that is the Plugin's fault or the loader's, with
-/// `message` as the text a model reads.
-fn failure(message: String) -> Error {
-    make_tool_error(ErrorCode::ToolOther, message)
-}
-
-/// What a step that returned `status` means: `None` for a call that goes
-/// on, and otherwise how the call ended. The checks come in
-/// this order: a misuse, then a result beside RV_PENDING, then a status
-/// other than RV_OK, then no result.
-fn judge(status: RvStatus, session: &mut Session) -> Option<Result<ToolOutput, Error>> {
-    if let Some(misuse) = session.misuse.take() {
-        return Some(Err(failure(format!(
-            "the tool's Plugin misused the tool call: {misuse}"
-        ))));
-    }
-    match (status, session.result.take()) {
-        (RV_PENDING, None) => None,
-        (RV_PENDING, Some(_)) => Some(Err(failure(
-            "the tool's Plugin misused the tool call: a step called finish and then returned \
-             RV_PENDING"
-                .to_owned(),
-        ))),
-        (RV_OK, Some(result)) => Some(result),
-        (RV_OK, None) => Some(Err(failure(
-            "the tool's Plugin answered RV_TOOL_CALL with RV_OK without finishing the call"
-                .to_owned(),
-        ))),
-        (status, _) => Some(Err(failure(format!(
-            "the tool's Plugin answered RV_TOOL_CALL with status {status}"
-        )))),
+        let cancel = matches!(
+            self.phase,
+            Phase::Next { pending: true, .. } | Phase::Asking { .. }
+        );
+        self.end(cancel);
     }
 }
 
 /// Records the result a step ends its call with, validated; returns RV_OK
 /// or RV_ERR_MISUSE.
 pub(crate) unsafe extern "C" fn finish(ctx: *mut c_void, result: *const RvToolResult) -> RvStatus {
-    answer(ctx, &TOOL_CALL, |session| {
+    answer(ctx, RV_TOOL_CALL, |session| {
         if session.result.is_some() {
             return Err("finish was called twice");
         }

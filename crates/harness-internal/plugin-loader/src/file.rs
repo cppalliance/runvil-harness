@@ -10,11 +10,12 @@ use runvil_plugin_sys::{
     RV_ERR_FILE, RV_FILE_ERROR_ALREADY_EXISTS, RV_FILE_ERROR_DENIED, RV_FILE_ERROR_IO,
     RV_FILE_ERROR_IS_A_DIRECTORY, RV_FILE_ERROR_NOT_A_DIRECTORY, RV_FILE_ERROR_NOT_EMPTY,
     RV_FILE_ERROR_NOT_FOUND, RV_FILE_ERROR_OTHER, RV_FILE_TYPE_DIRECTORY, RV_FILE_TYPE_FILE,
-    RV_FILE_TYPE_OTHER, RV_FILE_TYPE_SYMLINK, RV_MAX_PATH, RV_MAX_WRITE, RV_OK, RvBytes,
-    RvDirEntries, RvDirEntry, RvFileAnswer, RvFileError, RvFileErrorKind, RvStat, RvStatus, RvStr,
+    RV_FILE_TYPE_OTHER, RV_FILE_TYPE_SYMLINK, RV_MAX_PATH, RV_MAX_WRITE, RV_OK, RV_TOOL_CALL,
+    RvBytes, RvDirEntries, RvDirEntry, RvFileAnswer, RvFileError, RvFileErrorKind, RvStat,
+    RvStatus, RvStr,
 };
 
-use crate::session::{Field, TOOL_CALL, answer, field, rv_str, size_field};
+use crate::session::{Field, answer, field, rv_str, size_field};
 
 #[cfg(test)]
 #[path = "file-tests.rs"]
@@ -41,7 +42,7 @@ pub(crate) const FINISH_AFTER_REQUEST: &str = "a step called finish after it mad
 /// The step's own state is checked first, so `read` runs only for a
 /// request the step may make.
 fn take(ctx: *mut c_void, read: impl FnOnce() -> Result<VfsOp, &'static str>) -> RvStatus {
-    answer(ctx, &TOOL_CALL, |session| {
+    answer(ctx, RV_TOOL_CALL, |session| {
         if session.result.is_some() {
             return Err(REQUEST_AFTER_FINISH);
         }
@@ -53,25 +54,20 @@ fn take(ctx: *mut c_void, read: impl FnOnce() -> Result<VfsOp, &'static str>) ->
     })
 }
 
-/// Takes a request for what `path` names; returns RV_OK or
-/// RV_ERR_MISUSE, and fills nothing.
-pub(crate) unsafe extern "C" fn file_stat(ctx: *mut c_void, path: RvStr) -> RvStatus {
+/// Takes a request for `Stat` (`LIST = false`) or `List` (`LIST = true`) at `path`.
+pub(crate) unsafe extern "C" fn file_path<const LIST: bool>(
+    ctx: *mut c_void,
+    path: RvStr,
+) -> RvStatus {
     take(ctx, || {
         // SAFETY: the contract makes `path` valid for its length during
         // this call.
         let path = unsafe { PATH.read(path) }?;
-        Ok(VfsOp::Stat { path })
-    })
-}
-
-/// Takes a request for the entries of the directory at `path`; returns
-/// RV_OK or RV_ERR_MISUSE, and fills nothing.
-pub(crate) unsafe extern "C" fn file_list(ctx: *mut c_void, path: RvStr) -> RvStatus {
-    take(ctx, || {
-        // SAFETY: the contract makes `path` valid for its length during
-        // this call.
-        let path = unsafe { PATH.read(path) }?;
-        Ok(VfsOp::List { path })
+        Ok(if LIST {
+            VfsOp::List { path }
+        } else {
+            VfsOp::Stat { path }
+        })
     })
 }
 
@@ -98,9 +94,9 @@ pub(crate) unsafe extern "C" fn file_read(
     })
 }
 
-/// Takes a request to write `bytes` as the whole contents of the file at
-/// `path`; returns RV_OK or RV_ERR_MISUSE.
-pub(crate) unsafe extern "C" fn file_write(
+/// Takes a request to `Write` (`APPEND = false`) or `Append` (`APPEND = true`)
+/// `bytes` at `path`.
+pub(crate) unsafe extern "C" fn file_bytes<const APPEND: bool>(
     ctx: *mut c_void,
     path: RvStr,
     bytes: RvBytes,
@@ -109,28 +105,17 @@ pub(crate) unsafe extern "C" fn file_write(
         // SAFETY: the contract makes `path` and `bytes` valid for their
         // lengths during this call.
         let (path, contents) = unsafe { (PATH.read(path)?, BYTES.bytes(bytes.ptr, bytes.len)?) };
-        Ok(VfsOp::Write { path, contents })
+        Ok(if APPEND {
+            VfsOp::Append { path, contents }
+        } else {
+            VfsOp::Write { path, contents }
+        })
     })
 }
 
-/// Takes a request to add `bytes` to the end of the file at `path`;
-/// returns RV_OK or RV_ERR_MISUSE.
-pub(crate) unsafe extern "C" fn file_append(
-    ctx: *mut c_void,
-    path: RvStr,
-    bytes: RvBytes,
-) -> RvStatus {
-    take(ctx, || {
-        // SAFETY: the contract makes `path` and `bytes` valid for their
-        // lengths during this call.
-        let (path, contents) = unsafe { (PATH.read(path)?, BYTES.bytes(bytes.ptr, bytes.len)?) };
-        Ok(VfsOp::Append { path, contents })
-    })
-}
-
-/// Takes a request to make a directory at `path`; returns RV_OK or
-/// RV_ERR_MISUSE.
-pub(crate) unsafe extern "C" fn file_mkdir(
+/// Takes a request to `Mkdir` (`REMOVE = false`) or `Remove` (`REMOVE = true`)
+/// at `path`.
+pub(crate) unsafe extern "C" fn file_flag<const REMOVE: bool>(
     ctx: *mut c_void,
     path: RvStr,
     recursive: u32,
@@ -139,56 +124,36 @@ pub(crate) unsafe extern "C" fn file_mkdir(
         // SAFETY: the contract makes `path` valid for its length during
         // this call.
         let path = unsafe { PATH.read(path) }?;
-        let recursive = flag(recursive)?;
-        Ok(VfsOp::Mkdir { path, recursive })
+        let recursive = match recursive {
+            0 => false,
+            1 => true,
+            _ => return Err(RECURSIVE),
+        };
+        Ok(if REMOVE {
+            VfsOp::Remove { path, recursive }
+        } else {
+            VfsOp::Mkdir { path, recursive }
+        })
     })
 }
 
-/// Takes a request to remove the file or the directory at `path`;
-/// returns RV_OK or RV_ERR_MISUSE.
-pub(crate) unsafe extern "C" fn file_remove(
+/// Takes a request to `Rename` (`COPY = false`) or `Copy` (`COPY = true`)
+/// from `from` to `to`.
+pub(crate) unsafe extern "C" fn file_pair<const COPY: bool>(
     ctx: *mut c_void,
-    path: RvStr,
-    recursive: u32,
+    from: RvStr,
+    to: RvStr,
 ) -> RvStatus {
     take(ctx, || {
-        // SAFETY: the contract makes `path` valid for its length during
-        // this call.
-        let path = unsafe { PATH.read(path) }?;
-        let recursive = flag(recursive)?;
-        Ok(VfsOp::Remove { path, recursive })
-    })
-}
-
-/// Takes a request to move the file or the directory at `from` to `to`;
-/// returns RV_OK or RV_ERR_MISUSE.
-pub(crate) unsafe extern "C" fn file_rename(ctx: *mut c_void, from: RvStr, to: RvStr) -> RvStatus {
-    take(ctx, || {
         // SAFETY: the contract makes both paths valid for their lengths
         // during this call.
         let (from, to) = unsafe { (FROM.read(from)?, TO.read(to)?) };
-        Ok(VfsOp::Rename { from, to })
+        Ok(if COPY {
+            VfsOp::Copy { from, to }
+        } else {
+            VfsOp::Rename { from, to }
+        })
     })
-}
-
-/// Takes a request to copy the file at `from` to `to`; returns RV_OK or
-/// RV_ERR_MISUSE.
-pub(crate) unsafe extern "C" fn file_copy(ctx: *mut c_void, from: RvStr, to: RvStr) -> RvStatus {
-    take(ctx, || {
-        // SAFETY: the contract makes both paths valid for their lengths
-        // during this call.
-        let (from, to) = unsafe { (FROM.read(from)?, TO.read(to)?) };
-        Ok(VfsOp::Copy { from, to })
-    })
-}
-
-/// `recursive` as the contract spells it: 0 for off and 1 for on.
-fn flag(recursive: u32) -> Result<bool, &'static str> {
-    match recursive {
-        0 => Ok(false),
-        1 => Ok(true),
-        _ => Err(RECURSIVE),
-    }
 }
 
 /// What a request asks for: the one field its answer holds.
@@ -242,9 +207,8 @@ pub(crate) struct Answer {
     stat: RvStat,
     /// The bytes of a read.
     bytes: Vec<u8>,
-    /// The names the entries of a listing point at, kept only so that
-    /// they stay alive.
-    _names: Vec<String>,
+    /// The entries whose names `entries` point into, kept so they stay alive.
+    _entries: Vec<Entry>,
     /// The entries of a listing.
     entries: Vec<RvDirEntry>,
     /// The kind and the text of the failure, when the operation failed.
@@ -252,7 +216,7 @@ pub(crate) struct Answer {
 }
 
 // SAFETY: the pointers in `entries` lead into the heap allocations of
-// `_names`, which this value owns and never changes, so the value moves
+// `_entries`, which this value owns and never changes, so the value moves
 // to another thread whole.
 unsafe impl Send for Answer {}
 
@@ -264,12 +228,30 @@ impl Answer {
     /// reads a field the operation did not fill.
     pub(crate) fn to(wanted: Wanted, outcome: Result<VfsOutcome, VfsError>) -> Answer {
         match (wanted, outcome) {
-            (_, Err(error)) => Answer::failed(&error),
+            (_, Err(error)) => Answer {
+                error: Some(describe(&error)),
+                ..Answer::empty()
+            },
             (Wanted::Stat, Ok(VfsOutcome::Stat(stat))) => Answer {
                 stat: raw_stat(&stat),
                 ..Answer::empty()
             },
-            (Wanted::Entries, Ok(VfsOutcome::Entries(entries))) => Answer::of_entries(entries),
+            (Wanted::Entries, Ok(VfsOutcome::Entries(entries))) => {
+                // Each name's bytes sit in its own heap allocation, so moving
+                // `entries` into `_entries` leaves the pointers below valid.
+                let raw = entries
+                    .iter()
+                    .map(|entry| RvDirEntry {
+                        name: rv_str(&entry.name),
+                        stat: raw_stat(&entry.stat),
+                    })
+                    .collect();
+                Answer {
+                    _entries: entries,
+                    entries: raw,
+                    ..Answer::empty()
+                }
+            }
             (Wanted::Bytes(most), Ok(VfsOutcome::Bytes(mut bytes))) => {
                 // The contract promises at most `len` bytes, whatever the
                 // backend returned.
@@ -280,10 +262,13 @@ impl Answer {
                 }
             }
             (Wanted::Nothing, Ok(VfsOutcome::Unit)) => Answer::empty(),
-            (_, Ok(_)) => Answer::failed(&VfsError::Backend {
-                message: "the file operation returned something other than what was asked for"
-                    .to_owned(),
-            }),
+            (_, Ok(_)) => Answer {
+                error: Some(describe(&VfsError::Backend {
+                    message: "the file operation returned something other than what was asked for"
+                        .to_owned(),
+                })),
+                ..Answer::empty()
+            },
         }
     }
 
@@ -296,38 +281,9 @@ impl Answer {
                 len: 0,
             },
             bytes: Vec::new(),
-            _names: Vec::new(),
+            _entries: Vec::new(),
             entries: Vec::new(),
             error: None,
-        }
-    }
-
-    /// The answer that holds `entries`.
-    fn of_entries(entries: Vec<Entry>) -> Answer {
-        let stats: Vec<RvStat> = entries.iter().map(|entry| raw_stat(&entry.stat)).collect();
-        let names: Vec<String> = entries.into_iter().map(|entry| entry.name).collect();
-        // Each name's bytes sit in its own allocation, so moving `names`
-        // into the answer leaves the pointers below valid.
-        let entries = names
-            .iter()
-            .zip(stats)
-            .map(|(name, stat)| RvDirEntry {
-                name: rv_str(name),
-                stat,
-            })
-            .collect();
-        Answer {
-            _names: names,
-            entries,
-            ..Answer::empty()
-        }
-    }
-
-    /// The answer of an operation that failed with `error`.
-    fn failed(error: &VfsError) -> Answer {
-        Answer {
-            error: Some(describe(error)),
-            ..Answer::empty()
         }
     }
 
@@ -428,14 +384,13 @@ fn describe(error: &VfsError) -> (RvFileErrorKind, String) {
             RV_FILE_ERROR_OTHER,
             format!("{path} holds a name or contents that are not UTF-8"),
         ),
-        other => (RV_FILE_ERROR_OTHER, without_label(&other.to_string())),
+        other => {
+            let text = other.to_string();
+            let text = match text.split_once(": ") {
+                Some((_, rest)) => rest.to_owned(),
+                None => text,
+            };
+            (RV_FILE_ERROR_OTHER, text)
+        }
     }
-}
-
-/// `text` without its leading label: the text after the first `": "`, or
-/// the whole text when it has none.
-fn without_label(text: &str) -> String {
-    text.split_once(": ")
-        .map_or(text, |(_, rest)| rest)
-        .to_owned()
 }

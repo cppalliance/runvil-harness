@@ -11,7 +11,7 @@ use std::fmt::Write as _;
 use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex};
 
-use crate::config::{GatewayEndpoint, SecretString};
+use crate::{GatewayEndpoint, SecretString};
 use runvil::effect::Round as EffectRound;
 use runvil::event::ReplyOrigin;
 use runvil::harness::InferenceBroker;

@@ -13,16 +13,15 @@ use runvil_plugin::testing::TestCall;
 use runvil_plugin::{Entry, FileType, PathReason, Stat, VfsError, VfsOp, VfsOutcome};
 use runvil_plugin_sys::{
     RV_FILE_ERROR_ALREADY_EXISTS, RV_FILE_ERROR_DENIED, RV_FILE_ERROR_IO, RV_FILE_ERROR_NOT_EMPTY,
-    RV_FILE_TYPE_OTHER, RV_FILE_TYPE_SYMLINK,
+    RV_FILE_TYPE_OTHER, RV_FILE_TYPE_SYMLINK, RV_PACK_NEW, RV_TOOL_CALL,
 };
 use serde_json::json;
 
 use super::{
-    Answer, Wanted, describe, file_append, file_copy, file_list, file_mkdir, file_read,
-    file_remove, file_rename, file_stat, file_write, raw_stat,
+    Answer, Wanted, describe, file_bytes, file_flag, file_pair, file_path, file_read, raw_stat,
 };
 use crate::fakes::*;
-use crate::session::{self, Verb};
+use crate::session;
 
 /// The files every whole call below works on.
 const FILES: &[(&str, &str)] = &[("/notes/a.md", "hello"), ("/notes/b.md", "")];
@@ -31,7 +30,7 @@ const FILES: &[(&str, &str)] = &[("/notes/a.md", "hello"), ("/notes/b.md", "")];
 /// beside the request the loader took and the misuse it recorded.
 fn in_step<T>(step: impl FnOnce(*mut c_void) -> T) -> (T, Option<VfsOp>, Option<&'static str>) {
     let mut out = None;
-    let (_status, session) = session::open(Verb::ToolCall, |ctx| {
+    let (_status, session) = session::open(RV_TOOL_CALL, |ctx| {
         out = Some(step(ctx));
         RV_OK
     });
@@ -46,13 +45,13 @@ fn path(path: &str) -> String {
 #[test]
 fn each_file_function_that_reads_takes_its_request_as_an_operation() {
     // SAFETY: the open step's `ctx` and a live path.
-    let stat = in_step(|ctx| unsafe { file_stat(ctx, rv_str("/notes/a.md")) });
+    let stat = in_step(|ctx| unsafe { file_path::<false>(ctx, rv_str("/notes/a.md")) });
     let asked = VfsOp::Stat {
         path: path("/notes/a.md"),
     };
     assert_eq!(stat, (RV_OK, Some(asked), None));
     // SAFETY: as above.
-    let list = in_step(|ctx| unsafe { file_list(ctx, rv_str("notes")) });
+    let list = in_step(|ctx| unsafe { file_path::<true>(ctx, rv_str("notes")) });
     let asked = VfsOp::List {
         path: path("notes"),
     };
@@ -71,42 +70,42 @@ fn each_file_function_that_reads_takes_its_request_as_an_operation() {
 fn each_file_function_that_changes_files_takes_its_request_as_an_operation() {
     let bytes = rv_bytes(b"text");
     // SAFETY: the open step's `ctx`, a live path, and live bytes.
-    let write = in_step(|ctx| unsafe { file_write(ctx, rv_str("/a"), bytes) });
+    let write = in_step(|ctx| unsafe { file_bytes::<false>(ctx, rv_str("/a"), bytes) });
     let asked = VfsOp::Write {
         path: path("/a"),
         contents: b"text".to_vec(),
     };
     assert_eq!(write, (RV_OK, Some(asked), None));
     // SAFETY: as above.
-    let append = in_step(|ctx| unsafe { file_append(ctx, rv_str("/a"), bytes) });
+    let append = in_step(|ctx| unsafe { file_bytes::<true>(ctx, rv_str("/a"), bytes) });
     let asked = VfsOp::Append {
         path: path("/a"),
         contents: b"text".to_vec(),
     };
     assert_eq!(append, (RV_OK, Some(asked), None));
     // SAFETY: the open step's `ctx` and a live path.
-    let mkdir = in_step(|ctx| unsafe { file_mkdir(ctx, rv_str("/a"), 1) });
+    let mkdir = in_step(|ctx| unsafe { file_flag::<false>(ctx, rv_str("/a"), 1) });
     let asked = VfsOp::Mkdir {
         path: path("/a"),
         recursive: true,
     };
     assert_eq!(mkdir, (RV_OK, Some(asked), None));
     // SAFETY: as above.
-    let remove = in_step(|ctx| unsafe { file_remove(ctx, rv_str("/a"), 0) });
+    let remove = in_step(|ctx| unsafe { file_flag::<true>(ctx, rv_str("/a"), 0) });
     let asked = VfsOp::Remove {
         path: path("/a"),
         recursive: false,
     };
     assert_eq!(remove, (RV_OK, Some(asked), None));
     // SAFETY: the open step's `ctx` and two live paths.
-    let rename = in_step(|ctx| unsafe { file_rename(ctx, rv_str("/a"), rv_str("/b")) });
+    let rename = in_step(|ctx| unsafe { file_pair::<false>(ctx, rv_str("/a"), rv_str("/b")) });
     let asked = VfsOp::Rename {
         from: path("/a"),
         to: path("/b"),
     };
     assert_eq!(rename, (RV_OK, Some(asked), None));
     // SAFETY: as above.
-    let copy = in_step(|ctx| unsafe { file_copy(ctx, rv_str("/a"), rv_str("/b")) });
+    let copy = in_step(|ctx| unsafe { file_pair::<true>(ctx, rv_str("/a"), rv_str("/b")) });
     let asked = VfsOp::Copy {
         from: path("/a"),
         to: path("/b"),
@@ -148,10 +147,10 @@ fn each_breach_of_the_bytes_of_a_write_is_a_recorded_misuse() {
     ] {
         // SAFETY: the function refuses the bytes before it reads through
         // them.
-        let write = in_step(|ctx| unsafe { file_write(ctx, rv_str("/a"), bytes) });
+        let write = in_step(|ctx| unsafe { file_bytes::<false>(ctx, rv_str("/a"), bytes) });
         assert_eq!(write, (RV_ERR_MISUSE, None, Some(misuse)));
         // SAFETY: as above.
-        let append = in_step(|ctx| unsafe { file_append(ctx, rv_str("/a"), bytes) });
+        let append = in_step(|ctx| unsafe { file_bytes::<true>(ctx, rv_str("/a"), bytes) });
         assert_eq!(append, (RV_ERR_MISUSE, None, Some(misuse)));
     }
     let none = RvBytes {
@@ -159,7 +158,7 @@ fn each_breach_of_the_bytes_of_a_write_is_a_recorded_misuse() {
         len: 0,
     };
     // SAFETY: a zero length reads no byte.
-    let empty = in_step(|ctx| unsafe { file_write(ctx, rv_str("/a"), none) });
+    let empty = in_step(|ctx| unsafe { file_bytes::<false>(ctx, rv_str("/a"), none) });
     let asked = VfsOp::Write {
         path: path("/a"),
         contents: Vec::new(),
@@ -171,10 +170,10 @@ fn each_breach_of_the_bytes_of_a_write_is_a_recorded_misuse() {
 fn a_recursive_that_is_neither_0_nor_1_is_a_recorded_misuse() {
     let misuse = Some("recursive is neither 0 nor 1");
     // SAFETY: the open step's `ctx` and a live path.
-    let mkdir = in_step(|ctx| unsafe { file_mkdir(ctx, rv_str("/a"), 2) });
+    let mkdir = in_step(|ctx| unsafe { file_flag::<false>(ctx, rv_str("/a"), 2) });
     assert_eq!(mkdir, (RV_ERR_MISUSE, None, misuse));
     // SAFETY: as above.
-    let remove = in_step(|ctx| unsafe { file_remove(ctx, rv_str("/a"), u32::MAX) });
+    let remove = in_step(|ctx| unsafe { file_flag::<true>(ctx, rv_str("/a"), u32::MAX) });
     assert_eq!(remove, (RV_ERR_MISUSE, None, misuse));
 }
 
@@ -200,10 +199,10 @@ fn each_breach_of_either_path_of_a_move_or_a_copy_is_a_recorded_misuse() {
     ] {
         // SAFETY: the open step's `ctx` and two paths that are live for
         // their lengths.
-        let rename = in_step(|ctx| unsafe { file_rename(ctx, from, to) });
+        let rename = in_step(|ctx| unsafe { file_pair::<false>(ctx, from, to) });
         assert_eq!(rename, (RV_ERR_MISUSE, None, Some(misuse)));
         // SAFETY: as above.
-        let copy = in_step(|ctx| unsafe { file_copy(ctx, from, to) });
+        let copy = in_step(|ctx| unsafe { file_pair::<true>(ctx, from, to) });
         assert_eq!(copy, (RV_ERR_MISUSE, None, Some(misuse)));
     }
 }
@@ -224,7 +223,7 @@ fn each_breach_of_a_path_is_a_recorded_misuse_and_takes_no_request() {
     ] {
         // SAFETY: the function refuses the path before it reads through
         // it, or the path is live.
-        let stat = in_step(|ctx| unsafe { file_stat(ctx, path) });
+        let stat = in_step(|ctx| unsafe { file_path::<false>(ctx, path) });
         assert_eq!(stat, (RV_ERR_MISUSE, None, Some(misuse)));
         // The path of a write is checked before its bytes.
         let bytes = RvBytes {
@@ -232,7 +231,7 @@ fn each_breach_of_a_path_is_a_recorded_misuse_and_takes_no_request() {
             len: 2,
         };
         // SAFETY: as above, and the bytes are never reached.
-        let write = in_step(|ctx| unsafe { file_write(ctx, path, bytes) });
+        let write = in_step(|ctx| unsafe { file_bytes::<false>(ctx, path, bytes) });
         assert_eq!(write, (RV_ERR_MISUSE, None, Some(misuse)));
     }
 }
@@ -242,7 +241,7 @@ fn a_second_request_in_one_step_is_a_recorded_misuse_and_the_first_stays() {
     // SAFETY: the open step's `ctx` and live paths.
     let (statuses, request, misuse) = in_step(|ctx| unsafe {
         (
-            file_stat(ctx, rv_str("/a")),
+            file_path::<false>(ctx, rv_str("/a")),
             file_read(ctx, rv_str("/b"), 0, 1),
         )
     });
@@ -258,7 +257,7 @@ fn a_request_and_finish_in_one_step_are_a_recorded_misuse_in_either_order() {
     let (statuses, request, misuse) = in_step(|ctx| unsafe {
         (
             crate::call::finish(ctx, &raw const done),
-            file_stat(ctx, rv_str("/a")),
+            file_path::<false>(ctx, rv_str("/a")),
         )
     });
     assert_eq!(statuses, (RV_OK, RV_ERR_MISUSE));
@@ -271,7 +270,7 @@ fn a_request_and_finish_in_one_step_are_a_recorded_misuse_in_either_order() {
     // SAFETY: as above.
     let (statuses, request, misuse) = in_step(|ctx| unsafe {
         (
-            file_stat(ctx, rv_str("/a")),
+            file_path::<false>(ctx, rv_str("/a")),
             crate::call::finish(ctx, &raw const done),
         )
     });
@@ -295,7 +294,7 @@ fn a_step_that_may_not_ask_is_refused_before_its_arguments_are_read() {
     let (_statuses, request, misuse) = in_step(|ctx| unsafe {
         (
             crate::call::finish(ctx, &raw const done),
-            file_stat(ctx, null),
+            file_path::<false>(ctx, null),
         )
     });
     assert_eq!(request, None);
@@ -306,8 +305,12 @@ fn a_step_that_may_not_ask_is_refused_before_its_arguments_are_read() {
 
     // SAFETY: the open step's `ctx` and a live path, and the second
     // function refuses the step before it reads its path.
-    let (statuses, _request, misuse) =
-        in_step(|ctx| unsafe { (file_stat(ctx, rv_str("/a")), file_stat(ctx, null)) });
+    let (statuses, _request, misuse) = in_step(|ctx| unsafe {
+        (
+            file_path::<false>(ctx, rv_str("/a")),
+            file_path::<false>(ctx, null),
+        )
+    });
     assert_eq!(statuses, (RV_OK, RV_ERR_MISUSE));
     assert_eq!(misuse, Some("a step made a second file request"));
 }
@@ -318,7 +321,7 @@ fn a_file_function_answers_only_the_open_step_through_its_own_ctx() {
 
     // SAFETY: a `ctx` that is not the open step's is refused before
     // anything is read through it.
-    let wrong_ctx = in_step(|_ctx| unsafe { file_stat(ptr::null_mut(), path) });
+    let wrong_ctx = in_step(|_ctx| unsafe { file_path::<false>(ptr::null_mut(), path) });
     assert_eq!(
         wrong_ctx,
         (
@@ -328,10 +331,10 @@ fn a_file_function_answers_only_the_open_step_through_its_own_ctx() {
         )
     );
 
-    let (status, session) = session::open(Verb::PackNew, |ctx| {
+    let (status, session) = session::open(RV_PACK_NEW, |ctx| {
         // SAFETY: a call that is not a step is refused before anything
         // is read.
-        unsafe { file_stat(ctx, path) }
+        unsafe { file_path::<false>(ctx, path) }
     });
     assert_eq!(
         (status, session.misuse),
@@ -343,7 +346,7 @@ fn a_file_function_answers_only_the_open_step_through_its_own_ctx() {
     assert_eq!(session.request, None);
 
     // SAFETY: with no call open, the function reads nothing.
-    let closed = session::closed(|| unsafe { file_stat(ptr::null_mut(), path) });
+    let closed = session::closed(|| unsafe { file_path::<false>(ptr::null_mut(), path) });
     assert_eq!(closed, RV_ERR_MISUSE);
 }
 
@@ -1141,7 +1144,7 @@ fn a_file_function_called_while_a_pack_instance_is_made_is_misuse() {
         new: |call| {
             // SAFETY: the function refuses a call that is not a step
             // before it reads the path.
-            unsafe { crate::file::file_stat(pack_args(call).ctx, rv_str("/notes/a.md")) }
+            unsafe { crate::file::file_path::<false>(pack_args(call).ctx, rv_str("/notes/a.md")) }
         },
         step: |_call| RV_OK
     );
@@ -1177,6 +1180,6 @@ fn a_late_file_function_through_a_stashed_ctx_is_misuse() {
     let stashed = plug::STEP_CTX.load(Ordering::SeqCst);
     // SAFETY: the loader's function compares a `ctx` with the open call's
     // before it reads through it, and no call is open on this thread.
-    let status = unsafe { file_stat(stashed, rv_str("/notes/a.md")) };
+    let status = unsafe { file_path::<false>(stashed, rv_str("/notes/a.md")) };
     assert_eq!(status, RV_ERR_MISUSE);
 }

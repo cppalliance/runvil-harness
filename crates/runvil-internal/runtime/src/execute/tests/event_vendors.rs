@@ -10,7 +10,7 @@ use runvil_types::packs::PackId;
 use super::fixtures::echo_tool;
 use super::models_loop::loop_scenario;
 use super::*;
-use crate::lua::RosterEntry;
+use runvil_lua::RosterEntry;
 
 /// A section that offers `tools/echo` and an adhoc `grab`, lets the model
 /// call both in one batch, then calls `tools/echo` from the script.

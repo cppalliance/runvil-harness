@@ -3,38 +3,31 @@
 //! a waiting call that a withdrawal, a task cancel, or a run cancel
 //! reaches is answered `Dropped` without ever starting.
 
-use std::collections::BTreeMap;
 use std::future::Future;
-use std::num::{NonZeroU32, NonZeroUsize};
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use harness_runner::RunSetup;
-use harness_runner::effect_loop::drive_run;
-use harness_runner::performers::ToolPerformer;
 use harness_runner::recorder::{MemoryRecorder, RecordKind, RunId};
+use harness_runner::{Harness, Host, PromptSet, RunControl, RunSetup};
 use runvil_engine::Error;
-use runvil_engine::cancel::CancelHandle;
-use runvil_engine::effect::ToolCallOrigin;
-use runvil_engine::model::{
-    Completion, CompletionResult, ModelId, ModelInfo, ModelRole, ThinkingMode, ToolCall,
-};
-use runvil_engine::{BoxFuture, Prompt, Run, RunParams, Timestamp};
-use runvil_engine::{ToolCatalog, ToolId, ToolInfo, ToolOutput};
-use runvil_plugin::ToolFiles;
+use runvil_engine::model::{Completion, CompletionResult, ToolCall};
+use runvil_engine::{BoxFuture, Prompt};
+use runvil_engine::{ToolId, ToolInfo, ToolOutput};
+use runvil_plugin::{Pack, PackId, PackInfo, ToolContext};
 use serde_json::{Value, json};
 use tokio::sync::{Notify, Semaphore};
 
-use super::begun_log;
+use super::FIRST_RUN;
 use crate::scripted::{Kept, MODEL, ScriptedBroker, reply};
-use crate::support::{TEST_SEED, Unused, assert_canceled};
+use crate::support::{Unused, assert_canceled};
 
 /// How long a test waits for a run before it fails.
 const PATIENCE: Duration = Duration::from_secs(10);
 
 /// The fixture tool every run here offers its model.
-const TOOL: &str = "tests/cap/park";
+const TOOL: &str = "cap/park";
 
 /// [`TOOL`]'s wire name, as the model calls it.
 const WIRE: &str = "tests_cap_park";
@@ -68,29 +61,11 @@ fn looping(section: &str, user: &str, result: &str) -> String {
     )
 }
 
-/// A run over [`FRONTMATTER`] and `sections`, with the `default` role filled
-/// by one model and [`TOOL`] in its catalog, under the cancel flag `cancel`.
-fn run_of(sections: &str, cancel: &CancelHandle) -> Run {
+/// Parses [`FRONTMATTER`] and `sections`.
+fn prompt_of(sections: &str) -> Arc<Prompt> {
     let source = format!("{FRONTMATTER}{sections}");
     let prompt = Prompt::parse(&|_: &str| Ok(source.clone()), "prompt");
-    let prompt = Arc::new(prompt.expect("the cap fixture parses"));
-    let model = ModelInfo::new(
-        ModelId::gateway(MODEL).expect("the model id is valid"),
-        "The host's current model",
-        NonZeroU32::new(131_072).expect("131072 is non-zero"),
-        ThinkingMode::Never,
-    );
-    let tool = ToolInfo::new(
-        ToolId::parse(TOOL).expect("the tool id is valid"),
-        "Park until the test opens the gate.",
-        json!({ "type": "object", "properties": { "name": { "type": "string" } } }),
-    );
-    let catalog = ToolCatalog::new([tool]).expect("the one-tool catalog is valid");
-    let ctx = RunParams::new(TEST_SEED, Timestamp::UNIX_EPOCH)
-        .with_tools(catalog)
-        .with_models(BTreeMap::from([(ModelRole::Default, model)]))
-        .with_cancel(cancel.clone());
-    Run::new(prompt, "{}", ctx)
+    Arc::new(prompt.expect("the cap fixture parses"))
 }
 
 /// Parks every call until the test adds a permit to `gate`, then answers
@@ -126,15 +101,23 @@ impl ParkingTool {
     }
 }
 
-impl ToolPerformer for ParkingTool {
-    fn call(
-        &self,
-        _tool: ToolId,
-        _alias: String,
-        _origin: ToolCallOrigin,
+impl Pack for ParkingTool {
+    fn tools(&self) -> Vec<ToolInfo> {
+        vec![
+            ToolInfo::new(
+                ToolId::parse(TOOL).expect("the tool id is valid"),
+                "Park until the test opens the gate.",
+                json!({ "type": "object", "properties": { "name": { "type": "string" } } }),
+            )
+            .wire_name(WIRE),
+        ]
+    }
+
+    fn call<'a>(
+        &'a self,
+        _cx: ToolContext<'a>,
         args: Value,
-        _files: Arc<dyn ToolFiles>,
-    ) -> BoxFuture<'static, Result<ToolOutput, Error>> {
+    ) -> BoxFuture<'a, Result<ToolOutput, Error>> {
         let name = args["name"].as_str().unwrap_or_default().to_owned();
         let gate = Arc::clone(&self.gate);
         let started = Arc::clone(&self.started);
@@ -207,51 +190,57 @@ async fn settle() {
     }
 }
 
-/// One run's recorder, tool-call cap, parking tool, and cancel flag,
-/// shared by the run and the test that steers it.
+/// One run's recorder, tool-call cap, and parking tool, shared by the
+/// run and the test that steers it.
 struct Rig {
     recorder: Arc<MemoryRecorder>,
     run_id: RunId,
     cap: NonZeroUsize,
     tool: Arc<ParkingTool>,
-    cancel: CancelHandle,
 }
 
 impl Rig {
     /// A rig whose run has at most `cap` tool calls in flight at once.
-    async fn with_cap(cap: usize) -> Self {
-        let (recorder, run_id) = begun_log().await;
+    fn with_cap(cap: usize) -> Self {
         Self {
-            recorder,
-            run_id,
+            recorder: Arc::new(MemoryRecorder::new()),
+            run_id: FIRST_RUN,
             cap: NonZeroUsize::new(cap).expect("the cap is not zero"),
             tool: ParkingTool::new(),
-            cancel: CancelHandle::new(),
         }
     }
 
-    /// Drives a run over `sections` under the rig's cancel flag and cap,
-    /// with `broker` and the rig's tool, beside `steer`, and returns the
-    /// run's result. Fails when the two outlast [`PATIENCE`].
-    async fn drive(
+    /// Drives a run over `sections` under the rig's cap, with `broker` and
+    /// the rig's tool, beside `steer`, and returns the run's result. Fails
+    /// when the two outlast [`PATIENCE`].
+    async fn drive<F>(
         &self,
         sections: &str,
         broker: ScriptedBroker,
-        steer: impl Future<Output = ()>,
-    ) -> Result<String, Error> {
+        steer: impl FnOnce(RunControl) -> F,
+    ) -> Result<String, Error>
+    where
+        F: Future<Output = ()>,
+    {
+        let tool: Arc<dyn Pack> = Arc::clone(&self.tool) as _;
+        let host = Host::builder(Arc::new(PromptSet::new()))
+            .with_rust_plugin(move |packs| {
+                let tool = Arc::clone(&tool);
+                packs.insert(PackInfo::new("tests/cap"), move |_: &PackId| {
+                    Ok(Arc::clone(&tool))
+                })
+            })
+            .build();
         let setup =
             RunSetup::new(self.recorder.clone(), broker, Unused).max_tool_calls_in_flight(self.cap);
-        let drive = drive_run(
-            run_of(sections, &self.cancel),
-            &setup,
-            self.tool.clone(),
-            self.run_id,
-            self.cancel.clone(),
-        );
-        let (result, ()) = tokio::time::timeout(PATIENCE, async { tokio::join!(drive, steer) })
-            .await
-            .expect("the run ends in time");
-        result
+        let harness = Harness::new(host, prompt_of(sections), setup);
+        let control = harness.control();
+        let (report, ()) = tokio::time::timeout(PATIENCE, async {
+            tokio::join!(harness.run(), steer(control))
+        })
+        .await
+        .expect("the run ends in time");
+        report.and_then(|r| r.result)
     }
 
     /// Whether the run has recorded a tool call whose `name` is `name`.
@@ -285,7 +274,7 @@ impl Rig {
 
 #[tokio::test]
 async fn the_cap_holds_extra_calls_until_one_lands() {
-    let rig = Rig::with_cap(2).await;
+    let rig = Rig::with_cap(2);
     let broker = answering(|last| {
         let answer = if last == "go" {
             parks(&["c1", "c2", "c3"])
@@ -296,7 +285,7 @@ async fn the_cap_holds_extra_calls_until_one_lands() {
     });
 
     let result = rig
-        .drive(&looping("Only", "go", "done"), broker, async {
+        .drive(&looping("Only", "go", "done"), broker, |_control| async {
             until("two calls start", || rig.tool.started().len() >= 2).await;
             settle().await;
             assert_eq!(
@@ -317,7 +306,7 @@ async fn the_cap_holds_extra_calls_until_one_lands() {
 
 #[tokio::test]
 async fn waiting_calls_start_oldest_first() {
-    let rig = Rig::with_cap(1).await;
+    let rig = Rig::with_cap(1);
     let tool = Arc::clone(&rig.tool);
     let broker = answering(move |last| match last {
         "a" => Box::pin(async { parks(&["a1", "a2", "a3"]) }),
@@ -337,7 +326,7 @@ async fn waiting_calls_start_oldest_first() {
     );
 
     let result = rig
-        .drive(&sections, broker, async {
+        .drive(&sections, broker, |_control| async {
             until("B's call is issued", || rig.recorded("b1")).await;
             settle().await;
             assert_eq!(rig.tool.started(), ["a1"], "the cap holds the rest");
@@ -355,7 +344,7 @@ async fn waiting_calls_start_oldest_first() {
 
 #[tokio::test]
 async fn a_call_withdrawn_in_the_step_that_issued_it_never_starts() {
-    let rig = Rig::with_cap(2).await;
+    let rig = Rig::with_cap(2);
     let child_answered = Arc::new(Notify::new());
     let broker = answering(move |last| {
         let child_answered = Arc::clone(&child_answered);
@@ -374,7 +363,7 @@ async fn a_call_withdrawn_in_the_step_that_issued_it_never_starts() {
     });
     let sections = format!("{MAIN_CANCELS}{}", looping("Child", "go", "child done"));
 
-    let result = rig.drive(&sections, broker, async {}).await;
+    let result = rig.drive(&sections, broker, |_control| async {}).await;
 
     assert_eq!(result, Ok("canceled".to_owned()));
     assert!(
@@ -390,7 +379,7 @@ async fn a_call_withdrawn_in_the_step_that_issued_it_never_starts() {
 
 #[tokio::test]
 async fn canceling_a_task_drops_its_waiting_and_running_calls() {
-    let rig = Rig::with_cap(1).await;
+    let rig = Rig::with_cap(1);
     let tool = Arc::clone(&rig.tool);
     let broker = answering(move |last| match last {
         "go" => Box::pin(async { parks(&["c1", "c2"]) }),
@@ -405,7 +394,7 @@ async fn canceling_a_task_drops_its_waiting_and_running_calls() {
     });
     let sections = format!("{MAIN_CANCELS}{}", looping("Child", "go", "child done"));
 
-    let result = rig.drive(&sections, broker, async {}).await;
+    let result = rig.drive(&sections, broker, |_control| async {}).await;
 
     assert_eq!(result, Ok("canceled".to_owned()));
     assert_eq!(rig.tool.started(), ["c1"], "the waiting call never started");
@@ -418,7 +407,7 @@ async fn canceling_a_task_drops_its_waiting_and_running_calls() {
 
 #[tokio::test]
 async fn a_cancel_drops_waiting_calls_without_starting_them() {
-    let rig = Rig::with_cap(1).await;
+    let rig = Rig::with_cap(1);
     let broker = answering(|last| {
         let answer = if last == "go" {
             parks(&["c1", "c2"])
@@ -428,11 +417,16 @@ async fn a_cancel_drops_waiting_calls_without_starting_them() {
         Box::pin(async move { answer })
     });
 
+    let tool = &rig.tool;
     let result = rig
-        .drive(&looping("Only", "go", "done"), broker, async {
-            until("one call starts", || !rig.tool.started().is_empty()).await;
-            rig.cancel.cancel();
-        })
+        .drive(
+            &looping("Only", "go", "done"),
+            broker,
+            |control| async move {
+                until("one call starts", || !tool.started().is_empty()).await;
+                control.cancel();
+            },
+        )
         .await;
 
     assert_canceled(&result);

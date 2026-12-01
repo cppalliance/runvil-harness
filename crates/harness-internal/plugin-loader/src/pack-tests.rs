@@ -10,8 +10,7 @@ use runvil_plugin::{ErrorCode, ErrorFact, PackRegistry};
 use serde_json::json;
 
 use crate::fakes::*;
-use crate::plugin::insert_plugin;
-use crate::resources::HostResources;
+use crate::plugin::{HostResources, insert_plugin};
 
 #[path = "pack-tests-render.rs"]
 mod render;
@@ -524,7 +523,7 @@ misuse_test!(
     |call| {
         // SAFETY: the loader's function accepts a NULL info and answers
         // misuse; the `ctx` is the open call's.
-        unsafe { crate::pack::add_tool(pack_args(call).ctx, ptr::null()) }
+        unsafe { crate::pack::add_tool::<RV_PACK_NEW>(pack_args(call).ctx, ptr::null()) }
     }
 );
 

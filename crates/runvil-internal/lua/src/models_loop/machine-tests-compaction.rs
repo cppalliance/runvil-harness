@@ -4,19 +4,17 @@
 //! retry appends, which its restore keeps. Each test edits the list from
 //! Rust where a compactor would edit it from Lua.
 
+use runvil_model_client::client::Role;
 use serde_json::json;
 
 use super::{
-    answered, arrived, batch, batched, called, chatting, from_operator, records, reply, settle,
-    show,
+    Input, answered, arrived, batch, batched, called, chatting, from_operator, records, reply,
+    settle, show,
 };
 use crate::compactors::OverflowReason;
 use crate::messages::MessageList;
-use crate::models_loop::machine::Input;
 use crate::models_loop::tests::round;
-use crate::protocol::{
-    ChatOutcome, ChatResult, MessageContent, MessageRecord, RecordRole, ToolCallRecord,
-};
+use crate::protocol::{ChatOutcome, ChatResult, MessageContent, MessageRecord, ToolCallRecord};
 use crate::tests::user;
 
 /// The precheck's and the provider's exhaustion, as the machine raises it.
@@ -186,13 +184,14 @@ fn a_return_that_breaks_a_rule_restores_the_snapshot_and_raises() {
     machine.step(overflow(OverflowReason::Precheck));
     list.clear();
     list.push(MessageRecord {
-        role: RecordRole::Assistant,
+        role: Role::Assistant,
         content: MessageContent::Text(String::new()),
         tool_calls: vec![ToolCallRecord {
             id: "c1".to_owned(),
             name: "echo".to_owned(),
             arguments: json!({}),
         }],
+        tool_call_id: None,
         meta: None,
     })
     .unwrap();

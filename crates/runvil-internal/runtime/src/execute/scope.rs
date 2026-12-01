@@ -7,19 +7,21 @@
 //! under.
 
 use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 
+use runvil_lua::{
+    DiscoveryTool, OfferMode, OfferedTool, RenderedTools, SectionVm, ToolBinding, ToolSet,
+    current_catalog_packs, current_dynamic_set, current_static_set, wire_name_of,
+};
+use runvil_model_client::client::ToolSchema;
+use runvil_model_client::detail;
 use runvil_types::emitter::Emitter;
 use runvil_types::event_lifecycle;
 use runvil_types::packs::PackId;
 use runvil_types::tools::{ToolCatalog, ToolId, ToolInfo};
-use serde_json::{Value, json};
+use serde_json::json;
 
 use crate::execute::PackToolSets;
-use crate::lua::{
-    DiscoveryTool, OfferMode, OfferedTool, RenderedTools, SectionVm, ToolBinding, ToolSet,
-    current_catalog_packs, current_dynamic_set, current_static_set, wire_name_of,
-};
-use crate::model::{ToolSchema, detail};
 use crate::{Result, error};
 
 /// The most Dynamic Set wire names the search tool's description lists.
@@ -27,14 +29,6 @@ const LISTED_NAMES: usize = 100;
 
 /// The longest `pattern` a search compiles, in characters.
 pub(super) const PATTERN_LIMIT: usize = 256;
-
-/// One Pack's tools for `set`.
-fn set_of(sets: &PackToolSets<ToolInfo>, set: OfferMode) -> &[ToolInfo] {
-    match set {
-        OfferMode::Static => &sets.static_set,
-        OfferMode::Dynamic => &sets.dynamic_set,
-    }
-}
 
 /// One Pack's tools for `set`, to change.
 fn set_mut(sets: &mut PackToolSets<ToolInfo>, set: OfferMode) -> &mut Vec<ToolInfo> {
@@ -199,8 +193,8 @@ pub(super) fn merge_tool_sets(
     let (static_tools, dynamic_tools) = (&offers.static_tools, &offers.dynamic_tools);
     let mut static_set = lay_out(static_tools, OfferMode::Static, &mut rendered, catalog);
     let mut dynamic_set = lay_out(dynamic_tools, OfferMode::Dynamic, &mut rendered, catalog);
-    drop_shadowed(&mut static_set);
-    drop_shadowed(&mut dynamic_set);
+    drop_shadowed(&mut static_set, static_tools);
+    drop_shadowed(&mut dynamic_set, dynamic_tools);
     dynamic_set.retain(|tool| {
         !static_set
             .iter()
@@ -232,10 +226,14 @@ fn check_render(
     answered: Vec<PackToolSets<ToolInfo>>,
     catalog: &ToolCatalog,
 ) -> Result<Vec<PackToolSets<ToolInfo>>> {
-    let names = |all: &[PackToolSets<ToolInfo>]| -> Vec<String> {
-        all.iter().map(|sets| sets.pack.to_string()).collect()
-    };
-    if names(asked) != names(&answered) {
+    if asked
+        .iter()
+        .map(|sets| &sets.pack)
+        .ne(answered.iter().map(|sets| &sets.pack))
+    {
+        let names = |all: &[PackToolSets<ToolInfo>]| -> Vec<String> {
+            all.iter().map(|sets| sets.pack.to_string()).collect()
+        };
         return Err(error::make_tool_sets_error(format!(
             "the render answered the Packs [{}] where the section offered the Packs [{}]; a \
              render answers each offered Pack once, in offer order",
@@ -249,7 +247,11 @@ fn check_render(
         .map(|(mut sets, offered)| {
             for set in [OfferMode::Static, OfferMode::Dynamic] {
                 let tools = std::mem::take(set_mut(&mut sets, set));
-                let kept = check_set(&sets.pack, set, set_of(offered, set), tools, catalog)?;
+                let offered_set = match set {
+                    OfferMode::Static => &offered.static_set,
+                    OfferMode::Dynamic => &offered.dynamic_set,
+                };
+                let kept = check_set(&sets.pack, set, offered_set, tools, catalog)?;
                 *set_mut(&mut sets, set) = kept;
             }
             Ok(sets)
@@ -323,7 +325,7 @@ fn lay_out(
     rendered: &mut [PackToolSets<ToolInfo>],
     catalog: &ToolCatalog,
 ) -> Vec<Laid> {
-    let mut laid = Vec::new();
+    let mut laid = Vec::with_capacity(offers.len());
     for offer in offers {
         match offer {
             OfferedTool::Adhoc(binding) => laid.push(Laid {
@@ -390,14 +392,42 @@ fn discovery_tools(dynamic_set: &[Laid]) -> Result<Vec<Laid>> {
                          for one tool's description and input schema, pattern for a regex \
                          search of their names, or neither to list them all ({listed})"
                     ),
-                    search_parameters(),
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "toolName": {
+                                "type": "string",
+                                "description": "A dynamic tool's name, for its description and input schema."
+                            },
+                            "pattern": {
+                                "type": "string",
+                                "description": format!(
+                                    "A regex of at most {PATTERN_LIMIT} characters matched against dynamic tool \
+                                     names; (?i) makes it case-insensitive."
+                                )
+                            }
+                        }
+                    }),
                 ),
                 DiscoveryTool::Call => (
                     format!(
                         "Calls a dynamic tool: pass its name from {search} as toolName and its \
                          arguments as arguments."
                     ),
-                    call_parameters(),
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "toolName": {
+                                "type": "string",
+                                "description": format!("The dynamic tool's name, from {search}.")
+                            },
+                            "arguments": {
+                                "type": "object",
+                                "description": "The tool's arguments, as its input schema describes them."
+                            }
+                        },
+                        "required": ["toolName"]
+                    }),
                 ),
             };
             let id = ToolId::parse(tool.id())
@@ -411,54 +441,15 @@ fn discovery_tools(dynamic_set: &[Laid]) -> Result<Vec<Laid>> {
         .collect()
 }
 
-/// The search tool's parameters, both optional.
-fn search_parameters() -> Value {
-    json!({
-        "type": "object",
-        "properties": {
-            "toolName": {
-                "type": "string",
-                "description": "A dynamic tool's name, for its description and input schema."
-            },
-            "pattern": {
-                "type": "string",
-                "description": format!(
-                    "A regex of at most {PATTERN_LIMIT} characters matched against dynamic tool \
-                     names; (?i) makes it case-insensitive."
-                )
-            }
-        }
-    })
-}
-
-/// The call tool's parameters: the target's name, and its arguments.
-fn call_parameters() -> Value {
-    let search = DiscoveryTool::Search.wire_name();
-    json!({
-        "type": "object",
-        "properties": {
-            "toolName": {
-                "type": "string",
-                "description": format!("The dynamic tool's name, from {search}.")
-            },
-            "arguments": {
-                "type": "object",
-                "description": "The tool's arguments, as its input schema describes them."
-            }
-        },
-        "required": ["toolName"]
-    })
-}
-
-/// Drops each Pack tool of `set` whose wire name an adhoc tool of `set`
+/// Drops each Pack tool of `set` whose wire name an adhoc tool in `offers`
 /// takes.
-fn drop_shadowed(set: &mut Vec<Laid>) {
-    let adhoc: Vec<String> = set
-        .iter()
-        .filter(|tool| tool.adhoc)
-        .map(|tool| tool.binding.alias().to_owned())
-        .collect();
-    set.retain(|tool| tool.adhoc || !adhoc.iter().any(|name| name == tool.binding.alias()));
+fn drop_shadowed(set: &mut Vec<Laid>, offers: &[OfferedTool]) {
+    set.retain(|tool| {
+        tool.adhoc
+            || !offers.iter().any(|offer| {
+                matches!(offer, OfferedTool::Adhoc(adhoc) if adhoc.alias() == tool.binding.alias())
+            })
+    });
 }
 
 /// Refuses the first wire name a later tool takes again, across the
@@ -472,15 +463,20 @@ fn refuse_clash(static_set: &[Laid], dynamic_set: &[Laid]) -> Result<()> {
     for (tool, set) in sited {
         let wire_name = tool.binding.alias();
         let id = tool.binding.id();
-        if let Some(&(first_id, first_set)) = taken.get(wire_name) {
-            return Err(error::make_tool_sets_error(format!(
-                "the tools {} and {} share the wire name {wire_name:?}, and a wire name names \
-                 one tool across a section's Static Set and Dynamic Set; offer only one of them",
-                error::tool_in_set(first_id, first_set),
-                error::tool_in_set(id, set)
-            )));
+        match taken.entry(wire_name) {
+            Entry::Occupied(first) => {
+                let &(first_id, first_set) = first.get();
+                return Err(error::make_tool_sets_error(format!(
+                    "the tools {} and {} share the wire name {wire_name:?}, and a wire name names \
+                     one tool across a section's Static Set and Dynamic Set; offer only one of them",
+                    error::tool_in_set(first_id, first_set),
+                    error::tool_in_set(id, set)
+                )));
+            }
+            Entry::Vacant(slot) => {
+                slot.insert((id, set));
+            }
         }
-        taken.insert(wire_name, (id, set));
     }
     Ok(())
 }

@@ -458,7 +458,7 @@ impl VfsAccess for MemoryAccess {
 
     fn copy(&mut self, from: &VfsPath, to: &VfsPath) -> Result<(), VfsError> {
         let mut tree = self.tree();
-        if !tree.files.contains_key(from.as_str()) {
+        let Some(bytes) = tree.files.get(from.as_str()) else {
             if tree.dirs.contains(from.as_str()) {
                 return Err(VfsError::IsADirectory {
                     path: from.to_string(),
@@ -467,15 +467,14 @@ impl VfsAccess for MemoryAccess {
             return Err(VfsError::NotFound {
                 path: from.to_string(),
             });
-        }
-        tree.check_file_destination(to.as_str())?;
+        };
         if from == to {
-            return Ok(());
+            return tree.check_file_destination(to.as_str());
         }
+        let bytes = bytes.clone();
+        tree.check_file_destination(to.as_str())?;
         tree.create_ancestors(to.as_str());
-        if let Some(bytes) = tree.files.get(from.as_str()).cloned() {
-            tree.files.insert(to.to_string(), bytes);
-        }
+        tree.files.insert(to.to_string(), bytes);
         Ok(())
     }
 }

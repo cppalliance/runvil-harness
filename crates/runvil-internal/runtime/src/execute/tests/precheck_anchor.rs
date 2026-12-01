@@ -12,7 +12,7 @@ use runvil_types::metrics::{CallMetrics, Usage};
 
 use super::models_loop::{loop_models, loop_scenario};
 use super::*;
-use crate::model::{ModelBinding, ModelInvocation};
+use runvil_model_client::model::{ModelBinding, ModelInvocation};
 
 #[path = "precheck_anchor-resend.rs"]
 mod resend;

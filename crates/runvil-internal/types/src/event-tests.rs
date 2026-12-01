@@ -428,3 +428,26 @@ fn every_event_exposes_its_coordinates() {
 fn an_event_is_send_and_sync() {
     assert_send_sync::<Event>();
 }
+
+#[test]
+fn every_constant_builds_the_variant_it_is_named_for() {
+    let provenance = Provenance::new("0".parse().expect("a task id parses"), 0);
+    for (variant, build) in lifecycle::ALL {
+        let event = build("S".to_owned(), provenance.clone());
+        let json = serde_json::to_value(&event).expect("an event serializes");
+        let mut expected = String::new();
+        for (index, ch) in variant.chars().enumerate() {
+            if ch.is_ascii_uppercase() {
+                if index > 0 {
+                    expected.push('_');
+                }
+                expected.push(ch.to_ascii_lowercase());
+            } else {
+                expected.push(ch);
+            }
+        }
+        assert_eq!(json["kind"], expected, "{variant} builds its own kind");
+        assert_eq!(event.section(), "S");
+        assert_eq!(event.provenance(), &provenance);
+    }
+}

@@ -12,7 +12,7 @@ use crate::{Prompt, Section};
 
 /// The name of the one argument a prompt with no `args:` key declares,
 /// and the field a string given as a chain's arguments goes under.
-pub const TEXT_FIELD: &str = crate::contract::TEXT_FIELD;
+pub const TEXT_FIELD: &str = crate::args::TEXT_FIELD;
 
 /// Reads `text`, the arguments a caller passes a run of `prompt`, against
 /// the prompt's `args` declaration, and returns the object the run holds:
@@ -26,7 +26,7 @@ pub const TEXT_FIELD: &str = crate::contract::TEXT_FIELD;
 /// `enum`, or `undeclared`, and for the last four its `Name` fact is the
 /// path of the refused argument.
 pub fn accept_args(prompt: &Prompt, text: &str) -> Result<serde_json::Value, Error> {
-    crate::contract::accept_args(prompt.frontmatter().args(), text)
+    crate::args::accept(prompt.frontmatter().args(), text)
 }
 
 /// Checks `args`, the arguments a chain passes when it executes `prompt`,
@@ -43,7 +43,7 @@ pub fn accept_args_value(
     prompt: &Prompt,
     args: serde_json::Value,
 ) -> Result<serde_json::Value, Error> {
-    crate::contract::accept_args_value(prompt.frontmatter().args(), args)
+    crate::args::accept_value(prompt.frontmatter().args(), args)
 }
 
 /// Gives a parse failure the Engine raises about a parsed prompt the

@@ -182,26 +182,17 @@ fn canceled(cancel: &OnceLock<CancelHandle>) -> bool {
     cancel.get().is_some_and(CancelHandle::is_canceled)
 }
 
-/// The cancellation poll of the instruction hook.
-fn poll(cancel: &OnceLock<CancelHandle>) -> mlua::Result<()> {
-    // Cooperative cancellation: abort a long-running Lua block promptly
-    // when the run's CancelHandle is signaled (mapped to
-    // a `Canceled` failure at the VM's failure boundary).
-    if canceled(cancel) {
-        return Err(mlua::Error::RuntimeError(
-            "lua execution canceled".to_string(),
-        ));
-    }
-    Ok(())
-}
-
 /// Builds the every-Nth-instruction hook body shared by the main state and
 /// every block coroutine: the cancellation poll.
 fn cancel_poll(
     cancel: Arc<OnceLock<CancelHandle>>,
 ) -> impl Fn(&Lua, &mlua::debug::Debug<'_>) -> mlua::Result<VmState> {
     move |_lua, _debug| {
-        poll(&cancel)?;
+        if canceled(&cancel) {
+            return Err(mlua::Error::RuntimeError(
+                "lua execution canceled".to_string(),
+            ));
+        }
         Ok(VmState::Continue)
     }
 }

@@ -35,9 +35,9 @@ impl VfsPath {
         VfsPathBuf(self.as_str().into())
     }
 
-    /// Returns a cloned handle to the underlying canonical string.
-    pub(crate) fn as_arc(&self) -> Arc<str> {
-        Arc::clone(&self.text)
+    /// Returns a reference to the underlying canonical string allocation.
+    pub(crate) fn arc(&self) -> &Arc<str> {
+        &self.text
     }
 
     /// Returns the namespace root.

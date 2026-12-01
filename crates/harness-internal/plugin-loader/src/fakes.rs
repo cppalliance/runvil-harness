@@ -34,9 +34,7 @@ pub(crate) use runvil_plugin_sys::{
 };
 use serde_json::Value;
 
-use crate::host::{self, HOST};
-use crate::plugin::{Plugin, insert_plugin};
-use crate::resources::HostResources;
+use crate::plugin::{self, HOST, HostResources, Plugin, insert_plugin};
 
 /// A status no verb returns, for a fake that fails with its own code.
 pub(crate) const ODD_STATUS: RvStatus = 77;
@@ -720,13 +718,13 @@ pub(crate) fn describe_with(ctx: *mut c_void, name: &str, version: &str) -> RvSt
     let info = info(rv_str(name), rv_str(version));
     // SAFETY: `info` is live, and the function reads through `ctx` only
     // when it is the `ctx` of the load open on this thread.
-    unsafe { host::describe_plugin(ctx, &raw const info) }
+    unsafe { plugin::describe_plugin(ctx, &raw const info) }
 }
 
 /// Calls the loader's `refuse` with `ctx`, as `describe_with` does.
 pub(crate) fn refuse_with(ctx: *mut c_void, reason: &str) -> RvStatus {
     // SAFETY: as in `describe_with`.
-    unsafe { host::refuse(ctx, rv_str(reason)) }
+    unsafe { crate::session::refuse::<RV_PLUGIN_LOAD>(ctx, rv_str(reason)) }
 }
 
 /// A well-formed `RvPackInfo`.

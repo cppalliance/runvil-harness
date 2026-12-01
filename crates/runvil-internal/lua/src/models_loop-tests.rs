@@ -12,16 +12,20 @@ use runvil_types::metrics::ToolCallEvent;
 use runvil_types::tools::ToolId;
 use serde_json::json;
 
-use super::machine::{Input, Phase, Then};
-use super::{LOOP_RUNNING, act, engine_type_name, envelope_failure, loop_begin, read_input};
+use super::{
+    LOOP_RUNNING, Machine, Phase, Then, act, engine_type_name, envelope_failure, loop_begin,
+};
 use crate::compactors::OverflowReason;
-use crate::error_value::{ErrorKind, error_kind, error_table, raised_from};
+use crate::error_value::{ErrorKind, error_kind, error_table, retained_error};
 use crate::hardening::CancelHook;
 use crate::messages::MessageList;
 use crate::models::LuaModelHandle;
 use crate::protocol::{AdhocToolOutcome, Answer, ChatOutcome, ChatResult, Request, YieldParse};
 use crate::test_support::answer_envelope;
 use crate::tests::refused;
+
+#[path = "models_loop/machine-tests.rs"]
+mod machine;
 
 /// A requested call named `echo`, its arguments naming its id.
 pub(super) fn echo_call(id: &str) -> ToolCallEvent {
@@ -281,7 +285,7 @@ fn envelope_failure_keeps_an_error_table_and_wraps_anything_else() {
     assert_eq!(kept.to_pointer(), table.to_pointer());
     let boom = Value::String(lua.create_string("boom").unwrap());
     let wrapped = envelope_failure(&lua, boom).unwrap();
-    let raised = raised_from(&lua, &wrapped)
+    let raised = retained_error(&lua, &wrapped)
         .unwrap()
         .expect("an error table");
     assert_eq!(
@@ -300,21 +304,26 @@ fn a_chat_answer_resumes_as_a_chat_result_userdata_the_step_takes_whole() {
         finish_reason: Some("tool_calls".to_owned()),
         ..round()
     };
-    let (envelope, retained) =
-        answer_envelope(&lua, Ok(Answer::Chat(Box::new(served.clone())))).unwrap();
+    let (envelope, retained) = answer_envelope(&lua, Ok(Answer::Chat(Box::new(served)))).unwrap();
     assert!(retained.is_none());
     let values = envelope.into_vec();
     let Some(Value::UserData(resumed)) = values.get(1).cloned() else {
         panic!("the chat answer resumes as a userdata, got {values:?}");
     };
     assert!(resumed.is::<ChatResult>());
-    let hook = CancelHook::default();
     let values = MultiValue::from_vec(values);
-    let input = read_input(&lua, &Phase::Chatting(None), values, &hook).unwrap();
-    let Input::Answered(Ok(taken)) = input else {
-        panic!("the step reads the chat answer, got {input:?}");
-    };
-    assert_eq!(*taken, served);
+    let (mut machine, _) = Machine::begin(
+        2,
+        MessageList::default(),
+        Value::Nil,
+        None,
+        Value::Nil,
+        false,
+        CancelHook::default(),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let then = machine.step_values(&lua, values).unwrap();
+    assert!(matches!(then, Then::ToolCalls { .. }));
     assert!(
         resumed.borrow::<ChatResult>().is_err(),
         "the step takes the result out of the userdata"
@@ -324,18 +333,41 @@ fn a_chat_answer_resumes_as_a_chat_result_userdata_the_step_takes_whole() {
 #[test]
 fn an_arrivals_answer_reads_as_its_messages_in_a_round_and_in_the_final_check() {
     let lua = Lua::new();
-    let hook = CancelHook::default();
-    for phase in [Phase::Chatting(None), Phase::Checking] {
+    for checking in [false, true] {
         let texts = vec!["first".to_owned(), "second".to_owned()];
-        let (envelope, _) = answer_envelope(&lua, Ok(Answer::Arrivals(texts.clone()))).unwrap();
-        let input = read_input(&lua, &phase, envelope, &hook).unwrap();
-        let Input::Arrived(read) = input else {
-            panic!("the step reads the messages in {phase:?}, got {input:?}");
-        };
-        assert_eq!(read, texts);
+        let (envelope, _) = answer_envelope(&lua, Ok(Answer::Arrivals(texts))).unwrap();
+        let list = MessageList::default();
+        let (mut machine, _) = Machine::begin(
+            2,
+            list.clone(),
+            Value::Nil,
+            None,
+            Value::Nil,
+            false,
+            CancelHook::default(),
+            Arc::new(AtomicBool::new(false)),
+        );
+        if checking {
+            machine.phase = Phase::Checking;
+        }
+        let then = machine.step_values(&lua, envelope).unwrap();
+        assert!(matches!(then, Then::Chat { .. }));
+        assert_eq!(list.to_records().len(), 2);
     }
     let (failed, _) = answer_envelope(&lua, Err(Error::canceled())).unwrap();
-    let refusal = read_input(&lua, &Phase::Checking, failed, &hook)
+    let (mut machine, _) = Machine::begin(
+        2,
+        MessageList::default(),
+        Value::Nil,
+        None,
+        Value::Nil,
+        false,
+        CancelHook::default(),
+        Arc::new(AtomicBool::new(false)),
+    );
+    machine.phase = Phase::Checking;
+    let refusal = machine
+        .step_values(&lua, failed)
         .expect_err("a failed answer to the final check holds no messages");
     assert!(
         refusal.to_string().contains("the loop's inbox read failed"),

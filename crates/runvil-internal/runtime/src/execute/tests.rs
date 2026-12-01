@@ -4,20 +4,19 @@ use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use runvil_lua::LuaProgram;
+use runvil_lua::{LuaProgram, SectionVm, current_static_set};
 use runvil_model_client::client::Role;
+use runvil_model_client::model::ModelSet;
+use runvil_prompt::Prompt;
 use runvil_types::error::ErrorCode;
 use runvil_types::tools::{ToolId, ToolOutput, make_tool_error};
 use runvil_types::untrusted::GuardNonce;
-use runvil_vfs::{Access, VfsError};
+use runvil_vfs::{Access, VfsError, VfsOp, VfsOutcome};
 use serde_json::{Value, json};
 
 use self::fixtures::untrusted_echo_tool;
-use super::turn::advance_turn;
+use super::scheduler::chat::advance_turn;
 use super::*;
-use crate::lua::{SectionVm, current_static_set};
-use crate::model::ModelSet;
-use crate::prompt::Prompt;
 use crate::test_support::recording::{Observation, Observer, detail, null_emitter};
 use crate::test_support::scenario::{Scenario, Trace};
 use crate::test_support::scripted_chat::{
@@ -29,6 +28,8 @@ use crate::test_support::{FnTool, at_line, authored, placed, refused};
 mod context;
 mod fixtures;
 mod gateway;
+mod lua_vm;
+mod model_roles;
 
 /// A tool whose calls the scenario holds, so the test can prove the
 /// tool-call loop honors cancellation mid-call rather than waiting the call
@@ -52,10 +53,6 @@ fn run_with_a_pre_canceled_handle_fails_as_canceled() {
     use runvil_prompt::test_support::prompt;
     use runvil_types::cancel::CancelHandle;
 
-    // The explicit-cancel wiring of the public entry point: a handle passed
-    // through `RunParams::with_cancel` is installed around the whole run body, so
-    // the section's Lua instruction hook observes it and the run ends
-    // canceled.
     let source = prompt("", &[("Loop", "local n = 0\nwhile true do n = n + 1 end")]);
     let handle = CancelHandle::new();
     handle.cancel();
@@ -69,12 +66,7 @@ fn run_with_a_pre_canceled_handle_fails_as_canceled() {
     );
 }
 
-// --- Guard-wrapping of untrusted tool results in the loop ---
-
 /// The content of the first `tool`-role message in the last recorded round.
-///
-/// The second round the loop sends includes the dispatched tool's result;
-/// this pulls that result string back out so a test can assert on it.
 fn last_tool_turn_content(bodies: &[ScriptedCall]) -> String {
     let last = bodies.last().expect("the loop must send a second request");
     last.messages_json()
@@ -112,11 +104,6 @@ fn tool_turn_nonces(bodies: &[ScriptedCall]) -> Vec<String> {
 fn untrusted_nonce_differs_across_runs_under_different_seeds() {
     use runvil_prompt::test_support::PromptSource;
 
-    // The nonce is the run seed's: two runs of the same prompt under
-    // different caller-drawn seeds wrap the same untrusted tool result under
-    // different nonces, so an envelope's tag stays unguessable from one run
-    // to the next as long as the caller draws each seed afresh. (Under one
-    // seed the two runs agree byte for byte, which `run_inputs` pins.)
     let source = PromptSource::new()
         .front("uses: [tools]")
         .section(
@@ -146,8 +133,6 @@ fn untrusted_nonce_differs_across_runs_under_different_seeds() {
         "each run must mint its own nonce",
     );
 }
-
-// --- Progress reporting ---
 
 /// The two-section fixture the fall-through test uses: the first section
 /// falls through, the second returns from Lua.

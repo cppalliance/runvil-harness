@@ -19,15 +19,15 @@ use self::recording::{Observation, Recorder, boundary, null_emitter};
 use super::*;
 use runvil_types::error::ErrorCode;
 
-use crate::chunk_line::{ENGINE_CHUNK_OPENING, without_engine_position};
 use crate::error::{Error, Result};
 use crate::hardening::install_cancel_hook;
+use crate::program::{ENGINE_CHUNK_OPENING, without_engine_position};
 use crate::section::resolve_section_target;
 use crate::test_vm::{
     BuiltVm, LuaOutcome, ScopedAccess, TEST_SECTION, TestVm, block, fresh_access, returned_text,
     run_chunk, test_nonce,
 };
-use crate::var::{guarded_var, var_snapshot_table, var_to_json};
+use crate::var::{guarded_var, var_to_json};
 use crate::walk_budget::DEFAULT_LUA_MEMORY_BYTES;
 
 #[path = "tests-recording.rs"]
@@ -210,39 +210,38 @@ fn fixture_set(tools: &[(&str, &str)]) -> ToolSet {
 
 /// A text record under `role`, with no tool calls.
 #[track_caller]
-pub(crate) fn text(role: RecordRole, content: &str) -> MessageRecord {
+pub(crate) fn text(role: runvil_model_client::client::Role, content: &str) -> MessageRecord {
     MessageRecord {
         role,
         content: MessageContent::Text(content.to_owned()),
         tool_calls: Vec::new(),
+        tool_call_id: None,
         meta: None,
     }
 }
 
 #[track_caller]
 pub(crate) fn system(content: &str) -> MessageRecord {
-    text(RecordRole::System, content)
+    text(runvil_model_client::client::Role::System, content)
 }
 
 #[track_caller]
 pub(crate) fn user(content: &str) -> MessageRecord {
-    text(RecordRole::User, content)
+    text(runvil_model_client::client::Role::User, content)
 }
 
 #[track_caller]
 pub(crate) fn assistant(content: &str) -> MessageRecord {
-    text(RecordRole::Assistant, content)
+    text(runvil_model_client::client::Role::Assistant, content)
 }
 
 /// A tool result answering the call `id`, holding the text `content`.
 #[track_caller]
 pub(crate) fn tool_result(id: &str, content: &str) -> MessageRecord {
-    text(
-        RecordRole::Tool {
-            tool_call_id: id.to_owned(),
-        },
-        content,
-    )
+    MessageRecord {
+        tool_call_id: Some(id.to_owned()),
+        ..text(runvil_model_client::client::Role::Tool, content)
+    }
 }
 
 /// The 1-based number of the first line where two texts differ. When one is

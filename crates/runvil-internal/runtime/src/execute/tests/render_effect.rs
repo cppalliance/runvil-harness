@@ -14,10 +14,10 @@ use super::fixtures::{echo_tool, scoped_tool};
 use super::models_loop::{loop_model_name, loop_scenario};
 use super::*;
 use crate::execute::run::{AnswerRecord, EffectRecord, PackToolSets};
-use crate::model::ToolSchema;
 use crate::test_support::drive;
 use crate::test_support::rig::Rig;
 use crate::test_support::scenario::{chat_answer, text_of};
+use runvil_model_client::client::ToolSchema;
 
 /// The one section body that offers `echo`, loops once over one user
 /// message, and returns the reply.
@@ -300,20 +300,20 @@ fn a_recorded_render_answer_fed_to_a_fresh_run_sends_the_same_chat_tools() {
     });
     let names: Vec<&str> = first_tools.iter().map(ToolSchema::name).collect();
     assert_eq!(names, ["shout", "tools_extra"]);
-    let answer = first
+    let AnswerRecord::Render(rendered) = first
         .iter()
         .find_map(|(effect, answer)| {
             matches!(effect, EffectRecord::Render { .. }).then_some(answer)
         })
-        .expect("the run renders");
-    let line = serde_json::to_value(answer)
-        .expect("an answer record converts")
-        .to_string();
-    let AnswerRecord::Render(replayed) =
-        serde_json::from_str::<AnswerRecord>(&line).expect("a logged answer record reads back")
+        .expect("the run renders")
     else {
-        panic!("a render's answer records as a render: {line}");
+        panic!("a render's answer records as a render");
     };
+    let line = EffectAnswer::Render(rendered.clone()).record().to_string();
+    let mut parsed: serde_json::Value =
+        serde_json::from_str(&line).expect("a logged answer record reads back");
+    let replayed: Vec<PackToolSets<ToolInfo>> =
+        serde_json::from_value(parsed["Render"].take()).expect("a logged render deserializes");
     let (second, second_tools) = rendered_run(move |_| replayed.clone());
     assert_eq!(
         serde_json::to_string(&second_tools).expect("schemas serialize"),

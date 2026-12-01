@@ -1,55 +1,19 @@
 //! The inboxes, the delivery rules, and the arms that read and fill them:
 //! `receive`, `send`, `reply`, `arrivals`, and the inbox check before a
-//! `chat` round. An inbox is a queue of text messages, oldest first. The main
-//! chain and each task have one, keyed by task id, and a `call` child reads
-//! its caller's, since it runs inside its caller's task. The main chain is
-//! the root walk, task `0`.
-//!
-//! Only `Run::deliver` fills the main chain's inbox. It queues a message
-//! between steps and returns the events the answers resumed since the last
-//! step produced, then the `InboxMessage` event that reports the message,
-//! stamped with the main chain's next provenance, so a record that keeps
-//! them in that order keeps every task's stamps in order. The next step
-//! applies the message before any chain runs, so the answers the caller
-//! resumed before that step are applied first. Only a task's owner fills
-//! the task's inbox, through `tasks.send`, whose step reports the message
-//! under the task's provenance; a message sent to a task still waiting for
-//! admission is reported right after the task's `TaskStarted`, and a send
-//! to a task that has ended drops it.
-//!
-//! A message applies by the delivery rules, and reaches no other chain: a
-//! chain waiting in `tasks.receive()` resumes with it; a chain whose
-//! `models.loop` round has no answer yet has that round withdrawn and
-//! resumes with the message, which the loop appends before it sends again;
-//! and otherwise it waits in the inbox, which a running tool batch leaves
-//! it in. The loop's next `chat` request takes every queued message
-//! before its round goes out, and the loop reads the inbox once more
-//! before it returns, unless its round cap is spent.
-//!
-//! A `tasks.reply` publishes the task's latest result for its owner, then
-//! reads the inbox as `tasks.receive()` does, and a task that parks there
-//! is idle until its owner's next message runs it again.
-//!
-//! A chain that finds its inbox empty parks on it, reports `InboxWaiting`,
-//! and gives back its admission slots as a task wait does, and the wake
-//! that delivers a message requeues it for them the same way. A message
-//! stays queued until a chain reads it, its task stops being live, which
-//! drops the task's inbox, or the run ends, and `Step::Done` hands back
-//! the main chain's unread messages, oldest first, the ones a woken reader
-//! never resumed with included: the teardown puts those back first.
+//! `chat` round.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::LazyLock;
 
+use runvil_lua::{Answer, MessageList};
+use runvil_model_client::model::ModelBinding;
 use runvil_types::event::Event;
 use runvil_types::ids::{ChainId, TaskId};
 
-use crate::lua::{Answer, MessageList};
-use crate::model::ModelBinding;
 use crate::{Result, error};
 
 use super::admission::ChainTree;
-use super::chain_record::Parked;
+use super::chain::Parked;
 use super::tasks::TaskBacking;
 use super::{ChainIndex, Scheduler};
 
@@ -64,8 +28,7 @@ pub(super) fn main_task() -> &'static TaskId {
 /// queued since the last step.
 #[derive(Debug, Default)]
 pub(super) struct Inboxes {
-    /// Each task's unread messages, oldest first. An inbox no message has
-    /// entered has no entry, and neither has a task that is no longer live.
+    /// Each task's unread messages, oldest first.
     queues: BTreeMap<TaskId, VecDeque<String>>,
     /// The main chain's messages `Run::deliver` queued since the last
     /// step, oldest first, for the next step to apply.
@@ -74,8 +37,12 @@ pub(super) struct Inboxes {
 
 impl Inboxes {
     /// Queues `text` last in `task`'s inbox.
-    fn push(&mut self, task: &TaskId, text: String) {
-        self.queues.entry(task.clone()).or_default().push_back(text);
+    pub(super) fn push(&mut self, task: &TaskId, text: String) {
+        if let Some(queue) = self.queues.get_mut(task) {
+            queue.push_back(text);
+        } else {
+            self.queues.insert(task.clone(), VecDeque::from([text]));
+        }
     }
 
     /// Puts `texts` back first in `task`'s inbox, in order: the messages a
@@ -84,14 +51,17 @@ impl Inboxes {
         if texts.is_empty() {
             return;
         }
-        let queue = self.queues.entry(task.clone()).or_default();
-        for text in texts.into_iter().rev() {
-            queue.push_front(text);
+        if let Some(queue) = self.queues.get_mut(task) {
+            for text in texts.into_iter().rev() {
+                queue.push_front(text);
+            }
+        } else {
+            self.queues.insert(task.clone(), VecDeque::from(texts));
         }
     }
 
     /// Takes the oldest message in `task`'s inbox.
-    fn pop(&mut self, task: &TaskId) -> Option<String> {
+    pub(super) fn pop(&mut self, task: &TaskId) -> Option<String> {
         self.queues.get_mut(task)?.pop_front()
     }
 
@@ -105,7 +75,7 @@ impl Inboxes {
     }
 
     /// Takes every message in `task`'s inbox, oldest first.
-    fn take_all(&mut self, task: &TaskId) -> Vec<String> {
+    pub(super) fn take_all(&mut self, task: &TaskId) -> Vec<String> {
         self.queues.remove(task).map(Vec::from).unwrap_or_default()
     }
 
@@ -115,8 +85,7 @@ impl Inboxes {
         self.queues.remove(task);
     }
 
-    /// Takes the main chain's unread messages, oldest first, for `Done`:
-    /// what is left in its inbox.
+    /// Takes the main chain's unread messages, oldest first, for `Done`.
     pub(super) fn take_unread(&mut self) -> Vec<String> {
         self.take_all(main_task())
     }
@@ -124,12 +93,7 @@ impl Inboxes {
 
 impl Scheduler {
     /// Queues `text` for the main chain's inbox, for the next step to
-    /// apply, and returns the events to record before that step, in
-    /// order: those the answers resumed since the last step produced, then
-    /// the `InboxMessage` event that reports the message. That event takes
-    /// the main chain's next provenance and reports under the section the
-    /// main chain is in, or the prompt's name while no main chain is
-    /// live, before the run starts and after it ends.
+    /// apply, and returns the events to record before that step.
     pub(crate) fn deliver_message(&mut self, text: String) -> Vec<Event> {
         let section = self
             .chains
@@ -139,9 +103,6 @@ impl Scheduler {
                 |leaf| self.chains[leaf].section_name(),
             )
             .to_owned();
-        // The buffered events were stamped before the message, so they
-        // drain first; the message's event is returned, never pushed, so
-        // the caller records it before the step that applies the message.
         let mut events = self.ctx.take_events();
         events.push(Event::InboxMessage {
             section,
@@ -154,10 +115,6 @@ impl Scheduler {
 
     /// Applies the main chain's messages `Run::deliver` queued since the
     /// last step, oldest first, each by the delivery rules.
-    ///
-    /// # Errors
-    /// Returns the first failed wake's `Internal` failure, once every
-    /// message is applied.
     pub(super) fn apply_deliveries(&mut self) -> Result<()> {
         if self.inboxes.delivered.is_empty() {
             return Ok(());
@@ -171,20 +128,7 @@ impl Scheduler {
         applied
     }
 
-    /// Applies one message to `task`'s inbox by the delivery rules: a chain
-    /// of the task waiting in `tasks.receive()` resumes with it, and so
-    /// does one waiting in `tasks.reply`, whose idle task runs again; a
-    /// chain of the task whose `models.loop` round has no answer yet has
-    /// that round withdrawn and resumes with the message, for the loop to
-    /// append before it sends again; and otherwise the message waits in the
-    /// inbox. A chain waits only on an empty inbox, so the message a reader
-    /// takes is the oldest. A step applies its answers before its
-    /// messages, so a round whose answer arrived is not withdrawn, and a
-    /// running tool batch is never withdrawn.
-    ///
-    /// # Errors
-    /// Returns an `Internal` failure when the chain the message resumes
-    /// has no suspended block to take it.
+    /// Applies one message to `task`'s inbox by the delivery rules.
     fn deliver_to(&mut self, task: &TaskId, text: String) -> Result<()> {
         if let Some(reader) = self.chains.inbox_reader(task) {
             self.chains[reader].end_inbox_wait();
@@ -209,10 +153,7 @@ impl Scheduler {
         self.answer_inline(chain, Ok(Answer::Arrivals(vec![text])))
     }
 
-    /// Dispatches a `receive` request: the oldest message in the inbox of
-    /// the chain's task answers it at once. With the inbox empty, the
-    /// chain parks on it until a message arrives, reports `InboxWaiting`,
-    /// and gives back its admission slots as a task wait does.
+    /// Dispatches a `receive` request.
     pub(super) fn dispatch_receive(&mut self, id: ChainIndex) -> Result<()> {
         if let Some(text) = self.inboxes.pop(&self.chains[id].task) {
             return self.answer_inline(id, Ok(Answer::Receive(text)));
@@ -221,18 +162,7 @@ impl Scheduler {
         Ok(())
     }
 
-    /// Dispatches a `reply` request: `text` becomes the latest result of
-    /// the task the chain runs inside, a `call` child's caller's task
-    /// included, and an owner waiting on the task takes it at once. Then
-    /// the oldest message in the task's inbox answers the reply at once, or,
-    /// with the inbox empty, the task idles: the chain parks on the inbox as
-    /// a `receive` does, and a reply past the run's idle cap closes another
-    /// idle task. The main chain has no owner to reply to, so its
-    /// reply is refused with a `lua` error.
-    ///
-    /// # Errors
-    /// Returns an `Internal` failure when the chain's task has no running
-    /// entry, or when the woken owner has no suspended block.
+    /// Dispatches a `reply` request.
     pub(super) fn dispatch_reply(&mut self, id: ChainIndex, text: String) -> Result<()> {
         if &self.chains[id].task == main_task() {
             return self.answer_inline(
@@ -243,23 +173,11 @@ impl Scheduler {
             );
         }
         let task = self.chains[id].task.clone();
-        let Some((owner, exec)) = self.tasks.reply(&task, text).map(|entry| {
-            let exec = match entry.backing {
-                TaskBacking::Chain { exec, .. } => Some(exec),
-                TaskBacking::Effect(_) => None,
-            };
-            (entry.owner, exec)
-        }) else {
+        let Some(owner) = self.tasks.reply(&task, text, self.scope.as_ref()) else {
             return Err(error::make_internal_error(
                 "a replying chain's task is running",
             ));
         };
-        let reply_clock = self
-            .scope
-            .as_ref()
-            .zip(exec)
-            .and_then(|(scope, exec)| runvil_vfs::detail::snapshot_scope(scope, exec));
-        self.tasks.set_reply_clock(&task, reply_clock);
         self.wake_waiter(owner, &task)?;
         if let Some(text) = self.inboxes.pop(&task) {
             return self.answer_inline(id, Ok(Answer::Reply(text)));
@@ -271,8 +189,7 @@ impl Scheduler {
     }
 
     /// Parks the chain on the empty inbox of its task until a message
-    /// arrives: it reports `InboxWaiting` and gives back its admission
-    /// slots, as a task wait does.
+    /// arrives.
     fn park_on_inbox(&mut self, id: ChainIndex) {
         let chain = &mut self.chains[id];
         chain.parked = Some(Parked::Inbox { waiting: true });
@@ -292,14 +209,7 @@ impl Scheduler {
         self.admission.park(id, &tree, true);
     }
 
-    /// Dispatches a `send` request: `text` enters the inbox of a live task
-    /// the chain owns, by the delivery rules, under an `InboxMessage` event
-    /// stamped with the task's provenance in the section that reads it,
-    /// and the send answers true; a task still waiting for admission has
-    /// the message queued unreported, for its admission to report, and a
-    /// task that has ended drops it and answers false. A task the chain
-    /// does not own, and the internal timer behind a timed wait, which has
-    /// no inbox, refuse it with `task_not_owned`.
+    /// Dispatches a `send` request.
     pub(super) fn dispatch_send(
         &mut self,
         id: ChainIndex,
@@ -323,42 +233,30 @@ impl Scheduler {
             return self.answer_inline(id, Ok(Answer::Send(true)));
         }
         let reader = self.chains.leaf_of(task).unwrap_or(chain);
-        let reported = text.clone();
         self.chains[chain].ctx.emitter().emit(
             self.chains[reader].section_name(),
             |section, provenance| Event::InboxMessage {
                 section,
                 provenance,
-                text: reported,
+                text: text.clone(),
             },
         );
         self.deliver_to(task, text)?;
         self.answer_inline(id, Ok(Answer::Send(true)))
     }
 
-    /// Dispatches an `arrivals` request, the loop's last read before it
-    /// returns: every message queued in the inbox of the chain's task
-    /// answers it at once, oldest first, and an empty inbox answers it
-    /// with none.
-    pub(super) fn dispatch_arrivals(&mut self, id: ChainIndex) -> Result<()> {
-        let arrived = self.inboxes.take_all(&self.chains[id].task);
-        self.answer_inline(id, Ok(Answer::Arrivals(arrived)))
-    }
-
     /// Dispatches a `chat` request, the loop's next model round over
-    /// `list` under `binding`: the messages queued in the inbox of the
-    /// chain's task answer it at once, oldest first, for the loop to append
-    /// before it sends again, so every round holds the messages that
-    /// arrived before it. With none queued, the chat arm sends the round.
+    /// `list` under `binding`.
     pub(super) fn dispatch_round(
         &mut self,
         id: ChainIndex,
         list: &MessageList,
         binding: Option<ModelBinding>,
+        frozen: Option<std::sync::Arc<runvil_lua::RenderedTools>>,
     ) -> Result<()> {
         let arrived = self.inboxes.take_all(&self.chains[id].task);
         if arrived.is_empty() {
-            return self.with_chain(id, |ops| ops.dispatch_chat(list, binding));
+            return self.dispatch_chat(id, list, binding, frozen);
         }
         self.answer_inline(id, Ok(Answer::Arrivals(arrived)))
     }

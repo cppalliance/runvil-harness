@@ -1,6 +1,6 @@
-//! Fixtures shared by the runner's suites: a one-section prompt, a run
-//! over it, fake performers that answer by script, a Pack registry
-//! holding a suite's Packs, and a Host over them.
+//! Fixtures shared by the runner's suites: a one-section prompt, fake
+//! performers and Packs that answer by script, a Pack registry holding a
+//! suite's Packs, and a Host over them.
 
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -8,23 +8,22 @@ use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use std::time::Duration;
 
-use harness_runner::performers::{InferenceBroker, PieceSink, Timer, ToolPerformer};
+use harness_runner::performers::{InferenceBroker, OfflineBroker, PieceSink, Timer};
 use harness_runner::recorder::{
     MemoryRecorder, Record, RunId, RunMeta, RunRecorder, make_recorder_error,
 };
-use harness_runner::{Host, PromptSet, RunSetup};
-use runvil_engine::cancel::CancelHandle;
-use runvil_engine::effect::{Round, ToolCallOrigin};
+use harness_runner::{Harness, Host, PromptSet, RunControl, RunSetup};
+use runvil_engine::effect::Round;
 use runvil_engine::model::{
     Completion, CompletionOptions, Message, ModelBinding, ModelCatalog, ToolSchema,
 };
 use runvil_engine::{BoxFuture, Error};
-use runvil_engine::{Prompt, PromptFinder, Run, RunParams, RunSeed, Timestamp};
-use runvil_engine::{ToolCatalog, ToolId, ToolInfo, ToolOutput};
-use runvil_plugin::{Pack, PackId, PackInfo, PackRegistry, ToolFiles};
+use runvil_engine::{Prompt, PromptFinder, RunSeed};
+use runvil_engine::{ToolId, ToolInfo, ToolOutput};
+use runvil_plugin::{Pack, PackId, PackInfo, PackRegistry, ToolContext};
 use serde_json::{Value, json};
 
-/// The fixed seed every fixture run and recorded meta takes.
+/// The fixed seed every fixture recorded meta takes.
 pub(crate) const TEST_SEED: RunSeed = RunSeed::from_bytes([7; 32]);
 
 /// Asserts a run's `result` is a cancel: the error whose code is
@@ -83,25 +82,80 @@ pub(crate) fn parsed(source: &str) -> Arc<Prompt> {
 }
 
 /// A section body that calls the fixture wait tool by its full id and
-/// returns its answer: the section parks until the test's tool performer
+/// returns its answer: the section parks until the test's tool Pack
 /// answers.
-pub(crate) const WAITS: &str = "return tools.call('tests/runner/wait')";
+pub(crate) const WAITS: &str = "return tools.call('runner/wait')";
 
-/// The catalog every fixture run is prepared against: the one wait tool
-/// [`WAITS`] calls, so a section reaches it by full id without binding an
-/// alias.
-fn catalog() -> ToolCatalog {
-    let wait = ToolInfo::new(
-        ToolId::parse("tests/runner/wait").expect("the wait tool id is valid"),
+/// The one wait tool [`WAITS`] calls, under the `tests/runner` Pack.
+pub(crate) fn wait_tool() -> ToolInfo {
+    ToolInfo::new(
+        ToolId::parse("runner/wait").expect("the wait tool id is valid"),
         "Wait until the test's tool performer answers.",
         json!({ "type": "object", "properties": {} }),
-    );
-    ToolCatalog::new([wait]).expect("the one-tool catalog is valid")
+    )
+}
+
+/// A Host with the `tests/runner` Pack served by `tool`.
+pub(crate) fn host_with_tool(tool: impl Pack + 'static) -> Arc<Host> {
+    let tool: Arc<dyn Pack> = Arc::new(tool);
+    Host::builder(Arc::new(PromptSet::new()))
+        .with_rust_plugin(move |packs| {
+            let tool = Arc::clone(&tool);
+            packs.insert(PackInfo::new("tests/runner"), move |_: &PackId| {
+                Ok(Arc::clone(&tool))
+            })
+        })
+        .build()
+}
+
+/// Builds a `Harness` for `prompt` with `setup` and `tool` as the `tests/runner` Pack.
+pub(crate) fn harness_with(
+    prompt: Arc<Prompt>,
+    setup: RunSetup,
+    tool: impl Pack + 'static,
+) -> Harness {
+    Harness::new(host_with_tool(tool), prompt, setup)
+}
+
+/// Drives `prompt` through `Harness::run` with `setup` and `tool`, returning
+/// the run's result or the recorder's refusal.
+pub(crate) async fn drive_prompt(
+    prompt: Arc<Prompt>,
+    setup: RunSetup,
+    tool: impl Pack + 'static,
+) -> Result<String, Error> {
+    harness_with(prompt, setup, tool)
+        .run()
+        .await
+        .and_then(|report| report.result)
+}
+
+/// Drives `prompt` through `Harness::run` while `cancel_after` cancels its
+/// [`RunControl`] after `delay`.
+pub(crate) async fn drive_canceling(
+    prompt: Arc<Prompt>,
+    setup: RunSetup,
+    tool: impl Pack + 'static,
+    delay: Duration,
+) -> Result<String, Error> {
+    let harness = harness_with(prompt, setup, tool);
+    let control = harness.control();
+    cancel_control_after(&control, delay);
+    harness.run().await.and_then(|report| report.result)
+}
+
+/// Fires `control.cancel()` from another thread after `delay`.
+pub(crate) fn cancel_control_after(control: &RunControl, delay: Duration) {
+    let trigger = control.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(delay);
+        trigger.cancel();
+    });
 }
 
 /// A prompt whose sections are `sections`, each a section's name and the
 /// Lua it runs as its only block, in order.
-fn prompt(sections: &[(&str, &str)]) -> Arc<Prompt> {
+pub(crate) fn prompt_of_sections(sections: &[(&str, &str)]) -> Arc<Prompt> {
     let mut source =
         String::from("---\nname: runner-test\ndescription: a runner fixture\nrunvil: 0\n---\n");
     for (name, lua) in sections {
@@ -111,46 +165,14 @@ fn prompt(sections: &[(&str, &str)]) -> Arc<Prompt> {
     Arc::new(prompt.expect("the fixture prompt parses"))
 }
 
-/// A Pack-free run over `prompt` with a fixed seed and start and the
-/// empty object `{}` as its arguments, prepared against the fixture
-/// [`catalog`], under the cancel flag `cancel`. Its tool calls work in
-/// the params' default filesystem, one empty memory mount at `/`, and
-/// its store is the empty one the Engine makes for it.
-fn prepared(prompt: Arc<Prompt>, cancel: &CancelHandle) -> Run {
-    let ctx = RunParams::new(TEST_SEED, Timestamp::UNIX_EPOCH)
-        .with_tools(catalog())
-        .with_cancel(cancel.clone());
-    Run::new(prompt, "{}", ctx)
+/// A one-section prompt over `lua`.
+pub(crate) fn prompt_of(lua: &str) -> Arc<Prompt> {
+    prompt_of_sections(&[("Only", lua)])
 }
 
-/// A Pack-free run over `lua` with a fixed seed and start.
-pub(crate) fn run(lua: &str) -> Run {
-    run_of_sections(&[("Only", lua)])
-}
-
-/// A Pack-free run over `sections`, each a section's name and the Lua it
-/// runs.
-pub(crate) fn run_of_sections(sections: &[(&str, &str)]) -> Run {
-    prepared(prompt(sections), &CancelHandle::new())
-}
-
-/// [`run`] under the cancel flag `cancel`, which the test also hands the
-/// loop.
-pub(crate) fn run_with_cancel(lua: &str, cancel: &CancelHandle) -> Run {
-    prepared(prompt(&[("Only", lua)]), cancel)
-}
-
-/// A Pack-free run over two sections: `## Main` runs `main`, and
-/// `## Child` runs `child` when the main spawns it as a task.
-pub(crate) fn run_with_child(main: &str, child: &str) -> Run {
-    run_with_child_and_cancel(main, child, &CancelHandle::new())
-}
-
-/// [`run_with_child`] under the cancel flag `cancel`, which the test also
-/// hands the loop.
-pub(crate) fn run_with_child_and_cancel(main: &str, child: &str, cancel: &CancelHandle) -> Run {
-    let sections = [("Main", main), ("Child", child)];
-    prepared(prompt(&sections), cancel)
+/// A two-section prompt: `## Main` runs `main`, and `## Child` runs `child`.
+pub(crate) fn prompt_with_child(main: &str, child: &str) -> Arc<Prompt> {
+    prompt_of_sections(&[("Main", main), ("Child", child)])
 }
 
 /// A main section that parks on a 30-second timer beside its child: the
@@ -165,7 +187,7 @@ pub(crate) struct Unused;
 
 impl InferenceBroker for Unused {
     fn models(&self) -> BoxFuture<'static, Result<ModelCatalog, Error>> {
-        unreachable!("the effect loop never lists models")
+        OfflineBroker.models()
     }
 
     fn supports_streaming(&self) -> bool {
@@ -185,15 +207,16 @@ impl InferenceBroker for Unused {
     }
 }
 
-impl ToolPerformer for Unused {
-    fn call(
-        &self,
-        _tool: ToolId,
-        _alias: String,
-        _origin: ToolCallOrigin,
+impl Pack for Unused {
+    fn tools(&self) -> Vec<ToolInfo> {
+        vec![wait_tool()]
+    }
+
+    fn call<'a>(
+        &'a self,
+        _cx: ToolContext<'a>,
         _args: Value,
-        _files: Arc<dyn ToolFiles>,
-    ) -> BoxFuture<'static, Result<ToolOutput, Error>> {
+    ) -> BoxFuture<'a, Result<ToolOutput, Error>> {
         unreachable!("this test issues no ToolCall effect")
     }
 }
@@ -204,10 +227,9 @@ impl Timer for Unused {
     }
 }
 
-/// The setup of a run the effect loop drives alone, recorded through
-/// `recorder`, whose broker and timer no test here reaches; a test that
-/// issues `Chat` effects sets its own broker, and one that issues `Timer`
-/// effects its own timer.
+/// The setup of a run recorded through `recorder`, whose broker and timer
+/// no test here reaches; a test that issues `Chat` effects sets its own
+/// broker, and one that issues `Timer` effects its own timer.
 pub(crate) fn loop_setup(recorder: Arc<dyn RunRecorder>) -> RunSetup {
     RunSetup::new(recorder, Unused, Unused)
 }
@@ -224,15 +246,16 @@ pub(crate) fn timed_loop_setup(recorder: Arc<dyn RunRecorder>, timer: Arc<dyn Ti
 /// Answers every tool call with the same trusted text.
 pub(crate) struct TextTool(pub(crate) &'static str);
 
-impl ToolPerformer for TextTool {
-    fn call(
-        &self,
-        _tool: ToolId,
-        _alias: String,
-        _origin: ToolCallOrigin,
+impl Pack for TextTool {
+    fn tools(&self) -> Vec<ToolInfo> {
+        vec![wait_tool()]
+    }
+
+    fn call<'a>(
+        &'a self,
+        _cx: ToolContext<'a>,
         _args: Value,
-        _files: Arc<dyn ToolFiles>,
-    ) -> BoxFuture<'static, Result<ToolOutput, Error>> {
+    ) -> BoxFuture<'a, Result<ToolOutput, Error>> {
         let text = self.0;
         Box::pin(async move { Ok(ToolOutput::trusted(text)) })
     }
@@ -241,15 +264,16 @@ impl ToolPerformer for TextTool {
 /// Stays pending forever: the tool call that never returns.
 pub(crate) struct PendingTool;
 
-impl ToolPerformer for PendingTool {
-    fn call(
-        &self,
-        _tool: ToolId,
-        _alias: String,
-        _origin: ToolCallOrigin,
+impl Pack for PendingTool {
+    fn tools(&self) -> Vec<ToolInfo> {
+        vec![wait_tool()]
+    }
+
+    fn call<'a>(
+        &'a self,
+        _cx: ToolContext<'a>,
         _args: Value,
-        _files: Arc<dyn ToolFiles>,
-    ) -> BoxFuture<'static, Result<ToolOutput, Error>> {
+    ) -> BoxFuture<'a, Result<ToolOutput, Error>> {
         Box::pin(std::future::pending())
     }
 }
@@ -258,15 +282,16 @@ impl ToolPerformer for PendingTool {
 /// call panics on its first poll.
 pub(crate) struct PanickingTool;
 
-impl ToolPerformer for PanickingTool {
-    fn call(
-        &self,
-        _tool: ToolId,
-        _alias: String,
-        _origin: ToolCallOrigin,
+impl Pack for PanickingTool {
+    fn tools(&self) -> Vec<ToolInfo> {
+        vec![wait_tool()]
+    }
+
+    fn call<'a>(
+        &'a self,
+        _cx: ToolContext<'a>,
         _args: Value,
-        _files: Arc<dyn ToolFiles>,
-    ) -> BoxFuture<'static, Result<ToolOutput, Error>> {
+    ) -> BoxFuture<'a, Result<ToolOutput, Error>> {
         Box::pin(std::future::poll_fn(
             |_cx| -> Poll<Result<ToolOutput, Error>> {
                 panic!("the tool performer panics instead of answering")
@@ -282,15 +307,16 @@ pub(crate) struct ClosingTool {
     pub(crate) run_id: RunId,
 }
 
-impl ToolPerformer for ClosingTool {
-    fn call(
-        &self,
-        _tool: ToolId,
-        _alias: String,
-        _origin: ToolCallOrigin,
+impl Pack for ClosingTool {
+    fn tools(&self) -> Vec<ToolInfo> {
+        vec![wait_tool()]
+    }
+
+    fn call<'a>(
+        &'a self,
+        _cx: ToolContext<'a>,
         _args: Value,
-        _files: Arc<dyn ToolFiles>,
-    ) -> BoxFuture<'static, Result<ToolOutput, Error>> {
+    ) -> BoxFuture<'a, Result<ToolOutput, Error>> {
         let recorder = Arc::clone(&self.recorder);
         let run_id = self.run_id;
         Box::pin(async move {
@@ -306,9 +332,7 @@ impl ToolPerformer for ClosingTool {
 /// A recorder that refuses one chosen call and keeps the rest in memory:
 /// the recorder failing under a live run. Calls count from one across
 /// `begin_run`, `append`, and `end_run` in the order they reach it, and a
-/// refused call records nothing. A test that drives the loop alone begins
-/// its run on `inner()`, which counts nothing, so the count starts at the
-/// loop's first write.
+/// refused call records nothing.
 pub(crate) struct FailingRecorder {
     inner: MemoryRecorder,
     fail_on: usize,
@@ -421,15 +445,16 @@ pub(crate) struct GatedTool {
     pub(crate) gate: Arc<tokio::sync::Semaphore>,
 }
 
-impl ToolPerformer for GatedTool {
-    fn call(
-        &self,
-        _tool: ToolId,
-        _alias: String,
-        _origin: ToolCallOrigin,
+impl Pack for GatedTool {
+    fn tools(&self) -> Vec<ToolInfo> {
+        vec![wait_tool()]
+    }
+
+    fn call<'a>(
+        &'a self,
+        _cx: ToolContext<'a>,
         _args: Value,
-        _files: Arc<dyn ToolFiles>,
-    ) -> BoxFuture<'static, Result<ToolOutput, Error>> {
+    ) -> BoxFuture<'a, Result<ToolOutput, Error>> {
         let gate = Arc::clone(&self.gate);
         Box::pin(async move {
             gate.acquire()

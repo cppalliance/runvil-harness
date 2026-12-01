@@ -3,8 +3,8 @@
 //! that fail closed on a poisoned lock.
 
 use super::*;
-use crate::adhoc::AdhocTools;
-use crate::chunk_line::{map_chunk_line_to_absolute, without_engine_position};
+use crate::bindings::AdhocTools;
+use crate::program::{map_chunk_line_to_absolute, without_engine_position};
 
 #[test]
 fn lua_program_retains_source_and_round_trips_bytecode() {

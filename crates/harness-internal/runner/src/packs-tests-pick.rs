@@ -40,7 +40,7 @@ fn a_bare_entry_runs_with_the_runvil_pack_of_that_id() {
     let declares = prompt("uses:\n  - web\n");
     assert_eq!(catalog_ids(&host, &declares), ["poop/scoop", "web/fetch"]);
     let run = begin(&host, BTreeMap::new(), &declares);
-    assert_eq!(run.roster().get(&name("web")), Some(&usable_from("runvil")));
+    assert_eq!(run.roster.get(&name("web")), Some(&usable_from("runvil")));
 }
 
 #[test]
@@ -64,13 +64,14 @@ fn the_pick_is_every_installed_pack_with_the_declared_ones_first() {
             ["runvil/user", "runvil/web", "acme/poop", "runvil/subagents"],
         ),
     ] {
-        let picked = host.pick(&prompt(uses));
+        let (made, unresolved) = host.make(&prompt(uses), false);
+        let picked_fqns: Vec<&str> = made.iter().map(|m| m.fqn).collect();
         assert_eq!(
-            picked.fqns, fqns,
+            picked_fqns, fqns,
             "the declared Packs in declaration order, then every other installed Pack once: \
              {uses:?}"
         );
-        assert!(picked.unresolved.is_empty(), "{:?}", picked.unresolved);
+        assert!(unresolved.is_empty(), "{unresolved:?}");
     }
 }
 
@@ -84,15 +85,15 @@ fn a_runs_roster_and_catalog_are_the_same_whatever_its_prompt_declares() {
         "uses:\n  - acme/poop\n  - web\n  - subagents\n",
     ] {
         let run = begin(&host, BTreeMap::new(), &prompt(uses));
-        assert_eq!(run.roster(), plain.roster(), "{uses:?}");
+        assert_eq!(run.roster, plain.roster, "{uses:?}");
         assert_eq!(snapshot_ids(&run), snapshot_ids(&plain), "{uses:?}");
         // The same entries declared by a prompt the run's prompt links.
         let run = begin(&host, BTreeMap::new(), &linking("", &[("review.md", uses)]));
-        assert_eq!(run.roster(), plain.roster(), "linked: {uses:?}");
+        assert_eq!(run.roster, plain.roster, "linked: {uses:?}");
         assert_eq!(snapshot_ids(&run), snapshot_ids(&plain), "linked: {uses:?}");
     }
     assert_eq!(
-        plain.roster(),
+        plain.roster,
         BTreeMap::from([
             (name("poop"), usable_from("acme")),
             (name("subagents"), usable_from("runvil")),
@@ -107,15 +108,16 @@ fn a_vendor_name_entry_the_host_holds_under_another_vendor_is_unavailable_and_ke
 {
     let host = vendors("ready");
     let declares = prompt("uses:\n  - acme/web\n");
-    let picked = host.pick(&declares);
+    let (made, _) = host.make(&declares, false);
+    let fqns: Vec<&str> = made.iter().map(|m| m.fqn).collect();
     assert_eq!(
-        picked.fqns,
+        fqns,
         ["acme/poop", "runvil/subagents", "runvil/user"],
         "runvil/web holds the Pack id the unresolved entry names, so it stays out"
     );
     let run = begin(&host, BTreeMap::new(), &declares);
     assert_eq!(
-        run.roster().get(&name("web")),
+        run.roster.get(&name("web")),
         Some(&unavailable_for("acme/web is not installed"))
     );
     assert_eq!(
@@ -136,7 +138,7 @@ fn a_bare_entry_that_only_another_vendor_has_is_unavailable_naming_its_fqn() {
     let declares = prompt("uses:\n  - poop\n");
     let run = begin(&host, BTreeMap::new(), &declares);
     assert_eq!(
-        run.roster().get(&name("poop")),
+        run.roster.get(&name("poop")),
         Some(&unavailable_for(
             "poop means runvil/poop, which is not installed; write acme/poop to use that Pack"
         ))
@@ -160,7 +162,7 @@ fn an_entry_no_vendor_has_is_missing_and_an_absent_vendor_name_is_unavailable() 
     let host = vendors("ready");
     let declares = prompt("uses:\n  - nope\n  - acme/gone\n");
     let run = begin(&host, BTreeMap::new(), &declares);
-    let roster = run.roster();
+    let roster = &run.roster;
     assert_eq!(
         roster.get(&name("nope")),
         None,
@@ -192,7 +194,7 @@ fn the_roster_covers_every_declared_pack_the_run_cannot_serve() {
     let declares = prompt("uses:\n  - absent\n  - acme/fine\n  - acme/broken\n");
     let run = begin(&host, BTreeMap::new(), &declares);
     assert_eq!(
-        run.roster(),
+        run.roster,
         BTreeMap::from([
             (
                 name("broken"),
@@ -233,18 +235,14 @@ fn refusals_name_each_declared_pack_not_installed_or_inserted_unavailable() {
     let declares = prompt(
         "uses:\n  - web\n  - nope\n  - acme/gone\n  - poop\n  - acme/broken\n  - acme/offline\n",
     );
+    let error = host.check_declared(&declares).expect_err("refused");
     assert_eq!(
-        host.refusals(&declares),
-        [
-            refused(None, "nope", "runvil/nope is not installed"),
-            refused(None, "gone", "acme/gone is not installed"),
-            refused(
-                None,
-                "poop",
-                "poop means runvil/poop, which is not installed; write acme/poop to use that Pack",
-            ),
-            refused(None, "offline", "offline takes no configuration"),
-        ],
+        error.message,
+        "the environment cannot satisfy this prompt:\n\
+         - nope is unavailable: runvil/nope is not installed\n\
+         - gone is unavailable: acme/gone is not installed\n\
+         - poop is unavailable: poop means runvil/poop, which is not installed; write acme/poop to use that Pack\n\
+         - offline is unavailable: offline takes no configuration",
         "a bare id means runvil/<id>, the installed runvil/web is no refusal, and neither is \
          acme/broken, whose factory only a run calls"
     );
@@ -254,21 +252,27 @@ fn refusals_name_each_declared_pack_not_installed_or_inserted_unavailable() {
 fn refusals_are_empty_when_every_declared_pack_is_installed() {
     let host = vendors("fails");
     assert!(
-        host.refusals(&prompt("uses:\n  - web\n  - acme/poop\n"))
-            .is_empty(),
+        host.check_declared(&prompt("uses:\n  - web\n  - acme/poop\n"))
+            .is_ok(),
         "a Pack whose ready fails is still installed"
     );
-    assert!(host.refusals(&prompt("")).is_empty());
+    assert!(host.check_declared(&prompt("")).is_ok());
 }
 
 /// Whether the ready wait over the Packs a run of `prompt` holds on
 /// `host` resolves without waiting, and its failures when it does.
 fn waits(host: &Packs, prompt: &Prompt) -> Option<BTreeMap<&'static str, String>> {
-    let picked = host.pick(prompt);
-    let made = host.make(&picked, false);
-    wait_ready(&made, &CancelHandle::new())
+    let (mut made, _) = host.make(prompt, false);
+    let ready = wait_ready(&mut made, &CancelHandle::new())
         .now_or_never()
-        .flatten()
+        .filter(|&ok| ok)?;
+    let _ = ready;
+    Some(
+        made.into_iter()
+            .filter(|m| m.fqn != "runvil/user")
+            .filter_map(|m| Some((m.fqn, m.pack.err()?)))
+            .collect(),
+    )
 }
 
 #[test]
@@ -295,13 +299,18 @@ fn the_ready_wait_covers_every_pack_the_run_holds() {
 /// The snapshot of a run of `prompt` on `host` after the ready wait,
 /// beside the failures the wait found.
 fn waited(host: &Packs, prompt: &Prompt) -> (BTreeMap<&'static str, String>, RunPacks) {
-    let picked = host.pick(prompt);
-    let made = host.make(&picked, false);
-    let failures = wait_ready(&made, &CancelHandle::new())
-        .now_or_never()
-        .flatten()
-        .unwrap();
-    let run = RunPacks::snapshot(made, failures.clone(), picked.unresolved);
+    let (mut made, unresolved) = host.make(prompt, false);
+    assert!(
+        wait_ready(&mut made, &CancelHandle::new())
+            .now_or_never()
+            .unwrap()
+    );
+    let failures: BTreeMap<&'static str, String> = made
+        .iter()
+        .filter(|m| m.fqn != "runvil/user")
+        .filter_map(|m| Some((m.fqn, m.pack.as_ref().err()?.clone())))
+        .collect();
+    let run = RunPacks::snapshot(prompt, made, unresolved);
     (failures, run)
 }
 
@@ -316,12 +325,12 @@ fn a_ready_failure_is_keyed_by_fqn_and_leaves_every_other_pack_serving() {
             "{uses:?}"
         );
         assert_eq!(
-            run.roster().get(&name("poop")),
+            run.roster.get(&name("poop")),
             Some(&unavailable_for("poop will not be ready")),
             "{uses:?}"
         );
         assert_eq!(
-            run.roster().get(&name("web")),
+            run.roster.get(&name("web")),
             Some(&usable_from("runvil")),
             "{uses:?}"
         );

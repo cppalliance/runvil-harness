@@ -28,13 +28,13 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use runvil_lua::{ScriptReport, ToolBinding};
+use runvil_model_client::model::ModelBinding;
 use runvil_types::event::ReplyOrigin;
 use runvil_types::ids::{Provenance, RoundId, TaskId};
 use runvil_vfs::{Access, ExecId, VfsOp};
 
 use crate::execute::run::{Effect, EffectId, IssuedEffect, Round};
-use crate::lua::{ScriptReport, ToolBinding};
-use crate::model::ModelBinding;
 
 use super::ChainIndex;
 
@@ -82,7 +82,7 @@ impl StoreOp {
 #[derive(Debug)]
 pub(super) enum Continuation {
     /// A nested `models.infer`: the completion becomes the round's text,
-    /// reported through `turn::report_model_turn` with `origin = infer`. The
+    /// reported through `report_model_turn` with `origin = infer`. The
     /// round's id waits here for the answer, whose events it stamps, beside
     /// an optional debug request summary captured only when debug reporting
     /// is enabled so failed rounds still emit `Event::Request`.
@@ -194,20 +194,6 @@ impl CallSite {
     }
 }
 
-/// One issued effect the caller has not answered yet.
-#[derive(Debug)]
-#[expect(
-    clippy::large_enum_variant,
-    reason = "most entries are awaited, and an orphan's unused room lasts only until its answer lands"
-)]
-enum Outstanding {
-    /// A chain awaits the effect's answer.
-    Awaited(Pending),
-    /// The chain stopped waiting before the caller answered: the answer is
-    /// still owed, and it is discarded on arrival.
-    Orphaned,
-}
-
 /// An awaited effect's entry: the chain awaiting it and how its answer
 /// resumes that chain.
 #[derive(Debug)]
@@ -254,11 +240,10 @@ pub(super) enum Asking {
 #[derive(Default)]
 pub(super) struct EffectTable {
     /// One entry per issued effect the caller has not answered yet, keyed
-    /// by the effect's id. An entry is awaited while its chain waits, and
-    /// orphaned once the chain stopped waiting: a chain end, a task cancel
-    /// or abandonment, a message that withdrew a loop's round, or the run's
-    /// teardown. An entry leaves when its answer arrives.
-    outstanding: HashMap<EffectId, Outstanding>,
+    /// by the effect's id: `Some(pending)` while its chain waits, and
+    /// `None` once the chain stopped waiting (orphaned). An entry leaves
+    /// when its answer arrives.
+    outstanding: HashMap<EffectId, Option<Pending>>,
     /// The effects issued since the step began, in issue order, each with
     /// the provenance of the task that built it; the step returns them.
     issued: Vec<IssuedEffect>,
@@ -291,8 +276,7 @@ impl EffectTable {
             provenance,
             effect,
         });
-        self.outstanding
-            .insert(id, Outstanding::Awaited(Pending { chain, resume }));
+        self.outstanding.insert(id, Some(Pending { chain, resume }));
         id
     }
 
@@ -307,8 +291,8 @@ impl EffectTable {
     /// Takes `id`'s entry out of the table as its answer arrives.
     pub(super) fn arrive(&mut self, id: EffectId) -> Arrival {
         match self.outstanding.remove(&id) {
-            Some(Outstanding::Awaited(pending)) => Arrival::Awaited(pending),
-            Some(Outstanding::Orphaned) => Arrival::Orphaned,
+            Some(Some(pending)) => Arrival::Awaited(pending),
+            Some(None) => Arrival::Orphaned,
             None => Arrival::Unknown,
         }
     }
@@ -317,12 +301,12 @@ impl EffectTable {
     /// tool call, which stays in the table.
     pub(super) fn asking(&self, call: EffectId) -> Asking {
         match self.outstanding.get(&call) {
-            Some(Outstanding::Awaited(Pending {
+            Some(Some(Pending {
                 chain,
                 resume: Continuation::ToolCall(held),
             })) => Asking::Awaited(*chain, Arc::clone(&held.access)),
-            Some(Outstanding::Orphaned) => Asking::Orphaned,
-            Some(Outstanding::Awaited(_)) | None => Asking::NotACall,
+            Some(None) => Asking::Orphaned,
+            Some(Some(_)) | None => Asking::NotACall,
         }
     }
 
@@ -335,11 +319,7 @@ impl EffectTable {
     /// orphan stays as it is.
     pub(super) fn orphan(&mut self, id: EffectId) -> Option<(ChainIndex, ExecId)> {
         let entry = self.outstanding.get_mut(&id)?;
-        let Outstanding::Awaited(Pending { chain, resume }) =
-            std::mem::replace(entry, Outstanding::Orphaned)
-        else {
-            return None;
-        };
+        let Pending { chain, resume } = entry.take()?;
         self.withdrawn.push(id);
         match resume {
             Continuation::ToolCall(call) => Some((chain, call.exec())),
@@ -359,7 +339,7 @@ impl EffectTable {
     pub(super) fn orphan_all(&mut self) {
         self.withdrawn.clear();
         for (id, entry) in &mut self.outstanding {
-            *entry = Outstanding::Orphaned;
+            *entry = None;
             self.withdrawn.push(*id);
         }
     }
@@ -369,7 +349,7 @@ impl EffectTable {
         let mut effects: Vec<EffectId> = self
             .outstanding
             .iter()
-            .filter(|(_, entry)| matches!(entry, Outstanding::Awaited(pending) if pending.chain == chain))
+            .filter(|(_, entry)| matches!(entry, Some(pending) if pending.chain == chain))
             .map(|(effect, _)| *effect)
             .collect();
         effects.sort_unstable();
@@ -380,7 +360,7 @@ impl EffectTable {
     /// request that has no answer yet.
     pub(super) fn awaited_round(&self, chain: ChainIndex) -> Option<EffectId> {
         self.outstanding.iter().find_map(|(id, entry)| match entry {
-            Outstanding::Awaited(Pending {
+            Some(Pending {
                 chain: awaiting,
                 resume: Continuation::Chat { .. },
             }) if *awaiting == chain => Some(*id),
@@ -390,9 +370,7 @@ impl EffectTable {
 
     /// Whether any chain awaits an effect's answer.
     pub(super) fn has_awaited(&self) -> bool {
-        self.outstanding
-            .values()
-            .any(|entry| matches!(entry, Outstanding::Awaited(_)))
+        self.outstanding.values().any(Option::is_some)
     }
 
     /// Whether every issued effect has had its answer, the orphans'
@@ -415,24 +393,18 @@ impl EffectTable {
     /// Whether `id` is recorded as orphaned.
     #[cfg(test)]
     pub(super) fn is_orphaned(&self, id: EffectId) -> bool {
-        matches!(self.outstanding.get(&id), Some(Outstanding::Orphaned))
+        matches!(self.outstanding.get(&id), Some(None))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    //! Tests for the effect table alone, one rule each: an issued effect takes
-    //! exactly one answer, an orphan's answer is discarded, unknown ids and
-    //! second answers are reported, every orphaned effect is withdrawn, in id
-    //! order, and teardown withdraws every outstanding one, a step lists only
-    //! withdrawals still owed an answer, an effect orphaned in its own
-    //! step still goes out with that step, a file request finds its tool
-    //! call only while a chain awaits it, and a tool's file operation is
-    //! keyed under the call's chain.
+    //! Tests for the effect table alone, one rule each.
 
     use std::sync::Arc;
     use std::time::Duration;
 
+    use runvil_lua::{ScriptReport, ToolBinding};
     use runvil_types::ids::{ChainId, Provenance, RoundId, TaskId};
     use runvil_types::tools::{ToolId, ToolInfo};
     use runvil_vfs::{ExecId, Origin, VfsRef};
@@ -441,7 +413,6 @@ mod tests {
     use super::super::ChainIndex;
     use super::{Arrival, Asking, CallSite, Continuation, EffectTable, ToolCallContinuation};
     use crate::execute::run::{Effect, EffectId};
-    use crate::lua::{ScriptReport, ToolBinding};
 
     fn chain(raw: u32) -> ChainIndex {
         ChainIndex::for_test(raw)
@@ -482,8 +453,7 @@ mod tests {
     }
 
     /// Issues a script tool call for `chain` under a fresh identity and returns
-    /// the effect's id with that identity. The table reads only the
-    /// continuation, so the effect itself is a timer's.
+    /// the effect's id with that identity.
     fn issue_tool_call(table: &mut EffectTable, chain: ChainIndex) -> (EffectId, ExecId) {
         let access = VfsRef::default()
             .acquire(Origin::new("effects-test"))

@@ -1,112 +1,121 @@
-//! The cloneable handle, the RAII capability, and the happens-before
-//! claims ledger.
+//! The cloneable handle, the RAII capability, the store, and the
+//! happens-before claims ledger.
 //!
 //! [`VfsRef`] is the public handle: an `Arc`-shared volume pairing one
 //! backend with the claims ledger, behind poison-safe locks. [`Access`]
 //! is the RAII capability vended by [`VfsRef::acquire`]: it canonicalizes
 //! paths at receipt, consults the handle's policy, admits the operation,
-//! and locks the backend's access object per call. The admission refuses
-//! an access whose scope or identity has ended. On a volume that checks
-//! claims it also checks and records the operation's claim, after the
-//! policy, so a denied operation never registers one. A handle with an
-//! installed op sink fires it on every admitted operation - after the
-//! policy and the admission pass, before the backend executes; see
-//! [`crate::observe`].
-//!
-//! # Which volumes check claims
-//!
-//! A volume says whether its operations check and record claims. The
-//! volume of a [`Store`] does. The volume of a handle a caller builds,
-//! with [`VfsRef::new`] or a [`VfsRefBuilder`], does not: an operation on
-//! it claims nothing and is checked against nothing, so two unordered
-//! accesses to one path both run, and the later write is the content. An
-//! overlay checks exactly when its base does. Identities, scopes, forks,
-//! and joins are the same on every volume, because a store view takes
-//! its order from the access it comes from, and a closed scope and an
-//! ended identity refuse their operations on every volume.
-//!
-//! # Scopes, fork and join
-//!
-//! [`VfsRef::acquire`] starts a *scope*: the acquired [`Access`] is the
-//! root identity, and every identity [`ScopeHandle::spawn`] forks joins
-//! the scope. Each identity holds a vector clock, and every admitted access
-//! records an *epoch* - its identity paired with its own clock entry at
-//! that moment - on each region it touches. One epoch is ordered before
-//! another identity's next step exactly when the other's clock has seen
-//! the epoch's entry, so conflicts follow happens-before (FastTrack-style,
-//! Flanagan and Freund, PLDI 2009) instead of liveness: a spawn forks the
-//! parent's clock into the child, and a join - [`ScopeHandle::join`] -
-//! merges the child's final clock back into the owner's. An identity's own
-//! entry lives outside the shared snapshot, so a spawn reuses the parent's
-//! map read-only and records the parent's entry as one frozen fork step:
-//! a fanout shares one map instead of copying it per arm. Claims are never
-//! released during a scope's life. An identity ends when its last
-//! [`Access`] drops, its final clock stays in the scope for late joins,
-//! and a scope ends with its last identity or when its run closes it
-//! through [`ScopeHandle::end`], whichever comes first; its
-//! claims are then ignored and purged lazily, and a closed scope's
-//! accesses refuse every later operation. Two live scopes never order
-//! each other, so where a volume checks claims, theirs always conflict.
-//! The region model: a read claims the path, directory children, or
-//! pattern it observes; a write claims its path, the ancestors it may
-//! create, or the whole subtree it removes.
+//! and locks the backend's access object per call.
 
-mod access;
-mod case_fold;
 mod claims;
-mod claims_tree;
-mod forward;
-mod lines;
-mod operations;
-mod prune;
-mod region;
 mod scope;
-mod scope_handle;
-mod store_view;
 #[cfg(test)]
 mod tests;
 
-use std::fmt;
+use std::any::Any;
+use std::fmt::{self, Write as _};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use crate::error::VfsError;
-use crate::observe::{OpSink, Origin};
-use crate::path::{VfsPath, canonicalize_absolute};
-use crate::router::{Mounts, Router, VfsRefBuilder};
-use crate::traits::{AcquireContext, AllowAll, ExecId, Policy, Vfs, VfsAccess};
+use crate::error::{PathReason, VfsError};
+use crate::glob::validate_glob_pattern;
+use crate::memory::MemoryBackend;
+use crate::observe::{OpEvent, OpSink, Origin};
+use crate::path::{VfsPath, canonicalize, canonicalize_absolute};
+use crate::real::RealBackend;
+use crate::router::{Mounts, Router, VfsRefBuilder, mount_matches, rejoin};
+use crate::stat::{Entry, Stat};
+use crate::traits::{AcquireContext, AllowAll, ExecId, Op, Policy, Verdict, Vfs, VfsAccess};
+use crate::vfs_op::{VfsOp, VfsOutcome};
 
-pub(crate) use case_fold::CaseFolds;
 use claims::Claims;
-pub use scope::ClockSnapshot;
 pub(crate) use scope::Scope;
-pub use scope_handle::ScopeHandle;
-pub use store_view::Store;
+pub use scope::{ClockSnapshot, ScopeHandle};
+
+/// Which mount prefixes of one handle fold case.
+#[derive(Clone, Default)]
+pub(crate) struct CaseFolds {
+    /// Each mount prefix, canonical, and whether the paths it serves fold.
+    mounts: Arc<[(String, bool)]>,
+    /// Whether any prefix folds: when none does, keys are the paths.
+    any: bool,
+}
+
+impl CaseFolds {
+    /// The folds of `backend` mounted at `prefix`.
+    pub(crate) fn of(prefix: &str, backend: &dyn Any) -> CaseFolds {
+        if let Some(real) = backend.downcast_ref::<RealBackend>() {
+            return CaseFolds::from_mounts(vec![(prefix.to_owned(), real.folds_case())]);
+        }
+        if let Some(handle) = backend.downcast_ref::<VfsRef>() {
+            let moved = handle
+                .volume
+                .folds
+                .mounts
+                .iter()
+                .map(|(inner, folds)| (rejoin(prefix, inner), *folds))
+                .collect();
+            return CaseFolds::from_mounts(moved);
+        }
+        CaseFolds::from_mounts(vec![(prefix.to_owned(), false)])
+    }
+
+    /// These folds and `other`'s, as one mount table holding both.
+    pub(crate) fn with(&self, other: &CaseFolds) -> CaseFolds {
+        let mut mounts: Vec<(String, bool)> =
+            Vec::with_capacity(self.mounts.len() + other.mounts.len());
+        mounts.extend(
+            self.mounts
+                .iter()
+                .filter(|(prefix, _)| other.mounts.iter().all(|(theirs, _)| theirs != prefix))
+                .cloned(),
+        );
+        mounts.extend(other.mounts.iter().cloned());
+        CaseFolds::from_mounts(mounts)
+    }
+
+    /// The claim key of `path`.
+    pub(crate) fn key(&self, path: &VfsPath) -> VfsPath {
+        if !self.any {
+            return path.clone();
+        }
+        let text = path.as_str();
+        let serving = self
+            .mounts
+            .iter()
+            .filter(|(prefix, _)| mount_matches(prefix, text))
+            .max_by_key(|(prefix, _)| prefix.len());
+        let Some((prefix, true)) = serving else {
+            return path.clone();
+        };
+        let (kept, below) = text.split_at(if prefix == "/" { 0 } else { prefix.len() });
+        let folded = below.to_lowercase();
+        if folded == below {
+            return path.clone();
+        }
+        VfsPath::from_canonical(&format!("{kept}{folded}"))
+    }
+
+    fn from_mounts(mounts: Vec<(String, bool)>) -> CaseFolds {
+        let any = mounts.iter().any(|(_, folds)| *folds);
+        CaseFolds {
+            mounts: mounts.into(),
+            any,
+        }
+    }
+}
 
 /// One mounted filesystem instance: its backend and the ledger of who is
-/// touching what. The two are separately `Arc`-shareable so `overlay()`
-/// can share the claims table while swapping the backend.
+/// touching what.
 struct Volume {
     backend: Arc<Mutex<Box<dyn Vfs>>>,
     claims: Arc<Claims>,
-    /// Whether an operation through this volume checks and records a
-    /// claim in `claims`. A store's volume does. The volume of a handle
-    /// a caller builds does not, and its ledger stays empty.
     checks_claims: bool,
     sink: Option<OpSink>,
-    /// The mount prefixes whose claim keys fold case.
     folds: CaseFolds,
 }
 
 /// A cloneable handle to a virtual filesystem: one backend, and the
 /// policy consulted on every operation.
-///
-/// Clones share the backend and the policy. A handle that a caller
-/// builds, with [`VfsRef::new`] or a [`VfsRefBuilder`], checks no claims:
-/// an operation through it runs whatever another access has read or
-/// written. Two accesses that are unordered, such as those of two tasks
-/// or of two scopes, may use one path, and the later write is the
-/// content. Each access still has an identity in a scope, and an access
-/// whose scope or identity has ended refuses every operation.
 #[derive(Clone)]
 pub struct VfsRef {
     volume: Arc<Volume>,
@@ -128,16 +137,12 @@ impl VfsRef {
 
     /// Returns a handle over `backend` that consults `policy` on every
     /// operation.
-    ///
-    /// The policy can share its state with the caller, for example
-    /// through an `Arc`. When the caller changes that state during a run,
-    /// the next operation sees the change.
     #[must_use]
     pub(crate) fn with_policy(
         backend: impl Vfs + 'static,
         policy: impl Policy + Sync + 'static,
     ) -> VfsRef {
-        let folds = CaseFolds::of(&VfsPath::root(), &backend);
+        let folds = CaseFolds::of("/", &backend);
         VfsRef {
             volume: Arc::new(Volume {
                 backend: Arc::new(Mutex::new(Box::new(backend))),
@@ -151,9 +156,6 @@ impl VfsRef {
     }
 
     /// Returns a builder for installing mounts.
-    ///
-    /// The mount table is fixed when [`VfsRefBuilder::build`] runs, so
-    /// clones share it cheaply.
     #[must_use]
     pub fn builder() -> VfsRefBuilder {
         VfsRefBuilder::new()
@@ -162,14 +164,8 @@ impl VfsRef {
     /// Returns a new handle that mounts `backend` at `prefix` on top of
     /// this handle's namespace.
     ///
-    /// The new handle shares this handle's policy and operation sink, and
-    /// it treats claims as this handle does: a handle that a caller
-    /// builds checks none.
-    ///
     /// # Panics
-    /// Panics when `prefix` is not an absolute virtual path or is the
-    /// root: an overlay at `/` would replace the base entirely, so use
-    /// [`VfsRef::new`] instead.
+    /// Panics when `prefix` is not an absolute virtual path or is the root.
     #[must_use]
     #[track_caller]
     pub fn overlay(&self, prefix: &str, backend: impl Vfs + 'static) -> VfsRef {
@@ -181,10 +177,10 @@ impl VfsRef {
             canonical.as_str() != "/",
             "an overlay at / would replace the base entirely; use VfsRef::new instead"
         );
-        // The base handle mounts at the root of the overlay's router:
-        // operations outside the overlay prefix route through the base's
-        // own policy and claims under the caller's identity.
-        let folds = self.volume.folds.with(&CaseFolds::of(&canonical, &backend));
+        let folds = self
+            .volume
+            .folds
+            .with(&CaseFolds::of(canonical.as_str(), &backend));
         let mut mounts = Mounts::new();
         mounts.insert(
             VfsPath::root().to_buf(),
@@ -194,34 +190,16 @@ impl VfsRef {
         VfsRef {
             volume: Arc::new(Volume {
                 backend: Arc::new(Mutex::new(Box::new(Router::new(mounts)))),
-                // The overlay shares the base's claims table and checks
-                // claims exactly when the base does, so where they are
-                // checked a conflict is found across both views of the
-                // same storage.
                 claims: Arc::clone(&self.volume.claims),
                 checks_claims: self.volume.checks_claims,
-                // One sink observes both views of the same storage, fired
-                // by the outer capability with the caller's origin.
-                sink: self.volume.sink.clone(),
+                sink: self.volume.sink.as_ref().map(Arc::clone),
                 folds,
             }),
             policy: Arc::clone(&self.policy),
         }
     }
 
-    /// Acquires an `Access` capability for a new serial thread of
-    /// execution.
-    ///
-    /// Every acquire creates a fresh [`ExecId`] and starts a new *scope*.
-    /// A scope is the acquired identity together with every identity
-    /// later forked from it. The scope orders its identities, and it
-    /// ends with its last identity or when its owner closes it. On a
-    /// handle that a caller builds, no scope holds a file against
-    /// another: two live scopes may read and write one path, and the
-    /// later write is the content.
-    ///
-    /// `origin` only labels the operation events this capability fires.
-    /// It never decides whether an operation may proceed.
+    /// Acquires an `Access` capability for a new serial thread of execution.
     ///
     /// # Errors
     /// Returns an error when the backend refuses to acquire the identity.
@@ -235,11 +213,6 @@ impl VfsRef {
     /// Acquires an `Access` capability for a new serial thread of
     /// execution, beside the [`ScopeHandle`] on the scope it starts.
     ///
-    /// This is [`VfsRef::acquire`] plus the authority over the new scope:
-    /// the scope handle forks, joins, and ends the scope's identities, and
-    /// ends the scope. No other call returns a scope handle, so an
-    /// `Access` alone never carries that authority.
-    ///
     /// # Errors
     /// Returns an error when the backend refuses to acquire the identity.
     pub fn acquire_scope(&self, origin: Origin) -> Result<(Access, ScopeHandle), VfsError> {
@@ -248,20 +221,6 @@ impl VfsRef {
         Ok((access, scope))
     }
 
-    /// Acquires the capability for the identity and scope in `cx`: a
-    /// fresh acquire passes a new scope, and a mounted handle receives
-    /// the caller's context, so the forwarded capability joins the
-    /// caller's scope and, where claims are checked, its claims conflict
-    /// across both views of the same storage. A `None` origin is the mount forward: the outer
-    /// handle already fired the caller's origin, so the forward fires
-    /// nothing rather than double the event with a fabricated, less
-    /// precise one.
-    ///
-    /// # Errors
-    /// Returns an error when the backend refuses to acquire the identity;
-    /// see [`VfsRef::acquire`]. Returns [`VfsError::ScopeEnded`], before
-    /// any backend call, when the scope in `cx` belongs to a run that has
-    /// ended.
     fn acquire_with(
         &self,
         cx: &AcquireContext,
@@ -287,11 +246,6 @@ impl VfsRef {
         })
     }
 
-    /// Joins the scope in `cx`: attaches the identity, fresh or
-    /// forwarded, and, on a handle that checks claims, registers the
-    /// scope in its claims tables. A closed scope is refused before
-    /// either. A handle that checks no claims registers nothing, so its
-    /// tables never grow.
     fn join_scope(&self, cx: &AcquireContext) -> Result<Arc<Scope>, VfsError> {
         let scope = Arc::clone(cx.scope());
         scope.attach(cx.id(), &VfsPath::root())?;
@@ -301,9 +255,6 @@ impl VfsRef {
         Ok(scope)
     }
 
-    /// Builds a handle over a router with a fresh claims table and the
-    /// installed policy, op sink, and the mounts' case folds, which
-    /// checks claims when `checks_claims` is set: the builder's exit.
     pub(crate) fn from_router(
         router: Router,
         policy: Arc<dyn Policy + Sync>,
@@ -323,7 +274,6 @@ impl VfsRef {
         }
     }
 
-    /// Poison-safe lock on the backend.
     fn backend(&self) -> MutexGuard<'_, Box<dyn Vfs>> {
         self.volume
             .backend
@@ -332,41 +282,102 @@ impl VfsRef {
     }
 }
 
+impl Vfs for VfsRef {
+    fn acquire(&mut self, cx: &AcquireContext) -> Result<Box<dyn VfsAccess>, VfsError> {
+        Ok(Box::new(HandleAccess(self.acquire_with(cx, None)?)))
+    }
+
+    fn release(&mut self, id: ExecId) -> Result<(), VfsError> {
+        let _ = id;
+        Ok(())
+    }
+
+    fn read_only(&self) -> bool {
+        self.backend().read_only()
+    }
+}
+
+struct HandleAccess(Access);
+
+impl VfsAccess for HandleAccess {
+    fn read(&self, path: &VfsPath) -> Result<Vec<u8>, VfsError> {
+        self.0.read(path.as_str())
+    }
+
+    fn read_range(&self, path: &VfsPath, offset: u64, len: u64) -> Result<Vec<u8>, VfsError> {
+        self.0.read_range(path.as_str(), offset, len)
+    }
+
+    fn write(&mut self, path: &VfsPath, contents: &[u8]) -> Result<(), VfsError> {
+        self.0.write(path.as_str(), contents)
+    }
+
+    fn append(&mut self, path: &VfsPath, contents: &[u8]) -> Result<(), VfsError> {
+        self.0.append(path.as_str(), contents)
+    }
+
+    fn remove(&mut self, path: &VfsPath, recursive: bool) -> Result<(), VfsError> {
+        if self.0.remove(path.as_str(), recursive)? {
+            Ok(())
+        } else {
+            Err(VfsError::NotFound {
+                path: path.to_string(),
+            })
+        }
+    }
+
+    fn exists(&self, path: &VfsPath) -> Result<bool, VfsError> {
+        self.0.exists(path.as_str())
+    }
+
+    fn glob(&self, pattern: &str) -> Result<Vec<String>, VfsError> {
+        self.0.glob(pattern)
+    }
+
+    fn glob_kind(&self, pattern: &str, dirs_only: bool) -> Result<Vec<String>, VfsError> {
+        self.0.glob_pattern(pattern, dirs_only)
+    }
+
+    fn list(&self, path: &VfsPath) -> Result<Vec<Entry>, VfsError> {
+        self.0.list(path.as_str())
+    }
+
+    fn stat(&self, path: &VfsPath) -> Result<Stat, VfsError> {
+        self.0.stat(path.as_str())
+    }
+
+    fn mkdir(&mut self, path: &VfsPath, recursive: bool) -> Result<(), VfsError> {
+        self.0.mkdir(path.as_str(), recursive)
+    }
+
+    fn rename(&mut self, from: &VfsPath, to: &VfsPath) -> Result<(), VfsError> {
+        self.0.rename(from.as_str(), to.as_str())
+    }
+
+    fn copy(&mut self, from: &VfsPath, to: &VfsPath) -> Result<(), VfsError> {
+        self.0.copy(from.as_str(), to.as_str())
+    }
+
+    fn str_replace(&mut self, path: &VfsPath, old: &str, new: &str) -> Result<(), VfsError> {
+        self.0.str_replace(path.as_str(), old, new)
+    }
+
+    fn close(&mut self) -> Result<(), VfsError> {
+        self.0.release()
+    }
+}
+
 /// A capability that performs filesystem operations through a `VfsRef`
 /// as one identity.
-///
-/// It holds an [`ExecId`] and the backend's access object. Every
-/// operation canonicalizes the path, checks the policy, refuses when its
-/// scope or its identity has ended, and reports the operation to the
-/// observer installed with `VfsRefBuilder::on_op`, if any. It then locks
-/// the backend for that one call. An access of a handle that a caller
-/// builds checks no claims. A view of a store, an access from
-/// `Store::view`, checks the store's claims between the policy and the
-/// observer, and refuses an operation that conflicts with one that is
-/// not ordered before it.
-///
-/// Dropping an `Access` drops one reference to its identity. The
-/// identity ends when its last access drops, and the scope ends when
-/// its last identity ends. [`Access::close`] does the same and reports
-/// the backend release failures that dropping swallows.
 #[must_use = "an acquire dropped immediately is a bug: the capability is its identity, which ends with it"]
 pub struct Access {
     id: ExecId,
-    /// The caller-supplied observability origin; `None` only on the
-    /// crate-private mount forward, which never fires.
     origin: Option<Origin>,
-    /// Set when this access is a view of a [`Store`]: the strict
-    /// store-path rules gate every path, and errors come back in the
-    /// caller's logical form.
     store_view: bool,
     volume: Arc<Volume>,
     policy: Arc<dyn Policy + Sync>,
-    /// The scope this identity belongs to: its vector clock and its
-    /// reference count, shared with every access of the scope.
     scope: Arc<Scope>,
     inner: Mutex<Box<dyn VfsAccess>>,
-    /// Set once the identity's reference and its backend sessions are
-    /// released, so a close followed by the drop releases once.
     released: bool,
 }
 
@@ -382,21 +393,12 @@ impl Access {
     /// Drops this access's reference to its identity, as dropping the
     /// access does, and reports what the release failed to do.
     ///
-    /// The identity ends when its last access goes, and the scope ends
-    /// with its last identity. Its claims are never released: an ended
-    /// scope's claims are ignored.
-    ///
     /// # Errors
-    /// Returns the first failure among the backend sessions' releases,
-    /// which dropping the access ignores. The identity's reference is
-    /// released either way.
+    /// Returns the first failure among the backend sessions' releases.
     pub fn close(mut self) -> Result<(), VfsError> {
         self.release()
     }
 
-    /// The release behind both [`Access::close`] and the drop: the
-    /// session's own releases, then the identity's reference, then the
-    /// backend's release of the identity. Runs once.
     fn release(&mut self) -> Result<(), VfsError> {
         if std::mem::replace(&mut self.released, true) {
             return Ok(());
@@ -405,20 +407,712 @@ impl Access {
             .inner
             .get_mut()
             .unwrap_or_else(PoisonError::into_inner)
-            .close();
-        // At zero references the identity ends - and, when it was the
-        // last, the scope ends with it.
+            .close()
+            .map_err(|err| self.relativize(err));
         self.scope.release(self.id);
         let backend = self.backend().release(self.id);
         session.and(backend)
+    }
+
+    pub(crate) fn spawn(&self, origin: Origin) -> Result<Access, VfsError> {
+        let root = VfsPath::root();
+        self.scope.refuse_if_closed(&root)?;
+        let id = ExecId::vend();
+        self.scope.fork(self.id, id, &root)?;
+        let inner = match self
+            .backend()
+            .acquire(&AcquireContext::new(id, Arc::clone(&self.scope)))
+        {
+            Ok(inner) => inner,
+            Err(err) => {
+                self.scope.release(id);
+                return Err(err);
+            }
+        };
+        Ok(Access {
+            id,
+            origin: Some(origin),
+            store_view: self.store_view,
+            volume: Arc::clone(&self.volume),
+            policy: Arc::clone(&self.policy),
+            scope: Arc::clone(&self.scope),
+            inner: Mutex::new(inner),
+            released: false,
+        })
+    }
+
+    /// The identity every operation through this capability is attributed to.
+    #[must_use]
+    pub const fn id(&self) -> ExecId {
+        self.id
+    }
+
+    fn admit(
+        &self,
+        claim: impl FnOnce(&Claims, &Scope, ExecId, &VfsPath) -> Result<(), VfsError>,
+        path: &VfsPath,
+    ) -> Result<(), VfsError> {
+        self.scope
+            .refuse_if_closed(path)
+            .and_then(|()| {
+                if self.volume.checks_claims {
+                    claim(
+                        &self.volume.claims,
+                        &self.scope,
+                        self.id,
+                        &self.claim_key(path),
+                    )
+                } else {
+                    self.scope.view(self.id, path).map(drop)
+                }
+            })
+            .map_err(|err| self.relativize(err))
+    }
+
+    fn claim_key(&self, path: &VfsPath) -> VfsPath {
+        self.volume.folds.key(path)
+    }
+
+    fn relativize(&self, err: VfsError) -> VfsError {
+        if self.store_view {
+            relativize_error(err)
+        } else {
+            err
+        }
+    }
+
+    fn gate(&self, op: Op, path: &str) -> Result<VfsPath, VfsError> {
+        if self.store_view {
+            validate_store_path(path)?;
+        }
+        let path = canonicalize(path)?;
+        self.check_policy(op, &path)
+            .map_err(|err| self.relativize(err))?;
+        Ok(path)
+    }
+
+    fn gate_parts(&self, from: &VfsPath, to: &VfsPath) -> Result<(), VfsError> {
+        self.check_policy(Op::Read, from)
+            .and_then(|()| self.check_policy(Op::Write, to))
+            .map_err(|err| self.relativize(err))
+    }
+
+    fn check_policy(&self, op: Op, path: &VfsPath) -> Result<(), VfsError> {
+        match self.policy.check(op, path) {
+            Verdict::Allow => Ok(()),
+            Verdict::Deny(reason) => Err(VfsError::PermissionDenied {
+                path: path.to_string(),
+                reason,
+            }),
+            Verdict::Ask(reason) => Err(VfsError::ApprovalRequired {
+                path: path.to_string(),
+                reason,
+            }),
+        }
+    }
+
+    fn fire(&self, op: Op, path: &VfsPath) {
+        let (Some(sink), Some(origin)) = (&self.volume.sink, &self.origin) else {
+            return;
+        };
+        sink(OpEvent { op, path, origin });
+    }
+
+    fn with_inner<R>(
+        &self,
+        f: impl FnOnce(&mut dyn VfsAccess) -> Result<R, VfsError>,
+    ) -> Result<R, VfsError> {
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        f(guard.as_mut()).map_err(|err| self.relativize(err))
+    }
+
+    fn backend(&self) -> MutexGuard<'_, Box<dyn Vfs>> {
+        self.volume
+            .backend
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn gate_one<R>(
+        &self,
+        op: Op,
+        path: &str,
+        claim: fn(&Claims, &Scope, ExecId, &VfsPath) -> Result<(), VfsError>,
+        run: impl FnOnce(&mut dyn VfsAccess, &VfsPath) -> Result<R, VfsError>,
+    ) -> Result<R, VfsError> {
+        let path = self.gate(op, path)?;
+        self.admit(claim, &path)?;
+        self.fire(op, &path);
+        self.with_inner(|inner| run(inner, &path))
+    }
+
+    fn gate_two(
+        &self,
+        op: Op,
+        from: &str,
+        to: &str,
+        claim: fn(&Claims, &Scope, ExecId, &VfsPath, &VfsPath) -> Result<(), VfsError>,
+        run: impl FnOnce(&mut dyn VfsAccess, &VfsPath, &VfsPath) -> Result<(), VfsError>,
+    ) -> Result<(), VfsError> {
+        let from = self.gate(op, from)?;
+        let to = self.gate(op, to)?;
+        self.gate_parts(&from, &to)?;
+        let to_key = self.claim_key(&to);
+        self.admit(
+            |claims, scope, id, from_key| claim(claims, scope, id, from_key, &to_key),
+            &from,
+        )?;
+        self.fire(op, &from);
+        self.fire(op, &to);
+        self.with_inner(|inner| run(inner, &from, &to))
+    }
+
+    /// Runs `op`, one operation of the list, and returns its outcome.
+    ///
+    /// # Errors
+    /// Returns the error of the method the operation names.
+    pub fn perform(&self, op: &VfsOp) -> Result<VfsOutcome, VfsError> {
+        let done = |()| VfsOutcome::Unit;
+        match op {
+            VfsOp::Write { path, contents } => self.write(path, contents).map(done),
+            VfsOp::Append { path, contents } => self.append(path, contents).map(done),
+            VfsOp::Read { path, start, end } => {
+                read_lines(self, path, *start, *end, LineNumbers::Omitted).map(VfsOutcome::Text)
+            }
+            VfsOp::ReadNumbered { path, start, end } => {
+                read_lines(self, path, *start, *end, LineNumbers::Prefixed).map(VfsOutcome::Text)
+            }
+            VfsOp::StrReplace { path, old, new } => self.str_replace(path, old, new).map(done),
+            VfsOp::Delete { path } => self.remove(path, false).map(|_| VfsOutcome::Unit),
+            VfsOp::Glob { pattern } => self.glob(pattern).map(VfsOutcome::Paths),
+            VfsOp::Exists { path } => self.exists(path).map(VfsOutcome::Bool),
+            VfsOp::Stat { path } => self.stat(path).map(VfsOutcome::Stat),
+            VfsOp::List { path } => self.list(path).map(VfsOutcome::Entries),
+            VfsOp::ReadRange { path, offset, len } => {
+                self.read_range(path, *offset, *len).map(VfsOutcome::Bytes)
+            }
+            VfsOp::Mkdir { path, recursive } => self.mkdir(path, *recursive).map(done),
+            VfsOp::Remove { path, recursive } => self.remove_present(path, *recursive).map(done),
+            VfsOp::Rename { from, to } => self.rename(from, to).map(done),
+            VfsOp::Copy { from, to } => self.copy(from, to).map(done),
+        }
+    }
+
+    /// Reads the bytes of the file at `path`, exactly as stored.
+    ///
+    /// # Errors
+    /// Returns an error when the policy denies the read, on a claim conflict, or when the backend fails.
+    pub fn read(&self, path: &str) -> Result<Vec<u8>, VfsError> {
+        self.gate_one(Op::Read, path, Claims::claim_read, |inner, path| {
+            inner.read(path)
+        })
+    }
+
+    /// Reads the file at `path` as UTF-8 text.
+    ///
+    /// # Errors
+    /// Returns an error under the same conditions as `Access::read`, or when the file's contents are not UTF-8.
+    pub fn read_string(&self, path: &str) -> Result<String, VfsError> {
+        let bytes = self.read(path)?;
+        String::from_utf8(bytes).map_err(|err| VfsError::NotUtf8 {
+            path: path.to_owned(),
+            valid_up_to: err.utf8_error().valid_up_to(),
+        })
+    }
+
+    /// Reads up to `len` bytes of the file at `path`, starting at byte `offset`.
+    ///
+    /// # Errors
+    /// Returns an error when the policy denies the read, on a claim conflict, or when the backend fails.
+    pub fn read_range(&self, path: &str, offset: u64, len: u64) -> Result<Vec<u8>, VfsError> {
+        self.gate_one(Op::Read, path, Claims::claim_read, |inner, path| {
+            inner.read_range(path, offset, len)
+        })
+    }
+
+    /// Creates or overwrites the file at `path` with `contents`.
+    ///
+    /// # Errors
+    /// Returns an error when the policy denies the write, on a claim conflict, or when the backend fails.
+    pub fn write(&self, path: &str, contents: &[u8]) -> Result<(), VfsError> {
+        self.gate_one(Op::Write, path, Claims::claim_write, |inner, path| {
+            inner.write(path, contents)
+        })
+    }
+
+    /// Appends `contents` to the file at `path`, creating the file if it is absent.
+    ///
+    /// # Errors
+    /// Returns an error when the policy denies the append, on a claim conflict, or when the backend fails.
+    pub fn append(&self, path: &str, contents: &[u8]) -> Result<(), VfsError> {
+        self.gate_one(Op::Append, path, Claims::claim_write, |inner, path| {
+            inner.append(path, contents)
+        })
+    }
+
+    /// Replaces the single occurrence of `old` with `new` in the file at `path`.
+    ///
+    /// # Errors
+    /// Returns an error when `old` is empty, when the policy denies the write or read, on a claim conflict, when `old` occurs zero times or more than once, or when the backend fails.
+    pub fn str_replace(&self, path: &str, old: &str, new: &str) -> Result<(), VfsError> {
+        if self.store_view {
+            validate_store_path(path)?;
+        }
+        if old.is_empty() {
+            return Err(VfsError::Anchor {
+                path: path.to_owned(),
+                anchor: String::new(),
+                count: 0,
+            });
+        }
+        let path = self.gate(Op::Write, path)?;
+        self.check_policy(Op::Read, &path)
+            .map_err(|err| self.relativize(err))?;
+        self.admit(Claims::claim_write, &path)?;
+        self.fire(Op::Write, &path);
+        self.with_inner(|inner| inner.str_replace(&path, old, new))
+    }
+
+    /// Removes the file, link, or directory at `path`.
+    ///
+    /// # Errors
+    /// Returns an error when the policy denies the delete, on a claim conflict, or when the backend fails.
+    pub fn remove(&self, path: &str, recursive: bool) -> Result<bool, VfsError> {
+        match self.remove_present(path, recursive) {
+            Ok(()) => Ok(true),
+            Err(VfsError::NotFound { .. }) => Ok(false),
+            Err(err) => Err(err),
+        }
+    }
+
+    fn remove_present(&self, path: &str, recursive: bool) -> Result<(), VfsError> {
+        let claim = if recursive {
+            Claims::claim_subtree
+        } else {
+            Claims::claim_write
+        };
+        self.gate_one(Op::Delete, path, claim, |inner, path| {
+            inner.remove(path, recursive)
+        })
+    }
+
+    /// Reports whether anything exists at `path`.
+    ///
+    /// # Errors
+    /// Returns an error when the policy denies the check, on a claim conflict, or when the backend fails.
+    pub fn exists(&self, path: &str) -> Result<bool, VfsError> {
+        self.gate_one(Op::Exists, path, Claims::claim_read, |inner, path| {
+            inner.exists(path)
+        })
+    }
+
+    /// Returns the sorted paths of the files, or of the directories, that match `pattern`.
+    ///
+    /// # Errors
+    /// Returns an error when the pattern is malformed, when the policy denies the glob, on a claim conflict, or when the backend fails.
+    pub fn glob(&self, pattern: &str) -> Result<Vec<String>, VfsError> {
+        if pattern.is_empty() {
+            return Err(VfsError::InvalidPath {
+                path: pattern.to_owned(),
+                reason: PathReason::Empty,
+            });
+        }
+        if let Err(reason) = validate_glob_pattern(pattern) {
+            return Err(VfsError::InvalidPath {
+                path: pattern.to_owned(),
+                reason,
+            });
+        }
+        let dirs_only = pattern.ends_with('/');
+        let stripped = pattern.trim_end_matches('/');
+        let pattern = if stripped.is_empty() { "/" } else { stripped };
+        self.glob_pattern(pattern, dirs_only)
+    }
+
+    fn glob_pattern(&self, pattern: &str, dirs_only: bool) -> Result<Vec<String>, VfsError> {
+        let relative = !pattern.starts_with('/');
+        let mut matches =
+            self.gate_one(Op::Glob, pattern, Claims::claim_glob, |inner, claimed| {
+                inner.glob_kind(claimed.as_str(), dirs_only)
+            })?;
+        if relative {
+            for matched in &mut matches {
+                if let Some(rest) = strip_root(matched) {
+                    *matched = rest;
+                }
+            }
+        }
+        Ok(matches)
+    }
+
+    /// Lists the entries of the directory at `path`.
+    ///
+    /// # Errors
+    /// Returns an error when the policy denies the list, on a claim conflict, or when the backend fails.
+    pub fn list(&self, path: &str) -> Result<Vec<Entry>, VfsError> {
+        self.gate_one(Op::List, path, Claims::claim_list, |inner, path| {
+            inner.list(path)
+        })
+    }
+
+    /// Returns metadata for `path`.
+    ///
+    /// # Errors
+    /// Returns an error when the policy denies the stat, on a claim conflict, or when the backend fails.
+    pub fn stat(&self, path: &str) -> Result<Stat, VfsError> {
+        self.gate_one(Op::Stat, path, Claims::claim_read, |inner, path| {
+            inner.stat(path)
+        })
+    }
+
+    /// Creates the directory at `path`.
+    ///
+    /// # Errors
+    /// Returns an error when the policy denies the mkdir, on a claim conflict, or when the backend fails.
+    pub fn mkdir(&self, path: &str, recursive: bool) -> Result<(), VfsError> {
+        self.gate_one(Op::Mkdir, path, Claims::claim_write, |inner, path| {
+            inner.mkdir(path, recursive)
+        })
+    }
+
+    /// Renames or moves `from` to `to`.
+    ///
+    /// # Errors
+    /// Returns an error when the policy denies the rename, on a claim conflict, or when the backend fails.
+    pub fn rename(&self, from: &str, to: &str) -> Result<(), VfsError> {
+        self.gate_two(
+            Op::Rename,
+            from,
+            to,
+            Claims::claim_rename,
+            |inner, from, to| inner.rename(from, to),
+        )
+    }
+
+    /// Copies the file at `from` to `to`.
+    ///
+    /// # Errors
+    /// Returns an error when the policy denies the copy, on a claim conflict, or when the backend fails.
+    pub fn copy(&self, from: &str, to: &str) -> Result<(), VfsError> {
+        self.gate_two(Op::Copy, from, to, Claims::claim_copy, |inner, from, to| {
+            inner.copy(from, to)
+        })
     }
 }
 
 impl Drop for Access {
     fn drop(&mut self) {
-        // Releasing at the backend is best-effort here: the
-        // happens-before state is already handled, so a backend failure
-        // cannot leave a conflict behind. `Access::close` reports it.
         let _ = self.release();
+    }
+}
+
+/// Whether a text read prefixes each line with its absolute line number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LineNumbers {
+    Omitted,
+    Prefixed,
+}
+
+/// Converts `bound` to the unsigned type of `most`: a negative bound becomes
+/// zero, and a bound above `most` becomes `most`.
+pub(crate) fn bound_in<T: TryFrom<i64>>(bound: i64, most: T) -> T {
+    T::try_from(bound.max(0)).unwrap_or(most)
+}
+
+pub(crate) fn line_bound(bound: i64) -> usize {
+    bound_in(bound, usize::MAX)
+}
+
+fn strip_line_ending(line: &str) -> &str {
+    line.strip_suffix("\r\n")
+        .or_else(|| line.strip_suffix('\n'))
+        .unwrap_or(line)
+}
+
+/// Reads the file at `path` through `access` under optional line bounds,
+/// numbering the lines as `numbers` says.
+fn read_lines(
+    access: &Access,
+    path: &str,
+    start: Option<i64>,
+    end: Option<i64>,
+    numbers: LineNumbers,
+) -> Result<String, VfsError> {
+    let (start, end) = match start {
+        None if end.is_some() => {
+            return Err(VfsError::InvalidRange {
+                path: path.to_owned(),
+                reason: "start is required when end is given",
+            });
+        }
+        None if numbers == LineNumbers::Omitted => return access.read_string(path),
+        None => (1, None),
+        Some(start) => (line_bound(start), end.map(line_bound)),
+    };
+    let contents = access.read_string(path)?;
+    if start == 0 {
+        return Err(VfsError::InvalidRange {
+            path: path.to_owned(),
+            reason: "start must be at least 1",
+        });
+    }
+    let mut line_count = 0usize;
+    let mut offset = 0usize;
+    let mut start_byte = 0usize;
+    let mut end_byte = 0usize;
+    let requested_end = end.unwrap_or(usize::MAX);
+    for line in contents.split_inclusive('\n') {
+        line_count += 1;
+        if line_count == start {
+            start_byte = offset;
+        }
+        offset += line.len();
+        if line_count >= start && line_count <= requested_end {
+            end_byte = offset;
+        }
+    }
+    if start > line_count {
+        return Ok(String::new());
+    }
+    let effective_end = end.unwrap_or(line_count).min(line_count);
+    if effective_end < start {
+        return Err(VfsError::InvalidRange {
+            path: path.to_owned(),
+            reason: "end must not be before start",
+        });
+    }
+    let slice = &contents[start_byte..end_byte];
+    match numbers {
+        LineNumbers::Omitted => Ok(strip_line_ending(slice).to_owned()),
+        LineNumbers::Prefixed => {
+            if slice.is_empty() {
+                return Ok(String::new());
+            }
+            let count = effective_end - start + 1;
+            let width = (effective_end.ilog10() as usize) + 1;
+            let mut out = String::with_capacity(slice.len() + count * (width + 2));
+            for (index, line) in slice.split_inclusive('\n').enumerate() {
+                if index > 0 {
+                    out.push('\n');
+                }
+                let number = start + index;
+                let text = strip_line_ending(line);
+                let _ = write!(out, "{number:>width$}| {text}");
+            }
+            Ok(out)
+        }
+    }
+}
+
+fn strip_root(matched: &str) -> Option<String> {
+    matched.strip_prefix('/').map(str::to_owned)
+}
+
+const MAX_STORE_PATH_BYTES: usize = 1024;
+
+fn validate_store_path(raw: &str) -> Result<(), VfsError> {
+    let reject = |reason| {
+        Err(VfsError::InvalidPath {
+            path: raw.to_owned(),
+            reason,
+        })
+    };
+    if raw.is_empty() {
+        return reject(PathReason::Empty);
+    }
+    if raw.len() > MAX_STORE_PATH_BYTES {
+        return reject(PathReason::TooLong);
+    }
+    if raw.starts_with('/') {
+        return reject(PathReason::Absolute);
+    }
+    if raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return reject(PathReason::Control);
+    }
+    if raw.contains('\\') {
+        return reject(PathReason::Backslash);
+    }
+    if raw.contains(':') {
+        return reject(PathReason::ReservedName);
+    }
+    for segment in raw.split('/') {
+        if segment.is_empty() {
+            return reject(PathReason::EmptySegment);
+        }
+        if segment == "." || segment == ".." {
+            return reject(PathReason::Traversal);
+        }
+        if segment.ends_with('.') || segment.ends_with(' ') {
+            return reject(PathReason::UnsafeSuffix);
+        }
+        if is_reserved_device_name(segment) {
+            return reject(PathReason::ReservedName);
+        }
+    }
+    Ok(())
+}
+
+fn is_reserved_device_name(segment: &str) -> bool {
+    let base = segment.split('.').next().unwrap_or(segment);
+    let upper = base.to_ascii_uppercase();
+    matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || is_numbered_device(&upper, "COM")
+        || is_numbered_device(&upper, "LPT")
+}
+
+fn is_numbered_device(name: &str, prefix: &str) -> bool {
+    name.strip_prefix(prefix).is_some_and(|rest| {
+        let mut digits = rest.chars();
+        matches!(
+            (digits.next(), digits.next()),
+            (Some('0'..='9' | '\u{b9}' | '\u{b2}' | '\u{b3}'), None)
+        )
+    })
+}
+
+fn relativize_error(err: VfsError) -> VfsError {
+    respell_error(err, |path| {
+        strip_root(path).unwrap_or_else(|| path.to_owned())
+    })
+}
+
+fn respell_error(err: VfsError, logical: impl Fn(&str) -> String) -> VfsError {
+    match err {
+        VfsError::NotFound { path } => VfsError::NotFound {
+            path: logical(&path),
+        },
+        VfsError::AlreadyExists { path } => VfsError::AlreadyExists {
+            path: logical(&path),
+        },
+        VfsError::NotADirectory { path } => VfsError::NotADirectory {
+            path: logical(&path),
+        },
+        VfsError::IsADirectory { path } => VfsError::IsADirectory {
+            path: logical(&path),
+        },
+        VfsError::DirectoryNotEmpty { path } => VfsError::DirectoryNotEmpty {
+            path: logical(&path),
+        },
+        VfsError::NotUtf8 { path, valid_up_to } => VfsError::NotUtf8 {
+            path: logical(&path),
+            valid_up_to,
+        },
+        VfsError::InvalidPath { path, reason } => VfsError::InvalidPath {
+            path: logical(&path),
+            reason,
+        },
+        VfsError::InvalidRange { path, reason } => VfsError::InvalidRange {
+            path: logical(&path),
+            reason,
+        },
+        VfsError::Anchor {
+            path,
+            anchor,
+            count,
+        } => VfsError::Anchor {
+            path: logical(&path),
+            anchor,
+            count,
+        },
+        VfsError::PermissionDenied { path, reason } => VfsError::PermissionDenied {
+            reason: reason.replace(&path, &logical(&path)),
+            path: logical(&path),
+        },
+        VfsError::ApprovalRequired { path, reason } => VfsError::ApprovalRequired {
+            reason: reason.replace(&path, &logical(&path)),
+            path: logical(&path),
+        },
+        VfsError::ScopeEnded { path } => VfsError::ScopeEnded {
+            path: logical(&path),
+        },
+        VfsError::ReadOnly { path } => VfsError::ReadOnly {
+            path: logical(&path),
+        },
+        VfsError::OutsideRoot { path, detail } => VfsError::OutsideRoot {
+            detail: detail.replace(&path, &logical(&path)),
+            path: logical(&path),
+        },
+        VfsError::RootProtected { path } => VfsError::RootProtected {
+            path: logical(&path),
+        },
+        VfsError::CrossMount { path, detail } => VfsError::CrossMount {
+            detail: detail.replace(&path, &logical(&path)),
+            path: logical(&path),
+        },
+        VfsError::Io {
+            path,
+            kind,
+            raw_os_error,
+            message,
+        } => VfsError::Io {
+            path: logical(&path),
+            kind,
+            raw_os_error,
+            message,
+        },
+        VfsError::Unsupported { path, detail } => VfsError::Unsupported {
+            detail: detail.replace(&path, &logical(&path)),
+            path: logical(&path),
+        },
+        VfsError::Conflict { path, detail } => VfsError::Conflict {
+            detail: detail.replace(&path, &logical(&path)),
+            path: logical(&path),
+        },
+        VfsError::Backend { message } => VfsError::Backend { message },
+    }
+}
+
+/// A store: an empty set of files in memory, under a claims ledger of its own.
+#[derive(Clone)]
+pub struct Store(VfsRef);
+
+impl fmt::Debug for Store {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Store").finish_non_exhaustive()
+    }
+}
+
+impl Default for Store {
+    fn default() -> Store {
+        Store::new()
+    }
+}
+
+impl Store {
+    /// Returns a new, empty store.
+    #[must_use]
+    pub fn new() -> Store {
+        Store(
+            VfsRef::builder()
+                .mount("/", MemoryBackend::new())
+                .checking_claims()
+                .build(),
+        )
+    }
+
+    /// Returns a view of this store under `access`'s identity and scope.
+    ///
+    /// # Errors
+    /// Returns [`VfsError::ScopeEnded`] when `access`'s scope or tool call has ended.
+    pub fn view(&self, access: &Access) -> Result<Access, VfsError> {
+        let cx = AcquireContext::new(access.id, Arc::clone(&access.scope));
+        let scope = self.0.join_scope(&cx)?;
+        let inner = match self.0.backend().acquire(&cx) {
+            Ok(inner) => inner,
+            Err(err) => {
+                scope.release(cx.id());
+                return Err(err);
+            }
+        };
+        Ok(Access {
+            id: access.id,
+            origin: access.origin.clone(),
+            store_view: true,
+            volume: Arc::clone(&self.0.volume),
+            policy: Arc::clone(&self.0.policy),
+            scope,
+            inner: Mutex::new(inner),
+            released: false,
+        })
     }
 }

@@ -9,10 +9,10 @@ use super::fixtures::scoped_tool;
 use super::models_loop::{LOOP_TO_TEXT, loop_scenario};
 use super::*;
 use crate::execute::scope::{SectionOffers, merge_tool_sets, offered_packs, tool_schema};
-use crate::lua::{OfferedTool, ToolSet};
-use crate::model::ToolSchema;
 use crate::test_support::scenario::TEST_SEED;
 use runvil_lua::{AdhocTools, OfferMode};
+use runvil_lua::{OfferedTool, ToolSet};
+use runvil_model_client::client::ToolSchema;
 
 /// The tool set whose catalog holds `tool` under the wire name `alias`,
 /// described as `description`, for a test that reads the offers without a

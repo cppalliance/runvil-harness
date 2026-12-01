@@ -1,8 +1,7 @@
-//! The Packs a Plugin's entry point inserts: the factory the registry
-//! holds for each one, one run's instance of it, the functions an
-//! RV_PACK_NEW's `RvPackNewArgs` and an RV_PACK_RENDER's `RvPackRenderArgs`
-//! carry, and the senders of RV_PACK_NEW, RV_PACK_RENDER, and
-//! RV_PACK_DELETE.
+//! The Packs a Plugin's entry point inserts: making one run's instance of
+//! a Pack, the functions an RV_PACK_NEW's `RvPackNewArgs` and an
+//! RV_PACK_RENDER's `RvPackRenderArgs` carry, and the senders of
+//! RV_PACK_NEW, RV_PACK_RENDER, and RV_PACK_DELETE.
 
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -11,23 +10,19 @@ use std::ptr;
 use std::sync::Arc;
 
 use runvil_plugin::{
-    BoxFuture, Error, ErrorCode, ModelInfo, Pack, PackFactory, PackId, RenderContext, ThinkingMode,
-    ToolContext, ToolId, ToolInfo, ToolOutput, make_tool_error,
+    BoxFuture, Error, ErrorCode, ModelInfo, Pack, PackId, RenderContext, ThinkingMode, ToolContext,
+    ToolId, ToolInfo, ToolOutput, make_tool_error,
 };
 use runvil_plugin_sys::{
     RV_ERR_UNSUPPORTED, RV_MAX_NAME, RV_MAX_TOOL_TEXT, RV_OK, RV_PACK_DELETE, RV_PACK_NEW,
     RV_PACK_RENDER, RV_TOOL_CHANGES_FILES, RvCall, RvPackNewArgs, RvPackRenderArgs, RvStatus,
-    RvStr, RvToolInfo,
+    RvToolInfo, RvVerb,
 };
 use serde_json::{Value, json};
 
 use crate::call::Steps;
-use crate::host::{is_segment, new_call};
-use crate::plugin::Plugin;
-use crate::session::{
-    self, AddedTool, Family, Field, PACK_NEW, PACK_RENDER, Shape, Verb, answer, field, rv_str,
-    shape, size_field,
-};
+use crate::plugin::{Plugin, is_segment, new_call};
+use crate::session::{self, AddedTool, Field, Shape, answer, field, rv_str, shape, size_field};
 
 #[cfg(test)]
 #[path = "pack-tests.rs"]
@@ -39,52 +34,37 @@ const WIRE_NAME: Field = field!("the tool's wire name", 64, RV_MAX_NAME);
 const DESCRIPTION: Field = field!("the tool's description", 65536, RV_MAX_TOOL_TEXT);
 const PARAMETERS: Field = field!("the tool's parameter schema", 65536, RV_MAX_TOOL_TEXT);
 
-/// Makes each run's instance of one Pack that a Plugin inserted through
-/// its entry point. It holds an `Arc` of the Plugin, so the Plugin stays
-/// loaded while the registry, or the `Host` built from it, holds the
-/// Pack.
-pub(crate) struct EntryFactory {
-    plugin: Arc<Plugin>,
-    /// The Pack's name, as the Plugin gave it to `insert_pack`.
-    pack: String,
-}
-
-impl EntryFactory {
-    /// The factory of the Pack `plugin` inserted under the name `pack`.
-    pub(crate) fn new(plugin: Arc<Plugin>, pack: String) -> EntryFactory {
-        EntryFactory { plugin, pack }
-    }
-}
-
-impl PackFactory for EntryFactory {
-    /// Sends RV_PACK_NEW and makes the run's instance from the tools the
-    /// Plugin added.
-    ///
-    /// # Errors
-    /// Returns the Plugin's refusal with its reason as the message, or a
-    /// failure that names how the Plugin broke the contract or the status
-    /// RV_PACK_NEW returned.
-    fn new_pack(&self, id: &PackId) -> Result<Arc<dyn Pack>, Error> {
-        let (instance, added) = send_pack_new(&self.plugin, &self.pack)?;
-        // The instance owns `instance` from here, so a tool that cannot be
-        // named below still gets its RV_PACK_DELETE.
-        let mut pack = EntryPack {
-            plugin: Arc::clone(&self.plugin),
-            id: id.clone(),
-            instance,
-            tools: Vec::new(),
-            raw_parameters: HashMap::new(),
-        };
-        for mut tool in added {
-            let raw_parameters = tool.raw_parameters.take();
-            let info = tool_info(id, tool)?;
-            if let Some(raw) = raw_parameters {
-                pack.raw_parameters.insert(info.id.clone(), raw);
-            }
-            pack.tools.push(info);
+/// Sends RV_PACK_NEW for `pack` on `plugin` and makes the run's instance
+/// from the tools the Plugin added.
+///
+/// # Errors
+/// Returns the Plugin's refusal with its reason as the message, or a
+/// failure that names how the Plugin broke the contract or the status
+/// RV_PACK_NEW returned.
+pub(crate) fn new_pack(
+    plugin: &Arc<Plugin>,
+    pack_name: &str,
+    id: &PackId,
+) -> Result<Arc<dyn Pack>, Error> {
+    let (instance, added) = send_pack_new(plugin, pack_name)?;
+    // The instance owns `instance` from here, so a tool that cannot be
+    // named below still gets its RV_PACK_DELETE.
+    let mut pack = EntryPack {
+        plugin: Arc::clone(plugin),
+        id: id.clone(),
+        instance,
+        tools: Vec::new(),
+        raw_parameters: HashMap::new(),
+    };
+    for mut tool in added {
+        let raw_parameters = tool.raw_parameters.take();
+        let info = tool_info(id, tool)?;
+        if let Some(raw) = raw_parameters {
+            pack.raw_parameters.insert(info.id.clone(), raw);
         }
-        Ok(Arc::new(pack))
+        pack.tools.push(info);
     }
+    Ok(Arc::new(pack))
 }
 
 /// The catalog entry of the tool `added` under the Pack id `id`. The
@@ -112,7 +92,7 @@ fn tool_info(id: &PackId, added: AddedTool) -> Result<ToolInfo, Error> {
 /// holds an `Arc` of the Plugin, so the Plugin outlives it, and dropping
 /// it sends RV_PACK_DELETE once.
 pub(crate) struct EntryPack {
-    plugin: Arc<Plugin>,
+    pub(crate) plugin: Arc<Plugin>,
     /// The Pack's id, which the ids of its tools start with.
     id: PackId,
     /// The pointer RV_PACK_NEW set, which each of the instance's calls
@@ -125,17 +105,11 @@ pub(crate) struct EntryPack {
 }
 
 impl EntryPack {
-    /// The Plugin that made this instance, which holds the Host's
-    /// resources and the slots of its calls' wakers.
-    pub(crate) fn plugin(&self) -> &Plugin {
-        &self.plugin
-    }
-
     /// An `RvCall` that sends `verb` to this instance.
     pub(crate) fn new_call(&self, verb: u32) -> RvCall {
         RvCall {
             pack_run: self.instance,
-            ..new_call(verb, self.plugin.instance().plugin())
+            ..new_call(verb, self.plugin.instance.plugin)
         }
     }
 
@@ -147,7 +121,7 @@ impl EntryPack {
     pub(crate) unsafe fn send(&self, call: &mut RvCall) -> RvStatus {
         // SAFETY: inserting the Plugin required its entry point to follow
         // the contract and not unwind, and the caller vouches for `call`.
-        unsafe { (self.plugin.instance().entry())(call) }
+        unsafe { (self.plugin.instance.entry)(call) }
     }
 }
 
@@ -195,62 +169,6 @@ impl Pack for EntryPack {
     }
 }
 
-/// An offered tool in the form the contract lends it, with the text of
-/// each field owned, so the `RvToolInfo` built from it can point at them.
-struct Offered {
-    name: String,
-    wire_name: Option<String>,
-    description: String,
-    parameters: String,
-    flags: u32,
-}
-
-impl Offered {
-    /// The offered tool `tool`: its name without the Pack id, its wire
-    /// name when it has one, its description, its parameters as compact
-    /// JSON (falling back to the original RV_PACK_NEW text when
-    /// re-serialization expands past `RV_MAX_TOOL_TEXT`), and the one flag
-    /// the contract carries.
-    fn of(tool: &ToolInfo, raw_parameters: &HashMap<ToolId, String>) -> Offered {
-        let compact = tool.parameters_schema.to_string();
-        let parameters = if compact.len() > RV_MAX_TOOL_TEXT {
-            raw_parameters
-                .get(&tool.id)
-                .filter(|raw| {
-                    serde_json::from_str::<Value>(raw).ok().as_ref()
-                        == Some(&tool.parameters_schema)
-                })
-                .cloned()
-                .unwrap_or(compact)
-        } else {
-            compact
-        };
-        Offered {
-            name: tool.id.name().to_owned(),
-            wire_name: tool.wire_name.clone(),
-            description: tool.description.clone(),
-            parameters,
-            flags: if tool.changes_files {
-                RV_TOOL_CHANGES_FILES
-            } else {
-                0
-            },
-        }
-    }
-
-    /// The `RvToolInfo` of this tool, valid while the tool is.
-    fn raw(&self) -> RvToolInfo {
-        RvToolInfo {
-            size: size_field::<RvToolInfo>(),
-            flags: self.flags,
-            name: rv_str(&self.name),
-            wire_name: rv_str(self.wire_name.as_deref().unwrap_or("")),
-            description: rv_str(&self.description),
-            parameters: rv_str(&self.parameters),
-        }
-    }
-}
-
 /// The JSON text of an object that describes `model`, as the contract
 /// lends it to a render: `context`, `description`, `name`, `provider` when
 /// the catalog names one, `server`, and `thinking`, with the keys sorted.
@@ -285,13 +203,42 @@ impl EntryPack {
         offered: Vec<ToolInfo>,
     ) -> Result<Vec<ToolInfo>, Error> {
         let model = model_text(cx.model);
-        let lent: Vec<Offered> = offered
+        let schemas: Vec<String> = offered
             .iter()
-            .map(|tool| Offered::of(tool, &self.raw_parameters))
+            .map(|tool| {
+                let compact = tool.parameters_schema.to_string();
+                if compact.len() > RV_MAX_TOOL_TEXT {
+                    self.raw_parameters
+                        .get(&tool.id)
+                        .filter(|raw| {
+                            serde_json::from_str::<Value>(raw).ok().as_ref()
+                                == Some(&tool.parameters_schema)
+                        })
+                        .cloned()
+                        .unwrap_or(compact)
+                } else {
+                    compact
+                }
+            })
             .collect();
-        let infos: Vec<RvToolInfo> = lent.iter().map(Offered::raw).collect();
+        let infos: Vec<RvToolInfo> = offered
+            .iter()
+            .zip(&schemas)
+            .map(|(tool, parameters)| RvToolInfo {
+                size: size_field::<RvToolInfo>(),
+                flags: if tool.changes_files {
+                    RV_TOOL_CHANGES_FILES
+                } else {
+                    0
+                },
+                name: rv_str(tool.id.name()),
+                wire_name: rv_str(tool.wire_name.as_deref().unwrap_or("")),
+                description: rv_str(&tool.description),
+                parameters: rv_str(parameters),
+            })
+            .collect();
         let mut call = self.new_call(RV_PACK_RENDER);
-        let (status, mut session) = session::open(Verb::PackRender, |ctx| {
+        let (status, mut session) = session::open(RV_PACK_RENDER, |ctx| {
             let args = RvPackRenderArgs {
                 size: size_field::<RvPackRenderArgs>(),
                 reserved: 0,
@@ -304,8 +251,8 @@ impl EntryPack {
                     infos.as_ptr()
                 },
                 offered_len: infos.len(),
-                refuse: render_refuse,
-                add_tool: render_add_tool,
+                refuse: session::refuse::<RV_PACK_RENDER>,
+                add_tool: add_tool::<RV_PACK_RENDER>,
             };
             call.args = (&raw const args).cast();
             // SAFETY: inserting the Plugin required its entry point to
@@ -347,70 +294,22 @@ impl EntryPack {
     }
 }
 
-/// Records the Plugin's refusal to make a Pack instance, validated;
-/// returns RV_ERR_REFUSED, or RV_ERR_MISUSE for a `ctx` it doesn't answer
-/// or a second refusal.
-pub(crate) unsafe extern "C" fn refuse(ctx: *mut c_void, reason: RvStr) -> RvStatus {
-    // SAFETY: the contract makes `reason` readable for its length during this call.
-    unsafe { session::refuse(ctx, &PACK_NEW, reason) }
-}
-
-/// Records one tool the instance adds, validated; returns RV_OK or
-/// RV_ERR_MISUSE.
-pub(crate) unsafe extern "C" fn add_tool(ctx: *mut c_void, info: *const RvToolInfo) -> RvStatus {
-    // SAFETY: the contract makes `info` point at a readable `RvToolInfo`
-    // with valid strings during this call.
-    unsafe {
-        add(
-            ctx,
-            &PACK_NEW,
-            info,
-            "two tools of one Pack instance share a name",
-        )
-    }
-}
-
-/// Records the Plugin's refusal to render, validated; returns
-/// RV_ERR_REFUSED, or RV_ERR_MISUSE for a `ctx` it doesn't answer or a
-/// second refusal.
-pub(crate) unsafe extern "C" fn render_refuse(ctx: *mut c_void, reason: RvStr) -> RvStatus {
-    // SAFETY: the contract makes `reason` readable for its length during this call.
-    unsafe { session::refuse(ctx, &PACK_RENDER, reason) }
-}
-
-/// Records one tool the render lists, validated; returns RV_OK or
-/// RV_ERR_MISUSE.
-pub(crate) unsafe extern "C" fn render_add_tool(
-    ctx: *mut c_void,
-    info: *const RvToolInfo,
-) -> RvStatus {
-    // SAFETY: the contract makes `info` point at a readable `RvToolInfo`
-    // with valid strings during this call.
-    unsafe {
-        add(
-            ctx,
-            &PACK_RENDER,
-            info,
-            "two tools of one render share a name",
-        )
-    }
-}
-
-/// Records one tool that the open call of `family` is given, validated:
-/// the rules of a tool's fields are the same for RV_PACK_NEW and
-/// RV_PACK_RENDER. `twice` names a repeated name. Returns RV_OK or
-/// RV_ERR_MISUSE.
+/// Records one tool that the open call of `VERB` (`RV_PACK_NEW` or
+/// `RV_PACK_RENDER`) is given, validated. Returns RV_OK or RV_ERR_MISUSE.
 ///
 /// # Safety
 /// `info` must be NULL, or point at a readable `RvToolInfo` whose strings
 /// are valid for their lengths, for the duration of the call.
-unsafe fn add(
+pub(crate) unsafe extern "C" fn add_tool<const VERB: RvVerb>(
     ctx: *mut c_void,
-    family: &Family,
     info: *const RvToolInfo,
-    twice: &'static str,
 ) -> RvStatus {
-    answer(ctx, family, |session| {
+    let twice = if VERB == RV_PACK_NEW {
+        "two tools of one Pack instance share a name"
+    } else {
+        "two tools of one render share a name"
+    };
+    answer(ctx, VERB, |session| {
         // SAFETY: the caller makes `info` readable if it is not NULL.
         let info = unsafe { TOOL_INFO.read(info) }?;
         if info.flags & !RV_TOOL_CHANGES_FILES != 0 {
@@ -473,21 +372,21 @@ fn is_wire_name(name: &str) -> bool {
 /// Pack: the Plugin's own reason for a refusal, how the Plugin broke the
 /// contract, or the status it returned.
 fn send_pack_new(plugin: &Plugin, pack: &str) -> Result<(*mut c_void, Vec<AddedTool>), Error> {
-    let mut call = new_call(RV_PACK_NEW, plugin.instance().plugin());
-    let (status, mut session) = session::open(Verb::PackNew, |ctx| {
+    let mut call = new_call(RV_PACK_NEW, plugin.instance.plugin);
+    let (status, mut session) = session::open(RV_PACK_NEW, |ctx| {
         let args = RvPackNewArgs {
             size: size_field::<RvPackNewArgs>(),
             reserved: 0,
             ctx,
             pack: rv_str(pack),
-            refuse,
-            add_tool,
+            refuse: session::refuse::<RV_PACK_NEW>,
+            add_tool: add_tool::<RV_PACK_NEW>,
         };
         call.args = (&raw const args).cast();
         // SAFETY: inserting the Plugin required its entry point to follow
         // the contract and not unwind, `call` is a live `RvCall` that
         // nothing else uses, and its `args` is live for the call.
-        unsafe { (plugin.instance().entry())(&raw mut call) }
+        unsafe { (plugin.instance.entry)(&raw mut call) }
     });
     let unavailable = |message: String| make_tool_error(ErrorCode::ToolOther, message);
     if let Some(reason) = session.refusal.take() {

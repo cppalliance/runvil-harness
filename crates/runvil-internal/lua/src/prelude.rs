@@ -26,7 +26,7 @@ use mlua::chunk::ChunkMode;
 use mlua::{Lua, Table, Value};
 use runvil_types::packs::{PackId, Prelude};
 
-use crate::error::{self, Error, Result, TRACEBACK_HEADING, make_lua_runtime_error, raised_text};
+use crate::error::{self, Result, TRACEBACK_HEADING, make_lua_runtime_error, raised_text};
 use crate::order::FirstRefusal;
 use crate::proxy::{key_text, read_only_proxy};
 
@@ -57,97 +57,109 @@ const VISIBLE_GLOBALS: [&str; 21] = [
 
 /// Installs the run's Pack preludes, in order, into a section VM.
 ///
-/// Each prelude loads from source under the chunk name
-/// `@pack:<id>` in its own restricted environment (see the module
-/// docs), and runs with the Pack's id as its one chunk argument, so
-/// `local pack = ...` reads that id.
-/// The globals it defines must not collide with a reserved name
-/// ([`crate::RESERVED_NAMES`]), with any other name bound in `_G`, or with
-/// an earlier prelude's globals. A table global installs as an empty proxy that reads
-/// the prelude's table and refuses writes; any other value installs as it
-/// is.
-///
-/// The Engine's section setup calls this after the coroutine yield shims
-/// install and before `require` does. The chunk is not a coroutine, so a
-/// prelude that calls `tools.call` or a `store` function while loading
-/// fails, and the store is untouched.
-///
 /// # Errors
 /// Returns a `LuaRuntime` failure naming the Pack when a prelude fails to
 /// load or when a global it defines collides with a reserved name, a name
-/// already bound in `_G`, or an earlier prelude's global. A global whose key
-/// is not a string is refused with the Pack and the key's type named.
+/// already bound in `_G`, or an earlier prelude's global.
 pub fn install_preludes(lua: &Lua, preludes: &[Prelude]) -> Result<()> {
-    error::catch_lua_panic(|| install_preludes_inner(lua, preludes))
-}
-
-fn install_preludes_inner(lua: &Lua, preludes: &[Prelude]) -> Result<()> {
-    let globals = lua.globals();
-    let mut installed: BTreeMap<String, &PackId> = BTreeMap::new();
-    for prelude in preludes {
-        let pack = prelude.pack();
-        let env = environment(lua, &globals)?;
-        lua.load(prelude.source())
-            .set_name(format!("@pack:{pack}"))
-            .set_mode(ChunkMode::Text)
-            .set_environment(env.clone())
-            .call::<()>(pack.to_string())
-            .map_err(|error| make_load_failure_error(pack, &error))?;
-        let defined = defined_globals(pack, &env)?;
-        for name in &defined {
-            check_collision(&globals, pack, name, &installed)?;
-        }
-        for name in defined {
-            let value = match env
-                .raw_get::<Value>(name.as_str())
-                .map_err(error::make_lua_error)?
-            {
-                Value::Table(table) => Value::Table(seal(lua, pack, &name, table)?),
-                other => other,
-            };
-            globals
-                .raw_set(name.as_str(), value)
+    error::catch_lua_panic(|| {
+        let globals = lua.globals();
+        let mut installed: BTreeMap<String, &PackId> = BTreeMap::new();
+        for prelude in preludes {
+            let pack = prelude.pack();
+            let lookup = lua.create_table().map_err(error::make_lua_error)?;
+            for name in VISIBLE_GLOBALS {
+                let value: Value = globals.raw_get(name).map_err(error::make_lua_error)?;
+                lookup.raw_set(name, value).map_err(error::make_lua_error)?;
+            }
+            if let Some(view) = crate::var::read_only_var(lua)? {
+                lookup.raw_set("var", view).map_err(error::make_lua_error)?;
+            }
+            let metatable = lua.create_table().map_err(error::make_lua_error)?;
+            metatable
+                .raw_set("__index", lookup)
                 .map_err(error::make_lua_error)?;
-            installed.insert(name, pack);
-        }
-    }
-    Ok(())
-}
+            let env = lua.create_table().map_err(error::make_lua_error)?;
+            env.set_metatable(Some(metatable))
+                .map_err(error::make_lua_error)?;
 
-/// Builds one prelude's environment. Each prelude gets its own
-/// environment and lookup table, so no prelude sees another prelude's
-/// globals, and the `string`, `table`, `math`, `utf8`, `tools`, `store`, and
-/// `json` tables it reads through that lookup are shared with the rest of the VM.
-fn environment(lua: &Lua, globals: &Table) -> Result<Table> {
-    let lookup = lua.create_table().map_err(error::make_lua_error)?;
-    for name in VISIBLE_GLOBALS {
-        let value: Value = globals.raw_get(name).map_err(error::make_lua_error)?;
-        lookup.raw_set(name, value).map_err(error::make_lua_error)?;
-    }
-    if let Some(view) = crate::var::read_only_var(lua)? {
-        lookup.raw_set("var", view).map_err(error::make_lua_error)?;
-    }
-    let metatable = lua.create_table().map_err(error::make_lua_error)?;
-    metatable
-        .raw_set("__index", lookup)
-        .map_err(error::make_lua_error)?;
-    let env = lua.create_table().map_err(error::make_lua_error)?;
-    env.set_metatable(Some(metatable))
-        .map_err(error::make_lua_error)?;
-    Ok(env)
+            lua.load(prelude.source())
+                .set_name(format!("@pack:{pack}"))
+                .set_mode(ChunkMode::Text)
+                .set_environment(env.clone())
+                .call::<()>(pack.to_string())
+                .map_err(|error| {
+                    let rendered = match &error {
+                        mlua::Error::RuntimeError(message) => raised_text(message).into_owned(),
+                        other => error::lua_text(other),
+                    };
+                    let (head, traceback) = match rendered.split_once(TRACEBACK_HEADING) {
+                        Some((head, traceback)) => (head, Some(traceback)),
+                        None => (rendered.as_str(), None),
+                    };
+                    let mut message = format!(
+                        "Pack `{pack}`: its prelude failed to load: {head}. A prelude only \
+                         defines functions; it must not call tools or the store while loading."
+                    );
+                    if let Some(traceback) = traceback {
+                        message.push_str(TRACEBACK_HEADING);
+                        message.push_str(traceback);
+                    }
+                    make_lua_runtime_error(message)
+                })?;
+            let defined = defined_globals(pack, &env)?;
+            for name in &defined {
+                let collides_with = if let Some(owner) = installed.get(name.as_str()) {
+                    Some(format!("which Pack `{owner}`'s prelude already defines"))
+                } else if let Some(kind) = crate::reserved_name(name) {
+                    Some(format!("which is reserved as {kind}"))
+                } else if !matches!(
+                    globals
+                        .raw_get::<Value>(name.as_str())
+                        .map_err(error::make_lua_error)?,
+                    Value::Nil
+                ) {
+                    Some("which is already an Engine global".to_owned())
+                } else {
+                    None
+                };
+                if let Some(collides_with) = collides_with {
+                    return Err(make_lua_runtime_error(format!(
+                        "Pack `{pack}`: its prelude defines the global `{name}`, {collides_with}"
+                    )));
+                }
+            }
+            for name in defined {
+                let value = match env
+                    .raw_get::<Value>(name.as_str())
+                    .map_err(error::make_lua_error)?
+                {
+                    Value::Table(table) => {
+                        let refusal =
+                            format!("{name} is read-only: Pack `{pack}` defines it; cannot set");
+                        let sealed = read_only_proxy(
+                            lua,
+                            Value::Table(table),
+                            move |key| format!("{refusal} '{}'", key_text(key)),
+                            &format!("{name} is sealed"),
+                        )
+                        .map_err(error::make_lua_error)?;
+                        Value::Table(sealed)
+                    }
+                    other => other,
+                };
+                globals
+                    .raw_set(name.as_str(), value)
+                    .map_err(error::make_lua_error)?;
+                installed.insert(name, pack);
+            }
+        }
+        Ok(())
+    })
 }
 
 /// Reads the names of the prelude's globals off its environment table's own
 /// entries, sorted so the checks and the install run in a fixed order.
-///
-/// Only the names are kept. A Lua reference to each value would need the
-/// stack `mlua` keeps them on to grow, and `mlua` panics when it cannot,
-/// as it cannot near the VM's memory limit. The install reads each value
-/// by its name.
-///
-/// # Errors
-/// Refuses a key that is not a UTF-8 string: of several, the one that comes
-/// first in the shared order of keys.
 fn defined_globals(pack: &PackId, env: &Table) -> Result<BTreeSet<String>> {
     let mut defined = BTreeSet::new();
     let mut refused = FirstRefusal::default();
@@ -174,73 +186,6 @@ fn defined_globals(pack: &PackId, env: &Table) -> Result<BTreeSet<String>> {
         ))
     })?;
     Ok(defined)
-}
-
-/// Fails when `name` is already taken: by an earlier prelude, a reserved
-/// name, or a name bound in `_G`.
-///
-/// The reserved check covers the Engine globals that a raw `_G` read does
-/// not find on every VM (`item` binds only on some, and the `_G` guard
-/// serves `args`, `prose`, and `messages`), so whether a prelude installs
-/// does not depend on the section.
-fn check_collision(
-    globals: &Table,
-    pack: &PackId,
-    name: &str,
-    installed: &BTreeMap<String, &PackId>,
-) -> Result<()> {
-    let collides_with = if let Some(owner) = installed.get(name) {
-        format!("which Pack `{owner}`'s prelude already defines")
-    } else if let Some(kind) = crate::reserved_name(name) {
-        format!("which is reserved as {kind}")
-    } else if !matches!(
-        globals
-            .raw_get::<Value>(name)
-            .map_err(error::make_lua_error)?,
-        Value::Nil
-    ) {
-        "which is already an Engine global".to_owned()
-    } else {
-        return Ok(());
-    };
-    Err(make_lua_runtime_error(format!(
-        "Pack `{pack}`: its prelude defines the global `{name}`, {collides_with}"
-    )))
-}
-
-/// Seals a prelude's table global at its top level with a
-/// [`read_only_proxy`] over the hidden table.
-fn seal(lua: &Lua, pack: &PackId, name: &str, hidden: Table) -> Result<Table> {
-    let refusal = format!("{name} is read-only: Pack `{pack}` defines it; cannot set");
-    read_only_proxy(
-        lua,
-        Value::Table(hidden),
-        move |key| format!("{refusal} '{}'", key_text(key)),
-        &format!("{name} is sealed"),
-    )
-    .map_err(error::make_lua_error)
-}
-
-/// Maps a prelude's load or run failure to the model-facing message,
-/// keeping the Lua traceback after it.
-fn make_load_failure_error(pack: &PackId, error: &mlua::Error) -> Error {
-    let rendered = match error {
-        mlua::Error::RuntimeError(message) => raised_text(message).into_owned(),
-        other => error::lua_text(other),
-    };
-    let (head, traceback) = match rendered.split_once(TRACEBACK_HEADING) {
-        Some((head, traceback)) => (head, Some(traceback)),
-        None => (rendered.as_str(), None),
-    };
-    let mut message = format!(
-        "Pack `{pack}`: its prelude failed to load: {head}. A prelude only \
-         defines functions; it must not call tools or the store while loading."
-    );
-    if let Some(traceback) = traceback {
-        message.push_str(TRACEBACK_HEADING);
-        message.push_str(traceback);
-    }
-    make_lua_runtime_error(message)
 }
 
 #[cfg(test)]

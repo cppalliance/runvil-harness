@@ -2,9 +2,8 @@
 //!
 //! The `runvil-engine` facade never re-exports this module, so only Engine
 //! crates reach it. Each function reaches a field or a construction step
-//! the facade-visible type keeps private. [`completion_into_result`] is the
-//! one that takes the result out of a completion, so a caller reads the
-//! metadata it still needs through the accessors first.
+//! the facade-visible type keeps private. [`completion_into_parts`] is the
+//! one that unpacks the owned fields out of a completion without cloning.
 
 use runvil_types::error::{Error, ErrorCode, ErrorFact};
 use runvil_types::metrics::CallMetrics;
@@ -131,12 +130,6 @@ pub fn tool_call_arguments(call: &ToolCall) -> Value {
     Value::Object(call.arguments.clone())
 }
 
-/// Takes the text or tool-call outcome out of a completion.
-#[must_use]
-pub fn completion_into_result(completion: Completion) -> CompletionResult {
-    completion.result
-}
-
 /// Owned fields unpacked from a [`Completion`] so the Engine moves metadata,
 /// reasoning text, and raw debug bodies out without cloning.
 #[derive(Debug)]
@@ -160,15 +153,7 @@ pub struct CompletionParts {
 /// Unpacks every owned field out of `completion` without cloning.
 #[must_use]
 pub fn completion_into_parts(completion: Completion) -> CompletionParts {
-    CompletionParts {
-        result: completion.result,
-        finish_reason: completion.finish_reason,
-        reasoning_content: completion.reasoning_content,
-        model: completion.model,
-        metrics: completion.metrics,
-        metadata_diagnostics: completion.metadata_diagnostics,
-        raw: completion.raw,
-    }
+    completion.parts
 }
 
 /// Unpacks the owned `(request, response)` JSON bodies out of `raw`.

@@ -84,7 +84,61 @@ pub(crate) fn install_deterministic_iteration(lua: &Lua) -> Result<()> {
     let globals = lua.globals();
     let next_fn = lua
         .create_function(|lua, (table, previous): (Table, Value)| {
-            deterministic_next(lua, &table, &previous)
+            let data = view_data(lua, &table)?;
+            // The table is refused before the key is, so the key's refusal waits
+            // for the read below, which then takes no candidate.
+            let after = match &previous {
+                Value::Nil => Ok(None),
+                Value::Number(number) if number.is_nan() => Err(mlua::Error::runtime(
+                    "'next' got NaN as the key to go on from: no table holds a NaN key",
+                )),
+                key => {
+                    let place = match key {
+                        Value::Number(number) => match order::f64_to_i64(*number) {
+                            Some(integer) => WalkPlace::of(&Value::Integer(integer)),
+                            None => WalkPlace::of(key),
+                        },
+                        other => WalkPlace::of(other),
+                    };
+                    place.map(Some).map_err(|type_name| {
+                        mlua::Error::runtime(format!(
+                            "'next' walks boolean, number, and string keys only: got a {type_name} \
+                             key to go on from"
+                        ))
+                    })
+                }
+            };
+            let mut least: Option<(WalkPlace, Value, Value)> = None;
+            let mut unplaced = FirstRefusal::default();
+            for pair in data.pairs::<Value, Value>() {
+                let (key, value) = pair?;
+                if value.is_nil() {
+                    continue;
+                }
+                let place = match WalkPlace::of(&key) {
+                    Ok(place) => place,
+                    Err(type_name) => {
+                        unplaced.refuse(&key, type_name);
+                        continue;
+                    }
+                };
+                let later = match &after {
+                    Ok(Some(after)) => place.compare(after) == Ordering::Greater,
+                    Ok(None) => true,
+                    Err(_) => false,
+                };
+                let earlier = least
+                    .as_ref()
+                    .is_none_or(|(least, ..)| place.compare(least) == Ordering::Less);
+                if later && earlier {
+                    least = Some((place, key, value));
+                }
+            }
+            unplaced
+                .into_result()
+                .map_err(|type_name| refused("next", type_name))?;
+            after?;
+            Ok(least.map_or((Value::Nil, Value::Nil), |(_, key, value)| (key, value)))
         })
         .map_err(error::make_lua_error)?;
     globals
@@ -105,75 +159,6 @@ fn refused(function: &str, type_name: &str) -> mlua::Error {
         "'{function}' walks boolean, number, and string keys only: the table has a {type_name} \
          key, which has no order that is the same in two runs"
     ))
-}
-
-/// The table a walk of `table` reads: the data of a registered Engine view,
-/// and `table` itself when it is no view.
-fn walked(lua: &Lua, table: &Table) -> mlua::Result<Table> {
-    view_data(lua, table)
-}
-
-/// Whether `key` is an index of the list, `1..=listed`.
-fn in_list(key: &Value, listed: usize) -> bool {
-    matches!(key, Value::Integer(index)
-        if usize::try_from(*index).is_ok_and(|index| (1..=listed).contains(&index)))
-}
-
-/// The index `index` of the list as a Lua integer.
-fn array_key(index: usize) -> mlua::Result<Value> {
-    i64::try_from(index)
-        .map(Value::Integer)
-        .map_err(|_| mlua::Error::runtime("table index exceeds the integer range".to_owned()))
-}
-
-/// The `next(table, key)` replacement: the key strictly after `key` in the
-/// walk order, with its value, or `(nil, nil)` at the end. A sealed view
-/// is read as the table it stands for. A table that holds a key with no
-/// place in the order is refused, and so is such a key as `key`.
-///
-/// One read of the table finds the answer: the least of its keys that
-/// comes after `key`. The key and the value returned are the table's own,
-/// and the read keeps one candidate, so a step holds a fixed number of Lua
-/// references whatever the table's size.
-fn deterministic_next(lua: &Lua, table: &Table, previous: &Value) -> mlua::Result<(Value, Value)> {
-    let data = walked(lua, table)?;
-    // The table is refused before the key is, so the key's refusal waits
-    // for the read below, which then takes no candidate.
-    let after = match previous {
-        Value::Nil => Ok(None),
-        key => previous_place(key).map(Some),
-    };
-    let mut least: Option<(WalkPlace, Value, Value)> = None;
-    let mut unplaced = FirstRefusal::default();
-    for pair in data.pairs::<Value, Value>() {
-        let (key, value) = pair?;
-        if value.is_nil() {
-            continue;
-        }
-        let place = match WalkPlace::of(&key) {
-            Ok(place) => place,
-            Err(type_name) => {
-                unplaced.refuse(&key, type_name);
-                continue;
-            }
-        };
-        let later = match &after {
-            Ok(Some(after)) => place.compare(after) == Ordering::Greater,
-            Ok(None) => true,
-            Err(_) => false,
-        };
-        let earlier = least
-            .as_ref()
-            .is_none_or(|(least, ..)| place.compare(least) == Ordering::Less);
-        if later && earlier {
-            least = Some((place, key, value));
-        }
-    }
-    unplaced
-        .into_result()
-        .map_err(|type_name| refused("next", type_name))?;
-    after?;
-    Ok(least.map_or((Value::Nil, Value::Nil), |(_, key, value)| (key, value)))
 }
 
 /// The `pairs(value)` replacement: a `__pairs` metamethod's results when the
@@ -221,55 +206,28 @@ fn pairs(lua: &Lua, make_iterator: &Function, value: Value) -> mlua::Result<Mult
     // cleared mid-loop reads as nil and is skipped, and no key-based lookup
     // can end the walk early. A key the loop adds is not in the snapshot, so
     // the refusal looks at the table as it was when the walk began.
-    let data = walked(lua, &table)?;
-    let (order, count) = walk_list(lua, &data)?;
-    let iterator = make_iterator.call::<Function>((data, order, count))?;
-    let state = table;
-    // Stock `pairs` yields `(next, table, nil)`; the iterator ignores the
-    // state, but keeping the shape means a caller reading the second result
-    // sees the table, exactly as with the pre-replacement `pairs`.
-    let mut iterator_value = MultiValue::new();
-    iterator_value.push_back(Value::Function(iterator));
-    iterator_value.push_back(Value::Table(state));
-    iterator_value.push_back(Value::Nil);
-    Ok(iterator_value)
-}
-
-/// The table's live keys as a Lua list in the walk order, and their count:
-/// the indices of the list, which [`order::listed`] counts, then every
-/// other key by [`WalkPlace`].
-///
-/// The list holds the table's own keys. A copy of a string key would cost
-/// its length again from the VM's memory, and a table with one long key
-/// could then not be walked. Rust holds one key at a time: the other keys
-/// go to the list as Lua's own walk meets them, and [`order::sort_list`]
-/// then moves each key to its slot. The indices of the list need no sort
-/// and no place kept for them, so a walk of a list costs a read and a
-/// write for each item.
-///
-/// # Errors
-/// Refuses, in the name of `pairs`, a table that holds a key
-/// [`order::position`] has no place for. The refusal names the type of
-/// such a key, and of several types the first by name: the key Lua's own
-/// walk meets first differs from one run to the next, and so would a
-/// refusal that named it.
-fn walk_list(lua: &Lua, table: &Table) -> mlua::Result<(Table, usize)> {
-    let listed = order::listed(table)?;
-    let list = lua.create_table_with_capacity(listed, 0)?;
+    let data = view_data(lua, &table)?;
+    let listed = order::listed(&data)?;
+    let order = lua.create_table_with_capacity(listed, 0)?;
     for index in 1..=listed {
-        list.raw_set(index, array_key(index)?)?;
+        let key = i64::try_from(index).map(Value::Integer).map_err(|_| {
+            mlua::Error::runtime("table index exceeds the integer range".to_owned())
+        })?;
+        order.raw_set(index, key)?;
     }
     let mut places = Vec::new();
     let mut unplaced = FirstRefusal::default();
-    for pair in table.pairs::<Value, Value>() {
+    for pair in data.pairs::<Value, Value>() {
         let (key, value) = pair?;
-        if value.is_nil() || in_list(&key, listed) {
+        let in_list = matches!(&key, Value::Integer(index)
+            if usize::try_from(*index).is_ok_and(|index| (1..=listed).contains(&index)));
+        if value.is_nil() || in_list {
             continue;
         }
         match WalkPlace::of(&key) {
             Ok(place) => {
                 places.push(place);
-                list.raw_set(listed + places.len(), key)?;
+                order.raw_set(listed + places.len(), key)?;
             }
             Err(type_name) => unplaced.refuse(&key, type_name),
         }
@@ -277,58 +235,14 @@ fn walk_list(lua: &Lua, table: &Table) -> mlua::Result<(Table, usize)> {
     unplaced
         .into_result()
         .map_err(|type_name| refused("pairs", type_name))?;
-    order::sort_list(&list, listed, &places, WalkPlace::compare)?;
-    Ok((list, listed + places.len()))
-}
-
-/// The walk place of `previous`, the key a `next` call goes on from,
-/// whether the table holds it or not. A float with the value of an integer
-/// has that integer's place, as it is that integer's key when Lua itself
-/// reads a table by it.
-///
-/// The place is the key's own and exact: `mlua` compares an integer with a
-/// float after it rounds the integer to a float, and so takes
-/// `math.maxinteger` and `0x1p63` for one key.
-///
-/// # Errors
-/// Refuses a key [`order::position`] has no place for. The table holds no
-/// such key, or the walk would have refused it, so there is no key to go on
-/// from. Refuses a NaN too, which no table holds: the order would place it
-/// by its sign, and the sign of the NaN an operation gives differs from one
-/// processor to the next.
-fn previous_place(previous: &Value) -> mlua::Result<WalkPlace> {
-    let place = match previous {
-        Value::Number(number) if number.is_nan() => {
-            return Err(mlua::Error::runtime(
-                "'next' got NaN as the key to go on from: no table holds a NaN key",
-            ));
-        }
-        Value::Number(number) => match integer_of(*number) {
-            Some(integer) => WalkPlace::of(&Value::Integer(integer)),
-            None => WalkPlace::of(previous),
-        },
-        key => WalkPlace::of(key),
-    };
-    place.map_err(|type_name| {
-        mlua::Error::runtime(format!(
-            "'next' walks boolean, number, and string keys only: got a {type_name} key to go on \
-             from"
-        ))
-    })
-}
-
-/// The integer `number` has the exact value of, when there is one.
-fn integer_of(number: f64) -> Option<i64> {
-    /// -2^63, the least integer, and the least float with an integer's value.
-    const MIN: f64 = -9_223_372_036_854_775_808.0;
-    /// 2^63, one past the greatest integer.
-    const ABOVE_MAX: f64 = 9_223_372_036_854_775_808.0;
-    let whole = number.fract() == 0.0 && (MIN..ABOVE_MAX).contains(&number);
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "the float has no fraction and is inside i64's range"
-    )]
-    whole.then_some(number as i64)
+    order::sort_list(&order, listed, &places, WalkPlace::compare)?;
+    let count = listed + places.len();
+    let iterator = make_iterator.call::<Function>((data, order, count))?;
+    let mut iterator_value = MultiValue::new();
+    iterator_value.push_back(Value::Function(iterator));
+    iterator_value.push_back(Value::Table(table));
+    iterator_value.push_back(Value::Nil);
+    Ok(iterator_value)
 }
 
 /// The iterator chunk's name.

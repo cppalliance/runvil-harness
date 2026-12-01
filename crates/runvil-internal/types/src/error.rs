@@ -286,537 +286,312 @@ pub enum ErrorFact {
     Run,
 }
 
-/// A stable failure code. Numbers group by family in hundreds: 1xx parse,
-/// 2xx Lua, 3xx tasks, 4xx model, 5xx tools, 6xx store, 7xx run, 8xx
-/// caller. A number is never reused. Store and model codes are named after
-/// the store and model failure kinds.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[repr(u16)]
-pub enum ErrorCode {
+macro_rules! define_error_codes {
+    ($(
+        $(#[$meta:meta])*
+        $variant:ident = $num:literal => $tag:literal, $prose:literal;
+    )+) => {
+        /// A stable failure code. Numbers group by family in hundreds: 1xx parse,
+        /// 2xx Lua, 3xx tasks, 4xx model, 5xx tools, 6xx store, 7xx run, 8xx
+        /// caller. A number is never reused. Store and model codes are named after
+        /// the store and model failure kinds.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        #[repr(u16)]
+        pub enum ErrorCode {
+            $(
+                $(#[$meta])*
+                $variant = $num,
+            )+
+        }
+
+        impl ErrorCode {
+            /// Returns the code's number.
+            #[must_use]
+            pub const fn number(self) -> u16 {
+                self as u16
+            }
+
+            /// Returns the code's stable tag: its name in snake_case, such as
+            /// `not_found` or `rate_limited`. No two codes share a tag. Store and
+            /// model codes are named after the store and model failure kinds.
+            #[must_use]
+            pub const fn tag(self) -> &'static str {
+                match self {
+                    $( ErrorCode::$variant => $tag, )+
+                }
+            }
+
+            /// Parses a tag from [`ErrorCode::tag`] back into its code, so the two
+            /// round-trip. Returns `None` for any other string.
+            #[must_use]
+            pub fn from_tag(tag: &str) -> Option<ErrorCode> {
+                Some(match tag {
+                    $( $tag => ErrorCode::$variant, )+
+                    _ => return None,
+                })
+            }
+
+            /// Returns the default text the model reads for this code: what went
+            /// wrong and, when the model can act on it, what to do instead. It never
+            /// names a file, a line, or an internal cause. A site with specifics
+            /// writes its own. The text for a failure in the prompt itself speaks to
+            /// a model fixing the prompt, and its site puts what failed in front,
+            /// after the location only for a parse failure.
+            #[must_use]
+            pub const fn prose(self) -> &'static str {
+                match self {
+                    $( ErrorCode::$variant => $prose, )+
+                }
+            }
+        }
+    };
+}
+
+define_error_codes! {
     /// The frontmatter is missing, unclosed, not valid YAML, or breaks its
     /// schema.
-    FrontmatterInvalid = 101,
+    FrontmatterInvalid = 101 => "frontmatter_invalid",
+        "The frontmatter is invalid. Fix the YAML between the `---` lines so it matches the \
+         frontmatter schema.";
     /// The document structure is invalid, such as a heading that skips a
     /// level or a duplicate sibling section.
-    StructureInvalid = 102,
+    StructureInvalid = 102 => "structure_invalid",
+        "The prompt's headings are invalid. Give every section a non-empty name that is \
+         unique among its siblings, and put every heading exactly one level below its \
+         parent, with no heading above the level of the first one.";
     /// A `lua` fence is unclosed or breaks the strict fence rule.
-    FenceInvalid = 103,
+    FenceInvalid = 103 => "fence_invalid",
+        "A Lua code fence is malformed. Open it with exactly ```lua and close it with \
+         exactly ```.";
     /// The prompt declares a `runvil:` major this build does not support.
-    UnsupportedVersion = 105,
+    UnsupportedVersion = 105 => "unsupported_version",
+        "The prompt declares a `runvil:` version this build does not support. Declare a \
+         version it supports.";
     /// A value is missing, or failed to parse or validate, such as an id, a
     /// tag, a temperature, or a setting.
-    InvalidValue = 106,
+    InvalidValue = 106 => "invalid_value",
+        "A value was missing or not valid. Check it against what the operation expects and \
+         try again with a valid one.";
 
     /// Lua failed at runtime, or a call from Lua was refused.
-    LuaRuntime = 201,
+    LuaRuntime = 201 => "lua_runtime",
+        "The Lua code failed at runtime. Fix the code at this location.";
     /// A Lua region did not compile.
-    LuaCompile = 202,
+    LuaCompile = 202 => "lua_compile",
+        "The Lua code does not compile. Fix the syntax at this location.";
     /// A Lua quota ran out, such as the `log()` event or byte budget.
-    LuaQuota = 203,
+    LuaQuota = 203 => "lua_quota",
+        "The section logged more than its budget allows. Log less.";
     /// A `call`, `execute`, `tasks.spawn`, or `tasks.fanout` arm passed the
     /// call-depth cap.
-    CallDepthExceeded = 204,
+    CallDepthExceeded = 204 => "call_depth_exceeded",
+        "Calls nest deeper than the cap allows. Nest `call`, `execute`, `tasks.spawn`, and \
+         `tasks.fanout` less deeply.";
     /// A `{{ }}` prose substitution failed.
-    Substitution = 205,
+    Substitution = 205 => "substitution",
+        "A placeholder in the section's prose could not be filled. Fix the placeholder, or \
+         set the value it reads before the prose is read.";
 
     /// A chain ended with tasks still live.
-    TasksLive = 301,
+    TasksLive = 301 => "tasks_live",
+        "The chain ended with tasks still running. Wait on or cancel every task the chain \
+         spawns before it ends.";
     /// A task operation named a task the caller does not own.
-    TaskNotOwned = 302,
+    TaskNotOwned = 302 => "task_not_owned",
+        "The task is not one this chain owns. Wait on, inspect, or cancel only the tasks \
+         this chain spawned.";
     /// A wait named a task whose result was already delivered.
-    TaskConsumed = 303,
+    TaskConsumed = 303 => "task_consumed",
+        "The task's result was already delivered. Wait on each task only once.";
     /// A wait delivered a task its owner canceled.
-    TaskCanceled = 304,
+    TaskCanceled = 304 => "task_canceled",
+        "The task was canceled before it finished, so it has no result. Handle the \
+         cancellation where the task is waited on.";
 
     /// The request exceeds the model's context window.
-    ContextOverflow = 401,
+    ContextOverflow = 401 => "context_overflow",
+        "The request is larger than the model's context window. Send less text and try again.";
     /// The model backend is limiting the request rate.
-    RateLimited = 402,
+    RateLimited = 402 => "rate_limited",
+        "The model backend is limiting the request rate. Wait, then try again.";
     /// The billing or usage quota is spent.
-    QuotaExhausted = 403,
+    QuotaExhausted = 403 => "quota_exhausted",
+        "The model backend's usage quota is spent, so retrying will not work until it is \
+         restored.";
     /// The model backend is temporarily at capacity.
-    Overloaded = 404,
+    Overloaded = 404 => "overloaded",
+        "The model backend is overloaded. Wait, then try again.";
     /// The provider declined the content on policy grounds.
-    Refused = 405,
+    Refused = 405 => "refused",
+        "The model backend refused the request on content policy grounds. Retrying the same \
+         request will not work; change it instead.";
     /// The wait for a reply or the next chunk timed out.
-    Timeout = 406,
+    Timeout = 406 => "timeout",
+        "The model backend did not answer in time. Try again.";
     /// The connection to the model backend failed or the stream broke.
-    Transport = 407,
+    Transport = 407 => "transport",
+        "The connection to the model backend failed. Try again.";
     /// The model backend reported a fault of its own.
-    ServerError = 408,
+    ServerError = 408 => "server_error",
+        "The model backend reported a fault of its own. Try again.";
     /// The model backend refused the request for any other reason.
-    Rejected = 409,
+    Rejected = 409 => "rejected",
+        "The model backend rejected the request. Retrying the same request will not work; \
+         change it instead.";
     /// The reply was malformed or over the size limit.
-    MalformedResponse = 410,
+    MalformedResponse = 410 => "malformed_response",
+        "The model backend sent a reply that could not be understood. Try again.";
     /// The model's reply had no text and no tool calls.
-    EmptyReply = 411,
+    EmptyReply = 411 => "empty_reply",
+        "The reply had no text and no tool calls. Reply with text or call a tool.";
     /// Model access is turned off or not configured.
-    Unavailable = 412,
+    Unavailable = 412 => "unavailable",
+        "Model access is turned off or not configured, so model calls will not work.";
     /// A tool call or completion was built from invalid parts.
-    InvalidParts = 413,
+    InvalidParts = 413 => "invalid_parts",
+        "The tool call or completion was built from invalid parts, so it was not sent.";
     /// The context window overflowed and the compactor did not compact.
-    ContextExhausted = 414,
+    ContextExhausted = 414 => "context_exhausted",
+        "The conversation no longer fits the model's context window and could not be \
+         shortened. Finish with what you have.";
     /// A model round found no current model.
-    ModelRequired = 415,
+    ModelRequired = 415 => "model_required",
+        "The round has no model. Configure a model for the run (such as a default \
+         binding), or pass a configured model handle.";
 
     /// The tool rejected the arguments it was given.
-    ToolInvalidArguments = 501,
+    ToolInvalidArguments = 501 => "tool_invalid_arguments",
+        "The tool rejected its arguments. Check the tool's parameters and call it again with \
+         valid arguments.";
     /// The tool's backend refused or failed the request.
-    ToolBackend = 502,
+    ToolBackend = 502 => "tool_backend",
+        "The tool's backend failed or refused the request. Try again, or use a different tool.";
     /// The tool call failed at the transport layer.
-    ToolTransport = 503,
+    ToolTransport = 503 => "tool_transport",
+        "The tool could not reach its backend. Try again.";
     /// The tool failed for any other reason.
-    ToolOther = 504,
+    ToolOther = 504 => "tool_other",
+        "The tool failed.";
     /// The model called a tool outside the section's offered sets.
-    OutOfScopeTool = 505,
+    OutOfScopeTool = 505 => "out_of_scope_tool",
+        "That tool is not offered here. Call only the tools you were offered.";
     /// A script `tools.call` named no tool in the run.
-    UnboundTool = 506,
+    UnboundTool = 506 => "unbound_tool",
+        "No tool in this run has that id. Call a tool id from the run's catalog.";
     /// A script `tools.call` named a tool only a model may call.
-    ModelOnlyTool = 507,
+    ModelOnlyTool = 507 => "model_only_tool",
+        "Only a model may call that tool, so a script call to it will never work. Offer it \
+         with `tools.offer` and let the model call it.";
     /// The tool-call loop reached its cap without a final reply.
-    ToolLoopExhausted = 508,
+    ToolLoopExhausted = 508 => "tool_loop_exhausted",
+        "The tool-call limit was reached before a final reply. Stop calling tools and reply \
+         with what you have.";
     /// A tool's model-facing schema did not build.
-    ToolSchemaInvalid = 509,
+    ToolSchemaInvalid = 509 => "tool_schema_invalid",
+        "A tool's model-facing schema did not build. Fix the tool's name or its parameter \
+         schema.";
     /// A section's tool sets broke a rule of the merge that builds them.
-    ToolSetsInvalid = 510,
+    ToolSetsInvalid = 510 => "tool_sets_invalid",
+        "The section's tool sets break a rule of the merge that builds them. Fix the offers, \
+         or the render that answered them.";
 
     /// The path does not exist.
-    NotFound = 601,
+    NotFound = 601 => "not_found",
+        "That path does not exist. Check the path, or list its directory to find the right \
+         one.";
     /// The path already exists where creation required absence.
-    AlreadyExists = 602,
+    AlreadyExists = 602 => "already_exists",
+        "That path already exists. Use a different path, or remove the existing one first.";
     /// A directory operation named a non-directory.
-    NotADirectory = 603,
+    NotADirectory = 603 => "not_a_directory",
+        "That path is not a directory. Use a directory path for this operation.";
     /// A file operation named a directory.
-    IsADirectory = 604,
+    IsADirectory = 604 => "is_a_directory",
+        "That path is a directory. Use a file path for this operation.";
     /// A non-recursive removal named a directory that has entries.
-    DirectoryNotEmpty = 605,
+    DirectoryNotEmpty = 605 => "directory_not_empty",
+        "That directory is not empty. Remove it recursively, or empty it first.";
     /// Bytes that are not UTF-8 appeared where text was required.
-    NotUtf8 = 606,
+    NotUtf8 = 606 => "not_utf8",
+        "That file is not UTF-8 text, so it cannot be read as text.";
     /// The path or glob pattern is malformed or escapes the namespace root.
-    InvalidPath = 607,
+    InvalidPath = 607 => "invalid_path",
+        "That path is not valid. Use a clean path with forward slashes, no empty \
+         segments, and no `.` or `..` segments.";
     /// A line range was rejected.
-    InvalidRange = 608,
+    InvalidRange = 608 => "invalid_range",
+        "That line range is not valid. Use 1-based start and end lines with start <= end, \
+         and supply a start line when giving an end line.";
     /// An edit's anchor text was empty, absent, or found more than once.
-    Anchor = 609,
+    Anchor = 609 => "anchor",
+        "The text to replace was empty, missing, or found more than once. Use text that \
+         appears exactly once in the file.";
     /// The policy denied the operation.
-    PermissionDenied = 610,
+    PermissionDenied = 610 => "permission_denied",
+        "The policy does not allow that operation, so it will never work here.";
     /// The policy asked for an approval this layer never grants.
-    ApprovalRequired = 611,
+    ApprovalRequired = 611 => "approval_required",
+        "That operation needs an approval that cannot be given here, so it will never work.";
     /// The run or tool call that owned the access has ended.
-    ScopeEnded = 612,
+    ScopeEnded = 612 => "scope_ended",
+        "The access for that operation has ended, so it will never work again.";
     /// The mount or backend that serves the path is read-only.
-    ReadOnly = 613,
+    ReadOnly = 613 => "read_only",
+        "That path is read-only, so writing to it will never work. Write to a different path.";
     /// The path resolves outside its backend's root.
-    OutsideRoot = 614,
+    OutsideRoot = 614 => "outside_root",
+        "That path leads outside the allowed directory, so it will never work.";
     /// The operation would remove or replace the mounted root.
-    RootProtected = 615,
+    RootProtected = 615 => "root_protected",
+        "The root directory cannot be removed or replaced.";
     /// A two-path operation named paths that different mounts serve.
-    CrossMount = 617,
+    CrossMount = 617 => "cross_mount",
+        "Those paths are on different mounts, so this will never work. Use paths on the same \
+         mount.";
     /// An operating-system I/O call failed.
-    Io = 618,
+    Io = 618 => "io",
+        "The file operation failed. Try again.";
     /// The backend does not implement the operation.
-    Unsupported = 619,
+    Unsupported = 619 => "unsupported",
+        "That operation is not supported for this path.";
     /// The operation conflicts with another access's claim on the path.
-    Conflict = 620,
+    Conflict = 620 => "conflict",
+        "Another operation is using that path at the same time. Try again after it finishes.";
     /// The backend failed for any other reason.
-    Backend = 621,
+    Backend = 621 => "backend",
+        "The file operation failed.";
     /// Two live executions claimed the same store path.
-    Determinism = 622,
+    Determinism = 622 => "determinism",
+        "Two concurrent operations used the same store path, so the run stopped.";
 
     /// The environment falls short of what the prompt needs.
-    RequirementsUnmet = 701,
+    RequirementsUnmet = 701 => "requirements_unmet",
+        "The environment does not provide what the prompt needs. Supply the missing Packs or \
+         models, or change what the prompt declares.";
     /// The run was canceled, or the call it waited on was dropped.
-    Canceled = 702,
+    Canceled = 702 => "canceled",
+        "The operation was canceled.";
     /// An internal invariant broke; nothing the prompt can fix.
-    Internal = 703,
+    Internal = 703 => "internal",
+        "An internal error occurred. Retrying will not help.";
     /// No chain can move and the main chain is not
     /// waiting on its inbox: the run deadlocked. Wire
     /// name `stalled`; names the tasks waiting on their
     /// inboxes. A run code, beside `Internal`.
-    Stalled = 704,
+    Stalled = 704 => "stalled",
+        "No chain can move, so the run stopped. Send each task that waits on its inbox the \
+         message it waits for, or stop waiting on that task.";
     /// The arguments a prompt was given, by the run's caller or by the
     /// `execute` that runs it, are not a JSON object or do not match the
     /// prompt's `args:` declaration.
-    ArgsInvalid = 705,
+    ArgsInvalid = 705 => "args_invalid",
+        "The arguments do not match what the prompt declares. Send one JSON object that \
+         matches its declared arguments.";
 
     /// The run recorder failed to store a write.
-    RecorderFailed = 801,
+    RecorderFailed = 801 => "recorder_failed",
+        "The run could not be recorded, so it stopped.";
     /// A Plugin entry point did not open or load.
-    PluginLoadFailed = 802,
-}
-
-impl ErrorCode {
-    /// Returns the code's number.
-    #[must_use]
-    pub const fn number(self) -> u16 {
-        self as u16
-    }
-
-    /// Returns the code's stable tag: its name in snake_case, such as
-    /// `not_found` or `rate_limited`. No two codes share a tag. Store and
-    /// model codes are named after the store and model failure kinds.
-    #[must_use]
-    pub const fn tag(self) -> &'static str {
-        match self {
-            ErrorCode::FrontmatterInvalid => "frontmatter_invalid",
-            ErrorCode::StructureInvalid => "structure_invalid",
-            ErrorCode::FenceInvalid => "fence_invalid",
-            ErrorCode::UnsupportedVersion => "unsupported_version",
-            ErrorCode::InvalidValue => "invalid_value",
-            ErrorCode::LuaRuntime => "lua_runtime",
-            ErrorCode::LuaCompile => "lua_compile",
-            ErrorCode::LuaQuota => "lua_quota",
-            ErrorCode::CallDepthExceeded => "call_depth_exceeded",
-            ErrorCode::Substitution => "substitution",
-            ErrorCode::TasksLive => "tasks_live",
-            ErrorCode::TaskNotOwned => "task_not_owned",
-            ErrorCode::TaskConsumed => "task_consumed",
-            ErrorCode::TaskCanceled => "task_canceled",
-            ErrorCode::ContextOverflow => "context_overflow",
-            ErrorCode::RateLimited => "rate_limited",
-            ErrorCode::QuotaExhausted => "quota_exhausted",
-            ErrorCode::Overloaded => "overloaded",
-            ErrorCode::Refused => "refused",
-            ErrorCode::Timeout => "timeout",
-            ErrorCode::Transport => "transport",
-            ErrorCode::ServerError => "server_error",
-            ErrorCode::Rejected => "rejected",
-            ErrorCode::MalformedResponse => "malformed_response",
-            ErrorCode::EmptyReply => "empty_reply",
-            ErrorCode::Unavailable => "unavailable",
-            ErrorCode::InvalidParts => "invalid_parts",
-            ErrorCode::ContextExhausted => "context_exhausted",
-            ErrorCode::ModelRequired => "model_required",
-            ErrorCode::ToolInvalidArguments => "tool_invalid_arguments",
-            ErrorCode::ToolBackend => "tool_backend",
-            ErrorCode::ToolTransport => "tool_transport",
-            ErrorCode::ToolOther => "tool_other",
-            ErrorCode::OutOfScopeTool => "out_of_scope_tool",
-            ErrorCode::UnboundTool => "unbound_tool",
-            ErrorCode::ModelOnlyTool => "model_only_tool",
-            ErrorCode::ToolLoopExhausted => "tool_loop_exhausted",
-            ErrorCode::ToolSchemaInvalid => "tool_schema_invalid",
-            ErrorCode::ToolSetsInvalid => "tool_sets_invalid",
-            ErrorCode::NotFound => "not_found",
-            ErrorCode::AlreadyExists => "already_exists",
-            ErrorCode::NotADirectory => "not_a_directory",
-            ErrorCode::IsADirectory => "is_a_directory",
-            ErrorCode::DirectoryNotEmpty => "directory_not_empty",
-            ErrorCode::NotUtf8 => "not_utf8",
-            ErrorCode::InvalidPath => "invalid_path",
-            ErrorCode::InvalidRange => "invalid_range",
-            ErrorCode::Anchor => "anchor",
-            ErrorCode::PermissionDenied => "permission_denied",
-            ErrorCode::ApprovalRequired => "approval_required",
-            ErrorCode::ScopeEnded => "scope_ended",
-            ErrorCode::ReadOnly => "read_only",
-            ErrorCode::OutsideRoot => "outside_root",
-            ErrorCode::RootProtected => "root_protected",
-            ErrorCode::CrossMount => "cross_mount",
-            ErrorCode::Io => "io",
-            ErrorCode::Unsupported => "unsupported",
-            ErrorCode::Conflict => "conflict",
-            ErrorCode::Backend => "backend",
-            ErrorCode::Determinism => "determinism",
-            ErrorCode::RequirementsUnmet => "requirements_unmet",
-            ErrorCode::Canceled => "canceled",
-            ErrorCode::Internal => "internal",
-            ErrorCode::Stalled => "stalled",
-            ErrorCode::ArgsInvalid => "args_invalid",
-            ErrorCode::RecorderFailed => "recorder_failed",
-            ErrorCode::PluginLoadFailed => "plugin_load_failed",
-        }
-    }
-
-    /// Parses a tag from [`ErrorCode::tag`] back into its code, so the two
-    /// round-trip. Returns `None` for any other string.
-    #[must_use]
-    pub fn from_tag(tag: &str) -> Option<ErrorCode> {
-        Some(match tag {
-            "frontmatter_invalid" => ErrorCode::FrontmatterInvalid,
-            "structure_invalid" => ErrorCode::StructureInvalid,
-            "fence_invalid" => ErrorCode::FenceInvalid,
-            "unsupported_version" => ErrorCode::UnsupportedVersion,
-            "invalid_value" => ErrorCode::InvalidValue,
-            "lua_runtime" => ErrorCode::LuaRuntime,
-            "lua_compile" => ErrorCode::LuaCompile,
-            "lua_quota" => ErrorCode::LuaQuota,
-            "call_depth_exceeded" => ErrorCode::CallDepthExceeded,
-            "substitution" => ErrorCode::Substitution,
-            "tasks_live" => ErrorCode::TasksLive,
-            "task_not_owned" => ErrorCode::TaskNotOwned,
-            "task_consumed" => ErrorCode::TaskConsumed,
-            "task_canceled" => ErrorCode::TaskCanceled,
-            "context_overflow" => ErrorCode::ContextOverflow,
-            "rate_limited" => ErrorCode::RateLimited,
-            "quota_exhausted" => ErrorCode::QuotaExhausted,
-            "overloaded" => ErrorCode::Overloaded,
-            "refused" => ErrorCode::Refused,
-            "timeout" => ErrorCode::Timeout,
-            "transport" => ErrorCode::Transport,
-            "server_error" => ErrorCode::ServerError,
-            "rejected" => ErrorCode::Rejected,
-            "malformed_response" => ErrorCode::MalformedResponse,
-            "empty_reply" => ErrorCode::EmptyReply,
-            "unavailable" => ErrorCode::Unavailable,
-            "invalid_parts" => ErrorCode::InvalidParts,
-            "context_exhausted" => ErrorCode::ContextExhausted,
-            "model_required" => ErrorCode::ModelRequired,
-            "tool_invalid_arguments" => ErrorCode::ToolInvalidArguments,
-            "tool_backend" => ErrorCode::ToolBackend,
-            "tool_transport" => ErrorCode::ToolTransport,
-            "tool_other" => ErrorCode::ToolOther,
-            "out_of_scope_tool" => ErrorCode::OutOfScopeTool,
-            "unbound_tool" => ErrorCode::UnboundTool,
-            "model_only_tool" => ErrorCode::ModelOnlyTool,
-            "tool_loop_exhausted" => ErrorCode::ToolLoopExhausted,
-            "tool_schema_invalid" => ErrorCode::ToolSchemaInvalid,
-            "tool_sets_invalid" => ErrorCode::ToolSetsInvalid,
-            "not_found" => ErrorCode::NotFound,
-            "already_exists" => ErrorCode::AlreadyExists,
-            "not_a_directory" => ErrorCode::NotADirectory,
-            "is_a_directory" => ErrorCode::IsADirectory,
-            "directory_not_empty" => ErrorCode::DirectoryNotEmpty,
-            "not_utf8" => ErrorCode::NotUtf8,
-            "invalid_path" => ErrorCode::InvalidPath,
-            "invalid_range" => ErrorCode::InvalidRange,
-            "anchor" => ErrorCode::Anchor,
-            "permission_denied" => ErrorCode::PermissionDenied,
-            "approval_required" => ErrorCode::ApprovalRequired,
-            "scope_ended" => ErrorCode::ScopeEnded,
-            "read_only" => ErrorCode::ReadOnly,
-            "outside_root" => ErrorCode::OutsideRoot,
-            "root_protected" => ErrorCode::RootProtected,
-            "cross_mount" => ErrorCode::CrossMount,
-            "io" => ErrorCode::Io,
-            "unsupported" => ErrorCode::Unsupported,
-            "conflict" => ErrorCode::Conflict,
-            "backend" => ErrorCode::Backend,
-            "determinism" => ErrorCode::Determinism,
-            "requirements_unmet" => ErrorCode::RequirementsUnmet,
-            "canceled" => ErrorCode::Canceled,
-            "internal" => ErrorCode::Internal,
-            "stalled" => ErrorCode::Stalled,
-            "args_invalid" => ErrorCode::ArgsInvalid,
-            "recorder_failed" => ErrorCode::RecorderFailed,
-            "plugin_load_failed" => ErrorCode::PluginLoadFailed,
-            _ => return None,
-        })
-    }
-
-    /// Returns the default text the model reads for this code: what went
-    /// wrong and, when the model can act on it, what to do instead. It never
-    /// names a file, a line, or an internal cause. A site with specifics
-    /// writes its own. The text for a failure in the prompt itself speaks to
-    /// a model fixing the prompt, and its site puts what failed in front,
-    /// after the location only for a parse failure.
-    #[must_use]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one arm per code holds its default text"
-    )]
-    pub const fn prose(self) -> &'static str {
-        match self {
-            ErrorCode::FrontmatterInvalid => {
-                "The frontmatter is invalid. Fix the YAML between the `---` lines so it matches the \
-                 frontmatter schema."
-            }
-            ErrorCode::StructureInvalid => {
-                "The prompt's headings are invalid. Give every section a non-empty name that is \
-                 unique among its siblings, and put every heading exactly one level below its \
-                 parent, with no heading above the level of the first one."
-            }
-            ErrorCode::FenceInvalid => {
-                "A Lua code fence is malformed. Open it with exactly ```lua and close it with \
-                 exactly ```."
-            }
-            ErrorCode::UnsupportedVersion => {
-                "The prompt declares a `runvil:` version this build does not support. Declare a \
-                 version it supports."
-            }
-            ErrorCode::InvalidValue => {
-                "A value was missing or not valid. Check it against what the operation expects and \
-                 try again with a valid one."
-            }
-            ErrorCode::LuaRuntime => {
-                "The Lua code failed at runtime. Fix the code at this location."
-            }
-            ErrorCode::LuaCompile => {
-                "The Lua code does not compile. Fix the syntax at this location."
-            }
-            ErrorCode::LuaQuota => "The section logged more than its budget allows. Log less.",
-            ErrorCode::CallDepthExceeded => {
-                "Calls nest deeper than the cap allows. Nest `call`, `execute`, `tasks.spawn`, and \
-                 `tasks.fanout` less deeply."
-            }
-            ErrorCode::Substitution => {
-                "A placeholder in the section's prose could not be filled. Fix the placeholder, or \
-                 set the value it reads before the prose is read."
-            }
-            ErrorCode::TasksLive => {
-                "The chain ended with tasks still running. Wait on or cancel every task the chain \
-                 spawns before it ends."
-            }
-            ErrorCode::TaskNotOwned => {
-                "The task is not one this chain owns. Wait on, inspect, or cancel only the tasks \
-                 this chain spawned."
-            }
-            ErrorCode::TaskConsumed => {
-                "The task's result was already delivered. Wait on each task only once."
-            }
-            ErrorCode::TaskCanceled => {
-                "The task was canceled before it finished, so it has no result. Handle the \
-                 cancellation where the task is waited on."
-            }
-            ErrorCode::ContextOverflow => {
-                "The request is larger than the model's context window. Send less text and try again."
-            }
-            ErrorCode::RateLimited => {
-                "The model backend is limiting the request rate. Wait, then try again."
-            }
-            ErrorCode::QuotaExhausted => {
-                "The model backend's usage quota is spent, so retrying will not work until it is \
-                 restored."
-            }
-            ErrorCode::Overloaded => "The model backend is overloaded. Wait, then try again.",
-            ErrorCode::Refused => {
-                "The model backend refused the request on content policy grounds. Retrying the same \
-                 request will not work; change it instead."
-            }
-            ErrorCode::Timeout => "The model backend did not answer in time. Try again.",
-            ErrorCode::Transport => "The connection to the model backend failed. Try again.",
-            ErrorCode::ServerError => "The model backend reported a fault of its own. Try again.",
-            ErrorCode::Rejected => {
-                "The model backend rejected the request. Retrying the same request will not work; \
-                 change it instead."
-            }
-            ErrorCode::MalformedResponse => {
-                "The model backend sent a reply that could not be understood. Try again."
-            }
-            ErrorCode::EmptyReply => {
-                "The reply had no text and no tool calls. Reply with text or call a tool."
-            }
-            ErrorCode::Unavailable => {
-                "Model access is turned off or not configured, so model calls will not work."
-            }
-            ErrorCode::InvalidParts => {
-                "The tool call or completion was built from invalid parts, so it was not sent."
-            }
-            ErrorCode::ContextExhausted => {
-                "The conversation no longer fits the model's context window and could not be \
-                 shortened. Finish with what you have."
-            }
-            ErrorCode::ModelRequired => {
-                "The round has no model. Configure a model for the run (such as a default \
-                 binding), or pass a configured model handle."
-            }
-            ErrorCode::ToolInvalidArguments => {
-                "The tool rejected its arguments. Check the tool's parameters and call it again with \
-                 valid arguments."
-            }
-            ErrorCode::ToolBackend => {
-                "The tool's backend failed or refused the request. Try again, or use a different tool."
-            }
-            ErrorCode::ToolTransport => "The tool could not reach its backend. Try again.",
-            ErrorCode::ToolOther => "The tool failed.",
-            ErrorCode::OutOfScopeTool => {
-                "That tool is not offered here. Call only the tools you were offered."
-            }
-            ErrorCode::UnboundTool => {
-                "No tool in this run has that id. Call a tool id from the run's catalog."
-            }
-            ErrorCode::ModelOnlyTool => {
-                "Only a model may call that tool, so a script call to it will never work. Offer it \
-                 with `tools.offer` and let the model call it."
-            }
-            ErrorCode::ToolLoopExhausted => {
-                "The tool-call limit was reached before a final reply. Stop calling tools and reply \
-                 with what you have."
-            }
-            ErrorCode::ToolSchemaInvalid => {
-                "A tool's model-facing schema did not build. Fix the tool's name or its parameter \
-                 schema."
-            }
-            ErrorCode::ToolSetsInvalid => {
-                "The section's tool sets break a rule of the merge that builds them. Fix the offers, \
-                 or the render that answered them."
-            }
-            ErrorCode::NotFound => {
-                "That path does not exist. Check the path, or list its directory to find the right \
-                 one."
-            }
-            ErrorCode::AlreadyExists => {
-                "That path already exists. Use a different path, or remove the existing one first."
-            }
-            ErrorCode::NotADirectory => {
-                "That path is not a directory. Use a directory path for this operation."
-            }
-            ErrorCode::IsADirectory => {
-                "That path is a directory. Use a file path for this operation."
-            }
-            ErrorCode::DirectoryNotEmpty => {
-                "That directory is not empty. Remove it recursively, or empty it first."
-            }
-            ErrorCode::NotUtf8 => "That file is not UTF-8 text, so it cannot be read as text.",
-            ErrorCode::InvalidPath => {
-                "That path is not valid. Use a clean path with forward slashes, no empty \
-                 segments, and no `.` or `..` segments."
-            }
-            ErrorCode::InvalidRange => {
-                "That line range is not valid. Use 1-based start and end lines with start <= end, \
-                 and supply a start line when giving an end line."
-            }
-            ErrorCode::Anchor => {
-                "The text to replace was empty, missing, or found more than once. Use text that \
-                 appears exactly once in the file."
-            }
-            ErrorCode::PermissionDenied => {
-                "The policy does not allow that operation, so it will never work here."
-            }
-            ErrorCode::ApprovalRequired => {
-                "That operation needs an approval that cannot be given here, so it will never work."
-            }
-            ErrorCode::ScopeEnded => {
-                "The access for that operation has ended, so it will never work again."
-            }
-            ErrorCode::ReadOnly => {
-                "That path is read-only, so writing to it will never work. Write to a different path."
-            }
-            ErrorCode::OutsideRoot => {
-                "That path leads outside the allowed directory, so it will never work."
-            }
-            ErrorCode::RootProtected => "The root directory cannot be removed or replaced.",
-            ErrorCode::CrossMount => {
-                "Those paths are on different mounts, so this will never work. Use paths on the same \
-                 mount."
-            }
-            ErrorCode::Io => "The file operation failed. Try again.",
-            ErrorCode::Unsupported => "That operation is not supported for this path.",
-            ErrorCode::Conflict => {
-                "Another operation is using that path at the same time. Try again after it finishes."
-            }
-            ErrorCode::Backend => "The file operation failed.",
-            ErrorCode::Determinism => {
-                "Two concurrent operations used the same store path, so the run stopped."
-            }
-            ErrorCode::RequirementsUnmet => {
-                "The environment does not provide what the prompt needs. Supply the missing Packs or \
-                 models, or change what the prompt declares."
-            }
-            ErrorCode::Canceled => "The operation was canceled.",
-            ErrorCode::Internal => "An internal error occurred. Retrying will not help.",
-            ErrorCode::Stalled => {
-                "No chain can move, so the run stopped. Send each task that waits on its inbox the \
-                 message it waits for, or stop waiting on that task."
-            }
-            ErrorCode::ArgsInvalid => {
-                "The arguments do not match what the prompt declares. Send one JSON object that \
-                 matches its declared arguments."
-            }
-            ErrorCode::RecorderFailed => "The run could not be recorded, so it stopped.",
-            ErrorCode::PluginLoadFailed => {
-                "A plugin could not be loaded, so its tools are not available."
-            }
-        }
-    }
+    PluginLoadFailed = 802 => "plugin_load_failed",
+        "A plugin could not be loaded, so its tools are not available.";
 }

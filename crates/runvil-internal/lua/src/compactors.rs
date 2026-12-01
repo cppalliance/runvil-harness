@@ -20,7 +20,6 @@
 //! classification depend on it, and the loop's compactor call runs in Lua
 //! over the `compactors` global installed here.
 
-use std::borrow::Cow;
 use std::io;
 use std::num::NonZeroU32;
 
@@ -67,32 +66,33 @@ impl OverflowReason {
             OverflowReason::Provider => "provider",
         }
     }
-}
 
-impl std::fmt::Display for OverflowReason {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let detail = match self {
+    /// The human-readable detail for this overflow reason.
+    #[must_use]
+    pub(crate) const fn detail(self) -> &'static str {
+        match self {
             OverflowReason::Precheck => {
                 "the request precheck overflowed the model's context window"
             }
             OverflowReason::Provider => {
                 "the provider rejected the request as exceeding the model's context window"
             }
-        };
-        formatter.write_str(detail)
+        }
+    }
+}
+
+impl std::fmt::Display for OverflowReason {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.detail())
     }
 }
 
 /// An overflow tag's description, or any other reason as given.
-///
-/// This is the detail a context exhaustion's message shows: an exact
-/// `OverflowReason::tag` reads as that overflow's [`Display`](std::fmt::Display),
-/// and a caller's own reason reads as itself.
 #[must_use]
-pub(crate) fn exhaustion_detail(reason: &str) -> Cow<'_, str> {
+pub(crate) fn exhaustion_detail(reason: &str) -> &str {
     match OverflowReason::from_tag(reason) {
-        Some(overflow) => Cow::Owned(overflow.to_string()),
-        None => Cow::Borrowed(reason),
+        Some(overflow) => overflow.detail(),
+        None => reason,
     }
 }
 
@@ -269,7 +269,7 @@ pub(crate) fn estimate_tokens(messages: &[Message]) -> u64 {
 
 /// Counting sink for estimating serialized JSON byte length without allocating
 /// an intermediate `String`.
-struct ByteCounter(u64);
+pub(crate) struct ByteCounter(pub(crate) u64);
 
 impl io::Write for ByteCounter {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {

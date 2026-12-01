@@ -35,35 +35,40 @@ static STOCK_ARGS: LazyLock<Value> = LazyLock::new(|| {
     })
 });
 
-/// Sources with the stock args object and no item, over the given
-/// `var`/`sys`, for prose that starts on [`PROSE_LINE`] of `prompt`; tests
-/// override fields with struct-update syntax.
-fn test_sources<'a>(var: &'a Value, sys: &'a Value) -> Sources<'a> {
-    Sources {
-        args: &STOCK_ARGS,
-        item: None,
+fn sub_stock(prose: &str, var: &Value, sys: &Value) -> Result<String> {
+    substitute(
+        prose,
+        &STOCK_ARGS,
+        None,
         var,
         sys,
-        globals: &no_globals,
-        file: "prompt",
-        line: Some(PROSE_LINE),
-    }
+        &no_globals,
+        "prompt",
+        Some(PROSE_LINE),
+    )
 }
 
 fn run(prose: &str) -> Result<String> {
     let var = json!({ "kind": "library", "count": 3, "row": { "a": 1 } });
     let sys = json!({ "when": "2026-07-29T00:00:00Z", "id": 1 });
-    substitute(prose, &test_sources(&var, &sys))
+    sub_stock(prose, &var, &sys)
 }
 
 fn err_of(prose: &str) -> Error {
     let var = json!({ "kind": "library", "row": { "a": 1 }, "arr": [1, 2] });
     let sys = json!({ "id": 1 });
-    let sources = Sources {
-        item: Some(&json!("i")),
-        ..test_sources(&var, &sys)
-    };
-    substitute(prose, &sources).expect_err("expected substitution failure")
+    let item = json!("i");
+    substitute(
+        prose,
+        &STOCK_ARGS,
+        Some(&item),
+        &var,
+        &sys,
+        &no_globals,
+        "prompt",
+        Some(PROSE_LINE),
+    )
+    .expect_err("expected substitution failure")
 }
 
 /// The `Reason` fact of a substitution failure.
@@ -126,11 +131,20 @@ fn bare_args_renders_the_whole_object_as_compact_json() {
     let var = json!({});
     let sys = json!({});
     let empty = json!({});
-    let sources = Sources {
-        args: &empty,
-        ..test_sources(&var, &sys)
-    };
-    assert_eq!(substitute("got {{ args }}", &sources).unwrap(), "got {}");
+    assert_eq!(
+        substitute(
+            "got {{ args }}",
+            &empty,
+            None,
+            &var,
+            &sys,
+            &no_globals,
+            "prompt",
+            Some(PROSE_LINE),
+        )
+        .unwrap(),
+        "got {}"
+    );
 }
 
 #[test]
@@ -146,7 +160,7 @@ fn an_args_field_the_object_lacks_is_a_missing_key() {
 fn a_null_args_field_is_a_null_value() {
     let var = json!({});
     let sys = json!({});
-    let e = substitute("{{ args.none }}", &test_sources(&var, &sys)).unwrap_err();
+    let e = sub_stock("{{ args.none }}", &var, &sys).unwrap_err();
     assert_eq!(reason(&e), Some("null_value"));
     assert_eq!(e.message, "missing {{ args.none }} [NullValue at byte 0]");
 }
@@ -191,8 +205,6 @@ fn unclosed_is_error() {
     assert_eq!(reason(&err_of("open {{ args")), Some("unclosed"));
 }
 
-// --- Escape grammar ------------------------------------------------------
-
 #[test]
 fn escaped_delimiters_are_literal() {
     assert_eq!(
@@ -222,15 +234,19 @@ fn replacement_produced_delimiters_are_not_resubstituted() {
     // `var.payload` renders text that looks like a placeholder; it must be
     // emitted verbatim, never resolved against args.
     let args = json!({ "name": "SECRET" });
-    let sources = Sources {
-        args: &args,
-        ..test_sources(&var, &sys)
-    };
-    let out = substitute("value: {{ var.payload }}", &sources).unwrap();
+    let out = substitute(
+        "value: {{ var.payload }}",
+        &args,
+        None,
+        &var,
+        &sys,
+        &no_globals,
+        "prompt",
+        Some(PROSE_LINE),
+    )
+    .unwrap();
     assert_eq!(out, "value: {{ args.name }}");
 }
-
-// --- Path segment grammar ------------------------------------------------
 
 #[test]
 fn empty_or_padded_segments_are_rejected() {
@@ -249,8 +265,6 @@ fn empty_or_padded_segments_are_rejected() {
 fn valid_nested_segment_still_resolves() {
     assert_eq!(run("{{ var.row.a }}").unwrap(), "1");
 }
-
-// --- Failure reason/offset/cause -----------------------------------------
 
 #[test]
 fn error_has_reason_and_offset() {
@@ -288,26 +302,30 @@ fn a_failure_is_a_substitution_error_with_its_reason_fact() {
 fn a_failure_is_placed_on_its_placeholders_line_of_the_prose() {
     let var = json!({});
     let sys = json!({});
-    let sources = test_sources(&var, &sys);
     for (prose, newlines) in [
         ("one\ntwo {{ var.nope }}", 1),
         ("one\n\nthree\n{{ unclosed", 3),
     ] {
-        let e = substitute(prose, &sources).expect_err("the placeholder fails");
+        let e = sub_stock(prose, &var, &sys).expect_err("the placeholder fails");
         assert_eq!(
             e.at.map(|at| at.start_line.get()),
             Some(PROSE_LINE.get() + newlines),
             "{prose:?}"
         );
     }
-    let unplaced = Sources {
-        line: None,
-        ..test_sources(&var, &sys)
-    };
     assert_eq!(
-        substitute("{{ var.nope }}", &unplaced)
-            .expect_err("the placeholder fails")
-            .at,
+        substitute(
+            "{{ var.nope }}",
+            &STOCK_ARGS,
+            None,
+            &var,
+            &sys,
+            &no_globals,
+            "prompt",
+            None,
+        )
+        .expect_err("the placeholder fails")
+        .at,
         None,
         "prose whose line is unknown places nothing"
     );
@@ -322,8 +340,6 @@ fn a_failure_is_a_substitution_error_that_lua_reads_as_lua() {
     assert_eq!(runvil_lua::error_fields(&error), Vec::new());
 }
 
-// --- bare globals (section-local Lua globals in prose) -------------------
-
 #[test]
 fn bare_global_resolves_a_scalar() {
     let var = json!({});
@@ -335,11 +351,17 @@ fn bare_global_resolves_a_scalar() {
             GlobalLookup::MissingGlobal
         })
     };
-    let sources = Sources {
-        globals: &globals,
-        ..test_sources(&var, &sys)
-    };
-    let out = substitute("the answer is {{ answer }}", &sources).unwrap();
+    let out = substitute(
+        "the answer is {{ answer }}",
+        &STOCK_ARGS,
+        None,
+        &var,
+        &sys,
+        &globals,
+        "prompt",
+        Some(PROSE_LINE),
+    )
+    .unwrap();
     assert_eq!(out, "the answer is 42");
 }
 
@@ -354,11 +376,17 @@ fn bare_global_dotted_path_indexes_the_json() {
             GlobalLookup::MissingGlobal
         })
     };
-    let sources = Sources {
-        globals: &globals,
-        ..test_sources(&var, &sys)
-    };
-    let out = substitute("cell {{ row.a.b }}", &sources).unwrap();
+    let out = substitute(
+        "cell {{ row.a.b }}",
+        &STOCK_ARGS,
+        None,
+        &var,
+        &sys,
+        &globals,
+        "prompt",
+        Some(PROSE_LINE),
+    )
+    .unwrap();
     assert_eq!(out, "cell 2");
 }
 
@@ -373,11 +401,17 @@ fn bare_global_table_renders_as_json() {
             GlobalLookup::MissingGlobal
         })
     };
-    let sources = Sources {
-        globals: &globals,
-        ..test_sources(&var, &sys)
-    };
-    let out = substitute("{{ row }}", &sources).unwrap();
+    let out = substitute(
+        "{{ row }}",
+        &STOCK_ARGS,
+        None,
+        &var,
+        &sys,
+        &globals,
+        "prompt",
+        Some(PROSE_LINE),
+    )
+    .unwrap();
     assert_eq!(out, "{\"a\":1}");
 }
 
@@ -398,11 +432,17 @@ fn non_json_bare_global_is_an_error() {
             "global `f` is a function",
         ))
     };
-    let sources = Sources {
-        globals: &globals,
-        ..test_sources(&var, &sys)
-    };
-    let e = substitute("{{ f }}", &sources).unwrap_err();
+    let e = substitute(
+        "{{ f }}",
+        &STOCK_ARGS,
+        None,
+        &var,
+        &sys,
+        &globals,
+        "prompt",
+        Some(PROSE_LINE),
+    )
+    .unwrap_err();
     assert_eq!(reason(&e), Some("serialize"));
     assert_eq!(
         e.message,
@@ -437,10 +477,10 @@ fn reply_is_no_longer_a_namespace() {
 fn null_value_and_nil_item_reasons() {
     let var = json!({ "n": Value::Null });
     let sys = json!({});
-    let e = substitute("{{ var.n }}", &test_sources(&var, &sys)).unwrap_err();
+    let e = sub_stock("{{ var.n }}", &var, &sys).unwrap_err();
     assert_eq!(reason(&e), Some("null_value"));
 
-    let e = substitute("{{ item }}", &test_sources(&var, &sys)).unwrap_err();
+    let e = sub_stock("{{ item }}", &var, &sys).unwrap_err();
     assert_eq!(reason(&e), Some("nil_item"));
 }
 
@@ -454,13 +494,11 @@ fn not_a_table_reason() {
     );
 }
 
-// --- Null, arrays, trust-neutral passthrough -----------------------------
-
 #[test]
 fn array_renders_as_json() {
     let var = json!({ "arr": [1, 2, 3] });
     let sys = json!({});
-    let out = substitute("{{ var.arr }}", &test_sources(&var, &sys)).unwrap();
+    let out = sub_stock("{{ var.arr }}", &var, &sys).unwrap();
     assert_eq!(out, "[1,2,3]");
 }
 
@@ -468,11 +506,18 @@ fn array_renders_as_json() {
 fn resolves_item_when_present() {
     let var = json!({});
     let sys = json!({});
-    let sources = Sources {
-        item: Some(&json!("the angle")),
-        ..test_sources(&var, &sys)
-    };
-    let out = substitute("topic: {{ item }}", &sources).unwrap();
+    let item = json!("the angle");
+    let out = substitute(
+        "topic: {{ item }}",
+        &STOCK_ARGS,
+        Some(&item),
+        &var,
+        &sys,
+        &no_globals,
+        "prompt",
+        Some(PROSE_LINE),
+    )
+    .unwrap();
     assert_eq!(out, "topic: the angle");
 }
 
@@ -480,7 +525,7 @@ fn resolves_item_when_present() {
 fn item_nil_is_error() {
     let var = json!({});
     let sys = json!({});
-    let err = substitute("{{ item }}", &test_sources(&var, &sys)).expect_err("nil item must fail");
+    let err = sub_stock("{{ item }}", &var, &sys).expect_err("nil item must fail");
     assert!(
         err.to_string()
             .contains("{{ item }} is nil (no item is seeded into this section)"),
@@ -492,11 +537,18 @@ fn item_nil_is_error() {
 fn item_dot_path_is_error() {
     let var = json!({});
     let sys = json!({});
-    let sources = Sources {
-        item: Some(&json!("text")),
-        ..test_sources(&var, &sys)
-    };
-    let err = substitute("{{ item.x }}", &sources).expect_err("item takes no key path");
+    let item = json!("text");
+    let err = substitute(
+        "{{ item.x }}",
+        &STOCK_ARGS,
+        Some(&item),
+        &var,
+        &sys,
+        &no_globals,
+        "prompt",
+        Some(PROSE_LINE),
+    )
+    .expect_err("item takes no key path");
     assert!(
         err.to_string()
             .contains("item takes no key path; {{ item }} renders the whole item"),

@@ -138,7 +138,7 @@ fn display_round_trips_a_multi_segment_name() {
 #[test]
 fn the_first_segment_is_borrowed_from_the_name() {
     let name = GlobalName::parse("web/fetch/deep").expect("a valid name");
-    assert_eq!(name.first(), "web");
+    assert_eq!(name.segments()[0], "web");
 }
 
 #[test]

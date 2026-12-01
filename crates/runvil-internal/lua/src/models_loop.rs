@@ -26,17 +26,29 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use mlua::{
     AnyUserData, Function, Lua, MetaMethod, MultiValue, Table, UserData, UserDataMethods, Value,
 };
+use runvil_model_client::client::Role;
+use runvil_model_client::model::{make_completion_error, make_empty_reply_error};
+use runvil_types::error::{ErrorCode, ErrorFact};
 use runvil_types::metrics::ToolCallEvent;
 
-use crate::error::{self, Result, authored, make_lua_runtime_error};
-use crate::error_value::{ErrorKind, error_table, message_table, normalized};
+use crate::compactors::{OverflowReason, estimate_tokens};
+use crate::error::{
+    self, Error, Result, authored, make_context_exhausted_error, make_lua_runtime_error,
+    make_tool_loop_exhausted_error,
+};
+use crate::error_value::{error_table, lua_error_table, normalized};
 use crate::hardening::CancelHook;
-use crate::messages::MessageList;
-use crate::protocol::ChatResult;
+use crate::messages::{MessageList, Snapshot};
+use crate::protocol::{ChatOutcome, ChatResult, MessageContent, MessageRecord, ToolCallRecord};
 
-mod machine;
+/// The invariant an input the machine's phase does not await breaks.
+const UNEXPECTED_INPUT: &str = "the models.loop step received an input its phase does not await";
 
-use machine::{Input, Machine, Phase, Then, settle};
+/// The line a message appended on the main chain starts with.
+const MAIN_ARRIVAL: &str = "This message arrived while you were working:";
+
+/// The line a message appended on a task starts with: its owner sent it.
+const TASK_ARRIVAL: &str = "The task that started you sent this message while you were working:";
 
 /// To-be-closed guard returned by `loop_begin` and `compact_begin` ahead of
 /// the step closure. Clears `loop_running` and `list.compacting` when `drive`
@@ -91,32 +103,6 @@ const COMPACT_RUNNING: &str =
     "models.compact cannot start while a loop or a compactor is running in this section";
 
 /// Builds `loop_begin`, the shim chunk's argument before `compact_begin`.
-///
-/// `loop_begin(...)` takes the call's arguments: an optional leading model
-/// handle, then an optional compactor. It returns the call's step closure
-/// followed by the first action's tag and values; or `nil`, `"raise"`, and
-/// the argument error. Every call runs over the
-/// section's list, read from the `_G` guard's `messages` slot. The step
-/// closure, made with `create_function_mut`, owns the call's
-/// [`machine::Machine`]; it takes the last yield's resume values, or the
-/// last call's `ok` and first result, and returns the next action's tag
-/// and values. mlua
-/// refuses a recursive call of such a closure, which cannot happen,
-/// because the step returns before every yield and every call. Every
-/// error the loop raises is a `"raise"` action, so it is raised from the
-/// trampoline's Lua frame; only a crate bug, an exhausted Lua heap, a
-/// failure of an `__index` of the author's on `compactors`, or a set
-/// cancel flag at a read of a metatable makes either function fail.
-///
-/// `max_tool_iterations` is the round cap, `compactors` the table that
-/// `compactors.fail` is read from at each call with no compactor, as Lua
-/// reads a field, `loop_running` the VM's
-/// flag that is set while one of its loops runs, and `hook` the VM's
-/// cancellation hook, whose cancel flag the step reads beside each raw
-/// `pcall` outcome.
-///
-/// # Errors
-/// Returns a `LuaRuntime` failure if the function cannot be created.
 pub(crate) fn loop_begin(
     lua: &Lua,
     max_tool_iterations: usize,
@@ -132,17 +118,7 @@ pub(crate) fn loop_begin(
     .map_err(error::make_lua_error)
 }
 
-/// `loop_begin`'s body: the leading handle, then the arity; the
-/// compactor's type, or the refusal of a `compactors.fail` that the
-/// collector decides; the refusal while
-/// `running` or the list's `compacting` flag is set; the refusal of a
-/// `sys.taskid` that the collector decides; then the machine over
-/// the section's list, its step closure, and the first action. `running`
-/// is set only once nothing here can fail and the first action leaves the
-/// machine running; the step clears it when the machine is done, before it
-/// builds that action, and whenever it fails. A failed step also clears
-/// the list's `compacting` flag, which an overflow sets before the step
-/// builds the compactor's action.
+/// `loop_begin`'s body.
 fn begin(
     lua: &Lua,
     mut args: MultiValue,
@@ -151,8 +127,6 @@ fn begin(
     running: &Arc<AtomicBool>,
     hook: &CancelHook,
 ) -> mlua::Result<MultiValue> {
-    // A leading model handle selects the handle's frozen binding; anything
-    // else is the compactor of the section-model shape.
     let handle = if args.front().is_some_and(crate::models::is_handle) {
         args.pop_front()
     } else {
@@ -178,57 +152,59 @@ fn begin(
     if running.load(Ordering::Relaxed) || list.compacting() {
         return refuse(lua, LOOP_RUNNING);
     }
-    let on_task = on_task(lua);
+    let on_task = lua
+        .globals()
+        .raw_get::<Value>("sys")
+        .ok()
+        .and_then(|v| match v {
+            Value::Table(sys) => sys.get::<String>("taskid").ok(),
+            _ => None,
+        })
+        .is_some_and(|task| task != "0");
     let messages = Value::UserData(messages);
-    let flagged = list.clone();
-    let guard_list = list.clone();
-    let (mut machine, first) =
-        Machine::begin(max_rounds, list, messages, handle, compactor, on_task);
-    let started = !matches!(machine.phase(), Phase::Done);
-    let hook = hook.clone();
-    let cleared = Arc::clone(running);
+    let (mut machine, first) = Machine::begin(
+        max_rounds,
+        list,
+        messages,
+        handle,
+        compactor,
+        on_task,
+        hook.clone(),
+        Arc::clone(running),
+    );
+    let started = !matches!(machine.phase, Phase::Done);
+    let guard = if started {
+        let guard = lua.create_userdata(LoopGuard {
+            running: Some(Arc::clone(&machine.running)),
+            list: machine.list.clone(),
+            active: AtomicBool::new(true),
+        })?;
+        Value::UserData(guard)
+    } else {
+        Value::Nil
+    };
     let step = lua.create_function_mut(move |lua, values: MultiValue| {
-        let then = read_input(lua, machine.phase(), values, &hook).map(|input| machine.step(input));
-        if matches!(machine.phase(), Phase::Done) {
-            cleared.store(false, Ordering::Relaxed);
+        let then = machine.step_values(lua, values);
+        if matches!(machine.phase, Phase::Done) {
+            machine.running.store(false, Ordering::Relaxed);
         }
         let action = then.and_then(|then| act(lua, then));
         if action.is_err() {
-            cleared.store(false, Ordering::Relaxed);
-            flagged.set_compacting(false);
+            machine.running.store(false, Ordering::Relaxed);
+            machine.list.set_compacting(false);
         }
         action
     })?;
     let mut action = act(lua, first)?;
     action.push_front(Value::Function(step));
+    action.push_front(guard);
     if started {
-        let guard = lua.create_userdata(LoopGuard {
-            running: Some(Arc::clone(running)),
-            list: guard_list,
-            active: AtomicBool::new(true),
-        })?;
-        action.push_front(Value::UserData(guard));
         running.store(true, Ordering::Relaxed);
-    } else {
-        action.push_front(Value::Nil);
     }
     Ok(action)
 }
 
 /// Builds `compact_begin`, the shim chunk's argument after `loop_begin`.
-///
-/// `compact_begin(compactor, reason)` checks its arity, then the
-/// compactor, then the reason, refuses while `loop_running` or the
-/// section list's `compacting` flag is set, snapshots the list, and sets
-/// that flag. It returns the step closure followed by the `"compactor"`
-/// action with the compactor and the reason; or `nil`, `"raise"`, and the
-/// refusal. The step takes the compactor's raw `pcall` outcome, settles it
-/// as an overflowed round's is settled but under the structural rules
-/// only, and returns the `"return"` or `"raise"` action. `hook` is the
-/// VM's cancellation hook, whose cancel flag the step reads.
-///
-/// # Errors
-/// Returns a `LuaRuntime` failure if the function cannot be created.
 pub(crate) fn compact_begin(
     lua: &Lua,
     loop_running: &Arc<AtomicBool>,
@@ -240,8 +216,7 @@ pub(crate) fn compact_begin(
         .map_err(error::make_lua_error)
 }
 
-/// `compact_begin`'s body. The flag is set only once nothing here can
-/// fail, and the step clears it before it builds its action.
+/// `compact_begin`'s body.
 fn compact(
     lua: &Lua,
     mut args: MultiValue,
@@ -298,9 +273,7 @@ fn compact(
     Ok(action)
 }
 
-/// The answer of `loop_begin` or `compact_begin` to a refused call: no guard
-/// and no step closure, then the `"raise"` action with a new `LuaRuntime`
-/// failure.
+/// The answer of `loop_begin` or `compact_begin` to a refused call.
 fn refuse(lua: &Lua, message: &str) -> mlua::Result<MultiValue> {
     let mut action = act(lua, Then::RaiseNew(make_lua_runtime_error(message)))?;
     action.push_front(Value::Nil);
@@ -308,65 +281,7 @@ fn refuse(lua: &Lua, message: &str) -> mlua::Result<MultiValue> {
     Ok(action)
 }
 
-/// Whether the section runs inside a spawned task (`sys.taskid ~= "0"`).
-/// A VM with no `sys` runs as the main chain.
-fn on_task(lua: &Lua) -> bool {
-    let Ok(Value::Table(sys)) = lua.globals().raw_get::<Value>("sys") else {
-        return false;
-    };
-    sys.get::<String>("taskid").is_ok_and(|task| task != "0")
-}
-
-/// Reads the values the trampoline passed as the input `phase` awaits.
-/// A failed envelope's value goes through [`envelope_failure`]. A `chat`
-/// answer's [`ChatResult`] is taken out of the userdata it resumed as, so
-/// the machine gets the scheduler's own value, and an `arrivals` answer,
-/// which also answers a `chat` request that messages reached first,
-/// resumes as a sequence of their texts. A raw `pcall`'s outcome is read
-/// beside the run's cancel flag.
-fn read_input(
-    lua: &Lua,
-    phase: &Phase<Value>,
-    values: MultiValue,
-    hook: &CancelHook,
-) -> mlua::Result<Input<Value>> {
-    let mut values = values.into_iter();
-    let mut next = || values.next().unwrap_or(Value::Nil);
-    let ok = truthy(&next());
-    let value = next();
-    match phase {
-        Phase::Compacting(..) | Phase::Handling => Ok(Input::Called {
-            outcome: if ok { Ok(value) } else { Err(value) },
-            canceled: hook.is_canceled(),
-        }),
-        Phase::Chatting(_) if ok && matches!(value, Value::Table(_)) => {
-            Ok(Input::Arrived(texts(value)?))
-        }
-        Phase::Checking if ok => Ok(Input::Arrived(texts(value)?)),
-        Phase::Checking => Err(malformed("the loop's inbox read failed")),
-        Phase::Chatting(_) => Ok(Input::Answered(answer(lua, ok, value, |round| {
-            lua.unpack::<AnyUserData>(round)?
-                .take::<ChatResult>()
-                .map(Box::new)
-        })?)),
-        Phase::Batching => Ok(Input::Batched(answer(lua, ok, value, texts)?)),
-        Phase::Calling => {
-            let handler = next();
-            if ok && !handler.is_nil() {
-                return Ok(Input::Adhoc {
-                    handler,
-                    args: next(),
-                });
-            }
-            Ok(Input::Dispatched(answer(lua, ok, value, text)?))
-        }
-        Phase::Reporting(_) => Ok(Input::Reported(answer(lua, ok, value, text)?)),
-        Phase::Done => Err(malformed("the models.loop step ran after its loop ended")),
-    }
-}
-
-/// One `(ok, value)` envelope as the machine reads it: `value` read by
-/// `read` when `ok`, else the value `fail` raises for it.
+/// One `(ok, value)` envelope as the machine reads it.
 fn answer<T>(
     lua: &Lua,
     ok: bool,
@@ -484,8 +399,8 @@ fn envelope_failure(lua: &Lua, value: Value) -> mlua::Result<Value> {
         return Ok(value);
     }
     let tostring: Function = lua.globals().get("tostring")?;
-    let message: String = tostring.call(value)?;
-    let table = message_table(lua, ErrorKind::Lua, &message)?;
+    let message: mlua::LuaString = tostring.call(value)?;
+    let table = lua_error_table(lua, &message.to_string_lossy())?;
     Ok(Value::Table(table))
 }
 
@@ -520,14 +435,453 @@ fn malformed(what: &'static str) -> mlua::Error {
     mlua::Error::external(error::make_internal_error(what))
 }
 
-/// Lua's `type()` name for `value`, with an integer named `integer`, as
-/// the shim's `engine_type` names it. mlua's `type_name` differs for a
-/// light userdata (`lightuserdata`) and an mlua error value (`error`),
-/// both of which Lua names `userdata`.
+/// Lua's `type()` name for `value`, with an integer named `integer`.
 fn engine_type_name(value: &Value) -> &'static str {
     match value {
         Value::LightUserData(_) | Value::Error(_) => "userdata",
         other => other.type_name(),
+    }
+}
+
+/// One loop call: its rules' state and the values it passes along.
+#[derive(Debug)]
+pub(super) struct Machine<V> {
+    max_rounds: usize,
+    rounds: usize,
+    answered: usize,
+    list: MessageList,
+    messages: V,
+    handle: Option<V>,
+    compactor: V,
+    turn: u32,
+    calls: Vec<ToolCallEvent>,
+    results: Vec<String>,
+    arrival: &'static str,
+    hook: CancelHook,
+    running: Arc<AtomicBool>,
+    phase: Phase<V>,
+}
+
+/// What the machine waits on, which names the values the adapter reads
+/// next.
+#[derive(Debug)]
+pub(super) enum Phase<V> {
+    Chatting(Option<Snapshot>),
+    Compacting(OverflowReason, Snapshot),
+    Batching,
+    Calling,
+    Handling,
+    Reporting(Option<V>),
+    Checking,
+    Done,
+}
+
+/// What runs next, after the records the step pushed.
+#[derive(Debug)]
+pub(super) enum Then<V> {
+    Chat {
+        messages: V,
+        handle: Option<V>,
+    },
+    ToolCalls {
+        calls: Vec<ToolCallEvent>,
+        turn: u32,
+    },
+    ToolCall {
+        call: Box<ToolCallEvent>,
+        turn: u32,
+    },
+    Compact {
+        compactor: V,
+        reason: OverflowReason,
+    },
+    Handle {
+        handler: V,
+        args: V,
+    },
+    Report(Option<V>),
+    Arrivals,
+    Return,
+    Raise(V),
+    RaiseNormalized(V),
+    RaiseNew(Error),
+}
+
+impl Machine<Value> {
+    /// Reads the trampoline's resume values directly for the current phase
+    /// and advances the machine.
+    fn step_values(&mut self, lua: &Lua, values: MultiValue) -> mlua::Result<Then<Value>> {
+        let mut values = values.into_iter();
+        let mut next = || values.next().unwrap_or(Value::Nil);
+        let ok = truthy(&next());
+        let value = next();
+        match std::mem::replace(&mut self.phase, Phase::Done) {
+            Phase::Chatting(compacted) if ok && matches!(value, Value::Table(_)) => {
+                Ok(self.on_chat_arrived(compacted, texts(value)?))
+            }
+            Phase::Chatting(compacted) => {
+                let round = answer(lua, ok, value, |round| {
+                    lua.unpack::<AnyUserData>(round)?
+                        .take::<ChatResult>()
+                        .map(Box::new)
+                })?;
+                Ok(match round {
+                    Ok(round) => self.judge(*round, compacted),
+                    Err(failure) => Then::Raise(failure),
+                })
+            }
+            Phase::Checking if ok => Ok(self.on_checked(texts(value)?)),
+            Phase::Checking => Err(malformed("the loop's inbox read failed")),
+            Phase::Compacting(reason, snapshot) => {
+                let outcome = if ok { Ok(value) } else { Err(value) };
+                Ok(self.on_compacted(reason, snapshot, outcome, self.hook.is_canceled()))
+            }
+            Phase::Batching => Ok(match answer(lua, ok, value, texts)? {
+                Ok(texts) => self.take_batch(texts),
+                Err(failure) => Then::Raise(failure),
+            }),
+            Phase::Calling => {
+                let handler = next();
+                if ok && !handler.is_nil() {
+                    self.phase = Phase::Handling;
+                    return Ok(Then::Handle {
+                        handler,
+                        args: next(),
+                    });
+                }
+                Ok(match answer(lua, ok, value, text)? {
+                    Ok(text) => {
+                        self.results.push(text);
+                        self.next_call()
+                    }
+                    Err(failure) => Then::Raise(failure),
+                })
+            }
+            Phase::Handling => {
+                let outcome = if ok { Ok(value) } else { Err(value) };
+                Ok(self.on_handled(outcome, self.hook.is_canceled()))
+            }
+            Phase::Reporting(failed) => Ok(self.on_reported(failed, answer(lua, ok, value, text)?)),
+            Phase::Done => Err(malformed("the models.loop step ran after its loop ended")),
+        }
+    }
+}
+
+impl<V: Clone> Machine<V> {
+    /// A loop over `list`, capped at `max_rounds` rounds, and its first
+    /// step.
+    #[expect(clippy::too_many_arguments, reason = "constructs the state machine")]
+    pub(super) fn begin(
+        max_rounds: usize,
+        list: MessageList,
+        messages: V,
+        handle: Option<V>,
+        compactor: V,
+        on_task: bool,
+        hook: CancelHook,
+        running: Arc<AtomicBool>,
+    ) -> (Self, Then<V>) {
+        let mut machine = Machine {
+            max_rounds,
+            rounds: 0,
+            answered: 0,
+            list,
+            messages,
+            handle,
+            compactor,
+            turn: 0,
+            calls: Vec::new(),
+            results: Vec::new(),
+            arrival: if on_task { TASK_ARRIVAL } else { MAIN_ARRIVAL },
+            hook,
+            running,
+            phase: Phase::Done,
+        };
+        let first = machine.next_round();
+        (machine, first)
+    }
+
+    fn on_chat_arrived(&mut self, mut compacted: Option<Snapshot>, texts: Vec<String>) -> Then<V> {
+        let records: Vec<Arc<MessageRecord>> =
+            self.arrivals(texts).into_iter().map(Arc::new).collect();
+        if let Some(snapshot) = compacted.as_mut() {
+            snapshot.extend_shared(records.iter().cloned());
+        }
+        self.push_shared(records, |machine| machine.chat(compacted))
+    }
+
+    fn on_checked(&mut self, texts: Vec<String>) -> Then<V> {
+        if texts.is_empty() {
+            Then::Return
+        } else {
+            let records = self.arrivals(texts);
+            self.push(records, Self::next_round)
+        }
+    }
+
+    fn on_compacted(
+        &mut self,
+        reason: OverflowReason,
+        snapshot: Snapshot,
+        outcome: std::result::Result<V, V>,
+        canceled: bool,
+    ) -> Then<V> {
+        match settle(&self.list, snapshot, outcome, canceled, Some(reason)) {
+            Ok(snapshot) => self.chat(Some(snapshot)),
+            Err(refusal) => refusal,
+        }
+    }
+
+    fn on_handled(&mut self, outcome: std::result::Result<V, V>, canceled: bool) -> Then<V> {
+        match outcome {
+            Err(failure) if canceled => Then::Raise(failure),
+            Ok(value) => {
+                self.phase = Phase::Reporting(None);
+                Then::Report(Some(value))
+            }
+            Err(failure) => {
+                self.phase = Phase::Reporting(Some(failure));
+                Then::Report(None)
+            }
+        }
+    }
+
+    fn on_reported(
+        &mut self,
+        failed: Option<V>,
+        reported: std::result::Result<String, V>,
+    ) -> Then<V> {
+        match (failed, reported) {
+            (Some(failure), _) | (None, Err(failure)) => Then::Raise(failure),
+            (None, Ok(text)) => {
+                self.results.push(text);
+                self.next_call()
+            }
+        }
+    }
+
+    /// Starts the next round with its `chat`, or raises
+    /// `make_tool_loop_exhausted_error` once the cap's rounds have all started.
+    fn next_round(&mut self) -> Then<V> {
+        if self.rounds >= self.max_rounds {
+            return Then::RaiseNew(make_tool_loop_exhausted_error());
+        }
+        self.rounds += 1;
+        self.chat(None)
+    }
+
+    /// Sends the list in a `chat` without counting a round.
+    fn chat(&mut self, compacted: Option<Snapshot>) -> Then<V> {
+        self.phase = Phase::Chatting(compacted);
+        Then::Chat {
+            messages: self.messages.clone(),
+            handle: self.handle.clone(),
+        }
+    }
+
+    /// Judges a round's answer.
+    fn judge(&mut self, round: ChatResult, compacted: Option<Snapshot>) -> Then<V> {
+        let detail = match round.outcome {
+            ChatOutcome::Overflow(reason) => return self.overflow(reason, compacted),
+            ChatOutcome::ToolCalls(calls) => {
+                self.turn = round.turn;
+                self.calls = calls;
+                self.results.clear();
+                return self.next_call();
+            }
+            ChatOutcome::Reply(reply) if !reply.trim().is_empty() => {
+                let record = text_record(Role::Assistant, reply);
+                return self.push(vec![record], Self::check);
+            }
+            ChatOutcome::Reply(_) => None,
+            ChatOutcome::Empty(detail) => detail,
+        };
+        if round.finish_reason.as_deref() == Some("stop") && self.answered > 0 {
+            let record = text_record(Role::Assistant, String::new());
+            return self.push(vec![record], Self::check);
+        }
+        let mut empty = match detail {
+            Some(detail) => make_completion_error(ErrorCode::EmptyReply, detail),
+            None => make_empty_reply_error(false),
+        };
+        if let Some(reason) = round.finish_reason {
+            empty.facts.insert(ErrorFact::FinishReason, reason.into());
+        }
+        Then::RaiseNew(empty)
+    }
+
+    /// Reads the chain's inbox once more after the final reply.
+    fn check(&mut self) -> Then<V> {
+        if self.rounds >= self.max_rounds {
+            return Then::Return;
+        }
+        self.phase = Phase::Checking;
+        Then::Arrivals
+    }
+
+    /// The user records for messages `texts` took from the chain's inbox.
+    fn arrivals(&self, texts: Vec<String>) -> Vec<MessageRecord> {
+        texts
+            .into_iter()
+            .map(|text| text_record(Role::User, format!("{}\n\n{text}", self.arrival)))
+            .collect()
+    }
+
+    /// Starts the round's compaction.
+    fn overflow(&mut self, reason: OverflowReason, compacted: Option<Snapshot>) -> Then<V> {
+        if let Some(snapshot) = compacted {
+            self.list.restore(snapshot);
+            return Then::RaiseNew(make_context_exhausted_error(reason.tag()));
+        }
+        let snapshot = self.list.snapshot();
+        self.list.set_compacting(true);
+        self.phase = Phase::Compacting(reason, snapshot);
+        Then::Compact {
+            compactor: self.compactor.clone(),
+            reason,
+        }
+    }
+
+    /// Takes a batch answer's texts, one per call the scheduler issued.
+    fn take_batch(&mut self, texts: Vec<String>) -> Then<V> {
+        let unanswered = self.calls.len() - self.results.len();
+        if texts.len() > unanswered {
+            return Then::RaiseNew(error::make_internal_error(UNEXPECTED_INPUT));
+        }
+        let short = texts.len() < unanswered;
+        self.results.extend(texts);
+        match self.calls.get(self.results.len()) {
+            Some(call) if short => {
+                self.phase = Phase::Calling;
+                Then::ToolCall {
+                    call: Box::new(call.clone()),
+                    turn: self.turn,
+                }
+            }
+            _ => self.next_call(),
+        }
+    }
+
+    /// The batch's unanswered calls as one `tool_calls`, or the batch's
+    /// records and the next round once every call has its result.
+    fn next_call(&mut self) -> Then<V> {
+        let unanswered = self.calls.get(self.results.len()..).unwrap_or_default();
+        if !unanswered.is_empty() {
+            self.phase = Phase::Batching;
+            return Then::ToolCalls {
+                calls: unanswered.to_vec(),
+                turn: self.turn,
+            };
+        }
+        let calls = std::mem::take(&mut self.calls);
+        let results = std::mem::take(&mut self.results);
+        self.answered += calls.len();
+        let stored_ids = self
+            .list
+            .unique_tool_call_ids(calls.iter().map(|call| call.id.as_str()));
+        let mut tool_calls = Vec::with_capacity(calls.len());
+        let mut tool_records = Vec::with_capacity(calls.len());
+        for ((call, tool_call_id), result) in calls.into_iter().zip(stored_ids).zip(results) {
+            tool_calls.push(ToolCallRecord {
+                id: tool_call_id.clone(),
+                name: call.name,
+                arguments: call.arguments,
+            });
+            tool_records.push(Arc::new(MessageRecord {
+                role: Role::Tool,
+                content: MessageContent::Text(result),
+                tool_calls: Vec::new(),
+                tool_call_id: Some(tool_call_id),
+                meta: None,
+            }));
+        }
+        let mut records = Vec::with_capacity(1 + tool_records.len());
+        records.push(Arc::new(MessageRecord {
+            role: Role::Assistant,
+            content: MessageContent::Text(String::new()),
+            tool_calls,
+            tool_call_id: None,
+            meta: None,
+        }));
+        records.extend(tool_records);
+        self.push_shared(records, Self::next_round)
+    }
+
+    /// Pushes `records` onto the list in order, then runs `next`.
+    fn push(
+        &mut self,
+        records: Vec<MessageRecord>,
+        next: impl FnOnce(&mut Self) -> Then<V>,
+    ) -> Then<V> {
+        self.push_shared(records.into_iter().map(Arc::new).collect(), next)
+    }
+
+    /// Pushes already-shared `records` onto the list without cloning each
+    /// [`MessageRecord`], then runs `next`.
+    fn push_shared(
+        &mut self,
+        records: Vec<Arc<MessageRecord>>,
+        next: impl FnOnce(&mut Self) -> Then<V>,
+    ) -> Then<V> {
+        for record in records {
+            if let Err(refused) = self.list.push_shared(record) {
+                self.phase = Phase::Done;
+                return Then::RaiseNew(error::make_internal_error(refused.message));
+            }
+        }
+        next(self)
+    }
+}
+
+/// Settles a compactor's raw `pcall` outcome over `list`.
+fn settle<V>(
+    list: &MessageList,
+    snapshot: Snapshot,
+    outcome: std::result::Result<V, V>,
+    canceled: bool,
+    overflow: Option<OverflowReason>,
+) -> std::result::Result<Snapshot, Then<V>> {
+    list.set_compacting(false);
+    let refusal = match outcome {
+        Err(failure) if canceled => Then::Raise(failure),
+        Err(failure) => Then::RaiseNormalized(failure),
+        Ok(_) => match check(list, &snapshot, overflow) {
+            Ok(()) => return Ok(snapshot),
+            Err(refused) => Then::RaiseNew(refused),
+        },
+    };
+    list.restore(snapshot);
+    Err(refusal)
+}
+
+/// Checks a compacted `list` against the rules [`settle`] names.
+fn check(
+    list: &MessageList,
+    snapshot: &Snapshot,
+    overflow: Option<OverflowReason>,
+) -> std::result::Result<(), Error> {
+    let projected = list.project()?;
+    let Some(reason) = overflow else {
+        return Ok(());
+    };
+    let before = snapshot
+        .project()
+        .map_or(u64::MAX, |sent| estimate_tokens(&sent));
+    if estimate_tokens(&projected) < before {
+        Ok(())
+    } else {
+        Err(make_context_exhausted_error(reason.tag()))
+    }
+}
+
+/// A record of `role` holding the plain text `content` and no `meta`.
+fn text_record(role: Role, content: String) -> MessageRecord {
+    MessageRecord {
+        role,
+        content: MessageContent::Text(content),
+        tool_calls: Vec::new(),
+        tool_call_id: None,
+        meta: None,
     }
 }
 

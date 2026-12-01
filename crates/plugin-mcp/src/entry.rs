@@ -80,11 +80,13 @@ fn check_local_shape(entry: &Map<String, Value>) -> Result<(), Error> {
             .as_array()
             .is_some_and(|items| items.iter().all(Value::is_string));
         if !all_strings {
-            return Err(make_wrong_type_error("args", "an array of strings"));
+            return Err(make_refuse_error("`args` must be an array of strings"));
         }
     }
     if let Some(env) = entry.get("env") {
-        string_map(env, "env")?;
+        for item in string_map(env, "env")? {
+            item?;
+        }
     }
     string_field(entry, "cwd")?;
     Ok(())
@@ -112,7 +114,8 @@ fn parse_remote(entry: &Map<String, Value>, vars: &Vars<'_>) -> Result<RemoteEnt
     }
     let mut headers = HashMap::new();
     if let Some(value) = entry.get("headers") {
-        for (key, raw) in string_map(value, "headers")? {
+        for item in string_map(value, "headers")? {
+            let (key, raw) = item?;
             let (name, value) = header(key, raw, vars)?;
             if headers.insert(name, value).is_some() {
                 return Err(make_refuse_error(format!(
@@ -146,33 +149,29 @@ fn header(key: &str, raw: &str, vars: &Vars<'_>) -> Result<(HeaderName, HeaderVa
     Ok((name, value))
 }
 
-fn make_wrong_type_error(field: &str, wanted: &str) -> Error {
-    make_refuse_error(format!("`{field}` must be {wanted}"))
-}
-
 /// The string at `field`, or `None` when it is absent.
 fn string_field<'a>(entry: &'a Map<String, Value>, field: &str) -> Result<Option<&'a str>, Error> {
     match entry.get(field) {
         None => Ok(None),
         Some(Value::String(text)) => Ok(Some(text)),
-        Some(_) => Err(make_wrong_type_error(field, "a string")),
+        Some(_) => Err(make_refuse_error(format!("`{field}` must be a string"))),
     }
 }
 
 /// The key and string value of each member of the object at `value`.
-fn string_map<'a>(value: &'a Value, field: &str) -> Result<Vec<(&'a str, &'a str)>, Error> {
+fn string_map<'a>(
+    value: &'a Value,
+    field: &'a str,
+) -> Result<impl Iterator<Item = Result<(&'a str, &'a str), Error>> + 'a, Error> {
     let members = value
         .as_object()
-        .ok_or_else(|| make_wrong_type_error(field, "an object of strings"))?;
-    members
-        .iter()
-        .map(|(key, member)| {
-            member
-                .as_str()
-                .map(|text| (key.as_str(), text))
-                .ok_or_else(|| make_refuse_error(format!("`{field}.{key}` must be a string")))
-        })
-        .collect()
+        .ok_or_else(|| make_refuse_error(format!("`{field}` must be an object of strings")))?;
+    Ok(members.iter().map(move |(key, member)| {
+        member
+            .as_str()
+            .map(|text| (key.as_str(), text))
+            .ok_or_else(|| make_refuse_error(format!("`{field}.{key}` must be a string")))
+    }))
 }
 
 /// Expands `${env:NAME}` and `${userHome}` in `text`, and passes any other

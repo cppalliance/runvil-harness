@@ -5,7 +5,8 @@
 use runvil_prompt::test_support::{PromptSource, one_section};
 
 use super::*;
-use crate::model::{ModelBinding, ModelId, ModelInvocation};
+use runvil_model_client::model::{ModelBinding, ModelInvocation};
+use runvil_types::models::ModelId;
 
 #[test]
 fn the_research_person_shape_returns_the_last_reply() {
@@ -97,7 +98,7 @@ fn the_chat_agent_shape_completes_both_turns() {
     let second: Vec<&str> = bodies[1]
         .messages
         .iter()
-        .map(crate::model::Message::content)
+        .map(runvil_model_client::client::Message::content)
         .collect();
     assert_eq!(
         second,
@@ -143,7 +144,7 @@ fn the_chat_agent_shape_cuts_a_multibyte_excerpt_on_a_character_boundary() {
     let prompts: Vec<&str> = bodies
         .iter()
         .flat_map(|body| &body.messages)
-        .map(crate::model::Message::content)
+        .map(runvil_model_client::client::Message::content)
         .filter(|content| content.starts_with("Summarize this conversation:"))
         .collect();
     let [prompt] = prompts[..] else {
@@ -240,7 +241,7 @@ fn the_chat_agent_shape_leaves_the_oldest_records_out_of_a_summary_past_its_budg
     let prompts: Vec<&str> = bodies
         .iter()
         .flat_map(|body| &body.messages)
-        .map(crate::model::Message::content)
+        .map(runvil_model_client::client::Message::content)
         .filter(|content| content.starts_with("Summarize this conversation:"))
         .collect();
     let [prompt] = prompts[..] else {

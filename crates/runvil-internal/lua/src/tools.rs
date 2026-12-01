@@ -18,54 +18,55 @@
 //! installation logic sits here, out of the VM driver; the VM only calls
 //! the installers in setup order.
 
+use std::collections::BTreeMap;
+use std::ops::Bound;
 use std::sync::{Arc, Mutex};
 
-use mlua::{Function, Lua, LuaString, MultiValue, Table, Value};
+use mlua::{
+    AnyUserData, Function, Lua, LuaSerdeExt, LuaString, MultiValue, Table, UserData,
+    UserDataFields, UserDataMethods, Value, Variadic,
+};
 use runvil_model_client::detail::validate_tool_schema;
 use runvil_types::names::is_alias;
+use runvil_types::packs::PackId;
 use runvil_types::tools::{ToolId, ToolInfo};
 use serde_json::{Value as Json, json};
 
-use crate::adhoc::AdhocTools;
-use crate::bindings::{DiscoveryTool, ToolBinding, ToolSet};
+use crate::bindings::{
+    AdhocTools, DiscoveryTool, OFFERS_POISONED, OfferMode, OfferTarget, Offers, RosterEntry,
+    ToolBinding, ToolCallCounts, ToolSet, wire_name_of,
+};
 use crate::error::{self, Result};
 use crate::json::to_json;
 use crate::messages::MessageList;
-use crate::order::FirstRefusal;
-use crate::packs::{ADHOC_PACK, install_pack_list, install_pack_objects, is_adhoc};
-use crate::proxy::{key_text, quoted, view_data};
-use crate::scope::{OFFERS_POISONED, OfferMode, OfferTarget, Offers, ToolCallCounts};
+use crate::order::{FirstRefusal, listed};
+use crate::packs::{
+    ADHOC_PACK, LuaPackHandle, install_pack_list, install_pack_objects, is_adhoc, pack_object,
+};
+use crate::proxy::{
+    add_frozen_guard, key_text, quoted, read_only_walk, registry_object, view_data,
+};
+use crate::walk_budget::{HELD_KEY_LIMIT, TooLarge, WalkBudget};
 
-mod decode;
-mod objects;
-mod offer;
-mod stats;
-mod userdata;
-
-pub(crate) use decode::{model_tool_name, tool_id};
-pub(crate) use stats::install_tool_call_counts;
-
-use decode::adhoc_params_schema;
-pub(crate) use objects::tool_object;
-use objects::{insert_tool_object, install_tool_get, install_tool_objects, remove_tool_object};
-use offer::{Offering, install_offer};
-
-/// The registry key of the VM's adhoc-tool handler table: `tools.adhoc`
-/// writes each handler under its tool's wire name, and the scheduler's
-/// `Adhoc` answer reads it back to hand the function to the shim.
+/// The registry key of the VM's adhoc-tool handler table.
 const ADHOC_HANDLERS_REGISTRY: &str = "runvil.tools.adhoc_handlers";
+
+/// The registry key of the VM's tool-object table: one object per tool,
+/// keyed by id.
+const TOOL_OBJECTS_REGISTRY: &str = "runvil.tools.objects";
 
 /// The prefix of a `tools.adhoc` JSON Schema `parameters` table that has no
 /// JSON form.
 const PARAMETERS_NOT_JSON: &str = "tools.adhoc: parameters schema cannot be encoded as JSON";
 
+/// What the short form says when its conversion goes past the budget.
+const PARAMETERS_TOO_LARGE: &str = "tools.adhoc: parameters are too large to convert";
+
+/// The four types a parameter of the short form can have.
+const PARAMETER_TYPES: [&str; 4] = ["string", "integer", "number", "boolean"];
+
 /// Reads the handler `tools.adhoc` registered under the wire name `name`
 /// from the VM's handler table.
-///
-/// # Errors
-/// Returns an internal-invariant error when the table is absent or holds no
-/// function under `name`: the scheduler answers `Adhoc` only for a tool
-/// the VM reports as defined.
 pub(crate) fn adhoc_handler(lua: &Lua, name: &str) -> mlua::Result<Function> {
     let handlers: Option<Table> = lua.named_registry_value(ADHOC_HANDLERS_REGISTRY)?;
     let handler = match handlers {
@@ -80,17 +81,7 @@ pub(crate) fn adhoc_handler(lua: &Lua, name: &str) -> mlua::Result<Function> {
     }
 }
 
-/// Installs the tool and Pack APIs into one section VM (there
-/// is one install path for every section): the tool objects, the Pack
-/// objects, `tools.packs`, both offer verbs, `tools.adhoc`, and
-/// `tools.get`.
-///
-/// Both offer verbs refuse once `list`, the section's conversation, holds
-/// the section's frozen sets.
-///
-/// # Errors
-/// Returns a `LuaRuntime` failure if a Lua table or callback cannot be created or
-/// installed.
+/// Installs the tool and Pack APIs into one section VM.
 pub(crate) fn install_tools(
     lua: &Lua,
     globals: &Table,
@@ -111,38 +102,15 @@ pub(crate) fn install_tools(
     };
     install_offer(lua, &tools, "offer", OfferMode::Static, &offering)?;
     install_offer(lua, &tools, "offer_dynamic", OfferMode::Dynamic, &offering)?;
-    install_adhoc(lua, &tools, adhoc_tools, offers, list)?;
-    install_tool_get(lua, &tools)?;
 
-    globals
-        .raw_set("tools", tools)
-        .map_err(error::make_lua_error)
-}
-
-/// Installs `tools.adhoc(attrs, f)` over a fresh handler table: `f` is
-/// written under the tool's wire name for the scheduler's `Adhoc` answer
-/// to read back, the tool object is stored in the tool-object registry,
-/// the tool registers on `adhoc_tools`, and the tool object is returned.
-/// A definition is all or nothing: the tool registers last, and a failed
-/// registration clears the handler and the object, so a definition that
-/// fails at any point leaves no tool defined and the name free to define
-/// again. Defining offers nothing, and works before and after the section
-/// renders.
-fn install_adhoc(
-    lua: &Lua,
-    tools: &Table,
-    adhoc_tools: &AdhocTools,
-    offers: &Arc<Mutex<Offers>>,
-    list: &MessageList,
-) -> Result<()> {
     lua.set_named_registry_value(
         ADHOC_HANDLERS_REGISTRY,
         lua.create_table().map_err(error::make_lua_error)?,
     )
     .map_err(error::make_lua_error)?;
     let adhoc = adhoc_tools.clone();
-    let offers = Arc::clone(offers);
-    let list = list.clone();
+    let adhoc_offers = Arc::clone(offers);
+    let adhoc_list = list.clone();
     let define = lua
         .create_function(move |lua, args: MultiValue| {
             let mut args = args.into_iter();
@@ -174,26 +142,26 @@ fn install_adhoc(
             let binding = ToolBinding::from_info(&name, &info);
             let handlers: Table = lua.named_registry_value(ADHOC_HANDLERS_REGISTRY)?;
             handlers.raw_set(name.as_str(), handler)?;
-            let object = insert_tool_object(lua, &binding)?;
+            let objects: Table = lua.named_registry_value(TOOL_OBJECTS_REGISTRY)?;
+            let object = lua.create_userdata(LuaToolHandle::from_info(binding.info()))?;
             let id = binding.id().to_string();
+            objects.raw_set(id.as_str(), object.clone())?;
             if let Err(error) = adhoc.register(binding) {
                 handlers.raw_set(name, Value::Nil)?;
-                remove_tool_object(lua, &id)?;
+                objects.raw_set(id.as_str(), Value::Nil)?;
                 return Err(mlua::Error::external(error));
             }
-            if list.rendered_tools().is_none()
+            if adhoc_list.rendered_tools().is_none()
                 && let Some(counts) = lua.app_data_ref::<ToolCallCounts>()
             {
-                let adhoc_offered = offers
+                let adhoc_offered = adhoc_offers
                     .lock()
                     .map_err(|_| {
                         mlua::Error::external(error::make_internal_error(OFFERS_POISONED))
                     })?
                     .offers
                     .iter()
-                    .any(
-                        |offer| matches!(&offer.target, OfferTarget::Pack(pack) if is_adhoc(pack)),
-                    );
+                    .any(|(target, _)| matches!(target, OfferTarget::Pack(pack) if is_adhoc(pack)));
                 if adhoc_offered {
                     counts.ensure(&id).map_err(mlua::Error::external)?;
                 }
@@ -201,18 +169,16 @@ fn install_adhoc(
             Ok(object)
         })
         .map_err(error::make_lua_error)?;
-    tools.set("adhoc", define).map_err(error::make_lua_error)
+    tools.set("adhoc", define).map_err(error::make_lua_error)?;
+    install_tool_get(lua, &tools)?;
+
+    globals
+        .raw_set("tools", tools)
+        .map_err(error::make_lua_error)
 }
 
-/// Reads `tools.adhoc`'s attrs as the tool's wire name and info, checking
-/// the keys, the name, the description, the parameters, and the schema,
-/// and that neither the name nor the id is taken, a discovery tool's wire
-/// name included.
+/// Reads `tools.adhoc`'s attrs as the tool's wire name and info.
 fn adhoc_info(lua: &Lua, attrs: &Table, adhoc: &AdhocTools) -> mlua::Result<(String, ToolInfo)> {
-    // A view is an empty proxy with its data behind `__index`, so the raw
-    // walk below and the raw `attr_text` reads would both see nothing and
-    // `tools.adhoc(var.tool, f)` would report a missing `name` for a table
-    // Lua reads fine.
     let attrs = &view_data(lua, attrs)?;
     let mut unknown = FirstRefusal::default();
     for pair in attrs.pairs::<Value, Value>() {
@@ -232,7 +198,19 @@ fn adhoc_info(lua: &Lua, attrs: &Table, adhoc: &AdhocTools) -> mlua::Result<(Str
             "tools.adhoc: unknown key {key:?}; accepted keys are name, description, parameters"
         ))
     })?;
-    let name = attr_text(attrs, "name")?;
+    let attr_text = |key: &str| -> mlua::Result<LuaString> {
+        match attrs.raw_get::<Value>(key)? {
+            Value::String(text) => Ok(text),
+            Value::Nil => Err(mlua::Error::external(format!(
+                "tools.adhoc: {key:?} is required"
+            ))),
+            other => Err(mlua::Error::external(format!(
+                "tools.adhoc: {key:?} must be a string, got {}",
+                other.type_name()
+            ))),
+        }
+    };
+    let name = attr_text("name")?;
     let name = match name.to_str() {
         Ok(text) if is_alias(&text) => text.to_owned(),
         _ => {
@@ -250,7 +228,7 @@ fn adhoc_info(lua: &Lua, attrs: &Table, adhoc: &AdhocTools) -> mlua::Result<(Str
             "tools.adhoc: the name {name:?} is reserved for a discovery tool; pick another name"
         )));
     }
-    let description = attr_text(attrs, "description")?.to_string_lossy();
+    let description = attr_text("description")?.to_string_lossy();
     let id =
         ToolId::parse(&format!("{ADHOC_PACK}/{}", name.to_ascii_lowercase())).map_err(|error| {
             mlua::Error::external(error::make_internal_error(format!(
@@ -274,7 +252,15 @@ fn adhoc_info(lua: &Lua, attrs: &Table, adhoc: &AdhocTools) -> mlua::Result<(Str
     }
     let parameters = match attrs.raw_get::<Value>("parameters")? {
         Value::Nil => json!({ "type": "object", "properties": {}, "required": [] }),
-        Value::Table(parameters) => parameters_schema(lua, &parameters)?,
+        Value::Table(parameters) => {
+            let parameters = view_data(lua, &parameters)?;
+            match parameters.raw_get::<Value>("type")? {
+                Value::String(kind) if kind == "object" => {
+                    to_json(lua, PARAMETERS_NOT_JSON, false, &Value::Table(parameters))?
+                }
+                _ => adhoc_params_schema(lua, &parameters)?,
+            }
+        }
         other => {
             return Err(mlua::Error::external(format!(
                 "tools.adhoc: parameters must be a table, got {}",
@@ -287,37 +273,709 @@ fn adhoc_info(lua: &Lua, attrs: &Table, adhoc: &AdhocTools) -> mlua::Result<(Str
     Ok((name, ToolInfo::new(id, description, parameters)))
 }
 
-/// Reads the required string attr `key`.
-fn attr_text(attrs: &Table, key: &str) -> mlua::Result<LuaString> {
-    match attrs.raw_get::<Value>(key)? {
-        Value::String(text) => Ok(text),
-        Value::Nil => Err(mlua::Error::external(format!(
-            "tools.adhoc: {key:?} is required"
-        ))),
+/// One tool as Lua sees it: `id`, `description`, `parameters`, `pack`, and
+/// `model_only_call`, all read-only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LuaToolHandle(ToolInfo);
+
+impl LuaToolHandle {
+    /// Builds the object for a tool from its info.
+    #[must_use]
+    pub(crate) fn from_info(info: &ToolInfo) -> Self {
+        Self(info.clone())
+    }
+
+    /// Returns the tool's canonical id, which the object stands for.
+    #[must_use]
+    pub(crate) fn id(&self) -> &ToolId {
+        &self.0.id
+    }
+}
+
+impl UserData for LuaToolHandle {
+    fn add_fields<F: UserDataFields<Self>>(fields: &mut F) {
+        fields.add_field_method_get("id", |_, this| Ok(this.0.id.to_string()));
+        fields.add_field_method_get("description", |_, this| Ok(this.0.description.clone()));
+        fields.add_field_method_get("parameters", |lua, this| {
+            lua.to_value(&this.0.parameters_schema)
+        });
+        fields.add_field_method_get("model_only_call", |_, this| Ok(this.0.model_only_call));
+        fields.add_field_method_get("pack", |lua, this| {
+            pack_object(lua, &this.0.id.pack().to_string())
+        });
+    }
+
+    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
+        add_frozen_guard(methods, "Tool objects");
+    }
+}
+
+/// The VM's tool object for the id `id`, or `None` when the run catalog
+/// has no such tool and no adhoc tool holds that id.
+pub(crate) fn tool_object(lua: &Lua, id: &str) -> mlua::Result<Option<AnyUserData>> {
+    registry_object(lua, TOOL_OBJECTS_REGISTRY, id)
+}
+
+/// Builds the VM's tool-object table over the run catalog.
+fn install_tool_objects(lua: &Lua, set: &ToolSet) -> Result<()> {
+    let objects = lua.create_table().map_err(error::make_lua_error)?;
+    for info in set.catalog().tools() {
+        let object = lua
+            .create_userdata(LuaToolHandle::from_info(info))
+            .map_err(error::make_lua_error)?;
+        objects
+            .raw_set(info.id.to_string(), object)
+            .map_err(error::make_lua_error)?;
+    }
+    lua.set_named_registry_value(TOOL_OBJECTS_REGISTRY, objects)
+        .map_err(error::make_lua_error)
+}
+
+/// Installs `tools.get(id)`.
+fn install_tool_get(lua: &Lua, tools: &Table) -> Result<()> {
+    let get = lua
+        .create_function(|lua, id: Value| match id {
+            Value::String(id) => tool_object(lua, &id.to_str()?),
+            other => Err(mlua::Error::external(format!(
+                "tools.get takes a tool id, got {}",
+                other.type_name()
+            ))),
+        })
+        .map_err(error::make_lua_error)?;
+    tools.set("get", get).map_err(error::make_lua_error)
+}
+
+/// Resolves the tool a script's `tools.call` names to its id.
+pub(crate) fn tool_id(value: &Value) -> mlua::Result<String> {
+    match value {
+        Value::String(text) => {
+            let name = text.to_string_lossy();
+            if name.contains('/') {
+                Ok(name)
+            } else {
+                Err(mlua::Error::external(format!(
+                    "tools.call: {name:?} is not a tool id"
+                )))
+            }
+        }
+        Value::UserData(object) => {
+            if let Ok(handle) = object.borrow::<LuaToolHandle>() {
+                return Ok(handle.id().to_string());
+            }
+            Err(mlua::Error::external(
+                "tools.call takes a tool id or a tool object, got userdata".to_owned(),
+            ))
+        }
         other => Err(mlua::Error::external(format!(
-            "tools.adhoc: {key:?} must be a string, got {}",
+            "tools.call takes a tool id or a tool object, got {}",
             other.type_name()
         ))),
     }
 }
 
-/// The schema a `parameters` table declares: a JSON Schema object when
-/// its `type` is `"object"`, as `json.encode` converts it, else the short
-/// form, one type name or `{type, description}` per parameter.
-///
-/// The table is resolved through a sealed view first: a view is an empty
-/// proxy whose data sits behind `__index`, so the raw `type` read and the
-/// raw `pairs` walk in the short form would both see nothing, and a schema
-/// that came from `args` or `var` would define a tool with no parameters.
-fn parameters_schema(lua: &Lua, parameters: &Table) -> mlua::Result<Json> {
-    let parameters = view_data(lua, parameters)?;
-    match parameters.raw_get::<Value>("type")? {
-        Value::String(kind) if kind == "object" => {
-            to_json(lua, PARAMETERS_NOT_JSON, false, &Value::Table(parameters))
-        }
-        _ => adhoc_params_schema(lua, &parameters),
+/// Resolves the tool a model-issued call names: the wire name the model
+/// sent, verbatim.
+pub(crate) fn model_tool_name(value: &Value) -> mlua::Result<String> {
+    match value {
+        Value::String(text) => Ok(text.to_string_lossy()),
+        other => Err(mlua::Error::external(format!(
+            "a model-issued tool call names a tool by its wire name, got {}",
+            other.type_name()
+        ))),
     }
 }
 
+/// Builds the JSON Schema `parameters` object from the short form of a
+/// `tools.adhoc` `parameters` table.
+fn adhoc_params_schema(lua: &Lua, params: &Table) -> mlua::Result<Json> {
+    let too_large = |_: TooLarge| mlua::Error::external(PARAMETERS_TOO_LARGE);
+    let mut budget = WalkBudget::for_vm(lua);
+    let mut properties = Some(serde_json::Map::new());
+    let mut refused = FirstRefusal::default();
+    for pair in params.pairs::<Value, Value>() {
+        let (key, spec) = pair?;
+        budget.charge_node().map_err(too_large)?;
+        let param = (|| -> mlua::Result<std::result::Result<(LuaString, Json), mlua::Error>> {
+            let Value::String(name) = &key else {
+                return Ok(Err(mlua::Error::external(format!(
+                    "tools.adhoc: a parameter's name must be a string, got {}",
+                    key.type_name()
+                ))));
+            };
+            budget
+                .charge_bytes(name.as_bytes().len())
+                .map_err(too_large)?;
+            if let Err(error) = name.to_str() {
+                return Ok(Err(error));
+            }
+            let shown = || quoted(&name.as_bytes());
+            let mut declared = None;
+            match spec {
+                Value::String(ty) => declared = Some((ty, None)),
+                Value::Table(spec) => {
+                    let spec = view_data(lua, &spec)?;
+                    let mut ty: Option<LuaString> = None;
+                    let mut description: Option<LuaString> = None;
+                    let mut valid = true;
+                    for pair in spec.pairs::<Value, Value>() {
+                        let (entry_key, value) = pair?;
+                        match (entry_key, value) {
+                            (Value::Integer(1), Value::String(value)) => ty = Some(value),
+                            (Value::Integer(2), Value::String(value)) => description = Some(value),
+                            _ => {
+                                valid = false;
+                                break;
+                            }
+                        }
+                    }
+                    if valid && let Some(ty) = ty {
+                        declared = Some((ty, description));
+                    }
+                }
+                _ => {}
+            }
+            let Some((ty, description)) = declared else {
+                return Ok(Err(mlua::Error::external(format!(
+                    "tools.adhoc: param {:?} must be a type string or a {{type, description}} array",
+                    shown()
+                ))));
+            };
+            budget
+                .charge_bytes(ty.as_bytes().len())
+                .map_err(too_large)?;
+            let Some(ty) = PARAMETER_TYPES
+                .into_iter()
+                .find(|known| ty.as_bytes() == known.as_bytes())
+            else {
+                return Ok(Err(mlua::Error::external(format!(
+                    "tools.adhoc: param {:?} has unsupported type {:?}: \
+                     expected \"string\", \"integer\", \"number\", or \"boolean\"",
+                    shown(),
+                    quoted(&ty.as_bytes())
+                ))));
+            };
+            let mut property = json!({ "type": ty });
+            if let Some(description) = &description {
+                budget
+                    .charge_bytes(description.as_bytes().len())
+                    .map_err(too_large)?;
+                if let Err(error) = description.to_str() {
+                    return Ok(Err(error));
+                }
+                property["description"] = Json::String(description.to_string_lossy());
+            }
+            Ok(Ok((name.clone(), property)))
+        })()?;
+        match param {
+            Ok((name, schema)) => {
+                if let Some(properties) = &mut properties {
+                    properties.insert(name.to_string_lossy(), schema);
+                }
+            }
+            Err(refusal) => {
+                properties = None;
+                refused.refuse(&key, refusal);
+            }
+        }
+    }
+    refused.into_result()?;
+    let properties = properties.unwrap_or_default();
+    let required: Vec<Json> = properties.keys().cloned().map(Json::String).collect();
+    let mut schema = serde_json::Map::with_capacity(3);
+    schema.insert("type".to_owned(), Json::String("object".to_owned()));
+    schema.insert("properties".to_owned(), Json::Object(properties));
+    schema.insert("required".to_owned(), Json::Array(required));
+    Ok(Json::Object(schema))
+}
+
+/// The refusal of an offer verb once the section's sets are frozen,
+/// after the verb's name.
+const TOOL_LIST_FIXED: &str = "the section's tool list is fixed at its first models.loop round; \
+                               make every offer before the first loop, or offer in another \
+                               section";
+
+/// What an offer verb checks its entries against and records into.
+#[derive(Clone)]
+struct Offering {
+    set: Arc<ToolSet>,
+    offers: Arc<Mutex<Offers>>,
+    adhoc: AdhocTools,
+    list: MessageList,
+}
+
+/// Installs the offer verb `tools.<key>` on `tools`, recording under `mode`.
+fn install_offer(
+    lua: &Lua,
+    tools: &Table,
+    key: &'static str,
+    mode: OfferMode,
+    offering: &Offering,
+) -> Result<()> {
+    let verb = format!("tools.{key}");
+    let offering = offering.clone();
+    let offer = lua
+        .create_function(move |lua, args: Variadic<Value>| {
+            if offering.list.rendered_tools().is_some() {
+                return Err(mlua::Error::external(format!("{verb}: {TOOL_LIST_FIXED}")));
+            }
+            let targets = offering.targets(lua, &verb, args)?;
+            if let Some(counts) = lua.app_data_ref::<ToolCallCounts>() {
+                for target in &targets {
+                    match target {
+                        OfferTarget::Tool(id) => {
+                            counts
+                                .ensure(&id.to_string())
+                                .map_err(mlua::Error::external)?;
+                        }
+                        OfferTarget::Pack(pack) if is_adhoc(pack) => {
+                            offering
+                                .adhoc
+                                .for_each_id(|id| counts.ensure(&id.to_string()))
+                                .map_err(mlua::Error::external)?;
+                        }
+                        OfferTarget::Pack(pack) => {
+                            for info in offering.set.catalog().tools() {
+                                if info.id.pack() == *pack {
+                                    counts
+                                        .ensure(&info.id.to_string())
+                                        .map_err(mlua::Error::external)?;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let mut offers = offering
+                .offers
+                .lock()
+                .map_err(|_| mlua::Error::external(error::make_internal_error(OFFERS_POISONED)))?;
+            for target in targets {
+                match target {
+                    OfferTarget::Tool(id) => offers.add_tool(id, mode),
+                    OfferTarget::Pack(pack) => offers.add_pack(pack, mode),
+                }
+            }
+            Ok(())
+        })
+        .map_err(error::make_lua_error)?;
+    tools.set(key, offer).map_err(error::make_lua_error)
+}
+
+impl Offering {
+    fn targets(
+        &self,
+        lua: &Lua,
+        verb: &str,
+        args: Variadic<Value>,
+    ) -> mlua::Result<Vec<OfferTarget>> {
+        let mut args = args.into_iter();
+        let Some(target) = args.next() else {
+            return Ok(Vec::new());
+        };
+        if let Some(extra) = args.next() {
+            return Err(mlua::Error::external(format!(
+                "{verb} takes one tool or Pack, or an array of them, got extra {}",
+                extra.type_name()
+            )));
+        }
+        match target {
+            Value::Table(table) => array(lua, verb, &table)?
+                .iter()
+                .enumerate()
+                .map(|(index, entry)| self.target(lua, verb, entry, Some(index + 1)))
+                .collect(),
+            single => Ok(vec![self.target(lua, verb, &single, None)?]),
+        }
+    }
+
+    fn target(
+        &self,
+        lua: &Lua,
+        verb: &str,
+        entry: &Value,
+        index: Option<usize>,
+    ) -> mlua::Result<OfferTarget> {
+        match entry {
+            Value::String(text) => match text.to_str() {
+                Ok(name) => self.named(lua, verb, &name),
+                Err(_) => self.named(lua, verb, &text.to_string_lossy()),
+            },
+            Value::UserData(object) => {
+                if let Ok(tool) = object.borrow::<LuaToolHandle>() {
+                    let id = tool.id();
+                    if is_adhoc(&id.pack()) {
+                        if self
+                            .adhoc
+                            .by_id(id)
+                            .map_err(mlua::Error::external)?
+                            .is_some()
+                        {
+                            return Ok(OfferTarget::Tool(id.clone()));
+                        }
+                        return Err(mlua::Error::external(format!(
+                            "{verb}: {:?} is not a tool in this run",
+                            id.to_string()
+                        )));
+                    }
+                    return Ok(OfferTarget::Tool(id.clone()));
+                }
+                if let Ok(pack) = object.borrow::<LuaPackHandle>() {
+                    return Ok(OfferTarget::Pack(pack.name().clone()));
+                }
+                Err(make_wrong_type_error(verb, entry, index))
+            }
+            other => Err(make_wrong_type_error(verb, other, index)),
+        }
+    }
+
+    fn named(&self, lua: &Lua, verb: &str, name: &str) -> mlua::Result<OfferTarget> {
+        if name.contains('/') {
+            let known = match ToolId::parse(name) {
+                Ok(id) if is_adhoc(&id.pack()) => self
+                    .adhoc
+                    .by_id(&id)
+                    .map_err(mlua::Error::external)?
+                    .is_some()
+                    .then_some(id),
+                Ok(id) => self.set.catalog().get(&id).is_some().then_some(id),
+                Err(_) => None,
+            };
+            return known.map(OfferTarget::Tool).ok_or_else(|| {
+                mlua::Error::external(format!("{verb}: {name:?} is not a tool in this run"))
+            });
+        }
+        if let Ok(pack) = PackId::parse(name) {
+            if let Some(RosterEntry::Unavailable { reason }) = self.set.roster().get(&pack) {
+                return Err(mlua::Error::external(format!(
+                    "{verb}: the {pack} Pack is unavailable in this run: {reason}"
+                )));
+            }
+            if pack_object(lua, name)?.is_some() {
+                return Ok(OfferTarget::Pack(pack));
+            }
+        }
+        let hint = match self.wire_named(name)? {
+            Some(id) => format!(" (did you mean '{id}'?)"),
+            None => String::new(),
+        };
+        Err(mlua::Error::external(format!(
+            "{verb}: no Pack named {name:?} in this run; declare it under uses: to require \
+             it, or offer it only when tools.packs.get({name:?}) returns it{hint}"
+        )))
+    }
+
+    fn wire_named(&self, name: &str) -> mlua::Result<Option<ToolId>> {
+        if let Some(info) = self
+            .set
+            .catalog()
+            .tools()
+            .iter()
+            .find(|info| wire_name_of(info) == name)
+        {
+            return Ok(Some(info.id.clone()));
+        }
+        Ok(self
+            .adhoc
+            .by_wire_name(name)
+            .map_err(mlua::Error::external)?
+            .map(|binding| binding.id().clone()))
+    }
+}
+
+/// The entries of the array `table`.
+fn array(lua: &Lua, verb: &str, table: &Table) -> mlua::Result<Vec<Value>> {
+    let data = view_data(lua, table)?;
+    let has_len = data == *table
+        && match table.metatable() {
+            Some(metatable) => match metatable.raw_get::<Value>("__len")? {
+                Value::Nil => false,
+                Value::Function(_) => true,
+                other => {
+                    let kind = other.type_name();
+                    return Err(mlua::Error::external(format!(
+                        "{verb} takes an array, got a table whose __len is of type {kind}, not a function"
+                    )));
+                }
+            },
+            None => false,
+        };
+    let table = &data;
+    let len = if has_len {
+        table.len()?
+    } else {
+        i64::try_from(listed(table)?).unwrap_or(i64::MAX)
+    };
+    let count = usize::try_from(len).unwrap_or(if len > 0 { usize::MAX } else { 0 });
+    if count > HELD_KEY_LIMIT {
+        return Err(mlua::Error::external(format!(
+            "{verb} takes an array of at most {HELD_KEY_LIMIT} entries, got {len}"
+        )));
+    }
+    let mut entries = Vec::with_capacity(count);
+    for (index, key) in (1..=count).zip(1_i64..) {
+        let mut entry = table.raw_get::<Value>(key)?;
+        if entry.is_nil() {
+            entry = table.get(key)?;
+        }
+        match entry {
+            Value::Nil => break,
+            Value::Table(_) => return Err(make_wrong_type_error(verb, &entry, Some(index))),
+            _ => entries.push(entry),
+        }
+    }
+    let end = entries.len();
+    let mut outside = FirstRefusal::default();
+    for pair in table.pairs::<Value, Value>() {
+        let (key, _) = pair?;
+        let inside = match key {
+            Value::Integer(index) => {
+                usize::try_from(index).is_ok_and(|index| (1..=end).contains(&index))
+            }
+            _ => false,
+        };
+        if !inside {
+            outside.refuse(&key, key_text(&key));
+        }
+    }
+    outside.into_result().map_err(|key| {
+        mlua::Error::external(format!(
+            "{verb} takes an array, got a table with the key {key}"
+        ))
+    })?;
+    if end < count {
+        return Err(make_wrong_type_error(verb, &Value::Nil, Some(end + 1)));
+    }
+    Ok(entries)
+}
+
+/// The refusal of `entry`, at `index` of an array or alone, as a value
+/// that names no tool or Pack.
+fn make_wrong_type_error(verb: &str, entry: &Value, index: Option<usize>) -> mlua::Error {
+    let kind = entry.type_name();
+    mlua::Error::external(match index {
+        Some(index) => format!(
+            "{verb} takes tool ids, Pack ids, tool objects, or Pack objects in an array, \
+             got {kind} at index {index}"
+        ),
+        None => format!(
+            "{verb} takes tool ids, Pack ids, tool objects, Pack objects, or an array of \
+             them, got {kind}"
+        ),
+    })
+}
+
+/// The path of the table itself, which its refusals open with.
+const STATS: &str = "tools.stats";
+
+/// The keys `tools.stats` holds, in key order.
+const STATS_KEYS: [&str; 3] = ["packs", "tools", "total"];
+
+/// What every read computes from: the counts, and what tells the ids Lua
+/// can see from the rest.
+#[derive(Debug, Clone)]
+struct Stats {
+    counts: ToolCallCounts,
+    tool_set: Arc<ToolSet>,
+    adhoc: AdhocTools,
+}
+
+/// One of the two count tables under `tools.stats`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum View {
+    Packs,
+    Tools,
+}
+
+impl View {
+    fn path(self) -> &'static str {
+        match self {
+            View::Packs => "tools.stats.packs",
+            View::Tools => "tools.stats.tools",
+        }
+    }
+}
+
+impl Stats {
+    fn is_catalog(&self, key: &str) -> bool {
+        ToolId::parse(key).is_ok_and(|id| self.tool_set.catalog().get(&id).is_some())
+    }
+
+    fn is_adhoc(&self, key: &str) -> Result<bool> {
+        match ToolId::parse(key) {
+            Ok(id) => self.adhoc.contains_id(&id),
+            Err(_) => Ok(false),
+        }
+    }
+
+    fn view(&self, view: View) -> Result<BTreeMap<String, u64>> {
+        self.counts.with_lock(|snapshot| {
+            let mut held = BTreeMap::new();
+            for (id, &count) in snapshot {
+                match view {
+                    View::Packs => {
+                        let pack = id.split_once('/').map_or(id.as_str(), |(pack, _)| pack);
+                        *held.entry(pack.to_owned()).or_default() += count;
+                    }
+                    View::Tools => {
+                        if self.is_catalog(id) || self.is_adhoc(id)? {
+                            held.insert(id.clone(), count);
+                        }
+                    }
+                }
+            }
+            Ok(held)
+        })
+    }
+
+    fn unseeded(&self, view: View, key: &str, held: &BTreeMap<String, u64>) -> Result<String> {
+        let tools = view == View::Tools;
+        let hint = if tools && self.is_catalog(key) {
+            " (a catalog tool that was neither offered in this section nor called with tools.call)"
+        } else if tools && self.is_adhoc(key)? {
+            " (an adhoc tool that was neither offered in this section nor called with tools.call)"
+        } else if held.is_empty() {
+            ""
+        } else {
+            " - check for typos or offer it with tools.offer"
+        };
+        let names: Vec<&String> = held.keys().collect();
+        Ok(format!(
+            "{}: {key:?} has no seeded count; seeded names: {names:?}{hint}",
+            view.path()
+        ))
+    }
+}
+
+/// Installs `tools.stats` over a fresh [`ToolCallCounts`] seeded with
+/// `ids`, telling the ids Lua can see by `tool_set`'s run catalog and
+/// `adhoc`, and returns the counts so the scheduler can increment them.
+pub(crate) fn install_tool_call_counts(
+    lua: &Lua,
+    tool_set: &Arc<ToolSet>,
+    adhoc: &AdhocTools,
+    ids: &[ToolId],
+) -> Result<ToolCallCounts> {
+    let counts = ToolCallCounts::new(ids.iter().map(ToString::to_string));
+    let stats = Stats {
+        counts: counts.clone(),
+        tool_set: Arc::clone(tool_set),
+        adhoc: adhoc.clone(),
+    };
+    let tools: Table = lua
+        .globals()
+        .raw_get("tools")
+        .map_err(error::make_lua_error)?;
+    let proxy = stats_proxy(lua, &stats).map_err(error::make_lua_error)?;
+    tools
+        .raw_set("stats", proxy)
+        .map_err(error::make_lua_error)?;
+    lua.set_app_data(counts.clone());
+    Ok(counts)
+}
+
+/// Builds `tools.stats` over `stats`: `packs`, `tools`, and `total`, and
+/// a refusal for any other key.
+fn stats_proxy(lua: &Lua, stats: &Stats) -> mlua::Result<Table> {
+    let packs = view_proxy(lua, stats, View::Packs)?;
+    let tools = view_proxy(lua, stats, View::Tools)?;
+    let member_of = {
+        let stats = stats.clone();
+        move |key: &str| -> mlua::Result<Option<Value>> {
+            Ok(Some(match key {
+                "packs" => Value::Table(packs.clone()),
+                "tools" => Value::Table(tools.clone()),
+                "total" => {
+                    let total = stats.counts.total().map_err(mlua::Error::external)?;
+                    Value::Integer(i64::try_from(total).unwrap_or(i64::MAX))
+                }
+                _ => return Ok(None),
+            }))
+        }
+    };
+    let reader = member_of.clone();
+    let index = lua.create_function(move |_, (_, key): (Value, Value)| {
+        let member = match &key {
+            Value::String(name) => match name.to_str() {
+                Ok(name) => reader(&name)?,
+                Err(_) => None,
+            },
+            _ => None,
+        };
+        member.ok_or_else(|| {
+            mlua::Error::external(format!(
+                "{STATS}: unknown key {:?}; accepted keys are total, packs, tools",
+                key_text(&key)
+            ))
+        })
+    })?;
+    let step = lua.create_function(move |lua, (_, key): (Value, Value)| {
+        let next = match &key {
+            Value::Nil => 0,
+            Value::String(name) => match name.to_str() {
+                Ok(name) => STATS_KEYS
+                    .iter()
+                    .position(|held| *held == &*name)
+                    .map_or(STATS_KEYS.len(), |at| at + 1),
+                Err(_) => STATS_KEYS.len(),
+            },
+            _ => STATS_KEYS.len(),
+        };
+        match STATS_KEYS.get(next) {
+            Some(name) => Ok((
+                Value::String(lua.create_string(name)?),
+                member_of(name)?.unwrap_or(Value::Nil),
+            )),
+            None => Ok((Value::Nil, Value::Nil)),
+        }
+    })?;
+    read_only_walk(lua, index, step, STATS)
+}
+
+/// Builds the table of `view` over `stats`.
+fn view_proxy(lua: &Lua, stats: &Stats, view: View) -> mlua::Result<Table> {
+    let reader = stats.clone();
+    let index = lua.create_function(move |_, (_, key): (Value, Value)| {
+        let held = reader.view(view).map_err(mlua::Error::external)?;
+        let count = match &key {
+            Value::String(name) => match name.to_str() {
+                Ok(name) => held.get(&*name).copied(),
+                Err(_) => None,
+            },
+            _ => None,
+        };
+        match count {
+            Some(count) => Ok(count),
+            None => Err(mlua::Error::external(
+                reader
+                    .unseeded(view, &key_text(&key), &held)
+                    .map_err(mlua::Error::external)?,
+            )),
+        }
+    })?;
+    let walker = stats.clone();
+    let step = lua.create_function(move |_, (_, key): (Value, Value)| {
+        let held = walker.view(view).map_err(mlua::Error::external)?;
+        let next = match &key {
+            Value::Nil => held.into_iter().next(),
+            Value::String(name) => {
+                if let Ok(after) = name.to_str() {
+                    held.range::<str, _>((Bound::Excluded(&*after), Bound::Unbounded))
+                        .next()
+                        .map(|(id, count)| (id.clone(), *count))
+                } else {
+                    let after = name.to_string_lossy();
+                    held.range::<str, _>((Bound::Excluded(after.as_str()), Bound::Unbounded))
+                        .next()
+                        .map(|(id, count)| (id.clone(), *count))
+                }
+            }
+            _ => None,
+        };
+        Ok(next.unzip())
+    })?;
+    read_only_walk(lua, index, step, view.path())
+}
+
 #[cfg(test)]
+#[path = "tools/tests.rs"]
 mod tests;

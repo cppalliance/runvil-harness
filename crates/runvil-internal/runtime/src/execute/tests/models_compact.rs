@@ -33,7 +33,7 @@ fn compacting_with_clear_starts_the_conversation_over_and_a_later_loop_runs_norm
     let sent: Vec<&str> = bodies[1]
         .messages
         .iter()
-        .map(crate::model::Message::content)
+        .map(runvil_model_client::client::Message::content)
         .collect();
     assert_eq!(sent, ["two"], "the later round sends only the new record");
 }

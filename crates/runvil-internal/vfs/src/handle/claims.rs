@@ -1,20 +1,19 @@
 //! The claims ledger: the tables of who touched what, shared by every
-//! scope of one storage view, and the checks and records of a single
-//! path's reads and writes.
+//! scope of one storage view, region geometry, and lazy pruning.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
-use super::region::{compile_pattern, may_create, parent_of, subtree_covers, tokens_match_path};
 use super::scope::{Clock, Scope, ScopeId, View};
 use crate::error::VfsError;
+use crate::glob::{GlobToken, compile_glob, matches_tokens, validate_glob_grammar};
 use crate::path::VfsPath;
 use crate::traits::ExecId;
 
 /// Whether an operation claims read or write intent on its region.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) enum ClaimKind {
+enum ClaimKind {
     Read,
     Write,
 }
@@ -49,9 +48,7 @@ pub(super) struct Claims {
 pub(super) const PRUNE_AT: usize = 4096;
 
 /// One region's claims: the last write as a single epoch, reads as the
-/// latest epoch per identity, and may-create writes the same way - the
-/// FastTrack representation, which never stores a full vector clock per
-/// claim. Every claim is tagged with its scope and per-scope ordinal.
+/// latest epoch per identity, and may-create writes the same way.
 #[derive(Default)]
 pub(super) struct RegionClaims {
     /// The last write epoch and its scope.
@@ -63,23 +60,25 @@ pub(super) struct RegionClaims {
 }
 
 pub(super) struct ClaimsTables {
-    /// Path-keyed regions, one map per kind, so the conservative scans
-    /// (patterns matching paths, subtrees covering paths) walk only the
-    /// regions that can overlap them. Keyed by `Arc<str>` so `&str` lookups
-    /// work via `Borrow<str>` with zero allocation.
     pub(super) paths: HashMap<Arc<str>, RegionClaims>,
     pub(super) children: HashMap<Arc<str>, RegionClaims>,
     pub(super) patterns: HashMap<Arc<str>, RegionClaims>,
     pub(super) subtrees: HashMap<Arc<str>, RegionClaims>,
     pub(super) ancestors: HashMap<Arc<str>, RegionClaims>,
-    /// The scopes with claims in these tables, for the liveness check.
     pub(super) scopes: HashMap<ScopeId, Weak<Scope>>,
-    /// The approximate claim count, for the prune trigger.
     pub(super) entries: usize,
-    /// The count past which the next prune runs: at least [`PRUNE_AT`],
-    /// and twice what survived the last prune, so a table of live claims
-    /// does not prune on every claim.
     pub(super) prune_at: usize,
+}
+
+fn region_mut<'a>(
+    map: &'a mut HashMap<Arc<str>, RegionClaims>,
+    path: &VfsPath,
+) -> &'a mut RegionClaims {
+    if map.contains_key(path.as_str()) {
+        #[expect(clippy::expect_used, reason = "contains_key just succeeded")]
+        return map.get_mut(path.as_str()).expect("key present");
+    }
+    map.entry(Arc::clone(path.arc())).or_default()
 }
 
 impl ClaimsTables {
@@ -96,11 +95,7 @@ impl ClaimsTables {
         }
     }
 
-    /// Whether `other`'s claim conflicts with an access by `view` of
-    /// `scope`. Within one scope the claim is ordered before the access
-    /// exactly when the access's view has seen it; claims from another
-    /// live scope always conflict, and an ended scope's are ignored.
-    pub(super) fn conflicts(
+    fn conflicts(
         &self,
         scope: &Scope,
         view: &View,
@@ -116,6 +111,144 @@ impl ClaimsTables {
             .and_then(Weak::upgrade)
             .is_some_and(|other| !other.ended())
     }
+
+    fn for_each_region_mut(
+        &mut self,
+        include_patterns: bool,
+        mut f: impl FnMut(&mut RegionClaims),
+    ) {
+        for region in self.paths.values_mut() {
+            f(region);
+        }
+        for region in self.children.values_mut() {
+            f(region);
+        }
+        if include_patterns {
+            for region in self.patterns.values_mut() {
+                f(region);
+            }
+        }
+        for region in self.subtrees.values_mut() {
+            f(region);
+        }
+        for region in self.ancestors.values_mut() {
+            f(region);
+        }
+    }
+
+    fn prune(&mut self) {
+        self.prune_dead_scopes();
+        self.prune_ordered_epochs();
+        let occupied = |_: &Arc<str>, region: &mut RegionClaims| {
+            region.write.is_some() || !region.reads.is_empty() || !region.created.is_empty()
+        };
+        self.paths.retain(occupied);
+        self.children.retain(occupied);
+        self.patterns.retain(occupied);
+        self.subtrees.retain(occupied);
+        self.ancestors.retain(occupied);
+        self.entries = self.paths.len()
+            + self.children.len()
+            + self.patterns.len()
+            + self.subtrees.len()
+            + self.ancestors.len();
+        self.prune_at = PRUNE_AT.max(2 * self.entries);
+    }
+
+    fn prune_dead_scopes(&mut self) {
+        let mut dead: HashSet<ScopeId> = HashSet::new();
+        for (&scope_id, weak) in &self.scopes {
+            if weak.upgrade().is_none_or(|scope| scope.ended()) {
+                dead.insert(scope_id);
+            }
+        }
+        if dead.is_empty() {
+            return;
+        }
+        self.for_each_region_mut(true, |region| {
+            region.write = region
+                .write
+                .filter(|(scope_id, _)| !dead.contains(scope_id));
+            region
+                .reads
+                .retain(|_, (scope_id, _, _)| !dead.contains(scope_id));
+            region
+                .created
+                .retain(|_, (scope_id, _, _)| !dead.contains(scope_id));
+        });
+        self.scopes.retain(|scope_id, _| !dead.contains(scope_id));
+    }
+
+    fn prune_ordered_epochs(&mut self) {
+        let mut live_views: HashMap<ScopeId, Vec<View>> = HashMap::new();
+        for (&scope_id, weak) in &self.scopes {
+            let Some(scope) = weak.upgrade() else {
+                continue;
+            };
+            if scope.ended() {
+                continue;
+            }
+            let inner = scope.lock();
+            let views: Vec<View> = inner
+                .identities
+                .iter()
+                .filter(|(_, identity)| identity.refs > 0 && !identity.ended)
+                .map(|(&id, identity)| View {
+                    id,
+                    ordinal: identity.ordinal,
+                    own: identity.own,
+                    seen: Arc::clone(&identity.seen),
+                    forked: identity.forked.as_ref().map(Arc::clone),
+                })
+                .collect();
+            if !views.is_empty() {
+                live_views.insert(scope_id, views);
+            }
+        }
+        let ordered_before_everyone = |scope_id: ScopeId, epoch: Epoch| {
+            live_views.get(&scope_id).is_some_and(|views| {
+                views
+                    .iter()
+                    .all(|view| epoch.clock <= view.seen_clock(epoch.id))
+            })
+        };
+        let mut kept: HashMap<ScopeId, Epoch> = HashMap::new();
+        self.for_each_region_mut(false, |region| {
+            if let Some((scope_id, epoch)) = &mut region.write
+                && ordered_before_everyone(*scope_id, *epoch)
+            {
+                epoch.clock = Clock::ZERO;
+            }
+            collapse_ordered(&mut region.reads, &ordered_before_everyone, &mut kept);
+            collapse_ordered(&mut region.created, &ordered_before_everyone, &mut kept);
+        });
+    }
+}
+
+fn collapse_ordered(
+    epochs: &mut HashMap<ExecId, (ScopeId, u64, Clock)>,
+    ordered: &impl Fn(ScopeId, Epoch) -> bool,
+    kept: &mut HashMap<ScopeId, Epoch>,
+) {
+    if epochs.is_empty() {
+        return;
+    }
+    epochs.retain(|&id, &mut (scope_id, ordinal, clock)| {
+        let epoch = Epoch { id, ordinal, clock };
+        if !ordered(scope_id, epoch) {
+            return true;
+        }
+        let latest = kept.entry(scope_id).or_insert(epoch);
+        if epoch.clock > latest.clock
+            || (epoch.clock == latest.clock && epoch.ordinal < latest.ordinal)
+        {
+            *latest = epoch;
+        }
+        false
+    });
+    for (scope_id, epoch) in kept.drain() {
+        epochs.insert(epoch.id, (scope_id, epoch.ordinal, Clock::ZERO));
+    }
 }
 
 impl Claims {
@@ -125,14 +258,10 @@ impl Claims {
         }
     }
 
-    /// Poison-safe lock: each guard scope is one complete table mutation,
-    /// so a panicking claimant cannot leave the tables half-updated.
     pub(super) fn tables(&self) -> MutexGuard<'_, ClaimsTables> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Registers `scope` in these tables' registry: claims tagged with
-    /// the scope's id stay checkable for liveness.
     pub(super) fn register_scope(&self, scope: &Arc<Scope>) {
         self.tables()
             .scopes
@@ -140,31 +269,151 @@ impl Claims {
             .or_insert_with(|| Arc::downgrade(scope));
     }
 
-    /// Checks and records a write of `path` by `id` of `scope`: every
-    /// check of [`Claims::check_write`] first, then the record, so a
-    /// refused write leaves no claim behind.
+    fn claim_one(
+        &self,
+        scope: &Scope,
+        id: ExecId,
+        path: &VfsPath,
+        check: fn(&ClaimsTables, &Scope, &View, &VfsPath) -> Result<(), VfsError>,
+        record: fn(&mut ClaimsTables, &Scope, &View, &VfsPath),
+    ) -> Result<(), VfsError> {
+        let mut tables = self.tables();
+        let view = scope.view(id, path)?;
+        check(&tables, scope, &view, path)?;
+        record(&mut tables, scope, &view, path);
+        Self::finish_claim(scope, id, &mut tables, view.own, 1);
+        Ok(())
+    }
+
     pub(super) fn claim_write(
         &self,
         scope: &Scope,
         id: ExecId,
         path: &VfsPath,
     ) -> Result<(), VfsError> {
+        self.claim_one(scope, id, path, Self::check_write, Self::record_write)
+    }
+
+    pub(super) fn claim_read(
+        &self,
+        scope: &Scope,
+        id: ExecId,
+        path: &VfsPath,
+    ) -> Result<(), VfsError> {
+        self.claim_one(scope, id, path, Self::check_read, Self::record_read)
+    }
+
+    pub(super) fn claim_subtree(
+        &self,
+        scope: &Scope,
+        id: ExecId,
+        path: &VfsPath,
+    ) -> Result<(), VfsError> {
+        self.claim_one(scope, id, path, Self::check_subtree, Self::record_subtree)
+    }
+
+    pub(super) fn claim_list(
+        &self,
+        scope: &Scope,
+        id: ExecId,
+        dir: &VfsPath,
+    ) -> Result<(), VfsError> {
+        let dir_str = dir.as_str();
         let mut tables = self.tables();
-        let view = scope.view(id, path)?;
-        Self::check_write(&tables, scope, &view, path)?;
-        Self::record_write(&mut tables, scope, &view, path);
+        let view = &scope.view(id, dir)?;
+        let mut search = ConflictSearch::new(&tables, scope, view);
+        for (path, region) in &tables.paths {
+            if parent_of(path) == Some(dir_str) {
+                search.check_epoch(region.write, ClaimKind::Write);
+            }
+        }
+        for (ancestor, region) in &tables.ancestors {
+            if parent_of(ancestor) == Some(dir_str) {
+                search.check_map(&region.created, ClaimKind::Write);
+            }
+        }
+        for (subtree, region) in &tables.subtrees {
+            if subtree_covers(subtree, dir_str) || parent_of(subtree) == Some(dir_str) {
+                search.check_epoch(region.write, ClaimKind::Write);
+            }
+        }
+        search.finish(dir, ClaimKind::Read)?;
+        region_mut(&mut tables.children, dir)
+            .reads
+            .insert(id, (scope.id, view.ordinal, view.own));
         Self::finish_claim(scope, id, &mut tables, view.own, 1);
         Ok(())
     }
 
-    /// The checks of a write of `path` by `view` of `scope` against the
-    /// regions it overlaps - the path's own reads and writes, the writes
-    /// that may create the path as a directory, its parent's children,
-    /// every pattern that matches it, and every subtree that covers it -
-    /// and of the ancestors it may create against their reads and
-    /// writes, their parents' children, and the patterns that match
-    /// them. Records nothing.
-    pub(super) fn check_write(
+    pub(super) fn claim_glob(
+        &self,
+        scope: &Scope,
+        id: ExecId,
+        pattern: &VfsPath,
+    ) -> Result<(), VfsError> {
+        let pattern_str = pattern.as_str();
+        let mut tables = self.tables();
+        let view = &scope.view(id, pattern)?;
+        let mut search = ConflictSearch::new(&tables, scope, view);
+        let tokens = compile_pattern(pattern_str);
+        for (path, region) in &tables.paths {
+            if tokens_match_path(tokens.as_deref(), path) {
+                search.check_epoch(region.write, ClaimKind::Write);
+            }
+        }
+        for (ancestor, region) in &tables.ancestors {
+            if tokens_match_path(tokens.as_deref(), ancestor) {
+                search.check_map(&region.created, ClaimKind::Write);
+            }
+        }
+        for (subtree, region) in &tables.subtrees {
+            if pattern_overlaps_subtree(pattern_str, subtree) {
+                search.check_epoch(region.write, ClaimKind::Write);
+            }
+        }
+        search.finish(pattern, ClaimKind::Read)?;
+        region_mut(&mut tables.patterns, pattern)
+            .reads
+            .insert(id, (scope.id, view.ordinal, view.own));
+        Self::finish_claim(scope, id, &mut tables, view.own, 1);
+        Ok(())
+    }
+
+    pub(super) fn claim_rename(
+        &self,
+        scope: &Scope,
+        id: ExecId,
+        from: &VfsPath,
+        to: &VfsPath,
+    ) -> Result<(), VfsError> {
+        let mut tables = self.tables();
+        let view = scope.view(id, from)?;
+        Self::check_subtree(&tables, scope, &view, from)?;
+        Self::check_write(&tables, scope, &view, to)?;
+        Self::record_subtree(&mut tables, scope, &view, from);
+        Self::record_write(&mut tables, scope, &view, to);
+        Self::finish_claim(scope, id, &mut tables, view.own, 2);
+        Ok(())
+    }
+
+    pub(super) fn claim_copy(
+        &self,
+        scope: &Scope,
+        id: ExecId,
+        from: &VfsPath,
+        to: &VfsPath,
+    ) -> Result<(), VfsError> {
+        let mut tables = self.tables();
+        let view = scope.view(id, from)?;
+        Self::check_read(&tables, scope, &view, from)?;
+        Self::check_write(&tables, scope, &view, to)?;
+        Self::record_read(&mut tables, scope, &view, from);
+        Self::record_write(&mut tables, scope, &view, to);
+        Self::finish_claim(scope, id, &mut tables, view.own, 2);
+        Ok(())
+    }
+
+    fn check_write(
         tables: &ClaimsTables,
         scope: &Scope,
         view: &View,
@@ -190,13 +439,6 @@ impl Claims {
             }
         }
         for ancestor in may_create(path_str) {
-            // An ancestor it may create is checked, like the leaf,
-            // against its parent's listings and the patterns that match
-            // it, since creating it changes what those observe. It is
-            // also checked against its own reads and writes: a read
-            // observes the entry this write may create under it, and a
-            // write or remove of the ancestor itself races with the
-            // creation, while another write may create alongside.
             if let Some(parent) = parent_of(ancestor)
                 && let Some(region) = tables.children.get(parent)
             {
@@ -207,8 +449,6 @@ impl Claims {
                 search.check_map(&region.reads, ClaimKind::Read);
             }
         }
-        // Compile each pattern once and test both `path` and every ancestor
-        // this write may create.
         for (pattern, region) in &tables.patterns {
             let tokens = compile_pattern(pattern);
             let matches_any = tokens_match_path(tokens.as_deref(), path_str)
@@ -221,17 +461,8 @@ impl Claims {
         search.finish(path, ClaimKind::Write)
     }
 
-    /// Records a checked write of `path` by `view` of `scope`: the last
-    /// write replaces the standing one, reads ordered before it clear (an
-    /// access racing with one of them races with the write instead), and
-    /// each ancestor it may create gains a may-create claim.
-    pub(super) fn record_write(
-        tables: &mut ClaimsTables,
-        scope: &Scope,
-        view: &View,
-        path: &VfsPath,
-    ) {
-        let region = tables.paths.entry(path.as_arc()).or_default();
+    fn record_write(tables: &mut ClaimsTables, scope: &Scope, view: &View, path: &VfsPath) {
+        let region = region_mut(&mut tables.paths, path);
         region.write = Some((
             scope.id,
             Epoch {
@@ -257,27 +488,7 @@ impl Claims {
         }
     }
 
-    /// Checks and records a read of `path` by `id` of `scope`: every
-    /// check of [`Claims::check_read`] first, then the record.
-    pub(super) fn claim_read(
-        &self,
-        scope: &Scope,
-        id: ExecId,
-        path: &VfsPath,
-    ) -> Result<(), VfsError> {
-        let mut tables = self.tables();
-        let view = scope.view(id, path)?;
-        Self::check_read(&tables, scope, &view, path)?;
-        Self::record_read(&mut tables, scope, &view, path);
-        Self::finish_claim(scope, id, &mut tables, view.own, 1);
-        Ok(())
-    }
-
-    /// The checks of a read of `path` by `view` of `scope`: the path's
-    /// last write, the may-create writes on the path itself, and every
-    /// subtree that covers it. Reads never conflict with reads. Records
-    /// nothing.
-    pub(super) fn check_read(
+    fn check_read(
         tables: &ClaimsTables,
         scope: &Scope,
         view: &View,
@@ -299,23 +510,75 @@ impl Claims {
         search.finish(path, ClaimKind::Read)
     }
 
-    /// Records a checked read of `path` by `view` of `scope`.
-    pub(super) fn record_read(
-        tables: &mut ClaimsTables,
-        scope: &Scope,
-        view: &View,
-        path: &VfsPath,
-    ) {
-        let region = tables.paths.entry(path.as_arc()).or_default();
-        region
+    fn record_read(tables: &mut ClaimsTables, scope: &Scope, view: &View, path: &VfsPath) {
+        region_mut(&mut tables.paths, path)
             .reads
             .insert(view.id, (scope.id, view.ordinal, view.own));
     }
+
+    fn check_subtree(
+        tables: &ClaimsTables,
+        scope: &Scope,
+        view: &View,
+        path: &VfsPath,
+    ) -> Result<(), VfsError> {
+        let path_str = path.as_str();
+        let mut search = ConflictSearch::new(tables, scope, view);
+        for (other, region) in &tables.subtrees {
+            if subtree_covers(path_str, other) || subtree_covers(other, path_str) {
+                search.check_epoch(region.write, ClaimKind::Write);
+            }
+        }
+        if let Some(parent) = parent_of(path_str)
+            && let Some(region) = tables.children.get(parent)
+        {
+            search.check_map(&region.reads, ClaimKind::Read);
+        }
+        for (other, region) in &tables.paths {
+            if subtree_covers(path_str, other) {
+                search.check_epoch(region.write, ClaimKind::Write);
+                search.check_map(&region.reads, ClaimKind::Read);
+            }
+        }
+        for (dir, region) in &tables.children {
+            if subtree_covers(path_str, dir) {
+                search.check_map(&region.reads, ClaimKind::Read);
+            }
+        }
+        for (pattern, region) in &tables.patterns {
+            if pattern_overlaps_subtree(pattern, path_str) {
+                search.check_map(&region.reads, ClaimKind::Read);
+            }
+        }
+        search.finish(path, ClaimKind::Write)
+    }
+
+    fn record_subtree(tables: &mut ClaimsTables, scope: &Scope, view: &View, path: &VfsPath) {
+        region_mut(&mut tables.subtrees, path).write = Some((
+            scope.id,
+            Epoch {
+                id: view.id,
+                ordinal: view.ordinal,
+                clock: view.own,
+            },
+        ));
+    }
+
+    fn finish_claim(
+        scope: &Scope,
+        id: ExecId,
+        tables: &mut ClaimsTables,
+        tick: Clock,
+        recorded: usize,
+    ) {
+        scope.advance(id, tick);
+        tables.entries += recorded;
+        if tables.entries > tables.prune_at {
+            tables.prune();
+        }
+    }
 }
 
-/// Deterministic winner selected across all conflicting claims checked for
-/// one operation: same-scope conflicts sort ahead of cross-scope ones, then
-/// by smallest per-scope ordinal, clock, and claim kind.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct ConflictPick {
     cross_scope: bool,
@@ -324,10 +587,7 @@ struct ConflictPick {
     other_kind: ClaimKind,
 }
 
-/// Accumulates conflicting claims across unordered `HashMap` scans so the
-/// reported conflict is independent of map iteration order and process-wide
-/// `ExecId` values.
-pub(super) struct ConflictSearch<'a> {
+struct ConflictSearch<'a> {
     tables: &'a ClaimsTables,
     scope: &'a Scope,
     view: &'a View,
@@ -335,7 +595,7 @@ pub(super) struct ConflictSearch<'a> {
 }
 
 impl<'a> ConflictSearch<'a> {
-    pub(super) fn new(tables: &'a ClaimsTables, scope: &'a Scope, view: &'a View) -> Self {
+    fn new(tables: &'a ClaimsTables, scope: &'a Scope, view: &'a View) -> Self {
         Self {
             tables,
             scope,
@@ -344,17 +604,13 @@ impl<'a> ConflictSearch<'a> {
         }
     }
 
-    pub(super) fn check_epoch(&mut self, claim: Option<(ScopeId, Epoch)>, kind: ClaimKind) {
+    fn check_epoch(&mut self, claim: Option<(ScopeId, Epoch)>, kind: ClaimKind) {
         if let Some((other_scope, epoch)) = claim {
             self.check(other_scope, epoch.id, epoch.ordinal, epoch.clock, kind);
         }
     }
 
-    pub(super) fn check_map(
-        &mut self,
-        claims: &HashMap<ExecId, (ScopeId, u64, Clock)>,
-        kind: ClaimKind,
-    ) {
+    fn check_map(&mut self, claims: &HashMap<ExecId, (ScopeId, u64, Clock)>, kind: ClaimKind) {
         for (&other, &(other_scope, other_ordinal, other_clock)) in claims {
             self.check(other_scope, other, other_ordinal, other_clock, kind);
         }
@@ -385,7 +641,7 @@ impl<'a> ConflictSearch<'a> {
         }
     }
 
-    pub(super) fn finish(self, path: &VfsPath, kind: ClaimKind) -> Result<(), VfsError> {
+    fn finish(self, path: &VfsPath, kind: ClaimKind) -> Result<(), VfsError> {
         match self.best {
             Some(pick) => Err(conflict(path, self.view.ordinal, kind, pick)),
             None => Ok(()),
@@ -393,9 +649,6 @@ impl<'a> ConflictSearch<'a> {
     }
 }
 
-/// The conflict error names the path, deterministic per-scope ordinals (or
-/// another scope), and both claim kinds so two identical runs in one process
-/// produce identical diagnostics and answer records.
 fn conflict(path: &VfsPath, ordinal: u64, kind: ClaimKind, pick: ConflictPick) -> VfsError {
     let detail = if pick.cross_scope {
         format!(
@@ -412,4 +665,126 @@ fn conflict(path: &VfsPath, ordinal: u64, kind: ClaimKind, pick: ConflictPick) -
         path: path.to_string(),
         detail,
     }
+}
+
+/// The parent directory of `path`, or `None` at the namespace root.
+fn parent_of(path: &str) -> Option<&str> {
+    if path == "/" {
+        return None;
+    }
+    let (parent, _) = path.rsplit_once('/')?;
+    Some(if parent.is_empty() { "/" } else { parent })
+}
+
+/// The ancestors a write to `path` may create, nearest first, excluding
+/// the namespace root.
+fn may_create(path: &str) -> impl Iterator<Item = &str> {
+    std::iter::successors(
+        path.rsplit_once('/')
+            .map(|(parent, _)| parent)
+            .filter(|parent| !parent.is_empty()),
+        |rest| {
+            rest.rsplit_once('/')
+                .map(|(parent, _)| parent)
+                .filter(|parent| !parent.is_empty())
+        },
+    )
+}
+
+/// Whether `subtree` covers `path`.
+fn subtree_covers(subtree: &str, path: &str) -> bool {
+    subtree == "/"
+        || path == subtree
+        || path
+            .strip_prefix(subtree)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// Compiles a canonical glob `pattern` once for repeated matching.
+fn compile_pattern(pattern: &str) -> Option<Vec<GlobToken>> {
+    validate_glob_grammar(pattern)
+        .ok()
+        .map(|()| compile_glob(pattern.as_bytes()))
+}
+
+/// Whether a compiled pattern matches `path`.
+fn tokens_match_path(tokens: Option<&[GlobToken]>, path: &str) -> bool {
+    tokens.is_none_or(|compiled| matches_tokens(compiled, path.as_bytes()))
+}
+
+/// Splits a canonical path into its non-empty `/`-separated segments.
+fn path_segments(path: &str) -> impl Iterator<Item = &str> {
+    let trimmed = path.trim_start_matches('/');
+    (!trimmed.is_empty())
+        .then(|| trimmed.split('/'))
+        .into_iter()
+        .flatten()
+}
+
+enum PatternSegment<'a> {
+    DoubleStar,
+    Literal(&'a str),
+    Wildcard(Vec<GlobToken>),
+}
+
+/// Whether `pattern` can match `subtree` itself or any descendant under `subtree`.
+fn pattern_overlaps_subtree(pattern: &str, subtree: &str) -> bool {
+    if validate_glob_grammar(pattern).is_err() {
+        return true;
+    }
+    let pat_segs: Vec<PatternSegment<'_>> = path_segments(pattern)
+        .map(|seg| {
+            if seg == "**" {
+                PatternSegment::DoubleStar
+            } else if seg.contains('*') {
+                PatternSegment::Wildcard(compile_glob(seg.as_bytes()))
+            } else {
+                PatternSegment::Literal(seg)
+            }
+        })
+        .collect();
+    let mut sub_segs = path_segments(subtree).peekable();
+    if pat_segs.is_empty() {
+        return sub_segs.peek().is_none();
+    }
+    if sub_segs.peek().is_none() {
+        return true;
+    }
+    let m = pat_segs.len();
+    let mut reach = vec![false; m + 1];
+    let mut next = vec![false; m + 1];
+    reach[0] = true;
+    for i in 0..m {
+        if reach[i] && matches!(pat_segs[i], PatternSegment::DoubleStar) {
+            reach[i + 1] = true;
+        }
+    }
+    for sub in sub_segs {
+        next.fill(false);
+        for i in 0..m {
+            if !reach[i] {
+                continue;
+            }
+            match &pat_segs[i] {
+                PatternSegment::DoubleStar => {
+                    next[i] = true;
+                    next[i + 1] = true;
+                }
+                PatternSegment::Literal(lit) if *lit == sub => {
+                    next[i + 1] = true;
+                }
+                PatternSegment::Wildcard(tokens) if matches_tokens(tokens, sub.as_bytes()) => {
+                    next[i + 1] = true;
+                }
+                _ => {}
+            }
+        }
+        for i in 0..m {
+            if next[i] && matches!(pat_segs[i], PatternSegment::DoubleStar) {
+                next[i + 1] = true;
+            }
+        }
+        std::mem::swap(&mut reach, &mut next);
+    }
+    reach.into_iter().any(|matched| matched)
 }

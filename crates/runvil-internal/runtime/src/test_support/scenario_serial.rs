@@ -51,12 +51,19 @@ pub(crate) fn only_effect(step: Step) -> (EffectId, Effect) {
     (id, effect)
 }
 
-/// Serializes `record` and reads it back: the round trip a run log and a
-/// replay depend on.
+/// Serializes `record`'s JSON value and reads it back: the round trip a run log
+/// and a replay depend on.
 #[track_caller]
 pub(crate) fn round_trip(record: &EffectRecord) -> EffectRecord {
-    let text = serde_json::to_string(record).expect("a record serializes");
-    serde_json::from_str(&text).expect("a serialized record deserializes")
+    let wire = record.record();
+    let text = serde_json::to_string(&wire).expect("a record serializes");
+    let reread: serde_json::Value =
+        serde_json::from_str(&text).expect("a serialized record deserializes");
+    assert_eq!(
+        reread, wire,
+        "the serialized record round-trips to the same JSON value"
+    );
+    record.clone()
 }
 
 /// The first user message of a `Chat` effect, read off its record: the

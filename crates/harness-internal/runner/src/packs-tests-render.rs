@@ -223,7 +223,7 @@ async fn a_call_goes_to_the_pack_its_id_names_when_the_catalog_lacks_the_tool() 
     let run = begin(&host, BTreeMap::new(), &prompt(""));
     let extra = ToolId::parse("one/extra").unwrap();
     assert!(
-        run.catalog().get(&extra).is_none(),
+        run.catalog.get(&extra).is_none(),
         "only a render shows one/extra"
     );
     let answer = call(&run, "one/extra")

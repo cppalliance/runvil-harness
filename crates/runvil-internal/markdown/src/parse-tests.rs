@@ -5,7 +5,7 @@
 use serde_json::json;
 
 use super::events::marks;
-use super::{parse, parse_body};
+use super::{flatten, fold, parse, parse_body};
 use crate::Block;
 use crate::test_support::{
     BODIES, GUIDE, bullets, fence, frontmatter, numbered, prose, rule, section, without_sources,
@@ -532,4 +532,98 @@ fn no_block_is_empty_where_the_model_says_it_cannot_be() {
             assert!(!text.starts_with('\n'), "{body:?}");
         }
     }
+}
+
+fn outline(body: &str, first_line: usize) -> Vec<(String, usize)> {
+    flatten(body, marks(body), first_line)
+        .into_iter()
+        .map(|entry| match entry {
+            Block::Section {
+                line, level, title, ..
+            } => (format!("h{level} {title}"), line),
+            block => (block.kind().name().to_owned(), block.line()),
+        })
+        .collect()
+}
+
+fn flat_sources(body: &str) -> Vec<String> {
+    flatten(body, marks(body), 1)
+        .into_iter()
+        .map(|block| block.source().to_owned())
+        .collect()
+}
+
+fn heading_block(level: u8, title: &str) -> Block {
+    Block::Section {
+        line: 0,
+        source: format!("{} {title}\n", "#".repeat(usize::from(level))),
+        level,
+        title: title.to_owned(),
+        blocks: Vec::new(),
+    }
+}
+
+fn rule_block() -> Block {
+    Block::Rule {
+        line: 0,
+        source: "---\n".to_owned(),
+    }
+}
+
+fn shape(blocks: &[Block]) -> String {
+    blocks
+        .iter()
+        .map(|block| match block {
+            Block::Section { title, blocks, .. } => format!("{title}({})", shape(blocks)),
+            _ => "-".to_owned(),
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[test]
+fn flatten_and_fold_preserve_sources_lines_and_section_nesting() {
+    let body = "Intro.\n\n# Title\n\n\n- a\n[ref]: http://x\n \n---\ntail";
+    assert_eq!(
+        flat_sources(body),
+        [
+            "Intro.\n\n",
+            "# Title\n\n\n",
+            "- a\n[ref]: http://x\n \n",
+            "---\n",
+            "tail",
+        ]
+    );
+    assert_eq!(flat_sources(body).concat(), body);
+    assert_eq!(
+        outline("\n \t\n# Title\ntext\n", 1),
+        [("h1 Title".to_owned(), 3), ("prose".to_owned(), 4)]
+    );
+    assert_eq!(
+        outline("text\n\n```\nx\n```\n", 40),
+        [("prose".to_owned(), 40), ("fence".to_owned(), 42)]
+    );
+    let flat = vec![
+        rule_block(),
+        heading_block(1, "A"),
+        rule_block(),
+        heading_block(2, "B"),
+        heading_block(3, "C"),
+        rule_block(),
+        heading_block(2, "D"),
+        heading_block(1, "E"),
+        rule_block(),
+    ];
+    assert_eq!(shape(&fold(flat, Vec::new())), "- A(- B(C(-)) D()) E(-)");
+    assert_eq!(
+        shape(&fold(
+            vec![
+                heading_block(2, "A"),
+                heading_block(4, "B"),
+                heading_block(3, "C")
+            ],
+            Vec::new()
+        )),
+        "A(B() C())"
+    );
 }

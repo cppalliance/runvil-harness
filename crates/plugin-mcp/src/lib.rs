@@ -109,23 +109,19 @@
 //!   its own.
 //! - Dropping a call tells the server to drop the request.
 
-mod connect;
 mod dynamic;
 mod entry;
-mod result;
 mod server;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use runvil_plugin::{
-    Error, ErrorCode, Pack, PackFactory, PackId, PackInfo, PackRegistry, make_tool_error,
-};
+use runvil_plugin::{Error, ErrorCode, Pack, PackId, PackInfo, PackRegistry, make_tool_error};
 use serde_json::{Map, Value};
 use tokio::runtime::Handle;
 use tokio::sync::watch;
 
-use crate::dynamic::{Mcp, Namespace};
+use crate::dynamic::Mcp;
 use crate::entry::Vars;
 use crate::server::{Server, State};
 
@@ -155,74 +151,55 @@ pub fn install(packs: &mut PackRegistry, servers: Value, runtime: Handle) -> Res
     {
         return packs.insert_unavailable(MCP, make_tool_error(ErrorCode::ToolOther, ""));
     }
-    match Servers::start(servers, runtime) {
-        Ok(servers) => packs.insert(MCP, servers),
-        Err(reason) => packs.insert_unavailable(MCP, reason),
-    }
-}
-
-/// The Pack's factory: every configured server under its name, which
-/// every instance shares, and the Host's runtime its calls are spawned
-/// on. The servers' connection tasks stop when the last of them drops.
-struct Servers {
-    namespaces: Arc<BTreeMap<String, Namespace>>,
-    runtime: Handle,
-}
-
-impl Servers {
-    /// Parses each server's entry in `servers` on its own, and starts
-    /// one connection task per parsed entry on `runtime`. It does no I/O
-    /// itself.
-    fn start(servers: Value, runtime: Handle) -> Result<Servers, Error> {
-        let entries = match servers {
-            Value::Null => Map::new(),
-            Value::Object(entries) => entries,
-            _ => {
-                return Err(make_tool_error(
+    let entries = match servers {
+        Value::Null => Map::new(),
+        Value::Object(entries) => entries,
+        _ => {
+            return packs.insert_unavailable(
+                MCP,
+                make_tool_error(
                     ErrorCode::ToolOther,
                     "the MCP configuration must be a JSON object of servers by name, as the \
                      `mcpServers` object of an mcp.json file is",
+                ),
+            );
+        }
+    };
+    let env = |key: &str| std::env::var(key).ok();
+    let home = std::env::home_dir().map(|dir| dir.to_string_lossy().into_owned());
+    let vars = Vars { env: &env, home };
+    let mut namespaces = BTreeMap::new();
+    for (server, config) in entries {
+        let srv = match entry::parse(&config, &vars) {
+            Ok(entry) => {
+                let (state, watching) = watch::channel(State::Starting);
+                let connection = runtime.spawn(server::run(
+                    server.clone(),
+                    entry,
+                    server::STARTUP_DEADLINE,
+                    state,
                 ));
+                Server {
+                    state: watching,
+                    connection: Some(connection),
+                }
+            }
+            Err(refused) => {
+                tracing::warn!(%server, reason = %refused, "the MCP server's entry was refused");
+                Server {
+                    state: watch::channel(State::Failed(refused.to_string())).1,
+                    connection: None,
+                }
             }
         };
-        let env = |key: &str| std::env::var(key).ok();
-        let home = std::env::home_dir().map(|dir| dir.to_string_lossy().into_owned());
-        let vars = Vars { env: &env, home };
-        let mut namespaces = BTreeMap::new();
-        for (server, config) in entries {
-            let namespace = match entry::parse(&config, &vars) {
-                Ok(entry) => {
-                    let (state, watching) = watch::channel(State::Starting);
-                    let connection = runtime.spawn(connect::run(
-                        server.clone(),
-                        entry,
-                        connect::STARTUP_DEADLINE,
-                        state,
-                    ));
-                    Namespace::Server(Server::new(watching, connection))
-                }
-                Err(refused) => {
-                    tracing::warn!(%server, reason = %refused, "the MCP server's entry was refused");
-                    Namespace::Refused(refused.to_string())
-                }
-            };
-            namespaces.insert(server, namespace);
-        }
-        Ok(Servers {
-            namespaces: Arc::new(namespaces),
-            runtime,
-        })
+        namespaces.insert(server, srv);
     }
-}
-
-impl PackFactory for Servers {
-    /// Makes one MCP Pack instance named `id` over the shared servers.
-    fn new_pack(&self, id: &PackId) -> Result<Arc<dyn Pack>, Error> {
-        let mcp = Mcp::new(
+    let namespaces = Arc::new(namespaces);
+    packs.insert(MCP, move |id: &PackId| {
+        Ok(Arc::new(Mcp::new(
             id,
-            Arc::clone(&self.namespaces),
-            Handle::clone(&self.runtime),
-        )?;
-        Ok(Arc::new(mcp))
-    }
+            Arc::clone(&namespaces),
+            Handle::clone(&runtime),
+        )?) as Arc<dyn Pack>)
+    })
 }

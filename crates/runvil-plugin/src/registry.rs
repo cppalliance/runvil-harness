@@ -34,16 +34,12 @@ mod tests;
 /// instance.
 #[derive(Default)]
 pub struct PackRegistry {
-    entries: BTreeMap<&'static str, Registered>,
+    entries: BTreeMap<&'static str, Entry>,
 }
 
-/// One Pack the registry holds.
-struct Registered {
-    info: PackInfo,
-    id: PackId,
-    /// The Pack's factory, or the reason it was inserted unavailable.
-    factory: Result<Arc<dyn PackFactory>, Error>,
-}
+/// One Pack the registry holds: its info, its Pack id, and its factory or
+/// the reason it was inserted unavailable.
+type Entry = (PackInfo, PackId, Result<Arc<dyn PackFactory>, Error>);
 
 impl PackRegistry {
     /// A registry holding no Pack.
@@ -123,7 +119,10 @@ impl PackRegistry {
                 fqn,
             ));
         }
-        if let Some(builtin) = builtin_holding(&id) {
+        if let Some(builtin) = BUILTIN
+            .into_iter()
+            .find(|held_fqn| pack_id(held_fqn).is_some_and(|held| held == id))
+        {
             return Err(make_refusal_error(
                 "pack_id_taken",
                 format!(
@@ -133,21 +132,20 @@ impl PackRegistry {
                 fqn,
             ));
         }
-        if let Some(holder) = self.holder(&id) {
+        if let Some((holder, _)) = self.entries.iter().find(|(_, (_, held, _))| *held == id) {
             return Err(make_refusal_error(
                 "pack_id_taken",
                 format!("Pack `{fqn}` cannot take the Pack id {id}, which `{holder}` holds"),
                 fqn,
             ));
         }
-        self.entries
-            .insert(info.fqn, Registered { info, id, factory });
+        self.entries.insert(info.fqn, (info, id, factory));
         Ok(())
     }
 
     /// Every Pack the registry holds, in FQN order.
     pub fn list(&self) -> impl Iterator<Item = &PackInfo> {
-        self.entries.values().map(|registered| &registered.info)
+        self.entries.values().map(|(info, _, _)| info)
     }
 
     /// Every Pack the registry holds, with its Pack id and its factory,
@@ -156,31 +154,22 @@ impl PackRegistry {
     pub fn into_entries(
         self,
     ) -> impl Iterator<Item = (PackInfo, PackId, Result<Arc<dyn PackFactory>, Error>)> {
-        self.entries
-            .into_values()
-            .map(|registered| (registered.info, registered.id, registered.factory))
-    }
-
-    /// The FQN of the Pack that holds the Pack id `id`, which no other
-    /// Pack may take.
-    fn holder(&self, id: &PackId) -> Option<&'static str> {
-        self.entries
-            .iter()
-            .find(|(_, registered)| registered.id == *id)
-            .map(|(fqn, _)| *fqn)
+        self.entries.into_values()
     }
 }
 
 impl fmt::Debug for PackRegistry {
     /// Shows each Pack's FQN and Pack id.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let entries: Vec<(&str, &PackId)> = self
-            .entries
-            .values()
-            .map(|registered| (registered.info.fqn, &registered.id))
-            .collect();
         f.debug_struct("PackRegistry")
-            .field("entries", &entries)
+            .field(
+                "entries",
+                &fmt::from_fn(|f| {
+                    f.debug_list()
+                        .entries(self.entries.values().map(|(info, id, _)| (info.fqn, id)))
+                        .finish()
+                }),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -199,13 +188,6 @@ fn make_refusal_error(reason: &'static str, message: String, fqn: &str) -> Error
 /// them itself, so no registry holds one. Each still holds its Pack id:
 /// a Plugin's Pack can take neither the name nor the Pack id of one.
 const BUILTIN: [&str; 2] = ["runvil/subagents", "runvil/user"];
-
-/// The FQN of the built-in Pack that holds the Pack id `id`.
-fn builtin_holding(id: &PackId) -> Option<&'static str> {
-    BUILTIN
-        .into_iter()
-        .find(|fqn| pack_id(fqn).is_some_and(|held| held == *id))
-}
 
 /// The Pack id of the FQN `vendor/name`: its second segment, when both
 /// segments are valid one-segment names.

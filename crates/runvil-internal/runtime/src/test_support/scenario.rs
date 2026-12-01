@@ -38,11 +38,10 @@ use crate::Error;
 use crate::execute::{
     AnswerRecord, Effect, EffectAnswer, EffectId, EffectRecord, Run, RunLimits, RunParams,
 };
-use crate::lua::ToolBinding;
-use crate::model::{
-    ModelBinding, ModelId, ModelInfo, ModelRole, ModelSet, ThinkingMode, make_completion_error,
-};
-use crate::prompt::Prompt;
+use runvil_lua::ToolBinding;
+use runvil_model_client::model::{ModelBinding, ModelSet, make_completion_error};
+use runvil_prompt::Prompt;
+use runvil_types::models::{ModelId, ModelInfo, ModelRole, ThinkingMode};
 
 pub(crate) use super::scenario_serial::{
     Batching, chat_answer, drive_batched, echo_chat, infer_prompt, only_effect, pass_through,

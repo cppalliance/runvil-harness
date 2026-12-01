@@ -1,39 +1,59 @@
 //! The run: the Engine's boundary with its caller, which `Run`'s methods
-//! cross by exchanging effects and events as values. The caller's loop is
-//! documented on the `runvil-engine` facade's crate page.
-//!
-//! The effect vocabulary - [`Effect`] with its [`Round`],
-//! [`PackToolSets`], and [`VfsAsker`], [`EffectAnswer`] with its
-//! [`VfsReceipt`], [`EffectId`], and the
-//! [`ToolCallOrigin`] and [`ToolCaller`] it re-exports from
-//! `runvil-types` - comes from the `effect` child module and is
-//! re-exported here. The records of effects and answers stay in that
-//! module, with the record forms of a file operation and its outcome in
-//! `vfs_record`; the caller reads them as JSON.
+//! cross by exchanging effects and events as values, plus the effect
+//! vocabulary ([`Effect`], [`EffectAnswer`], [`EffectId`], [`Round`],
+//! [`PackToolSets`], [`VfsAsker`], [`VfsReceipt`], [`ToolCallOrigin`],
+//! [`ToolCaller`]) and [`perform_vfs_op`].
 
 use std::fmt;
+use std::fmt::Write as _;
 use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use runvil_model_client::client::{Completion, CompletionResult, Message, ToolCall, ToolSchema};
+use runvil_model_client::model::{ModelBinding, Temperature};
+use runvil_prompt::Prompt;
 use runvil_types::error::Error;
-use runvil_types::event::Event;
-use runvil_types::ids::Provenance;
-use runvil_vfs::VfsOp;
-
-mod effect;
-mod vfs_record;
-
+use runvil_types::event::{Event, ReplyOrigin};
+use runvil_types::ids::{ChainId, Provenance, RoundId};
+use runvil_types::packs::PackId;
 #[cfg(test)]
-pub(crate) use effect::{AnswerRecord, ChatAnswerRecord, EffectRecord};
-pub use effect::{
-    Effect, EffectAnswer, EffectId, PackToolSets, Round, ToolCallOrigin, ToolCaller, VfsAsker,
-    VfsReceipt,
-};
-
-use crate::prompt::Prompt;
+use runvil_types::tools::OutputTrust;
+pub use runvil_types::tools::{ToolCallOrigin, ToolCaller};
+use runvil_types::tools::{ToolId, ToolInfo, ToolOutput};
+use runvil_vfs::{Access, FileType, Stat, VfsError, VfsOp, VfsOutcome};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 
 use super::context::ChainState;
 use super::params::RunParams;
 use super::scheduler::Scheduler;
+
+/// Performs the operation of an [`Effect::Vfs`] and returns its outcome.
+///
+/// `access` is the access the effect carries: for a `store` call, a view
+/// of the calling chain's store under the chain's identity, made when the
+/// effect is dispatched, and for a tool's request, the tool call's own
+/// access.
+/// The function runs `op` with [`Access::perform`] on that access, so the
+/// caller answers a `Vfs` effect exactly as the Engine's own test drivers
+/// do. Line bounds arrive as `i64` and convert to `usize`. A read that
+/// gives an `end` and omits `start` is refused as an invalid range.
+///
+/// The function is synchronous because every file operation is: the
+/// storage underneath is synchronous by nature. The caller runs it
+/// inline, on the thread that runs its effect loop, and the run waits
+/// for it.
+///
+/// # Errors
+/// Returns the [`VfsError`] that [`Access::perform`] returns for the
+/// operation.
+/// When the caller resumes the run with that answer to a `store` call,
+/// the Engine raises the failure at the prompt author's call site,
+/// except a conflict, which ends the run with a determinism error that
+/// no `pcall` catches.
+pub fn perform_vfs_op(access: &Access, op: &VfsOp) -> std::result::Result<VfsOutcome, VfsError> {
+    access.perform(op)
+}
 
 /// The outcome of one call to [`Run::step`]: the run either continues or
 /// is over.
@@ -133,35 +153,6 @@ impl Run {
     /// Builds a run of `prompt` with the arguments `args` and the params
     /// `params`. `args` is the text of one JSON object, such as `{}` for
     /// a run with nothing to pass.
-    ///
-    /// Building a run fills its five model roles from the params' role
-    /// map, as [`RunParams::with_models`](super::RunParams::with_models)
-    /// describes, and an empty map leaves the model set empty. Its tool set
-    /// holds whatever catalog and roster the params' builders set.
-    ///
-    /// A run holds `prompt` and every prompt it links, the ones
-    /// [`Prompt::linked`] gives, and the first step checks them all. An
-    /// `execute` runs one of them. So `prompt` is a prompt that
-    /// [`Prompt::parse`] returned: a prompt read from another's `linked`
-    /// links none, and in a run built over one, an `execute` of any
-    /// prompt but itself ends with an internal failure.
-    ///
-    /// Building a run never fails. The first `step` checks, in order,
-    /// that each of those prompts declares a supported `runvil:` version,
-    /// that `args` is a JSON object the `args` declaration of `prompt`
-    /// accepts, and that the params meet what the prompts require: each
-    /// Pack a prompt declares is on the roster and can serve (a run given
-    /// no roster skips this check), each declared role's requirements hold
-    /// for the model that fills it, a non-empty role map has a `default`
-    /// entry, and no tool of the catalog and no Pack of the roster has a
-    /// Pack id the Engine reserves, such as `adhoc`. When a check fails,
-    /// that step returns `Done` with the failure and no events. The
-    /// arguments failure has the code `ErrorCode::ArgsInvalid`, and its
-    /// message names the first argument that does not match. The
-    /// requirements failure has the code `ErrorCode::RequirementsUnmet`,
-    /// and its message names every gap, with the name of the linked prompt
-    /// that has it. When the run's cancel flag is set as a check fails,
-    /// the run ends with the cancel instead.
     #[must_use]
     pub fn new(prompt: Arc<Prompt>, args: &str, params: RunParams) -> Run {
         Self::from_state(ChainState::root(prompt, args, params))
@@ -189,85 +180,23 @@ impl Run {
 
     /// Advances the run until it needs an answer, and returns the effects
     /// it issued and the events it reported.
-    ///
-    /// It returns [`Step::Pending`] while the run waits on an answer or a
-    /// message, and [`Step::Done`] once the run is over and every issued
-    /// effect is answered. Calling `step` after `Done` is a caller error:
-    /// it returns `Done` again with an internal failure.
-    ///
-    /// The first call checks that the run can start, as
-    /// [`new`](Self::new) describes.
-    ///
-    /// `step` cannot fail: a run's failures are values, the error in the
-    /// result of [`Step::Done`]. So the caller drives the loop and owns the
-    /// retry policy without catching a panic.
     pub fn step(&mut self) -> Step {
         self.scheduler.step()
     }
 
     /// Delivers the answer to one effect the run issued.
-    ///
-    /// The chain waiting on the effect resumes with the answer at the next
-    /// `step`. For [`EffectAnswer::Dropped`], it resumes with a
-    /// cancellation error. No chain waits on a `Vfs` effect that a tool
-    /// call asked for, so its answer, `Dropped` included, resumes nothing,
-    /// and the tool call still takes its own answer. Any events the answer
-    /// produces come back from that next step, or from a
-    /// [`deliver`](Self::deliver) made before it.
-    ///
-    /// Each answer must match the kind of its effect: a chat answer for a
-    /// `Chat` effect, a tool answer for a `ToolCall` effect, and so on. A
-    /// `Vfs` effect takes [`EffectAnswer::Vfs`] when the prompt's Lua
-    /// asked for it and [`EffectAnswer::VfsReceipt`] when a tool call
-    /// did. A mismatch is an internal error that ends the run. So is an
-    /// answer for an id the run never issued, or a second answer for one
-    /// effect. An answer for an effect whose chain stopped waiting is
-    /// discarded.
-    ///
-    /// `resume` cannot fail: a bad answer ends the run with an internal
-    /// error, which the result of [`Step::Done`] holds, instead of
-    /// returning an error or panicking.
     pub fn resume(&mut self, id: EffectId, answer: EffectAnswer) {
         self.scheduler.resume(id, answer);
     }
 
     /// Queues `text` for the main chain's inbox and returns the events to
-    /// record before the next `step`, in order: those the answers resumed
-    /// since the last step produced, then the [`Event::InboxMessage`] that
-    /// reports the message. The next `step` applies it: a waiting
-    /// `tasks.receive()` resumes with it; a `models.loop` request with no
-    /// answer yet is withdrawn, listed in `withdrawn`, and sent again with
-    /// it; otherwise it waits, and a running loop takes it before its next
-    /// request or before it returns, unless its round cap is spent. A
-    /// message the run never reads comes back in [`Step::Done`]'s
-    /// `unread`.
-    ///
-    /// Call it only before `step` returns `Done`.
+    /// record before the next `step`.
     pub fn deliver(&mut self, text: String) -> Vec<Event> {
         self.scheduler.deliver_message(text)
     }
 
     /// Reports one file request of an open tool call: the tool behind the
     /// `ToolCall` effect `call` asks for `op`.
-    ///
-    /// The run issues the operation as an [`Effect::Vfs`] whose asker is
-    /// the call, under the task that made the call and with the call's
-    /// own access, and the next `step` returns it. The caller performs
-    /// the operation, hands the whole outcome to the tool, and answers
-    /// the effect with [`EffectAnswer::VfsReceipt`]. That answer resumes
-    /// no chain, and a failure in it ends nothing: the tool call stays
-    /// open until the caller answers it with the tool's result.
-    ///
-    /// A request that names an effect a step listed as withdrawn, and
-    /// whose answer the caller still owes, is discarded, whatever kind
-    /// that effect is: the run keeps no kind for a withdrawn effect. A
-    /// request that names no outstanding effect is a caller error that
-    /// ends the run with an internal error, as a bad answer does: an id
-    /// the run never issued, or the id of an effect already answered. So
-    /// is a request that names an effect the run still waits on, when
-    /// that effect is no tool call. A run whose result is decided keeps
-    /// that result, and a run that has returned `Done` ignores every
-    /// request.
     pub fn request_file(&mut self, call: EffectId, op: VfsOp) {
         self.scheduler.request_file(call, op);
     }
@@ -302,5 +231,967 @@ impl Run {
     }
 }
 
+/// The identifier of one in-flight effect, which pairs an issued
+/// [`Effect`] with its [`EffectAnswer`].
+///
+/// The id is opaque. The run allocates it from a run-wide counter, so the
+/// same effect may get a different id in another run. Ids order by issue
+/// within a run: an effect issued later has a greater id.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct EffectId(pub(crate) u64);
+
+impl EffectId {
+    /// Returns the id as a raw number. The caller can use it as a key, for
+    /// example in its log or its task table. The number is meaningful only
+    /// within the run that issued it.
+    #[must_use]
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+
+impl std::fmt::Display for EffectId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+/// The identity of one model round: its id and the path that dispatched
+/// it. Every `Effect::Chat` carries one.
+///
+/// Ids number the run's model rounds from 0 in dispatch order. Chat rounds
+/// and nested `models.infer` rounds share one sequence. The thinking,
+/// reply, and tool-call events reported from the round's answer carry the
+/// same id.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Round {
+    /// The round's run-wide id.
+    pub id: RoundId,
+    /// The path that dispatched the round. [`ReplyOrigin::Chat`] marks a
+    /// section's `chat` round, the kind `models.loop` runs, whose live
+    /// deltas the caller can stream. [`ReplyOrigin::Infer`] marks a nested
+    /// `models.infer` round, where only the completed reply is consumed.
+    pub origin: ReplyOrigin,
+}
+
+impl Round {
+    /// Builds the identity of round `id`, dispatched from `origin`.
+    #[must_use]
+    pub fn new(id: RoundId, origin: ReplyOrigin) -> Round {
+        Round { id, origin }
+    }
+}
+
+/// One catalog Pack's tools for each set of a section entry, in order: the
+/// tools the section offered from the Pack, or the tools the Pack's render
+/// returned for them. A set the section did not offer the Pack into is
+/// empty. A render effect and its answer hold each tool's [`ToolInfo`],
+/// and the effect's record holds each tool's [`ToolId`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct PackToolSets<T> {
+    /// The Pack.
+    pub pack: PackId,
+    /// The Pack's tools for the Static Set, which every model round of the
+    /// section entry advertises.
+    pub static_set: Vec<T>,
+    /// The Pack's tools for the Dynamic Set, which the model reaches
+    /// through the Engine's two discovery tools.
+    pub dynamic_set: Vec<T>,
+}
+
+impl<T> PackToolSets<T> {
+    /// Builds the Pack `pack`'s tools: `static_set` for the Static Set and
+    /// `dynamic_set` for the Dynamic Set.
+    #[must_use]
+    pub fn new(pack: PackId, static_set: Vec<T>, dynamic_set: Vec<T>) -> PackToolSets<T> {
+        PackToolSets {
+            pack,
+            static_set,
+            dynamic_set,
+        }
+    }
+}
+
+/// Who asked for the operation of an [`Effect::Vfs`]. The asker settles
+/// the files the operation works on: the prompt's Lua works on its
+/// chain's store, and a tool call works on the filesystem the caller gave
+/// the run.
+///
+/// Closed on purpose, like [`Effect`]: the caller's `match` names every
+/// asker and needs no wildcard arm. A new asker breaks every caller's
+/// build, rather than reaching a caller that gives its effect the answer
+/// of another asker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VfsAsker {
+    /// A `store` call of the prompt's Lua, on the store made for this
+    /// chain.
+    Lua {
+        /// Which store the operation is on: the id of the chain the store
+        /// was made for. That is the root chain's id, `0`, for the store
+        /// the run starts with, and for a store an `execute` made, the id
+        /// of the chain that runs the executed prompt. Two operations on
+        /// one path are on the same file only when this id is the same.
+        store: ChainId,
+    },
+    /// The open tool call with this id, on the filesystem the caller gave
+    /// the run.
+    Tool {
+        /// The id of the tool call's [`ToolCall`](Effect::ToolCall)
+        /// effect.
+        call: EffectId,
+    },
+}
+
+/// What a run's record keeps of the outcome of a file operation that a
+/// tool call asked for: a count where the outcome holds content.
+///
+/// The caller hands the tool the whole [`VfsOutcome`] and answers the
+/// effect with the receipt, so the run holds no copy of the bytes of a
+/// read. The tool's own result is the answer of its
+/// [`ToolCall`](Effect::ToolCall) effect.
+///
+/// The enum is `#[non_exhaustive]`, so a `match` on it outside this crate
+/// needs a wildcard arm.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum VfsReceipt {
+    /// The operation succeeded and returned nothing.
+    Done,
+    /// The operation returned this many bytes: the text of a `Read` or a
+    /// `ReadNumbered`, or the bytes of a `ReadRange`.
+    Bytes(u64),
+    /// The operation returned this many items: the entries of a `List`,
+    /// or the paths of a `Glob`.
+    Count(u64),
+    /// Whether the path of an `Exists` exists.
+    Bool(bool),
+    /// The metadata of the path of a `Stat`.
+    Stat(Stat),
+}
+
+impl VfsReceipt {
+    /// Returns the receipt of `outcome`: the outcome itself where it is a
+    /// stat, a bool, or nothing, and the count of its bytes, entries, or
+    /// paths otherwise.
+    #[must_use]
+    pub fn of(outcome: &VfsOutcome) -> VfsReceipt {
+        let count = |len: usize| u64::try_from(len).unwrap_or(u64::MAX);
+        match outcome {
+            VfsOutcome::Text(text) => VfsReceipt::Bytes(count(text.len())),
+            VfsOutcome::Bytes(bytes) => VfsReceipt::Bytes(count(bytes.len())),
+            VfsOutcome::Paths(paths) => VfsReceipt::Count(count(paths.len())),
+            VfsOutcome::Entries(entries) => VfsReceipt::Count(count(entries.len())),
+            VfsOutcome::Bool(flag) => VfsReceipt::Bool(*flag),
+            VfsOutcome::Stat(stat) => VfsReceipt::Stat(stat.clone()),
+            VfsOutcome::Unit => VfsReceipt::Done,
+        }
+    }
+}
+
+/// One piece of work the Engine asks the caller to perform.
+///
+/// The enum is closed on purpose: it has no `#[non_exhaustive]`, so the
+/// caller's `match` names every kind and needs no wildcard arm. A new
+/// effect kind breaks every caller's build, rather than reaching a caller
+/// that cannot perform it.
+#[derive(Debug)]
+pub enum Effect {
+    /// One model round: send `messages` to the model with `tools`
+    /// advertised, using the options `binding` freezes. A nested
+    /// `models.infer` round sends one user message with an empty tool
+    /// list, and the Engine consumes only its completed reply.
+    Chat {
+        /// The binding the round runs under.
+        binding: ModelBinding,
+        /// The conversation to send, in wire order.
+        messages: Vec<Message>,
+        /// The earlier round whose request this one extends, the previous
+        /// send of the same section's `messages` list, with how many
+        /// leading messages this request shares with that round's request.
+        /// `None` on a section's first send and on a nested `models.infer`
+        /// round.
+        after: Option<(RoundId, u64)>,
+        /// The tool schemas advertised to the model for this round.
+        tools: Vec<ToolSchema>,
+        /// The round's id and origin. The caller needs to forward live
+        /// deltas only for a round whose origin is [`ReplyOrigin::Chat`].
+        /// The effect's record keeps the id and drops the origin, because
+        /// the request sent to the model is the same for either origin.
+        round: Round,
+    },
+    /// The render of the catalog Packs a section entry offered, issued at
+    /// the entry's first loop round before that round's request is
+    /// built.
+    Render {
+        /// The section entry, the value its Lua reads as `sys.id`, which
+        /// the origin of each of the entry's tool calls also names.
+        entry: String,
+        /// The binding the entry's first round runs under.
+        binding: ModelBinding,
+        /// Each offered catalog Pack once, in the order its first tool was
+        /// offered, with the tools the section offered from it into each
+        /// set.
+        offered: Vec<PackToolSets<ToolInfo>>,
+    },
+    /// One call to a Pack's tool: a run catalog tool, or a tool only the
+    /// model sees, from the section entry's render.
+    ToolCall {
+        /// The tool's stable live identity.
+        tool: ToolId,
+        /// The tool's wire name for a model call, or its id for a script call.
+        alias: String,
+        /// The call's arguments.
+        args: Value,
+        /// Who made the call: the section and its entry, and the
+        /// section's script or the model whose round asked for it.
+        origin: ToolCallOrigin,
+        /// Whether a stop leaves the call in flight, from the binding the
+        /// call resolved to: the run catalog's flag for a catalog tool, and
+        /// the flag the section entry's render gave a tool only the model
+        /// sees.
+        survives_stop: bool,
+    },
+    /// One file operation, which the caller performs with
+    /// `Access::perform` on `access`. `asker` says who asked for it, and
+    /// with that which files it works on and which answer it takes.
+    Vfs {
+        /// Who asked for the operation.
+        asker: VfsAsker,
+        /// The access the operation runs on: the chain's view of its
+        /// store, or the tool call's own access.
+        access: Arc<Access>,
+        /// The validated operation.
+        op: VfsOp,
+    },
+    /// One sleep of `duration`, which the Engine uses as the timeout
+    /// behind a timed wait.
+    Timer {
+        /// How long the sleep lasts.
+        duration: Duration,
+    },
+}
+
+/// One value's serde wire form. Every type recorded here serializes
+/// infallibly (strings, numbers, and JSON values), so the `Null` fallback
+/// is unreachable in practice and stands only so the projection stays
+/// total.
+fn wire_value<T: Serialize>(value: &T) -> Value {
+    serde_json::to_value(value).unwrap_or(Value::Null)
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
+}
+
+fn write_body(path: &str, contents: &[u8]) -> Value {
+    if let Ok(text) = std::str::from_utf8(contents) {
+        json!({ "path": path, "contents": text })
+    } else {
+        json!({ "path": path, "contents_hex": hex_encode(contents) })
+    }
+}
+
+fn bytes_record(bytes: &[u8]) -> Value {
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        json!({ "contents": text })
+    } else {
+        json!({ "contents_hex": hex_encode(bytes) })
+    }
+}
+
+pub(crate) fn vfs_op_record(op: &VfsOp) -> Value {
+    match op {
+        VfsOp::Write { path, contents } => json!({ "Write": write_body(path, contents) }),
+        VfsOp::Append { path, contents } => json!({ "Append": write_body(path, contents) }),
+        VfsOp::Read { path, start, end } => {
+            json!({ "Read": { "path": path, "start": start, "end": end } })
+        }
+        VfsOp::ReadNumbered { path, start, end } => {
+            json!({ "ReadNumbered": { "path": path, "start": start, "end": end } })
+        }
+        VfsOp::StrReplace { path, old, new } => {
+            json!({ "StrReplace": { "path": path, "old": old, "new": new } })
+        }
+        VfsOp::Delete { path } => json!({ "Delete": { "path": path } }),
+        VfsOp::Glob { pattern } => json!({ "Glob": { "pattern": pattern } }),
+        VfsOp::Exists { path } => json!({ "Exists": { "path": path } }),
+        VfsOp::Stat { path } => json!({ "Stat": { "path": path } }),
+        VfsOp::List { path } => json!({ "List": { "path": path } }),
+        VfsOp::ReadRange { path, offset, len } => {
+            json!({ "ReadRange": { "path": path, "offset": offset, "len": len } })
+        }
+        VfsOp::Mkdir { path, recursive } => {
+            json!({ "Mkdir": { "path": path, "recursive": recursive } })
+        }
+        VfsOp::Remove { path, recursive } => {
+            json!({ "Remove": { "path": path, "recursive": recursive } })
+        }
+        VfsOp::Rename { from, to } => json!({ "Rename": { "from": from, "to": to } }),
+        VfsOp::Copy { from, to } => json!({ "Copy": { "from": from, "to": to } }),
+    }
+}
+
+fn time_record(time: SystemTime) -> Value {
+    const NANOS_PER_SECOND: u32 = 1_000_000_000;
+    let whole = |seconds: u64| i64::try_from(seconds).unwrap_or(i64::MAX);
+    let (secs, nanos) = match time.duration_since(UNIX_EPOCH) {
+        Ok(after) => (whole(after.as_secs()), after.subsec_nanos()),
+        Err(before) => {
+            let before = before.duration();
+            let secs = -whole(before.as_secs());
+            match before.subsec_nanos() {
+                0 => (secs, 0),
+                nanos => (secs.saturating_sub(1), NANOS_PER_SECOND - nanos),
+            }
+        }
+    };
+    json!({ "secs": secs, "nanos": nanos })
+}
+
+fn file_type_record(file_type: FileType) -> &'static str {
+    match file_type {
+        FileType::File => "file",
+        FileType::Directory => "directory",
+        FileType::Symlink => "symlink",
+        FileType::Fifo => "fifo",
+        FileType::Socket => "socket",
+        FileType::CharDevice => "char_device",
+        FileType::BlockDevice => "block_device",
+        _ => "other",
+    }
+}
+
+fn stat_record(stat: &Stat) -> Value {
+    json!({
+        "file_type": file_type_record(stat.file_type),
+        "size": stat.size,
+        "mode": stat.mode,
+        "modified": stat.modified.map(time_record),
+        "created": stat.created.map(time_record),
+    })
+}
+
+pub(crate) fn vfs_outcome_record(outcome: &VfsOutcome) -> Value {
+    match outcome {
+        VfsOutcome::Unit => Value::from("Unit"),
+        VfsOutcome::Text(text) => json!({ "Text": text }),
+        VfsOutcome::Paths(paths) => json!({ "Paths": paths }),
+        VfsOutcome::Bool(flag) => json!({ "Bool": flag }),
+        VfsOutcome::Stat(stat) => json!({ "Stat": stat_record(stat) }),
+        VfsOutcome::Entries(entries) => {
+            let entries: Vec<Value> = entries
+                .iter()
+                .map(|entry| {
+                    json!({
+                        "name": entry.name,
+                        "stat": stat_record(&entry.stat),
+                        "description": entry.description,
+                    })
+                })
+                .collect();
+            json!({ "Entries": entries })
+        }
+        VfsOutcome::Bytes(bytes) => json!({ "Bytes": bytes_record(bytes) }),
+    }
+}
+
+fn vfs_receipt_record(receipt: &VfsReceipt) -> Value {
+    match receipt {
+        VfsReceipt::Done => Value::from("Done"),
+        VfsReceipt::Bytes(count) => json!({ "Bytes": count }),
+        VfsReceipt::Count(count) => json!({ "Count": count }),
+        VfsReceipt::Bool(flag) => json!({ "Bool": flag }),
+        VfsReceipt::Stat(stat) => json!({ "Stat": stat_record(stat) }),
+    }
+}
+
+impl Effect {
+    /// Returns the effect's record: the same request with its live handles
+    /// removed, as the JSON value that a run log stores and a replay
+    /// compares.
+    #[must_use]
+    pub fn record(&self) -> Value {
+        match self {
+            Effect::Chat {
+                binding,
+                messages,
+                after,
+                tools,
+                round,
+            } => {
+                let invocation = binding.invocation();
+                let (after, keep) = match *after {
+                    Some((after, keep)) => (Some(after), keep),
+                    None => (None, 0),
+                };
+                let kept = usize::try_from(keep).unwrap_or(usize::MAX);
+                let messages: Vec<Value> = messages.iter().skip(kept).map(wire_value).collect();
+                let tools: Vec<&str> = tools.iter().map(ToolSchema::name).collect();
+                json!({
+                    "Chat": {
+                        "round": round.id,
+                        "alias": binding.alias(),
+                        "after": after,
+                        "keep": keep,
+                        "messages": messages,
+                        "tools": tools,
+                        "temperature": invocation.temperature.map(Temperature::get),
+                        "max_tokens": invocation.max_tokens.map(std::num::NonZeroU32::get),
+                        "thinking": invocation.thinking,
+                    }
+                })
+            }
+            Effect::Render {
+                entry,
+                binding,
+                offered,
+            } => {
+                let offered: Vec<Value> = offered
+                    .iter()
+                    .map(|sets| {
+                        let static_set: Vec<&ToolId> =
+                            sets.static_set.iter().map(|tool| &tool.id).collect();
+                        let dynamic_set: Vec<&ToolId> =
+                            sets.dynamic_set.iter().map(|tool| &tool.id).collect();
+                        json!({
+                            "pack": sets.pack,
+                            "static_set": static_set,
+                            "dynamic_set": dynamic_set,
+                        })
+                    })
+                    .collect();
+                json!({
+                    "Render": {
+                        "alias": binding.alias(),
+                        "entry": entry,
+                        "offered": offered,
+                    }
+                })
+            }
+            Effect::ToolCall {
+                tool,
+                alias,
+                args,
+                origin,
+                ..
+            } => json!({
+                "ToolCall": {
+                    "tool": tool,
+                    "alias": alias,
+                    "args": args,
+                    "origin": wire_value(origin),
+                }
+            }),
+            Effect::Vfs { asker, op, .. } => match asker {
+                VfsAsker::Lua { store } => json!({
+                    "Vfs": {
+                        "store": store.to_string(),
+                        "op": vfs_op_record(op),
+                    }
+                }),
+                VfsAsker::Tool { call } => json!({
+                    "Vfs": {
+                        "call": call.get(),
+                        "op": vfs_op_record(op),
+                    }
+                }),
+            },
+            Effect::Timer { duration } => json!({
+                "Timer": {
+                    "seconds": duration.as_secs_f64(),
+                }
+            }),
+        }
+    }
+
+    /// Returns the effect's record in the typed test form.
+    #[cfg(test)]
+    pub(crate) fn to_record(&self) -> EffectRecord {
+        match self {
+            Effect::Chat {
+                binding,
+                messages,
+                after,
+                tools,
+                round,
+            } => {
+                let invocation = binding.invocation();
+                let (after, keep) = match *after {
+                    Some((after, keep)) => (Some(after), keep),
+                    None => (None, 0),
+                };
+                let kept = usize::try_from(keep).unwrap_or(usize::MAX);
+                EffectRecord::Chat {
+                    round: round.id,
+                    alias: binding.alias().to_owned(),
+                    after,
+                    keep,
+                    messages: messages.iter().skip(kept).map(wire_value).collect(),
+                    tools: tools
+                        .iter()
+                        .map(|schema| schema.name().to_owned())
+                        .collect(),
+                    temperature: invocation.temperature.map(Temperature::get),
+                    max_tokens: invocation.max_tokens.map(std::num::NonZeroU32::get),
+                    thinking: invocation.thinking,
+                }
+            }
+            Effect::Render {
+                entry,
+                binding,
+                offered,
+            } => EffectRecord::Render {
+                alias: binding.alias().to_owned(),
+                entry: entry.clone(),
+                offered: offered
+                    .iter()
+                    .map(|sets| {
+                        let ids =
+                            |tools: &[ToolInfo]| tools.iter().map(|tool| tool.id.clone()).collect();
+                        PackToolSets::new(
+                            sets.pack.clone(),
+                            ids(&sets.static_set),
+                            ids(&sets.dynamic_set),
+                        )
+                    })
+                    .collect(),
+            },
+            Effect::ToolCall {
+                tool,
+                alias,
+                args,
+                origin,
+                ..
+            } => EffectRecord::ToolCall {
+                tool: tool.clone(),
+                alias: alias.clone(),
+                args: args.clone(),
+                origin: origin.clone(),
+            },
+            Effect::Vfs { asker, op, .. } => EffectRecord::Vfs {
+                asker: asker.clone(),
+                op: op.clone(),
+            },
+            Effect::Timer { duration } => EffectRecord::Timer {
+                seconds: duration.as_secs_f64(),
+            },
+        }
+    }
+}
+
+/// The answer to one [`Effect`]: one variant per effect kind, a second
+/// one for a `Vfs` effect that a tool call asked for, plus
+/// [`Dropped`](EffectAnswer::Dropped) for an effect the caller gave up on.
+/// Every effect receives exactly one answer.
+///
+/// Closed on purpose, like [`Effect`]: a new answer kind arrives with a
+/// new effect kind, and both break every caller's build.
+#[derive(Debug)]
+pub enum EffectAnswer {
+    /// The model round's completion or its failure.
+    Chat(std::result::Result<Box<Completion>, runvil_types::error::Error>),
+    /// Each offered Pack's rendered tools for each set, in the order the
+    /// render asked.
+    Render(Vec<PackToolSets<ToolInfo>>),
+    /// The tool's own output or its own failure, before the Engine applies
+    /// its trust rule.
+    ToolCall(std::result::Result<ToolOutput, runvil_types::error::Error>),
+    /// The answer to a `Vfs` effect that the prompt's Lua asked for: the
+    /// whole outcome of the operation on the effect's store view, or the
+    /// store's own structured failure. The `store` call resumes with it.
+    Vfs(std::result::Result<VfsOutcome, VfsError>),
+    /// The answer to a `Vfs` effect that a tool call asked for: the
+    /// receipt of the operation's outcome, or the operation's failure.
+    VfsReceipt(std::result::Result<VfsReceipt, VfsError>),
+    /// The timer fired.
+    Timer,
+    /// The caller gave up on the effect and dropped it.
+    Dropped,
+}
+
+impl EffectAnswer {
+    /// Returns the answer's record: the parts of its outcome that a log can
+    /// hold whole, as a JSON value.
+    #[must_use]
+    pub fn record(&self) -> Value {
+        match self {
+            EffectAnswer::Chat(Ok(completion)) => {
+                let (reply, tool_calls): (Option<&str>, Vec<&str>) = match completion.result() {
+                    CompletionResult::Text(text) => (Some(text.as_str()), Vec::new()),
+                    CompletionResult::ToolCalls(calls) => {
+                        (None, calls.iter().map(ToolCall::name).collect())
+                    }
+                    _ => (None, Vec::new()),
+                };
+                json!({
+                    "Chat": {
+                        "Ok": {
+                            "model": completion.model(),
+                            "finish_reason": completion.finish_reason(),
+                            "reply": reply,
+                            "tool_calls": tool_calls,
+                        }
+                    }
+                })
+            }
+            EffectAnswer::Chat(Err(error)) => json!({
+                "Chat": {
+                    "Err": {
+                        "kind": error.code.tag(),
+                        "message": error.prose,
+                    }
+                }
+            }),
+            EffectAnswer::Render(rendered) => json!({ "Render": wire_value(rendered) }),
+            EffectAnswer::ToolCall(Ok(output)) => json!({
+                "ToolCall": {
+                    "Ok": {
+                        "text": output.text(),
+                        "trust": wire_value(&output.trust()),
+                    }
+                }
+            }),
+            EffectAnswer::ToolCall(Err(error)) => json!({
+                "ToolCall": {
+                    "Err": {
+                        "kind": error.code.tag(),
+                        "message": error.prose,
+                    }
+                }
+            }),
+            EffectAnswer::Vfs(Ok(outcome)) => json!({
+                "Vfs": { "Ok": vfs_outcome_record(outcome) }
+            }),
+            EffectAnswer::Vfs(Err(error)) => json!({
+                "Vfs": {
+                    "Err": {
+                        "kind": error.tag(),
+                        "message": error.to_string(),
+                    }
+                }
+            }),
+            EffectAnswer::VfsReceipt(Ok(receipt)) => json!({
+                "VfsReceipt": { "Ok": vfs_receipt_record(receipt) }
+            }),
+            EffectAnswer::VfsReceipt(Err(error)) => json!({
+                "VfsReceipt": {
+                    "Err": {
+                        "kind": error.tag(),
+                        "message": error.to_string(),
+                    }
+                }
+            }),
+            EffectAnswer::Timer => Value::from("Timer"),
+            EffectAnswer::Dropped => Value::from("Dropped"),
+        }
+    }
+
+    /// Returns the answer's record in the typed test form.
+    #[cfg(test)]
+    pub(crate) fn to_record(&self) -> AnswerRecord {
+        match self {
+            EffectAnswer::Chat(result) => AnswerRecord::Chat(match result {
+                Ok(completion) => Ok(ChatAnswerRecord::from(completion.as_ref())),
+                Err(error) => Err(FailureRecord::new(error.code.tag(), error.prose.clone())),
+            }),
+            EffectAnswer::Render(rendered) => AnswerRecord::Render(rendered.clone()),
+            EffectAnswer::ToolCall(result) => AnswerRecord::ToolCall(match result {
+                Ok(output) => Ok(ToolAnswerRecord::new(output.text(), output.trust())),
+                Err(error) => Err(FailureRecord::new(error.code.tag(), error.prose.clone())),
+            }),
+            EffectAnswer::Vfs(result) => AnswerRecord::Vfs(match result {
+                Ok(outcome) => Ok(outcome.clone()),
+                Err(error) => Err(FailureRecord::new(error.tag(), error.to_string())),
+            }),
+            EffectAnswer::VfsReceipt(result) => AnswerRecord::VfsReceipt(match result {
+                Ok(receipt) => Ok(receipt.clone()),
+                Err(error) => Err(FailureRecord::new(error.tag(), error.to_string())),
+            }),
+            EffectAnswer::Timer => AnswerRecord::Timer,
+            EffectAnswer::Dropped => AnswerRecord::Dropped,
+        }
+    }
+}
+
+/// An [`Effect`] with its live handles removed, for test assertions.
 #[cfg(test)]
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum EffectRecord {
+    /// One model round.
+    Chat {
+        round: RoundId,
+        alias: String,
+        after: Option<RoundId>,
+        keep: u64,
+        messages: Vec<Value>,
+        tools: Vec<String>,
+        temperature: Option<f64>,
+        max_tokens: Option<u32>,
+        thinking: Option<bool>,
+    },
+    /// One render of a section entry's offered catalog Packs.
+    Render {
+        alias: String,
+        entry: String,
+        offered: Vec<PackToolSets<ToolId>>,
+    },
+    /// One call to a Pack's tool.
+    ToolCall {
+        tool: ToolId,
+        alias: String,
+        args: Value,
+        origin: ToolCallOrigin,
+    },
+    /// One file operation.
+    Vfs { asker: VfsAsker, op: VfsOp },
+    /// One sleep.
+    Timer { seconds: f64 },
+}
+
+#[cfg(test)]
+impl EffectRecord {
+    pub(crate) fn record(&self) -> Value {
+        match self {
+            EffectRecord::Chat {
+                round,
+                alias,
+                after,
+                keep,
+                messages,
+                tools,
+                temperature,
+                max_tokens,
+                thinking,
+            } => json!({
+                "Chat": {
+                    "round": round,
+                    "alias": alias,
+                    "after": after,
+                    "keep": keep,
+                    "messages": messages,
+                    "tools": tools,
+                    "temperature": temperature,
+                    "max_tokens": max_tokens,
+                    "thinking": thinking,
+                }
+            }),
+            EffectRecord::Render {
+                alias,
+                entry,
+                offered,
+            } => json!({
+                "Render": {
+                    "alias": alias,
+                    "entry": entry,
+                    "offered": wire_value(offered),
+                }
+            }),
+            EffectRecord::ToolCall {
+                tool,
+                alias,
+                args,
+                origin,
+            } => json!({
+                "ToolCall": {
+                    "tool": tool,
+                    "alias": alias,
+                    "args": args,
+                    "origin": wire_value(origin),
+                }
+            }),
+            EffectRecord::Vfs { asker, op } => match asker {
+                VfsAsker::Lua { store } => json!({
+                    "Vfs": {
+                        "store": store.to_string(),
+                        "op": vfs_op_record(op),
+                    }
+                }),
+                VfsAsker::Tool { call } => json!({
+                    "Vfs": {
+                        "call": call.get(),
+                        "op": vfs_op_record(op),
+                    }
+                }),
+            },
+            EffectRecord::Timer { seconds } => json!({
+                "Timer": {
+                    "seconds": seconds,
+                }
+            }),
+        }
+    }
+}
+
+/// An [`EffectAnswer`] as test assertions inspect it.
+#[cfg(test)]
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum AnswerRecord {
+    /// The model round's outcome.
+    Chat(std::result::Result<ChatAnswerRecord, FailureRecord>),
+    /// Each Pack's rendered tools per set, in the order asked.
+    Render(Vec<PackToolSets<ToolInfo>>),
+    /// The tool call's outcome.
+    ToolCall(std::result::Result<ToolAnswerRecord, FailureRecord>),
+    /// The outcome of the operation on the effect's store view.
+    Vfs(std::result::Result<VfsOutcome, FailureRecord>),
+    /// The outcome of an operation that a tool call asked for, as its receipt.
+    VfsReceipt(std::result::Result<VfsReceipt, FailureRecord>),
+    /// The timer fired.
+    Timer,
+    /// The caller gave up on the effect and dropped it.
+    Dropped,
+}
+
+#[cfg(test)]
+impl AnswerRecord {
+    pub(crate) fn record(&self) -> Value {
+        let err_val = |err: &FailureRecord| {
+            json!({
+                "kind": err.kind,
+                "message": err.message,
+            })
+        };
+        match self {
+            AnswerRecord::Chat(Ok(chat)) => json!({
+                "Chat": {
+                    "Ok": {
+                        "model": chat.model,
+                        "finish_reason": chat.finish_reason,
+                        "reply": chat.reply,
+                        "tool_calls": chat.tool_calls,
+                    }
+                }
+            }),
+            AnswerRecord::Chat(Err(err)) => json!({ "Chat": { "Err": err_val(err) } }),
+            AnswerRecord::Render(rendered) => json!({ "Render": wire_value(rendered) }),
+            AnswerRecord::ToolCall(Ok(tool)) => json!({
+                "ToolCall": {
+                    "Ok": {
+                        "text": tool.text,
+                        "trust": wire_value(&tool.trust),
+                    }
+                }
+            }),
+            AnswerRecord::ToolCall(Err(err)) => json!({ "ToolCall": { "Err": err_val(err) } }),
+            AnswerRecord::Vfs(Ok(outcome)) => {
+                json!({ "Vfs": { "Ok": vfs_outcome_record(outcome) } })
+            }
+            AnswerRecord::Vfs(Err(err)) => json!({ "Vfs": { "Err": err_val(err) } }),
+            AnswerRecord::VfsReceipt(Ok(receipt)) => {
+                json!({ "VfsReceipt": { "Ok": vfs_receipt_record(receipt) } })
+            }
+            AnswerRecord::VfsReceipt(Err(err)) => json!({ "VfsReceipt": { "Err": err_val(err) } }),
+            AnswerRecord::Timer => Value::from("Timer"),
+            AnswerRecord::Dropped => Value::from("Dropped"),
+        }
+    }
+}
+
+/// A failed answer as the log records it.
+#[cfg(test)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FailureRecord {
+    pub(crate) kind: String,
+    pub(crate) message: String,
+}
+
+#[cfg(test)]
+impl FailureRecord {
+    #[must_use]
+    pub(crate) fn new(kind: impl Into<String>, message: impl Into<String>) -> FailureRecord {
+        FailureRecord {
+            kind: kind.into(),
+            message: message.into(),
+        }
+    }
+}
+
+/// A completed model round as the log records it.
+#[cfg(test)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ChatAnswerRecord {
+    pub(crate) model: String,
+    pub(crate) finish_reason: Option<String>,
+    pub(crate) reply: Option<String>,
+    pub(crate) tool_calls: Vec<String>,
+}
+
+#[cfg(test)]
+impl ChatAnswerRecord {
+    #[must_use]
+    pub(crate) fn new(model: impl Into<String>) -> ChatAnswerRecord {
+        ChatAnswerRecord {
+            model: model.into(),
+            finish_reason: None,
+            reply: None,
+            tool_calls: Vec::new(),
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn with_finish_reason(mut self, finish_reason: Option<String>) -> ChatAnswerRecord {
+        self.finish_reason = finish_reason;
+        self
+    }
+
+    #[must_use]
+    pub(crate) fn with_reply(mut self, reply: Option<String>) -> ChatAnswerRecord {
+        self.reply = reply;
+        self
+    }
+
+    #[must_use]
+    pub(crate) fn with_tool_calls(mut self, tool_calls: Vec<String>) -> ChatAnswerRecord {
+        self.tool_calls = tool_calls;
+        self
+    }
+}
+
+#[cfg(test)]
+impl From<&Completion> for ChatAnswerRecord {
+    fn from(completion: &Completion) -> Self {
+        let (reply, tool_calls) = match completion.result() {
+            CompletionResult::Text(text) => (Some(text.clone()), Vec::new()),
+            CompletionResult::ToolCalls(calls) => (
+                None,
+                calls.iter().map(|call| call.name().to_owned()).collect(),
+            ),
+            _ => (None, Vec::new()),
+        };
+        ChatAnswerRecord {
+            model: completion.model().to_owned(),
+            finish_reason: completion.finish_reason().map(str::to_owned),
+            reply,
+            tool_calls,
+        }
+    }
+}
+
+/// A tool's own output as the log records it.
+#[cfg(test)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ToolAnswerRecord {
+    pub(crate) text: String,
+    pub(crate) trust: OutputTrust,
+}
+
+#[cfg(test)]
+impl ToolAnswerRecord {
+    #[must_use]
+    pub(crate) fn new(text: impl Into<String>, trust: OutputTrust) -> ToolAnswerRecord {
+        ToolAnswerRecord {
+            text: text.into(),
+            trust,
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "run-tests.rs"]
 mod tests;

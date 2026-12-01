@@ -414,3 +414,65 @@ events! {
         },
     }
 }
+
+/// A payload-free lifecycle boundary: the constructor of one [`Event`]
+/// variant that takes only the two coordinates.
+pub type Lifecycle = fn(String, Provenance) -> Event;
+
+/// Declares one constant per payload-free lifecycle variant, each the
+/// variant's constructor over the two coordinates.
+macro_rules! lifecycle_constants {
+    ($($name:ident => $variant:ident),* $(,)?) => {
+        $(
+            #[doc = concat!("The [`Event::", stringify!($variant), "`] boundary.")]
+            pub const $name: Lifecycle = |section, provenance| Event::$variant {
+                section,
+                provenance,
+            };
+        )*
+
+        /// Every payload-free lifecycle constructor beside its variant
+        /// name, for a test that pins the list to the enum.
+        #[cfg(test)]
+        pub(crate) const ALL: &[(&str, Lifecycle)] = &[
+            $((stringify!($variant), $name),)*
+        ];
+    };
+}
+
+lifecycle_constants! {
+    RUN_STARTED => RunStarted,
+    RUN_SUCCEEDED => RunSucceeded,
+    RUN_FAILED => RunFailed,
+    SECTION_STARTED => SectionStarted,
+    SECTION_FINISHED => SectionFinished,
+    MODEL_TURN_COMPLETED => ModelTurnCompleted,
+    MODEL_TURN_FAILED => ModelTurnFailed,
+    MODEL_TURN_TRUNCATED => ModelTurnTruncated,
+    TOOL_CALL_SUCCEEDED => ToolCallSucceeded,
+    TOOL_CALL_FAILED => ToolCallFailed,
+    LUA_CHUNK_STARTED => LuaChunkStarted,
+    LUA_CHUNK_SUCCEEDED => LuaChunkSucceeded,
+    LUA_CHUNK_FAILED => LuaChunkFailed,
+    LUA_TEARDOWN_STARTED => LuaTeardownStarted,
+    LUA_TEARDOWN_SUCCEEDED => LuaTeardownSucceeded,
+    TOOL_SCOPE_VALIDATION_STARTED => ToolScopeValidationStarted,
+    TOOL_SCOPE_VALIDATION_SUCCEEDED => ToolScopeValidationSucceeded,
+    TOOL_SCOPE_VALIDATION_FAILED => ToolScopeValidationFailed,
+    VFS_WRITE_SUCCEEDED => VfsWriteSucceeded,
+    VFS_WRITE_FAILED => VfsWriteFailed,
+    VFS_APPEND_SUCCEEDED => VfsAppendSucceeded,
+    VFS_APPEND_FAILED => VfsAppendFailed,
+    VFS_READ_SUCCEEDED => VfsReadSucceeded,
+    VFS_READ_FAILED => VfsReadFailed,
+    VFS_READ_NUMBERED_SUCCEEDED => VfsReadNumberedSucceeded,
+    VFS_READ_NUMBERED_FAILED => VfsReadNumberedFailed,
+    VFS_REPLACE_SUCCEEDED => VfsReplaceSucceeded,
+    VFS_REPLACE_FAILED => VfsReplaceFailed,
+    VFS_DELETE_SUCCEEDED => VfsDeleteSucceeded,
+    VFS_DELETE_FAILED => VfsDeleteFailed,
+    VFS_GLOB_SUCCEEDED => VfsGlobSucceeded,
+    VFS_GLOB_FAILED => VfsGlobFailed,
+    VFS_EXISTS_SUCCEEDED => VfsExistsSucceeded,
+    VFS_EXISTS_FAILED => VfsExistsFailed,
+}

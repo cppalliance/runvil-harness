@@ -17,7 +17,7 @@ use runvil_plugin::{ErrorCode, OutputTrust, VfsError, VfsOp, VfsOutcome};
 use serde_json::json;
 
 use crate::fakes::*;
-use crate::resources::HostResources;
+use crate::plugin::HostResources;
 
 #[path = "call-tests-wake.rs"]
 mod wake;
@@ -254,7 +254,7 @@ fn a_resource_that_panics_as_it_is_read_ends_that_call_alone_and_sends_it_nothin
     assert_eq!(plug::STEPS.load(Ordering::SeqCst), 0, "no step was sent");
     assert_eq!(plug::CANCELS.load(Ordering::SeqCst), 0, "and no cancel");
     assert_eq!(
-        plugin.slots().made(),
+        plugin.slots.made(),
         0,
         "a call that never started took no slot"
     );

@@ -9,8 +9,7 @@ use std::sync::{Arc, Mutex};
 use runvil_plugin::{Error, ErrorCode, ErrorFact, PackRegistry};
 
 use crate::fakes::*;
-use crate::plugin::{Plugin, PluginSource, make_report};
-use crate::resources::HostResources;
+use crate::plugin::{HostResources, Plugin, PluginSource, make_report};
 
 /// A Plugin may cross threads and be shared.
 const _: () = {

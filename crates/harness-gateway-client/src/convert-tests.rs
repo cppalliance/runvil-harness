@@ -1,8 +1,9 @@
 //! Tests for the conversions that need no gateway: the phrase table, the
-//! message JSON, and the mapping of a client error onto the Engine's.
+//! message JSON, failure helpers, and the mapping of a client error onto the
+//! Engine's.
 
 use gateway_client::{ErrorKind, Message as Wire, Role};
-use runvil::model::{Message as Engine, phrase};
+use runvil::model::{Message as Engine, ToolCall, make_completion_error, phrase};
 
 use super::*;
 
@@ -29,7 +30,7 @@ fn each_model_kind_has_the_engine_phrase() {
         if matches!(kind, ErrorKind::InvalidConfig | ErrorKind::InvalidRequest) {
             continue;
         }
-        assert_eq!(kind.phrase(), phrase(kind.into_engine()), "{kind:?}");
+        assert_eq!(kind.phrase(), phrase(error_code(kind)), "{kind:?}");
     }
 }
 
@@ -56,7 +57,7 @@ fn a_context_overflow_keeps_its_counts_as_engine_facts() {
     let mut wire = wire_error(ErrorKind::ContextOverflow, "full message", "the phrase");
     wire.prompt_tokens = Some(9000);
     wire.context_window = Some(8192);
-    let error = wire.into_engine();
+    let error = into_error(wire);
     assert_eq!(error.code, ErrorCode::ContextOverflow);
     assert_eq!(error.message, "full message");
     assert_eq!(error.prose, "the phrase");
@@ -80,7 +81,7 @@ fn a_setup_error_keeps_its_reason_and_name_as_engine_facts() {
     );
     wire.reason = Some("missing_env");
     wire.name = Some("X".into());
-    let error = wire.into_engine();
+    let error = into_error(wire);
     assert_eq!(error.code, ErrorCode::InvalidValue);
     assert_eq!(
         error.facts.get(&ErrorFact::Reason),
@@ -94,7 +95,7 @@ fn a_setup_error_keeps_its_reason_and_name_as_engine_facts() {
 fn an_empty_reply_keeps_its_finish_reason_as_an_engine_fact() {
     let mut wire = wire_error(ErrorKind::EmptyReply, "the phrase", "the phrase");
     wire.finish_reason = Some("stop".into());
-    let error = wire.into_engine();
+    let error = into_error(wire);
     assert_eq!(error.code, ErrorCode::EmptyReply);
     assert_eq!(
         error.facts.get(&ErrorFact::FinishReason),
@@ -107,7 +108,39 @@ fn thinking_modes_convert_exhaustively() {
     use gateway_client::Thinking;
     use runvil::model::ThinkingMode;
 
-    assert_eq!(Thinking::Never.into_engine(), ThinkingMode::Never);
-    assert_eq!(Thinking::Always.into_engine(), ThinkingMode::Always);
-    assert_eq!(Thinking::Switchable.into_engine(), ThinkingMode::Switchable);
+    assert_eq!(into_thinking_mode(Thinking::Never), ThinkingMode::Never);
+    assert_eq!(into_thinking_mode(Thinking::Always), ThinkingMode::Always);
+    assert_eq!(
+        into_thinking_mode(Thinking::Switchable),
+        ThinkingMode::Switchable
+    );
+}
+
+#[test]
+fn each_helper_uses_the_fixed_phrase_for_its_code() {
+    let unreadable = make_malformed_error("model list body exceeds the 8-byte limit");
+    assert_eq!(unreadable.code, ErrorCode::MalformedResponse);
+    assert_eq!(
+        unreadable.to_string(),
+        "the model backend sent a reply that could not be understood: \
+         model list body exceeds the 8-byte limit"
+    );
+    assert_eq!(unreadable.message, unreadable.prose);
+}
+
+#[test]
+fn a_decoded_parts_refusal_is_a_malformed_reply_with_its_specific() {
+    let refusal = ToolCall::from_parts(" ", "fetch", serde_json::json!({}))
+        .expect_err("a blank id is refused");
+    assert_eq!(refusal.code, ErrorCode::InvalidParts);
+    let reply = decoded(refusal);
+    assert_eq!(reply.code, ErrorCode::MalformedResponse);
+    assert_eq!(
+        reply.to_string(),
+        "the model backend sent a reply that could not be understood: tool call id was blank"
+    );
+
+    let unavailable = ErrorCode::Unavailable;
+    let passed = decoded(make_completion_error(unavailable, phrase(unavailable)));
+    assert_eq!(passed.code, ErrorCode::Unavailable);
 }
