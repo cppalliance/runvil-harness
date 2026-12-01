@@ -341,8 +341,6 @@ async fn handshake_timeout_and_abort_close_hanging_tcp_and_sse_sockets() {
         )
         .await
         .expect("deadline triggers Failed");
-        task.abort();
-        let _ = task.await;
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
         while closed.load(Ordering::SeqCst) < accepted.load(Ordering::SeqCst)
@@ -350,7 +348,6 @@ async fn handshake_timeout_and_abort_close_hanging_tcp_and_sse_sockets() {
         {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        server.abort();
         assert!(
             accepted.load(Ordering::SeqCst) >= 1,
             "send_sse_headers={send_sse_headers}: expected at least one connection"
@@ -360,6 +357,9 @@ async fn handshake_timeout_and_abort_close_hanging_tcp_and_sse_sockets() {
             accepted.load(Ordering::SeqCst),
             "send_sse_headers={send_sse_headers}: timed-out handshake socket leaked open"
         );
+        task.abort();
+        let _ = task.await;
+        server.abort();
     }
 }
 
@@ -367,7 +367,11 @@ async fn spawn_paginating_mcp(
     repeat_cursor: bool,
     pages: usize,
     schema_bytes: usize,
-) -> (String, tokio::task::JoinHandle<()>) {
+) -> (
+    String,
+    std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    tokio::task::JoinHandle<()>,
+) {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -378,6 +382,7 @@ async fn spawn_paginating_mcp(
     use serde_json::{Value, json};
 
     let page_counter = Arc::new(AtomicUsize::new(0));
+    let pages_served = Arc::clone(&page_counter);
     let app = Router::new().route(
         "/mcp",
         post(move |body: axum::Json<Value>| {
@@ -408,8 +413,17 @@ async fn spawn_paginating_mcp(
                     "notifications/initialized" => (StatusCode::ACCEPTED, headers).into_response(),
                     "tools/list" => {
                         let page = page_counter.fetch_add(1, Ordering::SeqCst);
+                        let req_cursor = body
+                            .pointer("/params/cursor")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned);
                         let next_cursor = if repeat_cursor {
-                            Some("loop".to_owned())
+                            if page == 0 {
+                                Some("loop".to_owned())
+                            } else {
+                                assert_eq!(req_cursor.as_deref(), Some("loop"));
+                                Some("loop".to_owned())
+                            }
                         } else if page + 1 < pages {
                             Some(format!("p{}", page + 1))
                         } else {
@@ -450,12 +464,12 @@ async fn spawn_paginating_mcp(
     let handle = tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
-    (format!("http://{addr}/mcp"), handle)
+    (format!("http://{addr}/mcp"), pages_served, handle)
 }
 
 #[tokio::test]
 async fn a_server_repeating_a_tools_list_cursor_fails_promptly() {
-    let (url, server) = spawn_paginating_mcp(true, 100, 16).await;
+    let (url, _pages, server) = spawn_paginating_mcp(true, 100, 16).await;
     let (state, mut watching) = watch::channel(State::Starting);
     let entry = RemoteEntry {
         url,
@@ -488,7 +502,9 @@ async fn a_server_repeating_a_tools_list_cursor_fails_promptly() {
 
 #[tokio::test]
 async fn a_server_serving_an_oversized_multi_page_catalog_is_refused() {
-    let (url, server) = spawn_paginating_mcp(false, 12, 256 * 1024).await;
+    use std::sync::atomic::Ordering;
+
+    let (url, pages_served, server) = spawn_paginating_mcp(false, 12, 256 * 1024).await;
     let (state, mut watching) = watch::channel(State::Starting);
     let entry = RemoteEntry {
         url,
@@ -514,6 +530,10 @@ async fn a_server_serving_an_oversized_multi_page_catalog_is_refused() {
         ),
         other => panic!("expected Failed on oversized catalog, got {other:?}"),
     }
+    assert!(
+        pages_served.load(Ordering::SeqCst) < 12,
+        "byte cap must stop pagination before fetching all 12 pages"
+    );
     drop(settled);
     task.abort();
     server.abort();
