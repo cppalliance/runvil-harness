@@ -13,9 +13,9 @@
 //! request vocabulary (the [`Request`] enum), `record` the
 //! message-record types a chat request is built from and their
 //! validation, `answer` the answer vocabulary (the [`Answer`] enum and its
-//! payload types), `parse` the yield-to-request validation, and `render`
-//! the answer-to-envelope rendering. `non_empty` holds the [`NonEmpty`]
-//! sequence that `request`, `record`, and `parse` use.
+//! payload types), and `parse` the yield-to-request validation; this module
+//! holds the answer-to-envelope rendering and the [`NonEmpty`] sequence
+//! that `request`, `record`, and `parse` use.
 
 mod answer;
 mod parse;
@@ -31,7 +31,6 @@ use runvil_vfs::VfsOutcome;
 use crate::error::authored;
 use crate::error_value::error_table;
 use crate::tools::adhoc_handler;
-
 pub use answer::{
     Answer, Blocked, ChatOutcome, ChatResult, TaskDelivery, TaskPhase, TaskStatus, ToolCallOutcome,
 };

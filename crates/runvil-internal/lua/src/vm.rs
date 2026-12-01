@@ -136,7 +136,7 @@ impl SectionVm<Uninjected> {
         lua.set_memory_limit(DEFAULT_LUA_MEMORY_BYTES)
             .map_err(error::make_lua_error)?;
         lua.set_app_data(HeapCeiling(DEFAULT_LUA_MEMORY_BYTES));
-        drop((0..HELD_AT_ONCE).map(|_| lua.globals()).collect::<Vec<_>>());
+        let _held: [_; HELD_AT_ONCE] = std::array::from_fn(|_| lua.globals());
         let mut vm = Self {
             lua,
             tool_set: Arc::new(ToolSet::default()),

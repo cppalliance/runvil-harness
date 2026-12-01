@@ -34,10 +34,9 @@ use runvil_types::ids::TaskId;
 use runvil_types::packs::Prelude;
 use runvil_types::tools::ToolId;
 
+use super::context::{ChainState, ReportingHandles};
 use crate::section_path::{self, SectionPos};
 use crate::{Error, Result, error, subst};
-
-use super::context::{ChainState, ReportingHandles};
 
 /// The seeds a spawned task chain's first section entry receives beyond the
 /// shared Engine values: `tasks.spawn`'s `opts.item` (installed as the
@@ -354,11 +353,13 @@ impl SectionContext {
         let vm = live_vm(vm.as_ref());
         let counts = match counts {
             Some(counts) => {
-                let mut key = String::new();
-                for id in ids {
-                    key.clear();
-                    let _ = write!(&mut key, "{id}");
-                    counts.ensure(&key)?;
+                if !ids.is_empty() {
+                    let mut key = String::new();
+                    for id in ids {
+                        key.clear();
+                        let _ = write!(&mut key, "{id}");
+                        counts.ensure(&key)?;
+                    }
                 }
                 counts
             }

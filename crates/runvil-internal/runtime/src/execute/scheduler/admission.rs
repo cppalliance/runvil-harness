@@ -8,11 +8,10 @@ use std::num::NonZeroUsize;
 use runvil_lua::{Answer, Blocked};
 use runvil_types::event::Event;
 
-use crate::{Result, error};
-
 use super::chain::{ChainArena, ChainKind, Parked};
 use super::tasks::TaskArena;
 use super::{ChainIndex, Scheduler};
+use crate::{Result, error};
 
 /// A queued task chain's spawn record, held from spawn until its
 /// admission.
@@ -176,19 +175,18 @@ impl Admission {
             admitted.push(Admit::Resumed(id));
         }
         self.resuming = kept_resuming;
-        if !started_order.is_empty() {
-            let mut remaining: Vec<Option<(ChainIndex, SpawnRecord)>> =
-                std::mem::take(&mut self.spawned)
-                    .into_iter()
-                    .map(Some)
-                    .collect();
-            for queue_index in started_order {
-                if let Some((id, record)) = remaining[queue_index].take() {
-                    self.holding.insert(id);
-                    admitted.push(Admit::Started(id, record));
-                }
-            }
-            self.spawned = remaining.into_iter().flatten().collect();
+        for &queue_index in &started_order {
+            let (id, record) = &mut self.spawned[queue_index];
+            let record = SpawnRecord {
+                has_own_args: record.has_own_args,
+                section: std::mem::take(&mut record.section),
+            };
+            self.holding.insert(*id);
+            admitted.push(Admit::Started(*id, record));
+        }
+        started_order.sort_unstable();
+        for queue_index in started_order.into_iter().rev() {
+            self.spawned.remove(queue_index);
         }
         Ok(admitted)
     }

@@ -19,11 +19,11 @@
 use std::num::NonZeroU32;
 
 use runvil_types::error::{Error, ErrorCode, ErrorFact};
+use runvil_types::models::{ModelInfo, ThinkingMode};
+use serde_json::Value;
 // `runvil-lua` names the model id through this path; the rest of the catalog
 // vocabulary is imported from `runvil-types` directly.
 pub use runvil_types::models::ModelId;
-use runvil_types::models::{ModelInfo, ThinkingMode};
-use serde_json::Value;
 
 /// The specific an empty reply adds to its phrase when the reader dropped a
 /// reasoning side channel that it could not use as answer text.

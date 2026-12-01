@@ -11,17 +11,15 @@
 use std::num::NonZeroU32;
 
 use mlua::{AnyUserData, Function, IntoLuaMulti, Lua, LuaSerdeExt, MultiValue, Value};
-use serde_json::json;
-
 use runvil_model_client::model::{ModelBinding, ModelId, ModelInvocation};
 use runvil_types::error::ErrorCode;
 use runvil_types::ids::TaskId;
+use serde_json::json;
 
+use super::*;
 use crate::error::Error;
 use crate::models::LuaModelHandle;
 use crate::test_support::answer_envelope;
-
-use super::*;
 
 /// A userdata that is neither a model handle nor a Tool object, for the
 /// wrong-userdata argument cases.

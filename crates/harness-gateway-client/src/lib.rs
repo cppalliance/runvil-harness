@@ -66,8 +66,7 @@ use runvil::harness::{HostResources, Timer};
 use runvil::{BoxFuture, Error};
 use serde_json::{Value, json};
 
-pub use broker::GatewayBroker;
-
+pub use crate::broker::GatewayBroker;
 use crate::convert::into_error;
 
 /// The name of the Gateway's web search among a Host's resources. A

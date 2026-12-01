@@ -3,19 +3,18 @@
 //! `chat` round.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
-use runvil_lua::{Answer, MessageList};
+use runvil_lua::{Answer, MessageList, RenderedTools};
 use runvil_model_client::model::ModelBinding;
 use runvil_types::event::Event;
 use runvil_types::ids::{ChainId, TaskId};
-
-use crate::{Result, error};
 
 use super::admission::ChainTree;
 use super::chain::Parked;
 use super::tasks::TaskBacking;
 use super::{ChainIndex, Scheduler};
+use crate::{Result, error};
 
 /// The main chain's task, `0`, which the root walk and its
 /// `call` children share.
@@ -252,7 +251,7 @@ impl Scheduler {
         id: ChainIndex,
         list: &MessageList,
         binding: Option<ModelBinding>,
-        frozen: Option<std::sync::Arc<runvil_lua::RenderedTools>>,
+        frozen: Option<Arc<RenderedTools>>,
     ) -> Result<()> {
         let arrived = self.inboxes.take_all(&self.chains[id].task);
         if arrived.is_empty() {

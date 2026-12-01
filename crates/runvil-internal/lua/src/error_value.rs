@@ -281,18 +281,16 @@ fn string_field(error: &Error, name: &str, key: ErrorFact) -> Vec<(String, Error
 
 /// The `Tasks` fact's ids as one string joined by `, `, the `tasks` field
 /// of a `make_tasks_live_error` table.
-fn joined_tasks(error: &Error) -> Vec<(String, ErrorField)> {
-    let Some(Json::Array(tasks)) = error.facts.get(&ErrorFact::Tasks) else {
-        return Vec::new();
+fn joined_tasks(error: &Error) -> Option<String> {
+    let Json::Array(tasks) = error.facts.get(&ErrorFact::Tasks)? else {
+        return None;
     };
-    let mut joined = String::new();
-    for id in tasks.iter().filter_map(Json::as_str) {
-        if !joined.is_empty() {
-            joined.push_str(", ");
-        }
-        joined.push_str(id);
-    }
-    vec![("tasks".to_owned(), ErrorField::String(joined))]
+    let joined = tasks
+        .iter()
+        .filter_map(Json::as_str)
+        .collect::<Vec<_>>()
+        .join(", ");
+    (!joined.is_empty()).then_some(joined)
 }
 
 /// Returns the kind a universal error's Lua error table names, which its
@@ -307,7 +305,9 @@ pub fn error_kind(error: &Error) -> ErrorKind {
 #[must_use]
 pub fn error_fields(error: &Error) -> Vec<(String, ErrorField)> {
     match error.code {
-        ErrorCode::TasksLive => joined_tasks(error),
+        ErrorCode::TasksLive => joined_tasks(error)
+            .map(|joined| vec![("tasks".to_owned(), ErrorField::String(joined))])
+            .unwrap_or_default(),
         code if kind_of(code) == ErrorKind::Store => store_fact_fields(error),
         code => string_fact(code)
             .map(|(name, key)| string_field(error, name, key))

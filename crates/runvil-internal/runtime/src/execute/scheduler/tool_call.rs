@@ -19,25 +19,23 @@ use runvil_types::tools::{OutputTrust, ToolId, ToolOutput};
 use serde::Serialize;
 use serde_json::{Map, Value};
 
+use super::chain::{Chain, Parked};
+use super::{CallSite, ChainIndex, Continuation, Scheduler, ToolCallContinuation, prompt_origin};
 use crate::execute::run::{Effect, ToolCallOrigin, ToolCaller};
 use crate::execute::scope::PATTERN_LIMIT;
 use crate::execute::section_context::AdhocCall;
 use crate::{Error, Result, error};
 
-use super::chain::{Chain, Parked};
-use super::{CallSite, ChainIndex, Continuation, Scheduler, ToolCallContinuation, prompt_origin};
-
 /// The error for a name that resolves to no tool in the run: the name and
 /// the id of every catalog tool, in id order.
 fn make_unbound_tool_call_error(tool_set: &ToolSet, name: &str) -> Error {
-    let mut ids: Vec<&ToolId> = tool_set
+    let mut owned: Vec<String> = tool_set
         .catalog()
         .tools()
         .iter()
-        .map(|info| &info.id)
+        .map(|info| info.id.to_string())
         .collect();
-    ids.sort_unstable();
-    let owned: Vec<String> = ids.into_iter().map(ToString::to_string).collect();
+    owned.sort_unstable();
     let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
     error::make_unbound_tool_error(name, &refs)
 }
@@ -120,35 +118,34 @@ impl Chain {
     /// The chain's section's tool-call counts, which the section's first
     /// call installs.
     pub(super) fn section_call_counts(&mut self) -> Result<&ToolCallCounts> {
-        if self.frame()?.frozen_counts().is_some() {
-            return self
-                .frame()?
-                .frozen_counts()
-                .ok_or_else(|| error::make_internal_error("frozen tool counts were just checked"));
-        }
-        let vm = self.frame()?.vm();
-        let tool_set = self.ctx.tool_set();
-        let (ids, frozen) = if let Some(frozen) = vm.rendered_ids() {
-            let mut ids = Vec::with_capacity(frozen.len());
-            for tool in frozen {
-                let seeded = DiscoveryTool::of(&tool).is_some()
-                    || tool_set.catalog().get(&tool).is_some()
-                    || vm.adhoc_tools().by_id(&tool)?.is_some();
-                if seeded {
-                    ids.push(tool);
-                }
-            }
-            (ids, true)
+        let frame = self.frame()?;
+        let (ids, frozen) = if frame.frozen_counts().is_some() {
+            (Vec::new(), true)
         } else {
-            let (offers, adhoc) = (vm.offers(), vm.adhoc_tools());
-            let static_tools = current_static_set(tool_set, offers, adhoc)?;
-            let dynamic_tools = current_dynamic_set(tool_set, offers, adhoc, &static_tools)?;
-            let ids = static_tools
-                .iter()
-                .chain(&dynamic_tools)
-                .map(|tool| tool.id().clone())
-                .collect();
-            (ids, false)
+            let vm = frame.vm();
+            let tool_set = self.ctx.tool_set();
+            if let Some(frozen) = vm.rendered_ids() {
+                let mut ids = Vec::with_capacity(frozen.len());
+                for tool in frozen {
+                    let seeded = DiscoveryTool::of(&tool).is_some()
+                        || tool_set.catalog().get(&tool).is_some()
+                        || vm.adhoc_tools().by_id(&tool)?.is_some();
+                    if seeded {
+                        ids.push(tool);
+                    }
+                }
+                (ids, true)
+            } else {
+                let (offers, adhoc) = (vm.offers(), vm.adhoc_tools());
+                let static_tools = current_static_set(tool_set, offers, adhoc)?;
+                let dynamic_tools = current_dynamic_set(tool_set, offers, adhoc, &static_tools)?;
+                let ids = static_tools
+                    .iter()
+                    .chain(&dynamic_tools)
+                    .map(|tool| tool.id().clone())
+                    .collect();
+                (ids, false)
+            }
         };
         self.frame_mut()?.tool_call_counts(&ids, frozen)
     }

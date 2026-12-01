@@ -36,6 +36,12 @@ fn at(prompt: &Prompt, path: &str) -> SectionPos {
     resolve_from_top(path, prompt).expect("the path resolves")
 }
 
+/// Resolves `path` for a `require` and builds the library it names.
+fn resolve_library(prompt: &Prompt, path: &str) -> Result<Library> {
+    let (key, _) = resolve_library_key(prompt, path)?;
+    load_library(prompt, &key)
+}
+
 fn program(source: &str) -> LuaProgram {
     LuaProgram::compile_internal(source, "library-test").expect("the block compiles")
 }

@@ -3,11 +3,10 @@
 //! direct-yield message, and an author-argument failure becomes the call's
 //! answer so the shim raises it at the call site. Field reads are raw: the
 //! table comes from script space, so a metatable must not intercept or
-//! forge a field. `infer`, `call`, `execute`, and the argument-free
-//! `pending`, `receive`, and `arrivals` parse here; the other per-op
-//! parsers sit in the child modules `chat`, `store`, `tasks`, and `tools`.
+//! forge a field.
 
 use std::num::NonZeroU64;
+use std::sync::Arc;
 use std::time::Duration;
 
 use mlua::{Lua, MultiValue, Value};
@@ -151,14 +150,14 @@ fn shim_optional_u32(
 fn shim_var(
     lua: &Lua,
     table: &mlua::Table,
-) -> std::result::Result<std::sync::Arc<serde_json::Value>, FieldFailure> {
+) -> std::result::Result<Arc<serde_json::Value>, FieldFailure> {
     match table.raw_get::<Value>("var") {
         Ok(Value::UserData(ud)) => ud
             .borrow::<crate::var::VarSnapshot>()
-            .map(|snapshot| std::sync::Arc::clone(&snapshot.0))
+            .map(|snapshot| Arc::clone(&snapshot.0))
             .map_err(|_| FieldFailure::Malformed),
         Ok(value @ Value::Table(_)) => json_of(lua, value)
-            .map(std::sync::Arc::new)
+            .map(Arc::new)
             .map_err(|_| FieldFailure::Malformed),
         Ok(_) | Err(_) => Err(FieldFailure::Malformed),
     }

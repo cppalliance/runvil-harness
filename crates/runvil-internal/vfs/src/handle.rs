@@ -26,7 +26,6 @@ use crate::router::{Mounts, Router, VfsRefBuilder, mount_matches, rejoin};
 use crate::stat::{Entry, Stat};
 use crate::traits::{AcquireContext, AllowAll, ExecId, Op, Policy, Verdict, Vfs, VfsAccess};
 use crate::vfs_op::{VfsOp, VfsOutcome};
-
 use claims::Claims;
 pub(crate) use scope::Scope;
 pub use scope::{ClockSnapshot, ScopeHandle};
@@ -226,6 +225,15 @@ impl VfsRef {
         cx: &AcquireContext,
         origin: Option<Origin>,
     ) -> Result<Access, VfsError> {
+        self.acquire_access(cx, origin, false)
+    }
+
+    fn acquire_access(
+        &self,
+        cx: &AcquireContext,
+        origin: Option<Origin>,
+        store_view: bool,
+    ) -> Result<Access, VfsError> {
         let scope = self.join_scope(cx)?;
         let inner = match self.backend().acquire(cx) {
             Ok(inner) => inner,
@@ -237,7 +245,7 @@ impl VfsRef {
         Ok(Access {
             id: cx.id(),
             origin,
-            store_view: false,
+            store_view,
             volume: Arc::clone(&self.volume),
             policy: Arc::clone(&self.policy),
             scope,
@@ -977,6 +985,11 @@ fn relativize_error(err: VfsError) -> VfsError {
 }
 
 fn respell_error(err: VfsError, logical: impl Fn(&str) -> String) -> VfsError {
+    let respell_detail = |path: &str, detail: &str| {
+        let mapped = logical(path);
+        let detail = detail.replace(path, &mapped);
+        (mapped, detail)
+    };
     match err {
         VfsError::NotFound { path } => VfsError::NotFound {
             path: logical(&path),
@@ -1014,31 +1027,31 @@ fn respell_error(err: VfsError, logical: impl Fn(&str) -> String) -> VfsError {
             anchor,
             count,
         },
-        VfsError::PermissionDenied { path, reason } => VfsError::PermissionDenied {
-            reason: reason.replace(&path, &logical(&path)),
-            path: logical(&path),
-        },
-        VfsError::ApprovalRequired { path, reason } => VfsError::ApprovalRequired {
-            reason: reason.replace(&path, &logical(&path)),
-            path: logical(&path),
-        },
+        VfsError::PermissionDenied { path, reason } => {
+            let (path, reason) = respell_detail(&path, &reason);
+            VfsError::PermissionDenied { path, reason }
+        }
+        VfsError::ApprovalRequired { path, reason } => {
+            let (path, reason) = respell_detail(&path, &reason);
+            VfsError::ApprovalRequired { path, reason }
+        }
         VfsError::ScopeEnded { path } => VfsError::ScopeEnded {
             path: logical(&path),
         },
         VfsError::ReadOnly { path } => VfsError::ReadOnly {
             path: logical(&path),
         },
-        VfsError::OutsideRoot { path, detail } => VfsError::OutsideRoot {
-            detail: detail.replace(&path, &logical(&path)),
-            path: logical(&path),
-        },
+        VfsError::OutsideRoot { path, detail } => {
+            let (path, detail) = respell_detail(&path, &detail);
+            VfsError::OutsideRoot { path, detail }
+        }
         VfsError::RootProtected { path } => VfsError::RootProtected {
             path: logical(&path),
         },
-        VfsError::CrossMount { path, detail } => VfsError::CrossMount {
-            detail: detail.replace(&path, &logical(&path)),
-            path: logical(&path),
-        },
+        VfsError::CrossMount { path, detail } => {
+            let (path, detail) = respell_detail(&path, &detail);
+            VfsError::CrossMount { path, detail }
+        }
         VfsError::Io {
             path,
             kind,
@@ -1050,14 +1063,14 @@ fn respell_error(err: VfsError, logical: impl Fn(&str) -> String) -> VfsError {
             raw_os_error,
             message,
         },
-        VfsError::Unsupported { path, detail } => VfsError::Unsupported {
-            detail: detail.replace(&path, &logical(&path)),
-            path: logical(&path),
-        },
-        VfsError::Conflict { path, detail } => VfsError::Conflict {
-            detail: detail.replace(&path, &logical(&path)),
-            path: logical(&path),
-        },
+        VfsError::Unsupported { path, detail } => {
+            let (path, detail) = respell_detail(&path, &detail);
+            VfsError::Unsupported { path, detail }
+        }
+        VfsError::Conflict { path, detail } => {
+            let (path, detail) = respell_detail(&path, &detail);
+            VfsError::Conflict { path, detail }
+        }
         VfsError::Backend { message } => VfsError::Backend { message },
     }
 }
@@ -1096,23 +1109,6 @@ impl Store {
     /// Returns [`VfsError::ScopeEnded`] when `access`'s scope or tool call has ended.
     pub fn view(&self, access: &Access) -> Result<Access, VfsError> {
         let cx = AcquireContext::new(access.id, Arc::clone(&access.scope));
-        let scope = self.0.join_scope(&cx)?;
-        let inner = match self.0.backend().acquire(&cx) {
-            Ok(inner) => inner,
-            Err(err) => {
-                scope.release(cx.id());
-                return Err(err);
-            }
-        };
-        Ok(Access {
-            id: access.id,
-            origin: access.origin.clone(),
-            store_view: true,
-            volume: Arc::clone(&self.0.volume),
-            policy: Arc::clone(&self.0.policy),
-            scope,
-            inner: Mutex::new(inner),
-            released: false,
-        })
+        self.0.acquire_access(&cx, access.origin.clone(), true)
     }
 }

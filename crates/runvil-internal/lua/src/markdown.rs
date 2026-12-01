@@ -13,8 +13,8 @@
 //!
 //! `runvil-markdown` parses, writes, and holds the path and selector
 //! grammars. This module turns its blocks into tables and writes tables
-//! back (`blocks`), reads a list of blocks the author passes (`walk`),
-//! and runs the lookups over those tables (`lookup`). Every function is
+//! back, reads a list of blocks the author passes,
+//! and runs the lookups over those tables. Every function is
 //! pure, and a lookup returns the tables that are already inside the list
 //! it was given. The `prompt` reads take the same selector and index,
 //! read by [`Selection`], over the blocks of one section of the running

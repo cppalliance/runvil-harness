@@ -33,9 +33,8 @@ use runvil_types::tools::ToolCatalog;
 use runvil_types::untrusted::GuardNonce;
 use runvil_vfs::{Store, VfsRef};
 
-use crate::{Error, error};
-
 use super::params::{RunLimits, RunParams};
+use crate::{Error, error};
 
 /// A task's reporting handles: its task-scoped event emitter and its
 /// model-turn counter.
@@ -841,7 +840,7 @@ impl Requirements {
         if self.unmet_models.is_empty() && self.unmet_packs.is_empty() && self.reserved.is_empty() {
             return None;
         }
-        let write_prefix = |out: &mut String, by: &Option<String>| {
+        let write_prefix = |out: &mut String, by: Option<&str>| {
             if let Some(linked) = by {
                 let _ = write!(out, "{linked}: ");
             }
@@ -850,14 +849,14 @@ impl Requirements {
         for UnmetPack { by, id, reason } in &self.unmet_packs {
             if reason.is_none() {
                 notice.push_str("\n- ");
-                write_prefix(&mut notice, by);
+                write_prefix(&mut notice, by.as_deref());
                 let _ = write!(notice, "missing required Pack: {id}");
             }
         }
         for UnmetPack { by, id, reason } in &self.unmet_packs {
             if let Some(reason) = reason {
                 notice.push_str("\n- ");
-                write_prefix(&mut notice, by);
+                write_prefix(&mut notice, by.as_deref());
                 let _ = write!(notice, "{id} is unavailable: {reason}");
             }
         }
@@ -871,7 +870,7 @@ impl Requirements {
         for unmet in &self.unmet_models {
             let role = unmet.role.as_str();
             notice.push_str("\n- ");
-            write_prefix(&mut notice, &unmet.by);
+            write_prefix(&mut notice, unmet.by.as_deref());
             let _ = match unmet.check {
                 RequirementCheck::ContextMinimum => write!(
                     notice,

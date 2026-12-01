@@ -140,7 +140,7 @@ impl Vfs for TestFs {
         Ok(Box::new(TestAccess {
             storage: self.memory.acquire(cx)?,
             calls: Arc::clone(&self.calls),
-            on_remove: self.on_remove.clone(),
+            on_remove: self.on_remove.as_ref().map(Arc::clone),
         }))
     }
 

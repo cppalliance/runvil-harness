@@ -11,7 +11,7 @@
 //! `offer` and `offer_dynamic` remember tools and Packs for the section's
 //! Static Set and Dynamic Set, `call` dispatches a tool by id or object
 //! (installed by the coroutine shim chunk, since dispatch suspends), and
-//! `stats`, which the `stats` child installs, is the read-only view of the
+//! `stats` is the read-only view of the
 //! section's call counts: a total, and counts per Pack and per tool by id.
 //! Offering a tool the run does not hold is a hard error, and so is every
 //! offer once the section's first loop round froze its sets. The
@@ -409,9 +409,8 @@ fn adhoc_params_schema(lua: &Lua, params: &Table) -> mlua::Result<Json> {
                 return Ok(Err(error));
             }
             let shown = || quoted(&name.as_bytes());
-            let mut declared = None;
-            match spec {
-                Value::String(ty) => declared = Some((ty, None)),
+            let declared = match spec {
+                Value::String(ty) => Some((ty, None)),
                 Value::Table(spec) => {
                     let spec = view_data(lua, &spec)?;
                     let mut ty: Option<LuaString> = None;
@@ -428,12 +427,14 @@ fn adhoc_params_schema(lua: &Lua, params: &Table) -> mlua::Result<Json> {
                             }
                         }
                     }
-                    if valid && let Some(ty) = ty {
-                        declared = Some((ty, description));
+                    if valid {
+                        ty.map(|ty| (ty, description))
+                    } else {
+                        None
                     }
                 }
-                _ => {}
-            }
+                _ => None,
+            };
             let Some((ty, description)) = declared else {
                 return Ok(Err(mlua::Error::external(format!(
                     "tools.adhoc: param {:?} must be a type string or a {{type, description}} array",

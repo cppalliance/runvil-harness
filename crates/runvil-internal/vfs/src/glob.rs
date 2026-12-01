@@ -120,17 +120,6 @@ fn tokenize_glob(pattern: &[u8]) -> Vec<GlobToken> {
     tokens
 }
 
-/// Matches `text` against a glob `pattern` where `*` stays within a
-/// segment and `**` spans `/`. Bounded iterative dynamic programming over
-/// reachable text positions, with no recursion and no suffix backtracking:
-/// `O(tokens * text_len)` time and `O(text_len)` space. Compiles and
-/// matches in one shot; retained as the parity reference for
-/// [`matches_tokens`] and only needed in tests.
-#[cfg(test)]
-fn glob_match(pattern: &[u8], text: &[u8]) -> bool {
-    matches_tokens(&tokenize_glob(pattern), text)
-}
-
 /// Matches `text` against already-compiled glob `tokens` (see
 /// [`compile_glob`]). Split from the one-shot matcher so one compiled
 /// pattern can be reused across many paths without re-tokenizing per path.
@@ -193,9 +182,20 @@ pub(crate) fn matches_tokens(tokens: &[GlobToken], text: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{compile_glob, glob_match, matches_tokens};
+    use super::{
+        MAX_GLOB_PATTERN_BYTES, compile_glob, matches_tokens, tokenize_glob, validate_glob_pattern,
+    };
     use crate::error::PathReason;
-    use crate::glob::{MAX_GLOB_PATTERN_BYTES, validate_glob_pattern};
+
+    /// Matches `text` against a glob `pattern` where `*` stays within a
+    /// segment and `**` spans `/`. Bounded iterative dynamic programming over
+    /// reachable text positions, with no recursion and no suffix backtracking:
+    /// `O(tokens * text_len)` time and `O(text_len)` space. Compiles and
+    /// matches in one shot; retained as the parity reference for
+    /// [`matches_tokens`].
+    fn glob_match(pattern: &[u8], text: &[u8]) -> bool {
+        matches_tokens(&tokenize_glob(pattern), text)
+    }
 
     #[test]
     fn pattern_validation_names_the_rule_each_broken_pattern_breaks() {

@@ -20,13 +20,12 @@ use runvil_types::metrics::{CallMetrics, ToolCallEvent};
 use runvil_types::tools::ToolInfo;
 use serde_json::{Value, json};
 
+use super::chain::Chain;
+use super::{ChainIndex, Continuation, Scheduler};
 use crate::execute::context::ReportingHandles;
 use crate::execute::run::{Effect, PackToolSets};
 use crate::execute::scope::{SectionOffers, freeze_tool_sets, offered_packs, tool_schema};
 use crate::{Error, Result, error};
-
-use super::chain::Chain;
-use super::{ChainIndex, Continuation, Scheduler};
 
 /// Builds a JSON summary of an outbound model request when `emitter` has
 /// debug capture enabled, returning `None` otherwise so normal runs pay no

@@ -19,9 +19,8 @@ mod frontmatter;
 use std::borrow::Cow;
 use std::ops::Range;
 
-use events::{Item, Mark, What};
-
 use crate::Block;
+use events::{Item, Mark, What};
 
 /// The characters that leave a Markdown line blank.
 pub(crate) const BLANK: [char; 3] = [' ', '\t', '\n'];

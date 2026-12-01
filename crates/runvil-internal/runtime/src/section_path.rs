@@ -572,20 +572,6 @@ pub(crate) fn load_library(prompt: &Prompt, key: &LibraryKey) -> Result<Library>
     build_library(section, key.clone(), path_from_top(prompt, &pos))
 }
 
-/// Resolves `path` for a `require` and builds the library it names. The
-/// path starts at the top of the prompt, so it names the same library
-/// wherever the `require` is written.
-///
-/// # Errors
-/// Returns a `LuaRuntime` failure when the path is malformed, does not
-/// start with `/`, or names no section, and an `Internal` failure for a
-/// block kind the Engine cannot run.
-#[cfg(test)]
-fn resolve_library(prompt: &Prompt, path: &str) -> Result<Library> {
-    let (key, _) = resolve_library_key(prompt, path)?;
-    load_library(prompt, &key)
-}
-
 /// The library `section` makes under `key`, reported by `path`: each Lua
 /// block in order, paired with the prose block right before it and the
 /// line that prose starts on, or with an empty template and no line when

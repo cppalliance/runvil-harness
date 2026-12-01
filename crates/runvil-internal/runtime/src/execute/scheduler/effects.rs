@@ -34,9 +34,8 @@ use runvil_types::event::ReplyOrigin;
 use runvil_types::ids::{Provenance, RoundId, TaskId};
 use runvil_vfs::{Access, ExecId, VfsOp};
 
-use crate::execute::run::{Effect, EffectId, IssuedEffect, Round};
-
 use super::ChainIndex;
+use crate::execute::run::{Effect, EffectId, IssuedEffect, Round};
 
 /// Which store operation a chain yielded, stored in [`Continuation::Vfs`]
 /// without cloning the operation's paths or byte buffers.

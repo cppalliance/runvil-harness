@@ -154,13 +154,9 @@ fn begin(
     }
     let on_task = lua
         .globals()
-        .raw_get::<Value>("sys")
-        .ok()
-        .and_then(|v| match v {
-            Value::Table(sys) => sys.get::<String>("taskid").ok(),
-            _ => None,
-        })
-        .is_some_and(|task| task != "0");
+        .raw_get::<Table>("sys")
+        .and_then(|sys| sys.get::<String>("taskid"))
+        .is_ok_and(|task| task != "0");
     let messages = Value::UserData(messages);
     let (mut machine, first) = Machine::begin(
         max_rounds,
@@ -605,7 +601,7 @@ impl<V: Clone> Machine<V> {
         let records: Vec<Arc<MessageRecord>> =
             self.arrivals(texts).into_iter().map(Arc::new).collect();
         if let Some(snapshot) = compacted.as_mut() {
-            snapshot.extend_shared(records.iter().cloned());
+            snapshot.extend_shared(records.iter().map(Arc::clone));
         }
         self.push_shared(records, |machine| machine.chat(compacted))
     }

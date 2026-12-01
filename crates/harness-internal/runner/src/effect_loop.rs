@@ -906,7 +906,7 @@ enum Reach<'a> {
     /// withdrew, in effect order.
     Withdrawn(&'a [EffectId]),
     /// Every effect a stop drops plus every effect a step withdrew, taken
-    /// together before `Flights::fill` frees slots for waiting calls.
+    /// together before `fill_slots` frees slots for waiting calls.
     StopOrWithdrawn(&'a [EffectId]),
 }
 

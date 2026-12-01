@@ -50,10 +50,6 @@ const SHIMS_REGISTRY: &str = "runvil.library_env.shims";
 /// from the library's identity.
 const PROMPT_REGISTRY: &str = "runvil.library_env.prompt";
 
-/// The loads under way on one VM, outermost first: each library's path
-/// from the top, which its reports name.
-type Loading = Arc<Mutex<Vec<String>>>;
-
 /// Keeps what makes a library's `call` and `tasks`.
 pub(crate) fn register_shims(
     lua: &Lua,
@@ -128,7 +124,7 @@ where
     E: std::error::Error + Send + Sync + 'static,
     P: Fn(&str, Option<NonZeroU32>, ProseState<'_>) -> mlua::Result<String> + Send + Sync + 'static,
 {
-    let loading = Loading::default();
+    let loading = Arc::<Mutex<Vec<String>>>::default();
     let resolve = lua
         .create_function(move |_, path: Value| {
             let path = match path {

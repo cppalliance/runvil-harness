@@ -2,8 +2,46 @@
 //! delimiter escaping and neutralization pass.
 
 use super::*;
-use crate::seed::RunSeed;
 use crate::test_support::{SEED, Seeded};
+
+/// Spaces the opener of every inventory delimiter in `text` and breaks every
+/// occurrence of the run's `nonce`.
+///
+/// One left-to-right pass over already-escaped content: at each position the
+/// run nonce is checked first (delimiter mimicry against the envelope), then
+/// the delimiter inventory via [`delimiter_len`]. A match
+/// emits the opener, one space, and the rest of the delimiter, so `[INST]`
+/// becomes `[ INST]` and a bare nonce loses its first hex digit to a space.
+/// The output length is bounded by the input length plus one byte per match,
+/// and the pass is idempotent: a spaced opener no longer matches. Angle-bracket
+/// inventory forms cannot occur in `write_encoded`'s output because every `<`
+/// is already escaped; this helper still covers them so the layer holds on its
+/// own if escaping ever changes.
+fn neutralize(text: &str, nonce: &str) -> String {
+    // Nonce must be 32 ASCII hex digits so `starts_with(nonce)` advances cleanly.
+    debug_assert!(nonce.is_ascii() && nonce.len() == 32);
+    if !text.contains(['<', '[']) && !text.contains(nonce) {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len() + 16);
+    let mut rest = text;
+    let mut prev_lt = false;
+    while let Some(ch) = rest.chars().next() {
+        if rest.starts_with(nonce)
+            || (matches!(ch, '<' | '[') && delimiter_len(rest, prev_lt).is_some())
+        {
+            out.push(ch);
+            out.push(' ');
+            rest = &rest[ch.len_utf8()..];
+            prev_lt = false;
+            continue;
+        }
+        prev_lt = ch == '<';
+        out.push(ch);
+        rest = &rest[ch.len_utf8()..];
+    }
+    out
+}
 
 /// A nonce over a seed drawn from `SEED`, standing in for a caller's
 /// CSPRNG-drawn run seed.

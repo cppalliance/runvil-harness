@@ -25,8 +25,7 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::Value;
 
-use crate::event::Event;
-use crate::event::ReplyOrigin;
+use crate::event::{Event, ReplyOrigin};
 use crate::event_lifecycle::Lifecycle;
 use crate::ids::{ChainId, Provenance, RoundId, TaskId};
 use crate::metrics::{CallMetrics, ToolCallEvent};
