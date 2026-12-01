@@ -146,7 +146,7 @@ impl Scenario {
     }
 
     /// Parses `source`, with every prompt it links, and builds its params.
-    pub(crate) fn build(&self, source: &str) -> TestResult<Built> {
+    fn build(&self, source: &str) -> TestResult<Built> {
         let linked = &self.linked;
         let finder = |name: &str| -> Result<String, Error> {
             if name == "prompt" {
@@ -187,6 +187,7 @@ impl Scenario {
             hold: self.hold,
             reverse: self.reverse,
             held: Vec::new(),
+            pending_tool: None,
             events: Vec::new(),
             effects: Vec::new(),
             result: None,
@@ -198,9 +199,9 @@ impl Scenario {
     }
 }
 
-pub(crate) struct Built {
-    pub(crate) prompt: Prompt,
-    pub(crate) ctx: RunParams,
+struct Built {
+    prompt: Prompt,
+    ctx: RunParams,
 }
 
 /// A started run, stepped by hand for a test that acts mid-run.
@@ -211,6 +212,7 @@ pub(crate) struct Driver {
     hold: Option<fn(&Effect) -> bool>,
     reverse: bool,
     held: Vec<Issued>,
+    pending_tool: Option<(Issued, EffectAnswer)>,
     events: Vec<Event>,
     effects: Vec<Logged>,
     result: Option<Result<String, Error>>,
@@ -256,6 +258,7 @@ impl Driver {
         if self.reverse {
             effects.reverse();
         }
+        let completed_tool = self.pending_tool.take();
         let issued = effects.len();
         for IssuedEffect {
             id,
@@ -274,10 +277,23 @@ impl Driver {
                 self.respond(held, EffectAnswer::Dropped);
             } else if self.hold.is_some_and(|hold| hold(&effect)) {
                 self.held.push(held);
+            } else if let Effect::ToolCall { tool, args, .. } = &effect
+                && let Some(registered) = &self.tool
+                && tool.to_string() == registered.id
+                && !registered.ops.is_empty()
+            {
+                for op in &registered.ops {
+                    self.run.request_file(id, op.clone());
+                }
+                let answer = EffectAnswer::ToolCall((registered.handler)(args));
+                self.pending_tool = Some((held, answer));
             } else {
                 let answer = self.answer(effect)?;
                 self.respond(held, answer);
             }
+        }
+        if let Some((call, answer)) = completed_tool {
+            self.respond(call, answer);
         }
         let (dropped, held): (Vec<_>, Vec<_>) = std::mem::take(&mut self.held)
             .into_iter()

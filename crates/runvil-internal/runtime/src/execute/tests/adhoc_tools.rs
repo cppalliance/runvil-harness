@@ -10,10 +10,8 @@
 
 use runvil_prompt::test_support::{one_section, prompt};
 
-use super::context::Recorder;
 use super::fixtures::scoped_tool;
 use super::models_loop::loop_scenario;
-use super::tool_call_arm::{ToolRecorder, tool_result_lines};
 use super::*;
 
 /// The `grab` adhoc tool definition and offer the loop tests open with,
@@ -110,16 +108,17 @@ fn adhoc_tool_handler_error_surfaces_as_a_tool_failure() {
         error.to_string().contains("handler exploded"),
         "the handler's error must surface: {error}"
     );
-    let recorder = ToolRecorder::default();
-    trace.replay(&recorder);
-    let lines = recorder.lines();
     assert!(
-        lines.contains(&format!("Only: {}", detail::TOOL_CALL_FAILED)),
-        "the failed handler must be observed as a tool-call failure: {lines:?}"
+        trace
+            .loop_details()
+            .contains(&detail::TOOL_CALL_FAILED.to_string()),
+        "the failed handler must be observed as a tool-call failure: {:?}",
+        trace.loop_details()
     );
     assert!(
-        tool_result_lines(&recorder).is_empty(),
-        "call_1 reports no ToolResult, so the model never sees the failure: {lines:?}"
+        trace.tool_results().is_empty(),
+        "call_1 reports no ToolResult, so the model never sees the failure: {:?}",
+        trace.tool_results()
     );
     assert_eq!(
         gateway.call_count(),
@@ -286,12 +285,10 @@ fn a_handler_returning_a_table_raises_and_is_observed_as_a_failure() {
             .contains("cannot return a table as a result"),
         "the scalar-return rule names the rejected type: {error}"
     );
-    let recorder = Recorder::default();
-    trace.replay(&recorder);
     assert!(
-        recorder
-            .events()
-            .contains(&("Only".to_string(), detail::TOOL_CALL_FAILED.to_string())),
+        trace
+            .loop_details()
+            .contains(&detail::TOOL_CALL_FAILED.to_string()),
         "the rejected return is observed as a tool-call failure"
     );
 }

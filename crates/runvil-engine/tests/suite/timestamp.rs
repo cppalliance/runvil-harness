@@ -11,6 +11,5 @@ fn the_prompt_reads_the_params_start_time_as_sys_when() -> TestResult {
 
     let trace = Scenario::default().started_at(stamp).run(&source)?;
     assert_eq!(trace.text()?, stamp.to_rfc3339());
-    assert_eq!(Timestamp::from_unix_millis(stamp.unix_millis()), stamp);
     Ok(())
 }

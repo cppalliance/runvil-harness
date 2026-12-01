@@ -1,8 +1,6 @@
 //! Tests for the `Completion` that a client `Reply` becomes: the backend
 //! sections and the client's clock merge into one `CallMetrics`, and the
-//! request and reassembled response bodies travel as the raw exchange. Each
-//! test runs a real round on a mock gateway, because a `Reply` is built only
-//! by the client.
+//! request and reassembled response bodies travel as the raw exchange.
 
 use gateway_client::{GatewayChat, GatewayEndpoint, Options, SecretString, StreamDelta};
 use runvil::metrics::{LlamaTimings, VllmMetrics};
@@ -10,14 +8,14 @@ use runvil::model::Message;
 use serde_json::json;
 
 use super::*;
-use crate::test_support::{content_chunk, serve, sse_app, sse_body};
+use crate::test_support::{
+    TEST_KEY, assert_bounded_clean_diagnostic, content_chunk, serve, sse_app, sse_body,
+};
 
-/// A keyed client pointed at a mock gateway that answers every completion
-/// with the given SSE body.
 async fn sse_client(body: String) -> GatewayChat {
     GatewayChat::new(
         GatewayEndpoint::new(&serve(sse_app(body)).await).expect("valid test endpoint"),
-        SecretString::new("tok").expect("non-empty test key"),
+        SecretString::new(TEST_KEY).expect("non-empty test key"),
     )
 }
 
@@ -25,8 +23,6 @@ fn openai_options() -> Options {
     Options::new("m")
 }
 
-/// Runs one round on a mock gateway that streams `payloads`, and converts the
-/// reply the client returns.
 async fn round_of(payloads: &[Value]) -> Completion {
     let reply = sse_client(sse_body(payloads))
         .await
@@ -49,8 +45,6 @@ fn text_and_stop() -> [Value; 2] {
     ]
 }
 
-/// The client timing a round measured. Its figures come from a real clock, so a test reads
-/// them back and checks the rest of the metrics around them.
 fn measured_client_timing(completion: &Completion) -> ClientTiming {
     completion
         .metrics()
@@ -60,19 +54,14 @@ fn measured_client_timing(completion: &Completion) -> ClientTiming {
 
 #[tokio::test]
 async fn streamed_text_usage_timings_and_client_timing_accumulate() {
-    // The llama.cpp streamed shape: content fragments, a finish chunk, and
-    // the include_usage summary chunk holding usage plus timings. The
-    // accumulated completion must match the buffered equivalent while the
-    // deltas reach the callback in order, and the client's own clock must
-    // populate ClientTiming.
     let client = sse_client(sse_body(&[
         content_chunk("Hel"),
         content_chunk("lo!"),
-        serde_json::json!({
+        json!({
             "model": "qwen3-30b",
             "choices": [{ "index": 0, "delta": {}, "finish_reason": "stop" }]
         }),
-        serde_json::json!({
+        json!({
             "model": "qwen3-30b",
             "choices": [],
             "usage": { "completion_tokens": 3, "prompt_tokens": 7, "total_tokens": 10 },
@@ -91,60 +80,35 @@ async fn streamed_text_usage_timings_and_client_timing_accumulate() {
         .await
         .expect("a streamed text turn completes");
     let completion = into_engine_reply(&reply).expect("the reply converts");
-    match completion.result() {
-        CompletionResult::Text(text) => assert_eq!(text, "Hello!"),
-        other => panic!("expected text, got {other:?}"),
-    }
+    assert_eq!(
+        completion.result(),
+        &CompletionResult::Text("Hello!".to_owned())
+    );
     assert_eq!(
         *seen.lock().expect("delta log"),
         vec![
             StreamDelta::Text("Hel".to_owned()),
             StreamDelta::Text("lo!".to_owned()),
-        ],
-        "each content fragment reaches the callback live, in order"
+        ]
     );
     assert_eq!(completion.finish_reason(), Some("stop"));
-    assert_eq!(
-        completion.model(),
-        "m",
-        "the label is the requested model, not the body's `qwen3-30b`"
-    );
+    assert_eq!(completion.model(), "m");
     let metrics = completion.metrics().expect("the round reported metrics");
-    let usage = metrics.usage.as_ref().expect("usage from the final chunk");
-    assert_eq!(usage.total_tokens, 10);
-    let timings = metrics
-        .llama
-        .as_ref()
-        .expect("timings from the final chunk");
-    assert_eq!(timings.predicted_n, 3);
-    assert_eq!(metrics.vllm, None, "llama.cpp reports no vLLM section");
-    let timing = metrics
-        .client
-        .as_ref()
-        .expect("the streaming transport measures its own clock");
-    assert!(
-        timing.ttft_ms.is_some_and(|ttft| ttft >= 0.0),
-        "TTFT is measured once the first delta arrives: {timing:?}"
-    );
-    assert!(
-        timing.mean_itl_ms.is_some_and(|itl| itl >= 0.0),
-        "mean ITL is measured with two delta chunks: {timing:?}"
-    );
+    assert_eq!(metrics.usage.as_ref().expect("usage").total_tokens, 10);
+    assert_eq!(metrics.llama.as_ref().expect("timings").predicted_n, 3);
+    assert_eq!(metrics.vllm, None);
+    let timing = metrics.client.as_ref().expect("client clock");
+    assert!(timing.ttft_ms.is_some_and(|ttft| ttft >= 0.0));
+    assert!(timing.mean_itl_ms.is_some_and(|itl| itl >= 0.0));
     assert!(timing.e2e_ms >= 0.0);
-    let raw = completion
-        .raw()
-        .expect("the HTTP path attaches the raw exchange for debug capture");
+    let raw = completion.raw().expect("raw exchange");
     assert_eq!(raw.request()["messages"][0]["content"], "hi");
     assert_eq!(raw.request()["stream"], true);
-    assert_eq!(
-        raw.response()["choices"][0]["message"]["content"],
-        "Hello!",
-        "the response is the reassembled buffered body"
-    );
+    assert_eq!(raw.response()["choices"][0]["message"]["content"], "Hello!");
 }
 
 #[tokio::test]
-async fn finish_merges_every_reported_section_and_the_client_clock_into_one_call_metrics() {
+async fn finish_merges_every_reported_section_and_handles_missing_or_degraded_sections() {
     let [text, stop] = text_and_stop();
     let summary = json!({
         "model": "qwen3-30b",
@@ -179,57 +143,59 @@ async fn finish_merges_every_reported_section_and_the_client_clock_into_one_call
                 .with_client(Some(measured_client_timing(&completion)))
         )
     );
-}
 
-#[tokio::test]
-async fn a_stream_with_no_usage_chunk_yields_no_usage() {
-    let completion = round_of(&text_and_stop()).await;
-    let metrics = completion
-        .metrics()
-        .expect("the client clock alone still makes metrics");
-    assert_eq!(metrics.usage, None);
-    assert_eq!(metrics.llama, None);
-    assert_eq!(metrics.vllm, None);
-    assert_eq!(metrics.client, Some(measured_client_timing(&completion)));
-}
+    // No usage chunk yields only client timing
+    let bare = round_of(&text_and_stop()).await;
+    let bare_metrics = bare.metrics().expect("client clock");
+    assert!(
+        bare_metrics.usage.is_none() && bare_metrics.llama.is_none() && bare_metrics.vllm.is_none()
+    );
+    assert_eq!(bare_metrics.client, Some(measured_client_timing(&bare)));
 
-#[tokio::test]
-async fn a_malformed_usage_section_degrades_and_leaves_the_other_sections() {
+    // Malformed usage degrades while preserving timings
     let [text, stop] = text_and_stop();
-    let summary = json!({
-        "choices": [],
-        "usage": "broken",
-        "timings": {
-            "prompt_n": 7, "prompt_ms": 12.5, "prompt_per_second": 560.0,
-            "predicted_n": 3, "predicted_ms": 30.5, "predicted_per_second": 98.5
-        }
-    });
-    let completion = round_of(&[text, stop, summary]).await;
-    let metrics = completion.metrics().expect("the timings were measured");
-    assert_eq!(metrics.usage, None, "a malformed usage degrades");
-    assert!(metrics.llama.is_some(), "its sibling section survives");
-    assert_eq!(completion.metadata_diagnostics().len(), 1);
+    let partial = round_of(&[
+        text,
+        stop,
+        json!({
+            "choices": [],
+            "usage": "broken",
+            "timings": {
+                "prompt_n": 7, "prompt_ms": 12.5, "prompt_per_second": 560.0,
+                "predicted_n": 3, "predicted_ms": 30.5, "predicted_per_second": 98.5
+            }
+        }),
+    ])
+    .await;
+    let pm = partial.metrics().expect("timings measured");
+    assert!(pm.usage.is_none() && pm.llama.is_some());
+    assert_eq!(partial.metadata_diagnostics().len(), 1);
+
+    // Simultaneous 4-way metadata degradation (missing model + broken usage + broken timings + broken metrics)
+    let quad = round_of(&[
+        json!({ "choices": [{ "index": 0, "delta": { "content": "Hello!" }, "finish_reason": null }] }),
+        json!({
+            "choices": [{ "index": 0, "delta": {}, "finish_reason": "stop" }],
+            "usage": "bad-usage",
+            "timings": "bad-timings",
+            "metrics": "bad-metrics"
+        }),
+    ])
+    .await;
+    assert_eq!(quad.result(), &CompletionResult::Text("Hello!".to_owned()));
+    assert_eq!(quad.metadata_diagnostics().len(), 4);
+    assert!(quad.metadata_diagnostics()[0].contains("model"));
+    assert!(quad.metadata_diagnostics()[1].contains("usage"));
+    assert!(quad.metadata_diagnostics()[2].contains("timings"));
+    assert!(quad.metadata_diagnostics()[3].contains("metrics"));
 }
 
 #[tokio::test]
 async fn huge_and_control_char_usage_diagnostics_are_bounded_and_escaped() {
     for payload in ["x".repeat(100_000), "\u{0007}".repeat(10_000)] {
         let [text, stop] = text_and_stop();
-        let summary = json!({
-            "choices": [],
-            "usage": payload,
-        });
-        let completion = round_of(&[text, stop, summary]).await;
+        let completion = round_of(&[text, stop, json!({ "choices": [], "usage": payload })]).await;
         assert_eq!(completion.metadata_diagnostics().len(), 1);
-        let line = &completion.metadata_diagnostics()[0];
-        assert!(
-            line.chars().count() <= 2000,
-            "usage diagnostic too long: {} chars",
-            line.chars().count()
-        );
-        assert!(
-            !line.chars().any(char::is_control),
-            "usage diagnostic contains control chars: {line:?}"
-        );
+        assert_bounded_clean_diagnostic(&completion.metadata_diagnostics()[0]);
     }
 }

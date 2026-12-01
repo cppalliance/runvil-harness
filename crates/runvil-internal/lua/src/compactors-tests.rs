@@ -71,34 +71,33 @@ fn raised_reason(error: &mlua::Error) -> &str {
 }
 
 #[test]
-fn fail_raises_typed_exhaustion_for_a_provider_overflow() {
-    let error = fail_invoked(OverflowReason::Provider);
-    assert_eq!(
-        error,
-        make_context_exhausted_error("provider"),
-        "the default policy must raise typed context exhaustion"
-    );
-}
-
-#[test]
-fn fail_invocation_raises_typed_exhaustion_holding_the_reason() {
+fn fail_policy_and_exhaustion_detail_format_reasons() {
     for reason in [OverflowReason::Precheck, OverflowReason::Provider] {
+        let error = fail_invoked(reason);
+        assert_eq!(error, make_context_exhausted_error(reason.tag()));
+        assert_eq!(error.code, ErrorCode::ContextExhausted);
         assert_eq!(
-            fail_invoked(reason),
-            make_context_exhausted_error(reason.tag()),
-            "the exhaustion must hold the invoking reason's tag"
+            error.facts.get(&ErrorFact::Reason),
+            Some(&Value::from(reason.tag()))
         );
+        assert_eq!(exhaustion_detail(reason.tag()), reason.to_string());
     }
-    let precheck = fail_invoked(OverflowReason::Precheck).to_string();
-    let provider = fail_invoked(OverflowReason::Provider).to_string();
-    assert_ne!(
-        precheck, provider,
-        "the two reasons must render distinct diagnostics"
-    );
-    assert!(
-        precheck.starts_with("context exhausted: "),
-        "the exhaustion names itself first: {precheck}"
-    );
+    assert_eq!(exhaustion_detail("manual"), "manual");
+    assert_eq!(exhaustion_detail("provider "), "provider ");
+    for (reason, expected) in [
+        (
+            "precheck",
+            "context exhausted: the request precheck overflowed the model's context window",
+        ),
+        (
+            "provider",
+            "context exhausted: the provider rejected the request as exceeding the model's context window",
+        ),
+        ("manual", "context exhausted: manual"),
+        ("Precheck", "context exhausted: Precheck"),
+    ] {
+        assert_eq!(make_context_exhausted_error(reason).message, expected);
+    }
 }
 
 #[test]
@@ -109,52 +108,7 @@ fn compactors_fail_raises_typed_exhaustion_with_any_reason_from_lua() {
             .load(format!("compactors.fail('{reason}')"))
             .exec()
             .expect_err("compactors.fail always raises");
-        assert_eq!(
-            raised_reason(&error),
-            reason,
-            "the Lua raise must hold the typed exhaustion with the reason as given"
-        );
-    }
-}
-
-#[test]
-fn the_exhaustion_message_details_an_overflow_tag_and_otherwise_gives_the_reason() {
-    let message = |reason: &str| make_context_exhausted_error(reason).message;
-    assert_eq!(
-        message("precheck"),
-        "context exhausted: the request precheck overflowed the model's context window"
-    );
-    assert_eq!(
-        message("provider"),
-        "context exhausted: the provider rejected the request as exceeding the model's context window"
-    );
-    assert_eq!(message("manual"), "context exhausted: manual");
-    assert_eq!(
-        message("Precheck"),
-        "context exhausted: Precheck",
-        "only the exact tag reads as an overflow"
-    );
-}
-
-#[test]
-fn exhaustion_detail_is_an_overflow_tags_display_and_any_other_reason_itself() {
-    for reason in [OverflowReason::Precheck, OverflowReason::Provider] {
-        assert_eq!(exhaustion_detail(reason.tag()), reason.to_string());
-    }
-    assert_eq!(exhaustion_detail("manual"), "manual");
-    assert_eq!(exhaustion_detail("provider "), "provider ");
-}
-
-#[test]
-fn the_fail_policy_invokes_as_typed_exhaustion_for_either_reason() {
-    for reason in [OverflowReason::Precheck, OverflowReason::Provider] {
-        let error = fail_invoked(reason);
-        assert_eq!(error.code, ErrorCode::ContextExhausted);
-        assert_eq!(
-            error.facts.get(&ErrorFact::Reason),
-            Some(&Value::from(reason.tag())),
-            "the policy holds the invoking reason"
-        );
+        assert_eq!(raised_reason(&error), reason);
     }
 }
 
@@ -264,35 +218,31 @@ fn the_default_reserve_moves_the_boundary_by_an_eighth_of_the_window() {
 }
 
 #[test]
-fn the_reserve_is_the_bindings_max_tokens_when_it_is_set() {
-    assert_eq!(reserve(4096, Some(300)), 300);
-    assert_eq!(reserve(4096, Some(2048)), 2048);
-    assert_eq!(reserve(131_072, Some(20_000)), 20_000);
-}
-
-#[test]
-fn the_default_reserve_is_an_eighth_of_the_window_capped_at_8192() {
-    assert_eq!(reserve(4096, None), 512);
-    assert_eq!(reserve(8192, None), 1024);
-    assert_eq!(reserve(65_535, None), 8191);
-    assert_eq!(reserve(65_536, None), 8192);
-    assert_eq!(reserve(131_072, None), 8192);
-    assert_eq!(reserve(1_000_000, None), 8192);
-    assert_eq!(reserve(7, None), 0);
-}
-
-#[test]
-fn the_reserve_never_exceeds_half_the_window() {
-    assert_eq!(reserve(100, Some(50)), 50);
-    assert_eq!(reserve(100, Some(51)), 50);
-    assert_eq!(reserve(100, Some(100)), 50);
-    assert_eq!(reserve(100, Some(1_000_000)), 50);
-    assert_eq!(reserve(101, Some(101)), 50);
-    assert_eq!(reserve(1, Some(5)), 0);
-}
-
-#[test]
-fn a_max_tokens_at_or_above_the_window_still_admits_an_empty_request() {
+fn output_reserve_defaults_to_an_eighth_capped_at_8192_and_clamps_to_half_window() {
+    for (context, max_tokens, expected) in [
+        (4096, Some(300), 300),
+        (4096, Some(2048), 2048),
+        (131_072, Some(20_000), 20_000),
+        (4096, None, 512),
+        (8192, None, 1024),
+        (65_535, None, 8191),
+        (65_536, None, 8192),
+        (131_072, None, 8192),
+        (1_000_000, None, 8192),
+        (7, None, 0),
+        (100, Some(50), 50),
+        (100, Some(51), 50),
+        (100, Some(100), 50),
+        (100, Some(1_000_000), 50),
+        (101, Some(101), 50),
+        (1, Some(5), 0),
+    ] {
+        assert_eq!(
+            reserve(context, max_tokens),
+            expected,
+            "{context} {max_tokens:?}"
+        );
+    }
     for max_tokens in [100, 101, 5000] {
         precheck(&[], window(100), reserve(100, Some(max_tokens)), None)
             .expect("the half-window cap leaves an empty request room");

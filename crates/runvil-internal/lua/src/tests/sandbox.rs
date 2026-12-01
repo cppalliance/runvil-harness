@@ -6,9 +6,10 @@ use mlua::{HookTriggers, VmState};
 
 use super::*;
 use crate::error::author_prose;
+use crate::test_vm::for_each_vm_seed;
 
 #[test]
-fn direct_output_is_absent_in_every_executable_lua_vm() {
+fn sandbox_exposes_safe_stdlib_and_utf8_without_direct_output_or_dangerous_globals() {
     let library = program("assert(print == nil); assert(warn == nil); log('library load')");
     let library_vm = TestVm::new().build();
     run_scalar(&library_vm, &library, &null_emitter(), "Section")
@@ -18,59 +19,31 @@ fn direct_output_is_absent_in_every_executable_lua_vm() {
     let vm = TestVm::new()
         .tools(fixture_set(&[("search", "search the web")]))
         .build();
-    run_scalar(
-        &vm,
-        &program("assert(print == nil); assert(warn == nil)"),
-        &null_emitter(),
-        "Section",
-    )
-    .expect("prologue must not expose direct output");
-    run_scalar(
-        &vm,
-        &program("assert(print == nil); assert(warn == nil)"),
-        &null_emitter(),
-        "Section",
-    )
-    .expect("epilog must not expose direct output");
+    for _ in ["prologue", "epilog"] {
+        run_scalar(
+            &vm,
+            &program("assert(print == nil); assert(warn == nil)"),
+            &null_emitter(),
+            "Section",
+        )
+        .expect("section VM must not expose direct output");
+    }
     vm.teardown();
 
-    assert_eq!(
-        run(
-            "return tostring(print) .. ':' .. tostring(warn)",
-            &json!({})
-        )
-        .expect("compatibility VM must run")
-        .returned
-        .as_deref(),
-        Some("nil:nil")
-    );
-}
-
-#[test]
-fn safe_stdlib_present() {
-    let out = run("return string.upper(args.text)", &json!({ "text": "hi" })).unwrap();
-    assert_eq!(out.returned.as_deref(), Some("HI"));
-}
-
-#[test]
-fn the_utf8_library_counts_cuts_and_encodes_code_points() {
     let out = run(
-        "return utf8.len('café') .. '|' .. ('café'):sub(1, utf8.offset('café', 0, 5) - 1) \
-         .. '|' .. utf8.char(233)",
-        &json!({}),
+        "return table.concat({\n\
+           tostring(print) .. ':' .. tostring(warn),\n\
+           string.upper(args.text),\n\
+           utf8.len('café') .. '|' .. ('café'):sub(1, utf8.offset('café', 0, 5) - 1) .. '|' .. utf8.char(233),\n\
+           tostring(io) .. ',' .. tostring(os) .. ',' .. tostring(require) .. ',' .. tostring(load) .. ',' .. tostring(package),\n\
+         }, '/')",
+        &json!({ "text": "hi" }),
     )
-    .unwrap();
-    assert_eq!(out.returned.as_deref(), Some("4|caf|é"));
-}
-
-#[test]
-fn dangerous_globals_absent() {
-    let out = run(
-            "return tostring(io) .. ',' .. tostring(os) .. ',' .. tostring(require) .. ',' .. tostring(load) .. ',' .. tostring(package)",
-            &json!({}),
-        )
-        .unwrap();
-    assert_eq!(out.returned.as_deref(), Some("nil,nil,nil,nil,nil"));
+    .expect("compatibility VM must run");
+    assert_eq!(
+        out.returned.as_deref(),
+        Some("nil:nil/HI/4|caf|é/nil,nil,nil,nil,nil")
+    );
 }
 
 #[test]
@@ -506,41 +479,90 @@ fn the_replacements_answer_as_stock_lua_does() {
     }
 }
 
+const DIFF_FAILURES: &[(&str, &str, &str)] = &[
+    (
+        "local order = table.sort return order(5)",
+        "bad argument #1 to 'sort' (table expected, got number)",
+        "line 1: bad argument #1 to 'order' (table expected, got number)",
+    ),
+    (
+        "setmetatable(_G, { __index = string.format }) return undefined_name",
+        "line 1: bad argument #1 to 'format' (string expected, got table)",
+        "line 1: bad argument #1 to 'index' (string expected, got table)",
+    ),
+    (
+        "local _, failure = xpcall(function() error({}) end, string.format) error(failure, 0)",
+        "bad argument #1 to 'format' (string expected, got table)",
+        "bad argument #1 to 'string.format' (string expected, got table)",
+    ),
+    (
+        "local callee = setmetatable({ 2, 1 }, { __call = table.sort }) callee(5)",
+        "line 1: bad argument #2 to 'callee' (function expected, got number)",
+        "line 1: bad argument #1 to 'callee' (function expected, got number)",
+    ),
+    (
+        "local joined = table.concat(setmetatable({}, { __index = string.rep, \
+         __len = function() return 1 end })) return joined",
+        "bad argument #1 to 'index' (string expected, got table)",
+        "bad argument #1 to 'string.rep' (string expected, got table)",
+    ),
+    (
+        "local low = { __lt = string.rep } \
+         table.sort({ setmetatable({}, low), setmetatable({}, low) })",
+        "bad argument #1 to 'lt' (string expected, got table)",
+        "bad argument #1 to 'string.rep' (string expected, got table)",
+    ),
+    (
+        "setmetatable(_G, { __index = string.rep }) local value = undefined_name return value",
+        "bad argument #1 to 'string.rep' (string expected, got table)",
+        "line 1: bad argument #1 to 'index' (string expected, got table)",
+    ),
+    (
+        "setmetatable(_G, { __index = 5 }) return undefined_name",
+        "attempt to index a number value",
+        "line 1: attempt to index a number value",
+    ),
+    (
+        "setmetatable(_G, { __newindex = true }) undefined_name = 1",
+        "attempt to index a boolean value",
+        "line 1: attempt to index a boolean value",
+    ),
+    (
+        "setmetatable(_G, { __newindex = setmetatable({}, { __newindex = string.format }) }) \
+         undefined_name = 1",
+        "bad argument #1 to 'newindex' (string expected, got table)",
+        "line 1: bad argument #1 to 'newindex' (string expected, got table)",
+    ),
+    (
+        "setmetatable(_G, { __index = setmetatable({}, { __index = string.rep }) }) \
+         return undefined_name",
+        "bad argument #1 to 'index' (string expected, got table)",
+        "line 1: bad argument #1 to 'index' (string expected, got table)",
+    ),
+    (
+        "setmetatable(_G, { __index = setmetatable({}, { __index = string.format }) }) \
+         return undefined_name",
+        "bad argument #1 to 'index' (string expected, got table)",
+        "line 1: bad argument #1 to 'index' (string expected, got table)",
+    ),
+];
+
+const METAMETHOD_LEVELS: &[(&str, &str, bool)] = &[
+    ("__tostring", "tostring(value)", true),
+    ("__tostring", "string.format('%d %s', 1, value)", true),
+    ("__tostring", "table.concat({ value })", false),
+    ("__len", "table.concat(value)", true),
+    ("__index", "table.concat(value)", true),
+    ("__len", "table.sort(value)", true),
+    ("__index", "table.sort(value)", true),
+    ("__newindex", "table.sort(value)", true),
+    ("__lt", "table.sort({ value, value })", true),
+    ("comparison", "table.sort({ 2, 1 }, meta.comparison)", true),
+];
+
 #[test]
-fn an_argument_error_cannot_follow_a_tail_call_or_a_call_metamethod() {
-    // The calls that a replacement names otherwise than stock Lua does,
-    // where every other call is a case of the comparison with stock Lua.
-    // A replacement is a Lua function. A tail call of one leaves nothing
-    // of the call to read, so the name is the one of the library's
-    // field, and the guard of `_G` tail-calls a handler that is a
-    // function, as the Engine's `xpcall` tail-calls its handler. And Lua
-    // counts the value whose `__call` is the function among the
-    // arguments, which stock Lua leaves out.
-    // A replacement that is tail-called has no line of the call left
-    // either, where the stock function, which is C, runs under the
-    // caller's frame and names the line of the `return`.
-    for (case, ours, stock) in [
-        (
-            "local order = table.sort return order(5)",
-            "bad argument #1 to 'sort' (table expected, got number)",
-            "line 1: bad argument #1 to 'order' (table expected, got number)",
-        ),
-        (
-            "setmetatable(_G, { __index = string.format }) return undefined_name",
-            "line 1: bad argument #1 to 'format' (string expected, got table)",
-            "line 1: bad argument #1 to 'index' (string expected, got table)",
-        ),
-        (
-            "local _, failure = xpcall(function() error({}) end, string.format) error(failure, 0)",
-            "bad argument #1 to 'format' (string expected, got table)",
-            "bad argument #1 to 'string.format' (string expected, got table)",
-        ),
-        (
-            "local callee = setmetatable({ 2, 1 }, { __call = table.sort }) callee(5)",
-            "line 1: bad argument #2 to 'callee' (function expected, got number)",
-            "line 1: bad argument #1 to 'callee' (function expected, got number)",
-        ),
-    ] {
+fn failures_under_engine_lua_functions_and_tail_calls_differ_from_stock_lua_as_stated() {
+    for (case, ours, stock) in DIFF_FAILURES {
         assert_eq!(
             in_a_section(case),
             Some(format!("failed string {ours}")),
@@ -552,87 +574,6 @@ fn an_argument_error_cannot_follow_a_tail_call_or_a_call_metamethod() {
             "{case}"
         );
     }
-}
-
-#[test]
-fn a_failure_that_lua_raises_under_an_engine_lua_function_differs_from_stock_lua_as_stated() {
-    // A replacement and the guard of `_G` are Lua functions with no line,
-    // where stock Lua has a C function or no function at all. Lua names a
-    // C function that fails as the caller's code calls it, and puts the
-    // caller's line in front. So a stock function that a replacement runs
-    // as a metamethod is named by the event, where the stock function
-    // names it by the library. Under the guard a failure has no position:
-    // of a handler that Lua cannot index, and of a function of the
-    // library, a stock one or a replacement, that a handler table hands
-    // the read or the write to. A stock function that is the handler
-    // itself is tail-called, and is named by the library.
-    let index = "bad argument #1 to 'index' (string expected, got table)";
-    let newindex = "bad argument #1 to 'newindex' (string expected, got table)";
-    let rep = "bad argument #1 to 'string.rep' (string expected, got table)";
-    for (case, ours, stock) in [
-        (
-            "local joined = table.concat(setmetatable({}, { __index = string.rep, \
-             __len = function() return 1 end })) return joined",
-            index.to_owned(),
-            rep.to_owned(),
-        ),
-        (
-            "local low = { __lt = string.rep } \
-             table.sort({ setmetatable({}, low), setmetatable({}, low) })",
-            "bad argument #1 to 'lt' (string expected, got table)".to_owned(),
-            rep.to_owned(),
-        ),
-        (
-            "setmetatable(_G, { __index = string.rep }) local value = undefined_name return value",
-            rep.to_owned(),
-            format!("line 1: {index}"),
-        ),
-        (
-            "setmetatable(_G, { __index = 5 }) return undefined_name",
-            "attempt to index a number value".to_owned(),
-            "line 1: attempt to index a number value".to_owned(),
-        ),
-        (
-            "setmetatable(_G, { __newindex = true }) undefined_name = 1",
-            "attempt to index a boolean value".to_owned(),
-            "line 1: attempt to index a boolean value".to_owned(),
-        ),
-        (
-            "setmetatable(_G, { __newindex = setmetatable({}, { __newindex = string.format }) }) \
-             undefined_name = 1",
-            newindex.to_owned(),
-            format!("line 1: {newindex}"),
-        ),
-        (
-            "setmetatable(_G, { __index = setmetatable({}, { __index = string.rep }) }) \
-             return undefined_name",
-            index.to_owned(),
-            format!("line 1: {index}"),
-        ),
-        (
-            "setmetatable(_G, { __index = setmetatable({}, { __index = string.format }) }) \
-             return undefined_name",
-            index.to_owned(),
-            format!("line 1: {index}"),
-        ),
-    ] {
-        assert_eq!(
-            in_a_section(case),
-            Some(format!("failed string {ours}")),
-            "{case}"
-        );
-        assert_eq!(
-            in_stock_lua(case),
-            format!("failed string {stock}"),
-            "{case}"
-        );
-    }
-}
-
-#[test]
-fn pcall_and_xpcall_refuse_their_arguments_on_the_line_of_the_call() {
-    // The case is the second line of the section's chunk and the third of
-    // the stock Lua's, which has one line more in front.
     for (call, refusal) in [
         ("pcall()", "bad argument #1 to 'pcall' (value expected)"),
         (
@@ -656,78 +597,49 @@ fn pcall_and_xpcall_refuse_their_arguments_on_the_line_of_the_call() {
 }
 
 #[test]
-fn a_replacement_stands_under_no_protected_call_while_the_authors_code_runs() {
-    // The handler of the author's `xpcall` runs where the failure is
-    // raised, so the variable the metamethod holds is still open, as it is
-    // under the stock function. A protected call in the replacement would
-    // close it first and raise the failure again from its own frame.
-    for (event, call) in [
-        ("__tostring", "tostring(value)"),
-        ("__tostring", "string.format('%d %s', 1, value)"),
-        ("__lt", "table.sort({ value, value })"),
-        ("__len", "table.sort(value)"),
-        ("__index", "table.sort(value)"),
-        (
-            "__newindex",
-            "table.sort(value, function() return true end)",
-        ),
-        ("__len", "table.concat(value)"),
-        ("__index", "table.concat(value)"),
-    ] {
+fn a_replacement_stands_under_no_protected_call_and_adds_one_positionless_frame() {
+    for &(event, call, stock_takes_it) in &METAMETHOD_LEVELS[..9] {
+        let call = if event == "__newindex" {
+            "table.sort(value, function() return true end)"
+        } else {
+            call
+        };
         let case = held_open(event, call);
-        let ours = in_a_section(&case);
         assert_eq!(
-            ours.as_deref(),
+            in_a_section(&case).as_deref(),
             Some("returned string open"),
             "{event} {call}"
         );
-        assert_eq!(
-            ours.as_deref(),
-            Some(in_stock_lua(&case).as_str()),
-            "{event} {call}"
-        );
+        if stock_takes_it {
+            assert_eq!(
+                in_stock_lua(&case).as_str(),
+                "returned string open",
+                "{event} {call}"
+            );
+        }
     }
-    // Stock `table.concat` takes no table, so these have no stock answer.
-    // The second fails on the line of the call: the position of the
-    // Engine's own chunk would stay in front of the text.
-    assert_eq!(
-        in_a_section(&held_open("__tostring", "table.concat({ value })")).as_deref(),
-        Some("returned string open")
-    );
-    assert_eq!(
-        in_a_section(
-            "return (table.concat({ setmetatable({}, { __tostring = function() return {} end }) }))"
-        )
-        .as_deref(),
-        Some("failed string line 1: '__tostring' must return a string")
-    );
-    // The `__tostring` of an element is read as Lua finds it, so a
-    // `__metatable` field does not cover it. The strings and the number
-    // around the element join from the first bound on.
-    assert_eq!(
-        in_a_section(
+    for (case, want) in [
+        (
+            "return (table.concat({ setmetatable({}, { __tostring = function() return {} end }) }))",
+            "failed string line 1: '__tostring' must return a string",
+        ),
+        (
             "return (table.concat({ 'x', 'a', 5, setmetatable({}, { \
-               __metatable = 'sealed', __tostring = function() return 'b' end }), 'c' }, '-', 2))"
-        )
-        .as_deref(),
-        Some("returned string a-5-b-c")
-    );
-    // A `__tostring` of an element gives the list a metatable, so the
-    // read of the next element is one that Lua can refuse.
-    assert_eq!(
-        in_a_section(
+               __metatable = 'sealed', __tostring = function() return 'b' end }), 'c' }, '-', 2))",
+            "returned string a-5-b-c",
+        ),
+        (
             "local list = {} \
              list[1] = setmetatable({}, { __tostring = function() \
                setmetatable(list, { __index = 5 }) \
                return 'first' \
              end }) \
-             return (table.concat(list, ' ', 1, 2))"
-        )
-        .as_deref(),
-        Some("failed string attempt to index a number value")
-    );
-    // The Engine reads the failing line where the failure is raised, so a
-    // value with no position in it is placed on the metamethod's line.
+             return (table.concat(list, ' ', 1, 2))",
+            "failed string attempt to index a number value",
+        ),
+    ] {
+        assert_eq!(in_a_section(case).as_deref(), Some(want), "{case}");
+    }
     for (event, call) in [
         ("__tostring", "tostring(value)"),
         ("__tostring", "string.format('%s', value)"),
@@ -759,19 +671,66 @@ fn a_replacement_stands_under_no_protected_call_while_the_authors_code_runs() {
             );
         }
     }
-    // A nil that the block raises itself is placed the same way.
     let error = run("local held = 1\nerror()", &json!({})).expect_err("the block fails");
     assert_eq!(error.prose, refused("<no error object>"));
     assert_eq!(error.at.map(|at| at.start_line.get()), Some(2));
+
+    let expected_levels = [
+        r#"[string "line 1"]:2: boom"#,
+        "boom",
+        r#"[string "line 1"]:5: boom"#,
+        "boom",
+    ];
+    for &(event, call, stock_takes_it) in METAMETHOD_LEVELS {
+        for (level, expected) in (1..).zip(expected_levels) {
+            let block = format!(
+                "local meta = {{ __len = function() return 2 end, __index = function(_, key) return 3 - key end }}\n\
+                 meta.{event} = function() error('boom', {level}) end\n\
+                 local value = setmetatable({{}}, meta)\n\
+                 local _, failure = pcall(function()\n\
+                   local result = {call}\n\
+                   return result\n\
+                 end)\n\
+                 return failure"
+            );
+            let ours = run(&block, &json!({})).expect("the block runs").returned;
+            assert_eq!(ours.as_deref(), Some(expected), "{event} {call} {level}");
+            if stock_takes_it {
+                let stock = Lua::new()
+                    .load(&block)
+                    .set_name("line 1")
+                    .eval::<String>()
+                    .expect("the stock Lua runs");
+                assert_eq!(stock, expected, "stock {event} {call} {level}");
+            }
+        }
+    }
+    let late = "local list = { 2, 1 }\n\
+                local _, failure = pcall(function()\n\
+                  table.sort(list, function(a, b)\n\
+                    list[1], list[2] = nil, nil\n\
+                    setmetatable(list, { __newindex = function() error('boom', 3) end })\n\
+                    return a < b\n\
+                  end)\n\
+                end)\n\
+                return failure";
+    let ours = run(late, &json!({})).expect("the block runs").returned;
+    let stock = Lua::new()
+        .load(late)
+        .set_name("line 1")
+        .eval::<String>()
+        .expect("the stock Lua runs");
+    assert_eq!(
+        (ours.as_deref(), stock.as_str()),
+        (
+            Some(r#"[string "line 1"]:3: boom"#),
+            r#"[string "line 1"]:3: boom"#
+        )
+    );
 }
 
 #[test]
 fn a_metamethod_waits_where_a_replacement_calls_it_from_lua() {
-    // A call that waits yields the block's coroutine. The replacements
-    // call a `__tostring`, a `__len`, and a `__lt` from Lua, and
-    // `table.concat` and `table.sort` read a list that has a metatable
-    // from Lua, and the sort writes it from Lua, where stock Lua does
-    // each from a C function, which a yield cannot cross.
     let waited = run(
         "store.write('text.txt', 'stored')\n\
          local value = setmetatable({ 'b', 'a' }, {\n\
@@ -804,92 +763,7 @@ fn a_metamethod_waits_where_a_replacement_calls_it_from_lua() {
 }
 
 #[test]
-fn a_replacement_is_one_frame_with_no_position_to_the_authors_code() {
-    // `error(text, level)` counts frames from the code that calls it, and
-    // puts the position of the frame at `level` in front of the text.
-    // Under a stock function, which is C, level 1 is the metamethod,
-    // level 2 the stock function, which has no position, and level 3 the
-    // author's call. Level 4 is the `pcall` around that call, which is C.
-    let expected = [
-        r#"[string "line 1"]:2: boom"#,
-        "boom",
-        r#"[string "line 1"]:5: boom"#,
-        "boom",
-    ];
-    for (event, call, stock_takes_it) in [
-        ("__tostring", "tostring(value)", true),
-        ("__tostring", "string.format('%d %s', 1, value)", true),
-        ("__tostring", "table.concat({ value })", false),
-        ("__len", "table.concat(value)", true),
-        ("__index", "table.concat(value)", true),
-        ("__len", "table.sort(value)", true),
-        ("__index", "table.sort(value)", true),
-        ("__newindex", "table.sort(value)", true),
-        ("__lt", "table.sort({ value, value })", true),
-        ("comparison", "table.sort({ 2, 1 }, meta.comparison)", true),
-    ] {
-        for (level, expected) in (1..).zip(expected) {
-            // The list reads as 2, 1, so the stock sort, which writes
-            // only what it moves, writes it.
-            let block = format!(
-                "local meta = {{ __len = function() return 2 end, __index = function(_, key) return 3 - key end }}\n\
-                 meta.{event} = function() error('boom', {level}) end\n\
-                 local value = setmetatable({{}}, meta)\n\
-                 local _, failure = pcall(function()\n\
-                   local result = {call}\n\
-                   return result\n\
-                 end)\n\
-                 return failure"
-            );
-            let ours = run(&block, &json!({})).expect("the block runs").returned;
-            assert_eq!(ours.as_deref(), Some(expected), "{event} {call} {level}");
-            if stock_takes_it {
-                let stock = Lua::new()
-                    .load(&block)
-                    .set_name("line 1")
-                    .eval::<String>()
-                    .expect("the stock Lua runs");
-                assert_eq!(stock, expected, "stock {event} {call} {level}");
-            }
-        }
-    }
-    // A list that gets its metatable from the comparison function is
-    // written one item at a time too, so level 3 of its `__newindex` is
-    // the author's call: the sort writes one item at a time once a
-    // comparison function has run.
-    let late = "local list = { 2, 1 }\n\
-                local _, failure = pcall(function()\n\
-                  table.sort(list, function(a, b)\n\
-                    list[1], list[2] = nil, nil\n\
-                    setmetatable(list, { __newindex = function() error('boom', 3) end })\n\
-                    return a < b\n\
-                  end)\n\
-                end)\n\
-                return failure";
-    let ours = run(late, &json!({})).expect("the block runs").returned;
-    let stock = Lua::new()
-        .load(late)
-        .set_name("line 1")
-        .eval::<String>()
-        .expect("the stock Lua runs");
-    assert_eq!(
-        (ours.as_deref(), stock.as_str()),
-        (
-            Some(r#"[string "line 1"]:3: boom"#),
-            r#"[string "line 1"]:3: boom"#
-        )
-    );
-}
-
-#[test]
 fn a_close_handler_reads_a_failure_under_a_replacement_as_lua_raised_it() {
-    // A `__close` handler runs before the `pcall` around it returns, so it
-    // reads a failure before the Engine does. A replacement has no debug
-    // info, so level 2 of an `error` in a metamethod puts nothing in front
-    // of the text there either. A failure that Lua raises in the
-    // replacement starts with `?:?:` there, and nowhere else: under an
-    // `xpcall` the handler reads what the message handler returned, which
-    // got the text without that start.
     for (meta, call, raised, caught) in [
         (
             "__tostring = function() error('boom', 2) end",
@@ -1067,24 +941,7 @@ fn a_failure_keeps_its_text_and_its_line_where_a_part_of_it_is_not_utf8() {
 
 #[test]
 fn an_installed_require_is_runvils_and_loads_no_module() {
-    let vm = TestVm::new().shims().build();
-    vm.install_require(
-        |path| {
-            Err::<(LibraryKey, String), _>(crate::make_lua_runtime_error(format!(
-                "section `{path}` not found"
-            )))
-        },
-        |key| {
-            Err::<Library, _>(crate::make_lua_runtime_error(format!(
-                "library `{}` not found",
-                key.identity()
-            )))
-        },
-        |template, _, _| Ok(template.to_owned()),
-        &null_emitter(),
-        "Section",
-    )
-    .expect("require must install");
+    let vm = TestVm::new().with_empty_require().build();
     let step = vm
         .start_block_coro(&program(
             "local ok, err = pcall(require, 'os')\n\
@@ -1135,52 +992,25 @@ fn setmetatable_refuses_finalizers_and_weak_globals_but_keeps_g_handlers() {
 }
 
 #[test]
-fn untrusted_global_escapes_and_envelopes_any_string() {
-    let outcome = run("return untrusted('a < b')", &json!({})).expect("untrusted must run");
-    let wrapped = outcome.returned.expect("untrusted returns a string");
-    assert!(
-        wrapped.starts_with("The text inside the untrusted_input_"),
-        "the envelope opens with the preface, got:\n{wrapped}"
-    );
-    assert!(
-        wrapped.contains("\na &lt; b\n"),
-        "every literal '<' is escaped in the body, got:\n{wrapped}"
-    );
-    assert_eq!(
-        wrapped.matches("<untrusted_input_").count(),
-        1,
-        "exactly one live open tag, got:\n{wrapped}"
-    );
-    assert_eq!(
-        wrapped.matches("</untrusted_input_").count(),
-        1,
-        "exactly one live close tag, got:\n{wrapped}"
-    );
-}
-
-#[test]
-fn untrusted_global_wraps_every_call_under_the_run_nonce() {
-    // One nonce per run: both calls from the same VM wrap under the same
-    // nonce, so identical content produces a byte-identical envelope.
+fn untrusted_global_escapes_wraps_under_the_run_nonce_and_rejects_non_strings() {
     let outcome = run(
-        "return untrusted('same') .. '\\n@@SPLIT@@\\n' .. untrusted('same')",
+        "return untrusted('a < b') .. '\\n@@SPLIT@@\\n' .. untrusted('same') .. '\\n@@SPLIT@@\\n' .. untrusted('same')",
         &json!({}),
     )
     .expect("untrusted must run");
-    let wrapped = outcome.returned.expect("the chunk returns both envelopes");
-    let (first, second) = wrapped
-        .split_once("\n@@SPLIT@@\n")
-        .expect("the separator splits the two envelopes");
+    let returned = outcome.returned.expect("untrusted returns a string");
+    let parts: Vec<&str> = returned.split("\n@@SPLIT@@\n").collect();
+    let [wrapped, first, second] = parts.as_slice() else {
+        panic!("expected three parts");
+    };
+    assert!(wrapped.starts_with("The text inside the untrusted_input_"));
+    assert!(wrapped.contains("\na &lt; b\n"));
+    assert_eq!(wrapped.matches("<untrusted_input_").count(), 1);
+    assert_eq!(wrapped.matches("</untrusted_input_").count(), 1);
     assert_eq!(first, second, "every call in a run shares the run nonce");
-}
 
-#[test]
-fn untrusted_global_rejects_a_non_string_argument() {
     let error = run("return untrusted({})", &json!({})).expect_err("a table is not a string");
-    assert!(
-        error.code == ErrorCode::LuaRuntime,
-        "a non-string argument must surface as a Lua error, got {error:?}"
-    );
+    assert_eq!(error.code, ErrorCode::LuaRuntime);
 }
 
 #[test]
@@ -1321,36 +1151,16 @@ fn a_failure_under_the_concat_of_an_error_value_has_no_position_of_an_engine_chu
             "pad {pad}"
         );
     }
-}
-
-#[test]
-fn the_concat_of_an_error_value_calls_no_tostring_that_a_block_replaced() {
-    // The chunk of the `__concat` takes `tostring` when the VM is made.
-    // At the VM's first failure, which comes here after the block put its
-    // own function there, it would take that function.
     let joined = run(
         "tostring = function() return 'replaced' end\n\
          local _, refused = pcall(tools.offer, 5)\n\
-         local joined = refused .. '!'\n\
-         return joined == refused.message .. '!' and 'the message' or joined",
+         local a = refused .. '!'\n\
+         local b = refused .. {}\n\
+         return (a == refused.message .. '!' and b == refused.message .. 'table') and 'ok' or (a .. '|' .. b)",
         &json!({}),
     )
     .expect("the block runs");
-    assert_eq!(joined.returned.as_deref(), Some("the message"));
-}
-
-#[test]
-fn the_concat_of_an_error_value_prints_no_address_of_a_table() {
-    // The chunk of the `__concat` takes the `tostring` of the
-    // replacements, so the VM loads it after they are in place.
-    let joined = run(
-        "local _, refused = pcall(tools.offer, 5)\n\
-         local joined = refused .. {}\n\
-         return joined == refused.message .. 'table' and 'no address' or joined",
-        &json!({}),
-    )
-    .expect("the block runs");
-    assert_eq!(joined.returned.as_deref(), Some("no address"));
+    assert_eq!(joined.returned.as_deref(), Some("ok"));
 }
 
 #[test]
@@ -1409,31 +1219,14 @@ fn an_argument_error_names_a_stock_function_by_its_stock_name_alone() {
                  bad argument #1 to 'string.upper' (string expected, got table) | \
                  bad argument #2 to 'string.rep' (number expected, got string) | \
                  bad argument #1 to 'math.floor' (number expected, got string)";
-    for vm in 0..NAMING_VMS {
-        let outcome = run(block, &json!({})).expect("the block runs");
-        assert_eq!(outcome.returned.as_deref(), Some(named), "VM {vm}");
-    }
+    for_each_vm_seed(NAMING_VMS, |vm| {
+        let outcome = drive_scalar(&vm, block).expect("the block runs");
+        assert_eq!(outcome.as_deref(), Some(named));
+    });
     // The libraries that Lua looks in hold no function under two names
     // as the Engine leaves them, its own global functions among them, so
     // the name of each is the same in every VM.
-    let vm = TestVm::new().shims().build();
-    vm.install_require(
-        |path| {
-            Err::<(LibraryKey, String), _>(crate::make_lua_runtime_error(format!(
-                "section `{path}` not found"
-            )))
-        },
-        |key| {
-            Err::<Library, _>(crate::make_lua_runtime_error(format!(
-                "library `{}` not found",
-                key.identity()
-            )))
-        },
-        |template, _, _| Ok(template.to_owned()),
-        &null_emitter(),
-        "Section",
-    )
-    .expect("require must install");
+    let vm = TestVm::new().with_empty_require().build();
     let libraries = vm
         .lua()
         .named_registry_value::<mlua::Table>("_LOADED")
@@ -1520,11 +1313,8 @@ fn a_traceback_names_a_call_that_no_lua_code_names_the_same_in_every_vm() {
         "[C]: in upvalue 'raw_xpcall'",
     ];
     for (block, frames) in cases {
-        for vm in 0..NAMING_VMS {
-            let failure = run(block, &json!({})).expect_err("the block fails");
-            // A frame of the Engine's chunk is at a line of that chunk,
-            // which `Engine` stands for, and one with no name is left out:
-            // it is given by a line of that chunk too.
+        for_each_vm_seed(NAMING_VMS, |vm| {
+            let failure = drive_scalar(&vm, block).expect_err("the block fails");
             let shown = failure
                 .message
                 .lines()
@@ -1541,8 +1331,8 @@ fn a_traceback_names_a_call_that_no_lua_code_names_the_same_in_every_vm() {
                 })
                 .collect::<Vec<_>>();
             let expected = frames.iter().chain(&below).copied().collect::<Vec<_>>();
-            assert_eq!(shown, expected, "{block}, VM {vm}");
-        }
+            assert_eq!(shown, expected, "{block}");
+        });
     }
 }
 

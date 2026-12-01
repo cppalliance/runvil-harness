@@ -168,7 +168,7 @@ fn unreadable_sealed_views_become_cannot_read_placeholders() {
 #[test]
 fn option_errors_still_raise_in_debug_mode() {
     let vm = json_vm();
-    for (call, message) in [
+    vm.assert_raises(&[
         (
             "json.encode(function() end, { debug = 1 })",
             "json.encode: option debug must be a boolean, got integer",
@@ -177,7 +177,5 @@ fn option_errors_still_raise_in_debug_mode() {
             "json.encode(function() end, { debug = true, extra = 1 })",
             "json.encode: unknown option extra",
         ),
-    ] {
-        assert_eq!(caught(&vm, call), lua_error(message), "{call}");
-    }
+    ]);
 }

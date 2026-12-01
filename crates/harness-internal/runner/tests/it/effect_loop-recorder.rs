@@ -15,7 +15,6 @@ use runvil_engine::{BoxFuture, Error, ErrorCode, ErrorFact, Prompt};
 use serde_json::json;
 
 use super::{FIRST_RUN, answers, await_raised};
-use crate::prepare::RefusingAppends;
 use crate::support::{
     FailingRecorder, PendingTimer, TIMED_MAIN, TextTool, Unused, WAITS, drive_canceling,
     drive_prompt, loop_setup, prompt_of, prompt_with_child, timed_loop_setup,
@@ -75,9 +74,7 @@ async fn a_recorder_that_refuses_its_nth_call_ends_the_drive_with_a_recorder_err
 
 #[tokio::test]
 async fn a_recorder_error_under_another_code_ends_the_drive_as_a_recorder_failure() {
-    // Every append fails with the recorder's own `Io` error, so the run's
-    // first write is refused.
-    let recorder = Arc::new(RefusingAppends(MemoryRecorder::new()));
+    let recorder = Arc::new(FailingRecorder::refusing_appends());
     let error = drive_prompt(store_round_trip(), loop_setup(recorder.clone()), Unused)
         .await
         .expect_err("the refused append ends the drive");
@@ -96,7 +93,7 @@ async fn a_recorder_error_under_another_code_ends_the_drive_as_a_recorder_failur
         Some(&json!(FIRST_RUN.get()))
     );
     assert_eq!(
-        recorder.0.result(FIRST_RUN),
+        recorder.inner().result(FIRST_RUN),
         None,
         "an abandoned run is not ended at the recorder"
     );

@@ -7,7 +7,6 @@ use mlua::{LuaSerdeExt, Table};
 
 use super::*;
 use crate::data::{data_of, plain};
-use crate::test_vm::raised;
 
 /// A VM whose `var` and `args` each hold a list, an object, and an empty
 /// list.
@@ -106,17 +105,22 @@ fn a_var_list_grows_and_shrinks_by_its_length() {
 #[test]
 fn a_write_through_a_value_pairs_hands_back_crosses_the_views_guard() {
     let vm = views_vm();
-    let refusal = raised(&vm, "for _, value in pairs(args) do value.extra = 1 end");
-    assert_eq!(
-        refusal_line(&refusal),
-        Some("args is read-only: cannot set field 'extra'"),
-        "a table inside args is handed back as its read-only view"
-    );
-    let refusal = raised(&vm, "table.insert(args.items, 'd')");
-    assert_eq!(
-        refusal_line(&refusal),
-        Some("args is read-only: cannot set field 4")
-    );
+    vm.assert_raises(&[
+        (
+            "for _, value in pairs(args) do value.extra = 1 end",
+            "args is read-only: cannot set field 'extra'",
+        ),
+        (
+            "table.insert(args.items, 'd')",
+            "args is read-only: cannot set field 4",
+        ),
+        (
+            "for key, value in pairs(var) do\n\
+               if key == 'cfg' then value.f = function() end end\n\
+             end",
+            "var.cfg.f must be JSON data, got function",
+        ),
+    ]);
     let state_is_the_view: bool = vm.eval("local _, state = pairs(args)\nreturn state == args");
     assert!(state_is_the_view, "pairs hands back the view, not its data");
 
@@ -125,17 +129,6 @@ fn a_write_through_a_value_pairs_hands_back_crosses_the_views_guard() {
         encoded(&vm, "json.encode(var.cfg)"),
         r#"{"depth":2,"mode":"fast","seen":true}"#,
         "a table inside var is handed back as its guarded view"
-    );
-    let refusal = raised(
-        &vm,
-        "for key, value in pairs(var) do\n\
-           if key == 'cfg' then value.f = function() end end\n\
-         end",
-    );
-    assert_eq!(
-        refusal_line(&refusal),
-        Some("var.cfg.f must be JSON data, got function"),
-        "the guard checks the write"
     );
 }
 

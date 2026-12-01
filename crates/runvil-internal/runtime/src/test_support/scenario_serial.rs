@@ -1,16 +1,170 @@
 //! The serial helpers for suites that drive a bare [`Run`]: the canned
 //! chat answer, the render answer that changes nothing, the one-effect
-//! step, the effect record's round trip, and the batched driver.
+//! step, the effect record's round trip, the batched driver, and [`StepRig`].
+#![cfg(test)]
 
 use std::collections::BTreeMap;
+use std::ops::{Deref, DerefMut};
 
+use runvil_model_client::client::{Completion, CompletionResult};
 use runvil_types::event::Event;
-use runvil_types::ids::{Provenance, TaskId};
+use runvil_types::ids::{ChainId, Provenance, RoundId, TaskId};
+use runvil_types::tools::{OutputTrust, ToolId, ToolInfo};
+use runvil_vfs::{VfsOp, VfsOutcome};
+use serde_json::Value;
 
 use super::perform_locally;
 use super::scripted_chat::{ScriptedReply, text};
 use crate::Error;
-use crate::execute::{Effect, EffectAnswer, EffectId, EffectRecord, IssuedEffect, Run, Step};
+use crate::execute::{
+    Effect, EffectAnswer, EffectId, IssuedEffect, PackToolSets, Run, Step, ToolCallOrigin,
+    VfsAsker, VfsReceipt,
+};
+
+/// An [`Effect`] with its live handles removed, for test assertions.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum EffectRecord {
+    /// One model round.
+    Chat {
+        round: RoundId,
+        alias: String,
+        after: Option<RoundId>,
+        keep: u64,
+        messages: Vec<Value>,
+        tools: Vec<String>,
+        temperature: Option<f64>,
+        max_tokens: Option<u32>,
+        thinking: Option<bool>,
+    },
+    /// One render of a section entry's offered catalog Packs.
+    Render {
+        alias: String,
+        entry: String,
+        offered: Vec<PackToolSets<ToolId>>,
+    },
+    /// One call to a Pack's tool.
+    ToolCall {
+        tool: ToolId,
+        alias: String,
+        args: Value,
+        origin: ToolCallOrigin,
+    },
+    /// One file operation.
+    Vfs { asker: VfsAsker, op: VfsOp },
+    /// One sleep.
+    Timer { seconds: f64 },
+}
+
+/// An [`EffectAnswer`] as test assertions inspect it.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum AnswerRecord {
+    /// The model round's outcome.
+    Chat(std::result::Result<ChatAnswerRecord, FailureRecord>),
+    /// Each Pack's rendered tools per set, in the order asked.
+    Render(Vec<PackToolSets<ToolInfo>>),
+    /// The tool call's outcome.
+    ToolCall(std::result::Result<ToolAnswerRecord, FailureRecord>),
+    /// The outcome of the operation on the effect's store view.
+    Vfs(std::result::Result<VfsOutcome, FailureRecord>),
+    /// The outcome of an operation that a tool call asked for, as its receipt.
+    VfsReceipt(std::result::Result<VfsReceipt, FailureRecord>),
+    /// The timer fired.
+    Timer,
+    /// The caller gave up on the effect and dropped it.
+    Dropped,
+}
+
+/// A failed answer as the log records it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FailureRecord {
+    pub(crate) kind: String,
+    pub(crate) message: String,
+}
+
+impl FailureRecord {
+    #[must_use]
+    pub(crate) fn new(kind: impl Into<String>, message: impl Into<String>) -> FailureRecord {
+        FailureRecord {
+            kind: kind.into(),
+            message: message.into(),
+        }
+    }
+}
+
+/// A completed model round as the log records it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ChatAnswerRecord {
+    pub(crate) model: String,
+    pub(crate) finish_reason: Option<String>,
+    pub(crate) reply: Option<String>,
+    pub(crate) tool_calls: Vec<String>,
+}
+
+impl ChatAnswerRecord {
+    #[must_use]
+    pub(crate) fn new(model: impl Into<String>) -> ChatAnswerRecord {
+        ChatAnswerRecord {
+            model: model.into(),
+            finish_reason: None,
+            reply: None,
+            tool_calls: Vec::new(),
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn with_finish_reason(mut self, finish_reason: Option<String>) -> ChatAnswerRecord {
+        self.finish_reason = finish_reason;
+        self
+    }
+
+    #[must_use]
+    pub(crate) fn with_reply(mut self, reply: Option<String>) -> ChatAnswerRecord {
+        self.reply = reply;
+        self
+    }
+
+    #[must_use]
+    pub(crate) fn with_tool_calls(mut self, tool_calls: Vec<String>) -> ChatAnswerRecord {
+        self.tool_calls = tool_calls;
+        self
+    }
+}
+
+impl From<&Completion> for ChatAnswerRecord {
+    fn from(completion: &Completion) -> Self {
+        let (reply, tool_calls) = match completion.result() {
+            CompletionResult::Text(text) => (Some(text.clone()), Vec::new()),
+            CompletionResult::ToolCalls(calls) => (
+                None,
+                calls.iter().map(|call| call.name().to_owned()).collect(),
+            ),
+            _ => (None, Vec::new()),
+        };
+        ChatAnswerRecord {
+            model: completion.model().to_owned(),
+            finish_reason: completion.finish_reason().map(str::to_owned),
+            reply,
+            tool_calls,
+        }
+    }
+}
+
+/// A tool's own output as the log records it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ToolAnswerRecord {
+    pub(crate) text: String,
+    pub(crate) trust: OutputTrust,
+}
+
+impl ToolAnswerRecord {
+    #[must_use]
+    pub(crate) fn new(text: impl Into<String>, trust: OutputTrust) -> ToolAnswerRecord {
+        ToolAnswerRecord {
+            text: text.into(),
+            trust,
+        }
+    }
+}
 
 /// The answer a `Chat` effect gets from the scripted model's `reply`,
 /// built as [`ScriptedChat::complete_now`] builds it.
@@ -49,6 +203,15 @@ pub(crate) fn only_effect(step: Step) -> (EffectId, Effect) {
     );
     let IssuedEffect { id, effect, .. } = effects.remove(0);
     (id, effect)
+}
+
+/// The id of the one effect in `effects`.
+#[track_caller]
+pub(crate) fn only_effect_id(effects: &[IssuedEffect]) -> EffectId {
+    let [issued] = effects else {
+        panic!("exactly one effect is issued: {effects:?}");
+    };
+    issued.id
 }
 
 /// Serializes `record`'s JSON value and reads it back: the round trip a run log
@@ -91,6 +254,231 @@ pub(crate) fn text_of(result: Result<String, Error>) -> String {
 /// A chat performer that echoes the infer prompt back as `r(<prompt>)`.
 pub(crate) fn echo_chat(effect: &Effect) -> EffectAnswer {
     chat_answer(&text(&format!("r({})", infer_prompt(effect))))
+}
+
+/// The main chain's task, `0`.
+pub(crate) fn main_task() -> TaskId {
+    TaskId::from(ChainId::root())
+}
+
+/// The `index`th task the main chain spawned (`0.<index>`).
+pub(crate) fn spawned(index: u32) -> TaskId {
+    TaskId::from(ChainId::root().child(index))
+}
+
+/// The `child`th task that task `0.<parent>` spawned (`0.<parent>.<child>`).
+pub(crate) fn spawned_by(parent: u32, child: u32) -> TaskId {
+    TaskId::from(ChainId::root().child(parent).child(child))
+}
+
+/// Whether `events` include the run's end boundary.
+pub(crate) fn ended(events: &[Event]) -> bool {
+    events
+        .iter()
+        .any(|event| matches!(event, Event::RunSucceeded { .. } | Event::RunFailed { .. }))
+}
+
+/// The section and task of every `InboxWaiting` event in `events`.
+pub(crate) fn inbox_waits(events: &[Event]) -> Vec<(String, TaskId)> {
+    events
+        .iter()
+        .filter(|event| matches!(event, Event::InboxWaiting { .. }))
+        .map(|event| (event.section().to_owned(), event.provenance().task.clone()))
+        .collect()
+}
+
+/// The receiving task and text of every `InboxMessage` event in `events`.
+pub(crate) fn inbox_messages(events: &[Event]) -> Vec<(TaskId, String)> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            Event::InboxMessage {
+                provenance, text, ..
+            } => Some((provenance.task.clone(), text.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The turns of the assistant replies among `events`.
+pub(crate) fn reply_turns_in(events: &[Event]) -> Vec<u32> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            Event::AssistantReply { turn, .. } => Some(*turn),
+            _ => None,
+        })
+        .collect()
+}
+
+/// One pending step past its renders: the effects it issued (renders
+/// excluded), the effects it withdrew, and the events it reported.
+pub(crate) struct SteppedRound {
+    pub(crate) effects: Vec<(EffectId, Effect)>,
+    pub(crate) withdrawn: Vec<EffectId>,
+    pub(crate) events: Vec<Event>,
+}
+
+impl SteppedRound {
+    /// The one model round among `self.effects`.
+    #[track_caller]
+    pub(crate) fn only_round(&self) -> (EffectId, &Effect) {
+        let rounds: Vec<_> = self
+            .effects
+            .iter()
+            .filter(|(_, effect)| matches!(effect, Effect::Chat { .. }))
+            .collect();
+        let [(id, effect)] = rounds.as_slice() else {
+            panic!("exactly one model round: {:?}", self.effects);
+        };
+        (*id, effect)
+    }
+}
+
+/// A bare [`Run`] wrapped with step, render-skipping, store-answering, and
+/// completion helpers for boundary tests.
+pub(crate) struct StepRig {
+    pub(crate) run: Run,
+}
+
+impl Deref for StepRig {
+    type Target = Run;
+
+    fn deref(&self) -> &Run {
+        &self.run
+    }
+}
+
+impl DerefMut for StepRig {
+    fn deref_mut(&mut self) -> &mut Run {
+        &mut self.run
+    }
+}
+
+impl StepRig {
+    pub(crate) fn new(run: Run) -> Self {
+        Self { run }
+    }
+
+    /// Steps `self` and returns the pending step's `(effects, events, waiting_for_input)`.
+    #[track_caller]
+    pub(crate) fn pending(&mut self) -> (Vec<IssuedEffect>, Vec<Event>, bool) {
+        match self.run.step() {
+            Step::Pending {
+                effects,
+                events,
+                waiting_for_input,
+                ..
+            } => (effects, events, waiting_for_input),
+            other @ Step::Done { .. } => panic!("the run goes on: {other:?}"),
+        }
+    }
+
+    /// Steps `self` and returns the pending step's `(effects, events, withdrawn)`.
+    #[track_caller]
+    pub(crate) fn stepped(&mut self) -> (Vec<IssuedEffect>, Vec<Event>, Vec<EffectId>) {
+        match self.run.step() {
+            Step::Pending {
+                effects,
+                events,
+                withdrawn,
+                ..
+            } => (effects, events, withdrawn),
+            other @ Step::Done { .. } => panic!("the run goes on: {other:?}"),
+        }
+    }
+
+    /// Asserts that the next step of `self` issues, reports, and withdraws nothing.
+    #[track_caller]
+    pub(crate) fn assert_still_waiting(&mut self) {
+        let (effects, events, withdrawn) = self.stepped();
+        assert!(effects.is_empty(), "nothing new is issued: {effects:?}");
+        assert!(events.is_empty(), "nothing is reported: {events:?}");
+        assert!(withdrawn.is_empty(), "nothing is withdrawn: {withdrawn:?}");
+    }
+
+    /// Steps `self`, answering each render a step issues with [`pass_through`]
+    /// and stepping again, and returns what those steps issued, withdrew, and
+    /// reported.
+    #[track_caller]
+    pub(crate) fn step_past_renders(&mut self) -> SteppedRound {
+        let mut round = SteppedRound {
+            effects: Vec::new(),
+            withdrawn: Vec::new(),
+            events: Vec::new(),
+        };
+        loop {
+            let Step::Pending {
+                effects,
+                withdrawn,
+                events,
+                ..
+            } = self.run.step()
+            else {
+                panic!("the run is still going");
+            };
+            round.withdrawn.extend(withdrawn);
+            round.events.extend(events);
+            let mut rendered = false;
+            for IssuedEffect { id, effect, .. } in effects {
+                if matches!(effect, Effect::Render { .. }) {
+                    self.run.resume(id, pass_through(&effect));
+                    rendered = true;
+                } else {
+                    round.effects.push((id, effect));
+                }
+            }
+            if !rendered {
+                return round;
+            }
+        }
+    }
+
+    /// Steps `self` to its next effect and answers it `Dropped`, returning the
+    /// effect's record and the answer's.
+    #[track_caller]
+    pub(crate) fn drop_next(&mut self) -> (EffectRecord, AnswerRecord) {
+        let (id, effect) = only_effect(self.run.step());
+        let answer = EffectAnswer::Dropped;
+        let records = (effect.to_record(), answer.to_record());
+        self.run.resume(id, answer);
+        records
+    }
+
+    /// Answers the one store effect in `effects` with `outcome`.
+    #[track_caller]
+    pub(crate) fn answer_store(&mut self, effects: &[IssuedEffect], outcome: VfsOutcome) {
+        let id = only_effect_id(effects);
+        assert!(
+            matches!(effects[0].effect, Effect::Vfs { .. }),
+            "the one effect is a store call: {effects:?}"
+        );
+        self.run.resume(id, EffectAnswer::Vfs(Ok(outcome)));
+    }
+
+    /// Steps `self` to its end and returns `(result, events)`.
+    #[track_caller]
+    pub(crate) fn finish(&mut self) -> (Result<String, Error>, Vec<Event>) {
+        match self.run.step() {
+            Step::Done { result, events, .. } => (result, events),
+            other @ Step::Pending { .. } => panic!("the run is over: {other:?}"),
+        }
+    }
+
+    /// Steps `self` to its end and returns `(result, unread)`.
+    #[track_caller]
+    pub(crate) fn done(&mut self) -> (Result<String, Error>, Vec<String>) {
+        match self.run.step() {
+            Step::Done { result, unread, .. } => (result, unread),
+            other @ Step::Pending { .. } => panic!("the run is over: {other:?}"),
+        }
+    }
+
+    /// Steps `self` to its end and returns `result`.
+    #[track_caller]
+    pub(crate) fn finished(&mut self) -> Result<String, Error> {
+        self.finish().0
+    }
 }
 
 /// How a batched driver delivers a step's answers.

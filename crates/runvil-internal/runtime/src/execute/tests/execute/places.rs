@@ -9,7 +9,6 @@ use super::*;
 use crate::execute::scheduler::test_hooks::TaskState;
 use crate::execute::tests::context::task;
 use crate::execute::tests::scheduler::asks;
-use crate::execute::tests::tasks::TaskRecorder;
 use crate::test_support::rig::Rig;
 
 #[test]
@@ -140,8 +139,8 @@ fn a_task_waiting_on_the_prompt_it_executes_reports_blocked_on_a_call() {
     let rig = rig.finish();
     assert_eq!(rig.trace().text(), "true slow answer");
     assert_eq!(
-        TaskRecorder::replayed(rig.trace()).logs("Main"),
-        vec!["blocked=call section=Worker".to_owned()],
+        rig.trace().lua_logs("Main"),
+        ["blocked=call section=Worker"],
         "the task's own chain waits on the executed chain as on a `call` child"
     );
 }

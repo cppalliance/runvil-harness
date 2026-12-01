@@ -10,7 +10,7 @@ use serde_json::Value as Json;
 
 use super::*;
 use crate::Prompt;
-use crate::detail::accept_args;
+use crate::detail::{accept_args, accept_args_value};
 
 /// A required string, an integer with a default, and a string with an
 /// `enum`.
@@ -47,6 +47,302 @@ const NESTED: &str = "
         grid: { type: array, items: { type: array, items: { type: integer } } }
 ";
 
+/// Valid argument payloads against [`SEARCH`] and the canonical JSON object each holds.
+const SEARCH_HELD: &[(&str, &str)] = &[
+    (r#"{"query":"papers"}"#, r#"{"limit":3,"query":"papers"}"#),
+    (
+        r#"{"query":"papers","limit":7,"depth":"full"}"#,
+        r#"{"depth":"full","limit":7,"query":"papers"}"#,
+    ),
+    (
+        r#"{"query":"papers","depth":"quick"}"#,
+        r#"{"depth":"quick","limit":3,"query":"papers"}"#,
+    ),
+    (
+        r#"{"query":"papers","depth":"full"}"#,
+        r#"{"depth":"full","limit":3,"query":"papers"}"#,
+    ),
+    (
+        r#"{"query":"papers","limit":5.0}"#,
+        r#"{"limit":5,"query":"papers"}"#,
+    ),
+    (
+        r#"{"query":"papers","limit":1e3}"#,
+        r#"{"limit":1000,"query":"papers"}"#,
+    ),
+    (
+        r#"{"query":"papers","limit":-2.0}"#,
+        r#"{"limit":-2,"query":"papers"}"#,
+    ),
+    (
+        r#"{"query":"papers","limit":-0.0}"#,
+        r#"{"limit":0,"query":"papers"}"#,
+    ),
+    (
+        r#"{"query":"papers","limit":5}"#,
+        r#"{"limit":5,"query":"papers"}"#,
+    ),
+    (
+        r#"{"query":"papers","limit":9223372036854775807}"#,
+        r#"{"limit":9223372036854775807,"query":"papers"}"#,
+    ),
+    (
+        r#"{"query":"papers","limit":-9223372036854775808}"#,
+        r#"{"limit":-9223372036854775808,"query":"papers"}"#,
+    ),
+    (
+        r#"{"query":"papers","limit":null,"depth":null}"#,
+        r#"{"limit":3,"query":"papers"}"#,
+    ),
+];
+
+/// Refused argument payloads against [`SEARCH`]: `(text, reason, name, message)`.
+const SEARCH_REFUSALS: &[(&str, &str, &str, &str)] = &[
+    ("{}", "required", "query", "argument `query` is required"),
+    (
+        r#"{"query":null}"#,
+        "required",
+        "query",
+        "argument `query` is required, got null",
+    ),
+    (
+        r#"{"query":"papers","n":2}"#,
+        "undeclared",
+        "n",
+        "argument `n` is not declared; the declared arguments are `depth`, `limit`, `query`",
+    ),
+    (
+        r#"{"query":"papers","n":null}"#,
+        "undeclared",
+        "n",
+        "argument `n` is not declared; the declared arguments are `depth`, `limit`, `query`",
+    ),
+    (
+        r#"{"query":"papers","depth":"slow"}"#,
+        "enum",
+        "depth",
+        r#"argument `depth` must be one of "quick", "full", got "slow""#,
+    ),
+    (
+        r#"{"query":"papers","depth":"Quick"}"#,
+        "enum",
+        "depth",
+        r#"argument `depth` must be one of "quick", "full", got "Quick""#,
+    ),
+    (
+        r#"{"query":"papers","depth":""}"#,
+        "enum",
+        "depth",
+        r#"argument `depth` must be one of "quick", "full", got """#,
+    ),
+    (
+        r#"{"query":"papers","limit":5.5}"#,
+        "type",
+        "limit",
+        "argument `limit` must be an integer, got number",
+    ),
+    (
+        r#"{"query":"papers","limit":1e-1}"#,
+        "type",
+        "limit",
+        "argument `limit` must be an integer, got number",
+    ),
+    (
+        r#"{"query":"papers","limit":-0.5}"#,
+        "type",
+        "limit",
+        "argument `limit` must be an integer, got number",
+    ),
+    (
+        r#"{"query":"papers","limit":18446744073709551615}"#,
+        "type",
+        "limit",
+        "argument `limit` must be an integer that fits in 64 bits, got 18446744073709551615",
+    ),
+    (
+        r#"{"query":"papers","limit":9223372036854775808}"#,
+        "type",
+        "limit",
+        "argument `limit` must be an integer that fits in 64 bits, got 9223372036854775808",
+    ),
+    (
+        r#"{"query":"papers","limit":1e300}"#,
+        "type",
+        "limit",
+        "argument `limit` must be an integer that fits in 64 bits, got 1e+300",
+    ),
+    (
+        r#"{"query":"papers","limit":-1e30}"#,
+        "type",
+        "limit",
+        "argument `limit` must be an integer that fits in 64 bits, got -1e+30",
+    ),
+    (
+        r#"{"query":"papers","limit":-9223372036854775809}"#,
+        "type",
+        "limit",
+        "argument `limit` must be an integer that fits in 64 bits, got -9.223372036854776e+18",
+    ),
+    // Priority and sort-order rules:
+    (
+        r#"{"query":"papers","limit":"many","depth":"slow"}"#,
+        "enum",
+        "depth",
+        r#"argument `depth` must be one of "quick", "full", got "slow""#,
+    ),
+    (
+        r#"{"limit":"many"}"#,
+        "type",
+        "limit",
+        "argument `limit` must be an integer, got string",
+    ),
+    (
+        r#"{"n":1}"#,
+        "required",
+        "query",
+        "argument `query` is required",
+    ),
+    (
+        r#"{"a":1,"query":"papers","limit":"many"}"#,
+        "type",
+        "limit",
+        "argument `limit` must be an integer, got string",
+    ),
+    (
+        r#"{"query":"papers","zeta":1,"beta":2}"#,
+        "undeclared",
+        "beta",
+        "argument `beta` is not declared; the declared arguments are `depth`, `limit`, `query`",
+    ),
+    (
+        r#"{"query":"papers","depth":5}"#,
+        "type",
+        "depth",
+        "argument `depth` must be a string, got integer",
+    ),
+];
+
+/// Valid argument payloads against [`NESTED`] and the canonical JSON object each holds.
+const NESTED_HELD: &[(&str, &str)] = &[
+    ("{}", "{}"),
+    (r#"{"opts":{}}"#, r#"{"opts":{"depth":2}}"#),
+    (
+        r#"{"opts":{"mode":"fast"}}"#,
+        r#"{"opts":{"depth":2,"mode":"fast"}}"#,
+    ),
+    (
+        r#"{"opts":{"depth":null,"mode":null}}"#,
+        r#"{"opts":{"depth":2}}"#,
+    ),
+    (r#"{"opts":null,"focus":null}"#, "{}"),
+    (
+        r#"{"grid":[[1.0,2e0]],"opts":{"depth":3.0}}"#,
+        r#"{"grid":[[1,2]],"opts":{"depth":3}}"#,
+    ),
+    (
+        r#"{"people":[{"name":"ada"},{"name":"bob","role":"chair"},{"name":"cy"}]}"#,
+        concat!(
+            r#"{"people":[{"name":"ada","role":"guest"},{"name":"bob","role":"chair"},"#,
+            r#"{"name":"cy","role":"guest"}]}"#,
+        ),
+    ),
+];
+
+/// Refused argument payloads against [`NESTED`]: `(text, reason, name, message)`.
+const NESTED_REFUSALS: &[(&str, &str, &str, &str)] = &[
+    (
+        r#"{"people":[{"name":"ada"},{}]}"#,
+        "required",
+        "people[1].name",
+        "argument `people[1].name` is required",
+    ),
+    (
+        r#"{"people":[{"name":null}]}"#,
+        "required",
+        "people[0].name",
+        "argument `people[0].name` is required, got null",
+    ),
+    (
+        r#"{"opts":{"n":1}}"#,
+        "undeclared",
+        "opts.n",
+        "argument `opts.n` is not declared; the declared fields of `opts` are `depth`, `mode`",
+    ),
+    (
+        r#"{"people":[{"name":"ada","age":36}]}"#,
+        "undeclared",
+        "people[0].age",
+        "argument `people[0].age` is not declared; the declared fields of `people[0]` are \
+         `name`, `role`",
+    ),
+    (
+        r#"{"opts":{"depth":"deep"}}"#,
+        "type",
+        "opts.depth",
+        "argument `opts.depth` must be an integer, got string",
+    ),
+    (
+        r#"{"focus":[5]}"#,
+        "type",
+        "focus[0]",
+        "argument `focus[0]` must be a string, got integer",
+    ),
+    (
+        r#"{"focus":["a",5]}"#,
+        "type",
+        "focus[1]",
+        "argument `focus[1]` must be a string, got integer",
+    ),
+    (
+        r#"{"people":[{"name":"ada"},{"name":7}]}"#,
+        "type",
+        "people[1].name",
+        "argument `people[1].name` must be a string, got integer",
+    ),
+    (
+        r#"{"grid":[[1,2],[3,"x"]]}"#,
+        "type",
+        "grid[1][1]",
+        "argument `grid[1][1]` must be an integer, got string",
+    ),
+    (
+        r#"{"focus":["a",null]}"#,
+        "type",
+        "focus[1]",
+        "argument `focus[1]` must be a string, got null",
+    ),
+    (
+        r#"{"people":[null]}"#,
+        "type",
+        "people[0]",
+        "argument `people[0]` must be an object, got null",
+    ),
+    (
+        r#"{"grid":[[1,null]]}"#,
+        "type",
+        "grid[0][1]",
+        "argument `grid[0][1]` must be an integer, got null",
+    ),
+    (
+        r#"{"grid":[null]}"#,
+        "type",
+        "grid[0]",
+        "argument `grid[0]` must be an array, got null",
+    ),
+    (
+        r#"{"people":"all","opts":{"n":1}}"#,
+        "undeclared",
+        "opts.n",
+        "argument `opts.n` is not declared; the declared fields of `opts` are `depth`, `mode`",
+    ),
+    (
+        r#"{"focus":["a",1,2]}"#,
+        "type",
+        "focus[1]",
+        "argument `focus[1]` must be a string, got integer",
+    ),
+];
+
 /// The prompt `t` whose frontmatter ends with the YAML block `front`.
 #[track_caller]
 fn declaring(front: &str) -> Prompt {
@@ -72,19 +368,30 @@ fn refused(prompt: &Prompt, text: &str) -> Error {
 }
 
 /// Asserts that a run of `prompt` holds `held`, as compact JSON text, for
-/// the arguments `text`.
+/// the arguments `text`, and that `accept_args_value` agrees on the parsed
+/// JSON value.
 #[track_caller]
 fn assert_held(prompt: &Prompt, text: &str, held: &str) {
-    assert_eq!(accepted(prompt, text).to_string(), held, "{text}");
+    let args = accepted(prompt, text);
+    assert_eq!(args.to_string(), held, "{text}");
+    let value: Json = serde_json::from_str(text).expect("the text is JSON");
+    assert_eq!(accept_args_value(prompt, value), Ok(args), "{text}");
 }
 
 /// Asserts that `prompt` refuses the arguments `text` about the argument
 /// `name`: an `ArgsInvalid` failure with `message`, the `Reason` fact
 /// `reason`, the `Name` fact `name`, no location, and the prose that is
-/// the message and then the code's default.
+/// the message and then the code's default, and that `accept_args_value`
+/// produces the same failure.
 #[track_caller]
 fn assert_refusal(prompt: &Prompt, text: &str, reason: &str, name: &str, message: &str) {
     let error = refused(prompt, text);
+    let value: Json = serde_json::from_str(text).expect("the text is JSON");
+    assert_eq!(
+        accept_args_value(prompt, value),
+        Err(error.clone()),
+        "{text}"
+    );
     assert_eq!(error.code, ErrorCode::ArgsInvalid, "{text}");
     assert_eq!(error.message, message, "{text}");
     assert_eq!(
@@ -149,6 +456,12 @@ fn json_that_is_not_an_object_is_refused_naming_its_kind() {
     ] {
         let message = format!("the arguments must be a JSON object, got {kind}");
         let error = refused(&prompt, text);
+        let value: Json = serde_json::from_str(text).expect("the text is JSON");
+        assert_eq!(
+            accept_args_value(&prompt, value),
+            Err(error.clone()),
+            "{text}"
+        );
         assert_eq!(error.code, ErrorCode::ArgsInvalid, "{text}");
         assert_eq!(error.message, message, "{text}");
         assert_eq!(
@@ -212,61 +525,25 @@ fn each_type_takes_its_own_json_kind_and_refuses_every_other() {
 }
 
 #[test]
-fn a_missing_field_takes_its_default_and_one_with_no_default_stays_absent() {
+fn search_declaration_fills_defaults_coerces_whole_integers_and_orders_refusals() {
     let prompt = declaring(SEARCH);
-    // `limit` takes its default, and `depth`, which declares none, is not
-    // added.
-    assert_held(
-        &prompt,
-        r#"{"query":"papers"}"#,
-        r#"{"limit":3,"query":"papers"}"#,
-    );
+    for &(text, held) in SEARCH_HELD {
+        assert_held(&prompt, text, held);
+    }
+    for &(text, reason, name, message) in SEARCH_REFUSALS {
+        assert_refusal(&prompt, text, reason, name, message);
+    }
 }
 
 #[test]
-fn a_sent_value_is_kept_where_the_field_has_a_default() {
-    let prompt = declaring(SEARCH);
-    assert_held(
-        &prompt,
-        r#"{"query":"papers","limit":7,"depth":"full"}"#,
-        r#"{"depth":"full","limit":7,"query":"papers"}"#,
-    );
-}
-
-#[test]
-fn a_required_field_left_out_is_refused() {
-    assert_refusal(
-        &declaring(SEARCH),
-        "{}",
-        "required",
-        "query",
-        "argument `query` is required",
-    );
-    assert_refusal(
-        &declaring(NESTED),
-        r#"{"people":[{"name":"ada"},{}]}"#,
-        "required",
-        "people[1].name",
-        "argument `people[1].name` is required",
-    );
-}
-
-#[test]
-fn a_null_for_a_required_field_is_refused() {
-    assert_refusal(
-        &declaring(SEARCH),
-        r#"{"query":null}"#,
-        "required",
-        "query",
-        "argument `query` is required, got null",
-    );
-    assert_refusal(
-        &declaring(NESTED),
-        r#"{"people":[{"name":null}]}"#,
-        "required",
-        "people[0].name",
-        "argument `people[0].name` is required, got null",
-    );
+fn nested_declaration_fills_defaults_and_names_refusals_by_path() {
+    let prompt = declaring(NESTED);
+    for &(text, held) in NESTED_HELD {
+        assert_held(&prompt, text, held);
+    }
+    for &(text, reason, name, message) in NESTED_REFUSALS {
+        assert_refusal(&prompt, text, reason, name, message);
+    }
 }
 
 #[test]
@@ -292,29 +569,6 @@ fn a_required_field_with_a_default_takes_it_when_left_out_and_refuses_a_null() {
 }
 
 #[test]
-fn an_undeclared_field_is_refused_listing_the_declared_arguments() {
-    let prompt = declaring(SEARCH);
-    let message =
-        "argument `n` is not declared; the declared arguments are `depth`, `limit`, `query`";
-    assert_refusal(
-        &prompt,
-        r#"{"query":"papers","n":2}"#,
-        "undeclared",
-        "n",
-        message,
-    );
-    // A null sent for a field the declaration does not list is a field
-    // all the same.
-    assert_refusal(
-        &prompt,
-        r#"{"query":"papers","n":null}"#,
-        "undeclared",
-        "n",
-        message,
-    );
-}
-
-#[test]
 fn an_undeclared_field_is_refused_by_a_declaration_with_no_fields() {
     let prompt = declaring("args: { type: object }");
     assert_held(&prompt, "{}", "{}");
@@ -324,26 +578,6 @@ fn an_undeclared_field_is_refused_by_a_declaration_with_no_fields() {
         "undeclared",
         "n",
         "argument `n` is not declared; the prompt declares no arguments",
-    );
-}
-
-#[test]
-fn an_undeclared_field_inside_a_nested_object_is_named_by_its_path() {
-    let prompt = declaring(NESTED);
-    assert_refusal(
-        &prompt,
-        r#"{"opts":{"n":1}}"#,
-        "undeclared",
-        "opts.n",
-        "argument `opts.n` is not declared; the declared fields of `opts` are `depth`, `mode`",
-    );
-    assert_refusal(
-        &prompt,
-        r#"{"people":[{"name":"ada","age":36}]}"#,
-        "undeclared",
-        "people[0].age",
-        "argument `people[0].age` is not declared; the declared fields of `people[0]` are \
-         `name`, `role`",
     );
     let bare = declaring("args: { type: object, properties: { opts: { type: object } } }");
     assert_refusal(
@@ -404,27 +638,6 @@ fn an_open_object_keeps_the_fields_it_does_not_declare_a_null_among_them() {
 }
 
 #[test]
-fn a_string_enum_takes_only_the_values_it_lists() {
-    let prompt = declaring(SEARCH);
-    for depth in ["quick", "full"] {
-        assert_held(
-            &prompt,
-            &format!(r#"{{"query":"papers","depth":"{depth}"}}"#),
-            &format!(r#"{{"depth":"{depth}","limit":3,"query":"papers"}}"#),
-        );
-    }
-    for sent in ["slow", "Quick", ""] {
-        assert_refusal(
-            &prompt,
-            &format!(r#"{{"query":"papers","depth":"{sent}"}}"#),
-            "enum",
-            "depth",
-            &format!(r#"argument `depth` must be one of "quick", "full", got "{sent}""#),
-        );
-    }
-}
-
-#[test]
 fn a_refused_long_string_is_cut_after_40_characters() {
     let prompt = declaring(SEARCH);
     let forty = "0123456789".repeat(4);
@@ -468,116 +681,6 @@ fn an_integer_enum_takes_only_the_values_it_lists() {
 }
 
 #[test]
-fn a_mismatch_inside_a_nested_object_or_a_list_is_named_by_its_path() {
-    let prompt = declaring(NESTED);
-    for (text, name, said) in [
-        (
-            r#"{"opts":{"depth":"deep"}}"#,
-            "opts.depth",
-            "must be an integer, got string",
-        ),
-        // A list index counts from 0.
-        (
-            r#"{"focus":[5]}"#,
-            "focus[0]",
-            "must be a string, got integer",
-        ),
-        (
-            r#"{"focus":["a",5]}"#,
-            "focus[1]",
-            "must be a string, got integer",
-        ),
-        (
-            r#"{"people":[{"name":"ada"},{"name":7}]}"#,
-            "people[1].name",
-            "must be a string, got integer",
-        ),
-        (
-            r#"{"grid":[[1,2],[3,"x"]]}"#,
-            "grid[1][1]",
-            "must be an integer, got string",
-        ),
-    ] {
-        assert_refusal(
-            &prompt,
-            text,
-            "type",
-            name,
-            &format!("argument `{name}` {said}"),
-        );
-    }
-}
-
-#[test]
-fn a_whole_number_for_an_integer_field_comes_back_as_an_integer() {
-    let prompt = declaring(SEARCH);
-    for (sent, held) in [
-        ("5.0", "5"),
-        ("1e3", "1000"),
-        ("-2.0", "-2"),
-        ("-0.0", "0"),
-        ("5", "5"),
-    ] {
-        assert_held(
-            &prompt,
-            &format!(r#"{{"query":"papers","limit":{sent}}}"#),
-            &format!(r#"{{"limit":{held},"query":"papers"}}"#),
-        );
-    }
-    // The same holds inside a nested object and inside a list.
-    assert_held(
-        &declaring(NESTED),
-        r#"{"grid":[[1.0,2e0]],"opts":{"depth":3.0}}"#,
-        r#"{"grid":[[1,2]],"opts":{"depth":3}}"#,
-    );
-}
-
-#[test]
-fn a_number_with_a_fraction_is_refused_for_an_integer_field() {
-    let prompt = declaring(SEARCH);
-    for sent in ["5.5", "1e-1", "-0.5"] {
-        assert_refusal(
-            &prompt,
-            &format!(r#"{{"query":"papers","limit":{sent}}}"#),
-            "type",
-            "limit",
-            "argument `limit` must be an integer, got number",
-        );
-    }
-}
-
-#[test]
-fn an_integer_past_64_bits_is_refused() {
-    let prompt = declaring(SEARCH);
-    // The refusal shows the number as the JSON parser read it, so one sent
-    // with an exponent is shown in the form the parser writes.
-    for (sent, shown) in [
-        ("18446744073709551615", "18446744073709551615"),
-        ("9223372036854775808", "9223372036854775808"),
-        ("1e300", "1e+300"),
-        ("-1e30", "-1e+30"),
-        // One past the smallest integer reads as a float equal to it.
-        ("-9223372036854775809", "-9.223372036854776e+18"),
-    ] {
-        assert_refusal(
-            &prompt,
-            &format!(r#"{{"query":"papers","limit":{sent}}}"#),
-            "type",
-            "limit",
-            &format!("argument `limit` must be an integer that fits in 64 bits, got {shown}"),
-        );
-    }
-    // The largest and the smallest integer 64 bits hold pass.
-    for sent in ["9223372036854775807", "-9223372036854775808"] {
-        assert_held(
-            &prompt,
-            &format!(r#"{{"query":"papers","limit":{sent}}}"#),
-            &format!(r#"{{"limit":{sent},"query":"papers"}}"#),
-        );
-    }
-}
-
-#[test]
 fn a_number_field_takes_any_number_and_keeps_it_as_sent() {
     let prompt = declaring("args: { type: object, properties: { ratio: { type: number } } }");
     for sent in [
@@ -599,30 +702,6 @@ fn a_number_field_takes_any_number_and_keeps_it_as_sent() {
 }
 
 #[test]
-fn a_default_is_filled_inside_a_nested_object_the_caller_sent() {
-    let prompt = declaring(NESTED);
-    assert_held(&prompt, r#"{"opts":{}}"#, r#"{"opts":{"depth":2}}"#);
-    assert_held(
-        &prompt,
-        r#"{"opts":{"mode":"fast"}}"#,
-        r#"{"opts":{"depth":2,"mode":"fast"}}"#,
-    );
-}
-
-#[test]
-fn a_default_is_filled_inside_each_object_item_of_a_list() {
-    let prompt = declaring(NESTED);
-    assert_held(
-        &prompt,
-        r#"{"people":[{"name":"ada"},{"name":"bob","role":"chair"},{"name":"cy"}]}"#,
-        concat!(
-            r#"{"people":[{"name":"ada","role":"guest"},{"name":"bob","role":"chair"},"#,
-            r#"{"name":"cy","role":"guest"}]}"#,
-        ),
-    );
-}
-
-#[test]
 fn an_object_default_arrives_with_the_defaults_of_its_own_fields() {
     let prompt = declaring(
         "
@@ -641,157 +720,6 @@ fn an_object_default_arrives_with_the_defaults_of_its_own_fields() {
     // An object the caller sent stands in place of the whole default, and
     // its own missing fields are filled.
     assert_held(&prompt, r#"{"page":{}}"#, r#"{"page":{"size":20}}"#);
-}
-
-#[test]
-fn an_object_left_out_stays_absent_when_it_declares_no_default() {
-    // `opts.depth` declares a default, which is filled inside an `opts`
-    // that is there. `opts` declares none, so a caller that leaves it out
-    // gets no `opts`.
-    assert_held(&declaring(NESTED), "{}", "{}");
-}
-
-#[test]
-fn a_null_for_a_field_that_is_not_required_counts_as_left_out() {
-    // `limit` takes its default, and `depth`, which declares none, is
-    // absent.
-    assert_held(
-        &declaring(SEARCH),
-        r#"{"query":"papers","limit":null,"depth":null}"#,
-        r#"{"limit":3,"query":"papers"}"#,
-    );
-    let nested = declaring(NESTED);
-    assert_held(
-        &nested,
-        r#"{"opts":{"depth":null,"mode":null}}"#,
-        r#"{"opts":{"depth":2}}"#,
-    );
-    assert_held(&nested, r#"{"opts":null,"focus":null}"#, "{}");
-}
-
-#[test]
-fn a_null_inside_a_list_is_refused() {
-    let prompt = declaring(NESTED);
-    for (text, name, said) in [
-        (
-            r#"{"focus":["a",null]}"#,
-            "focus[1]",
-            "must be a string, got null",
-        ),
-        (
-            r#"{"people":[null]}"#,
-            "people[0]",
-            "must be an object, got null",
-        ),
-        (
-            r#"{"grid":[[1,null]]}"#,
-            "grid[0][1]",
-            "must be an integer, got null",
-        ),
-        (
-            r#"{"grid":[null]}"#,
-            "grid[0]",
-            "must be an array, got null",
-        ),
-    ] {
-        assert_refusal(
-            &prompt,
-            text,
-            "type",
-            name,
-            &format!("argument `{name}` {said}"),
-        );
-    }
-}
-
-#[test]
-fn the_mismatch_in_the_field_that_sorts_first_by_name_is_reported() {
-    let prompt = declaring(SEARCH);
-    // `depth` sorts before `limit`, whichever the caller wrote first.
-    assert_refusal(
-        &prompt,
-        r#"{"query":"papers","limit":"many","depth":"slow"}"#,
-        "enum",
-        "depth",
-        r#"argument `depth` must be one of "quick", "full", got "slow""#,
-    );
-    // `limit` sorts before `query`, which is required and missing.
-    assert_refusal(
-        &prompt,
-        r#"{"limit":"many"}"#,
-        "type",
-        "limit",
-        "argument `limit` must be an integer, got string",
-    );
-}
-
-#[test]
-fn a_missing_required_field_is_reported_before_an_undeclared_field() {
-    assert_refusal(
-        &declaring(SEARCH),
-        r#"{"n":1}"#,
-        "required",
-        "query",
-        "argument `query` is required",
-    );
-}
-
-#[test]
-fn a_declared_fields_mismatch_is_reported_before_an_undeclared_field() {
-    // `a` sorts before `limit`, and the declared fields are checked first.
-    assert_refusal(
-        &declaring(SEARCH),
-        r#"{"a":1,"query":"papers","limit":"many"}"#,
-        "type",
-        "limit",
-        "argument `limit` must be an integer, got string",
-    );
-}
-
-#[test]
-fn the_undeclared_field_that_sorts_first_by_name_is_reported() {
-    assert_refusal(
-        &declaring(SEARCH),
-        r#"{"query":"papers","zeta":1,"beta":2}"#,
-        "undeclared",
-        "beta",
-        "argument `beta` is not declared; the declared arguments are `depth`, `limit`, `query`",
-    );
-}
-
-#[test]
-fn a_value_of_the_wrong_type_is_refused_for_its_type_before_its_enum() {
-    assert_refusal(
-        &declaring(SEARCH),
-        r#"{"query":"papers","depth":5}"#,
-        "type",
-        "depth",
-        "argument `depth` must be a string, got integer",
-    );
-}
-
-#[test]
-fn the_contents_of_a_field_are_checked_before_the_next_field() {
-    // `opts` sorts before `people`, so the undeclared field inside `opts`
-    // is reported and the wrong type of `people` is not.
-    assert_refusal(
-        &declaring(NESTED),
-        r#"{"people":"all","opts":{"n":1}}"#,
-        "undeclared",
-        "opts.n",
-        "argument `opts.n` is not declared; the declared fields of `opts` are `depth`, `mode`",
-    );
-}
-
-#[test]
-fn the_items_of_a_list_are_checked_in_index_order() {
-    assert_refusal(
-        &declaring(NESTED),
-        r#"{"focus":["a",1,2]}"#,
-        "type",
-        "focus[1]",
-        "argument `focus[1]` must be a string, got integer",
-    );
 }
 
 #[test]
@@ -827,33 +755,5 @@ fn the_default_declaration_takes_an_empty_object_or_a_text() {
         "undeclared",
         "query",
         "argument `query` is not declared; the declared arguments are `text`",
-    );
-}
-
-#[test]
-fn arguments_given_as_a_json_value_are_checked_as_the_same_arguments_given_as_text() {
-    let prompt = declaring(SEARCH);
-    for text in [
-        r#"{"query":"papers"}"#,
-        r#"{"query":"papers","limit":7.0,"depth":null}"#,
-        r#"{"limit":7}"#,
-        r#"{"query":5}"#,
-        r#"{"query":"papers","depth":"deep"}"#,
-        r#"{"query":"papers","extra":true}"#,
-        "[1]",
-        r#""papers""#,
-    ] {
-        let value: Json = serde_json::from_str(text).expect("the text is JSON");
-        assert_eq!(
-            crate::detail::accept_args_value(&prompt, value),
-            accept_args(&prompt, text),
-            "{text}"
-        );
-    }
-    assert_eq!(
-        crate::detail::accept_args_value(&prompt, serde_json::json!({ "query": "papers" }))
-            .map(|held| held.to_string()),
-        Ok(r#"{"limit":3,"query":"papers"}"#.to_owned()),
-        "the value's missing field takes its default"
     );
 }

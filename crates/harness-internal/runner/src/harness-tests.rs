@@ -1,5 +1,6 @@
 //! Tests for [`RunSetup`], [`IntoShared`], and [`current_model`].
 
+use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,10 +16,8 @@ use super::*;
 use crate::performers::{OfflineBroker, PieceSink};
 use crate::recorder::MemoryRecorder;
 
-/// The instant every clock here reads, far from the time of any test run.
 const INSTANT: Timestamp = Timestamp::from_unix_millis(1_700_000_000_000);
 
-/// A clock pinned at one instant. No test here issues a `Timer` effect.
 struct Pinned(Timestamp);
 
 impl Timer for Pinned {
@@ -31,8 +30,37 @@ impl Timer for Pinned {
     }
 }
 
+/// Test broker that runs an async closure for `models()` and delegates `chat` to [`OfflineBroker`].
+struct ModelsBroker<F>(F);
+
+impl<F, Fut> InferenceBroker for ModelsBroker<F>
+where
+    F: Fn() -> Fut + Send + Sync,
+    Fut: std::future::Future<Output = Result<ModelCatalog, Error>> + Send + 'static,
+{
+    fn models(&self) -> BoxFuture<'static, Result<ModelCatalog, Error>> {
+        Box::pin((self.0)())
+    }
+
+    fn supports_streaming(&self) -> bool {
+        false
+    }
+
+    fn chat(
+        &self,
+        binding: ModelBinding,
+        messages: Vec<Message>,
+        tools: Vec<ToolSchema>,
+        options: CompletionOptions,
+        round: Round,
+        on_piece: Option<PieceSink>,
+    ) -> BoxFuture<'static, Result<Box<Completion>, Error>> {
+        OfflineBroker.chat(binding, messages, tools, options, round, on_piece)
+    }
+}
+
 #[test]
-fn a_setup_takes_a_service_as_itself_inside_an_arc_and_as_an_erased_arc() {
+fn run_setup_preserves_shared_arcs_and_toggles_streaming() {
     let itself = RunSetup::new(MemoryRecorder::new(), OfflineBroker, Pinned(INSTANT));
     let inside_an_arc = RunSetup::new(
         Arc::new(MemoryRecorder::new()),
@@ -44,211 +72,125 @@ fn a_setup_takes_a_service_as_itself_inside_an_arc_and_as_an_erased_arc() {
     let timer: Arc<dyn Timer> = Arc::new(Pinned(INSTANT));
     let erased = RunSetup::new(recorder, broker, timer);
 
-    // The trait's default `now` reads the system clock, so a setup
-    // that reads the pinned instant holds the clock it was handed.
     for (form, setup) in [
         ("itself", itself),
         ("inside an `Arc`", inside_an_arc),
         ("as an `Arc<dyn Timer>`", erased),
     ] {
-        assert_eq!(
-            setup.timer.now(),
-            INSTANT,
-            "a clock handed over {form} reads its own time"
-        );
+        assert_eq!(setup.timer.now(), INSTANT, "{form}");
     }
-}
 
-#[test]
-fn a_handle_handed_to_a_setup_stays_the_one_arc() {
     let recorder = Arc::new(MemoryRecorder::new());
     let setup = RunSetup::new(Arc::clone(&recorder), OfflineBroker, Pinned(INSTANT));
-    assert_eq!(
-        Arc::strong_count(&recorder),
-        2,
-        "the setup holds one share of the handle's `Arc`"
-    );
-    assert!(
-        std::ptr::addr_eq(Arc::as_ptr(&setup.recorder), Arc::as_ptr(&recorder)),
-        "the setup's `Arc` points at the recorder itself, with no second `Arc` around it"
-    );
-
+    assert_eq!(Arc::strong_count(&recorder), 2);
+    assert!(std::ptr::addr_eq(
+        Arc::as_ptr(&setup.recorder),
+        Arc::as_ptr(&recorder)
+    ));
     let erased: Arc<dyn RunRecorder> = recorder;
     let setup = RunSetup::new(Arc::clone(&erased), OfflineBroker, Pinned(INSTANT));
-    assert!(
-        Arc::ptr_eq(&setup.recorder, &erased),
-        "an `Arc<dyn RunRecorder>` is kept as it is too"
-    );
-}
+    assert!(Arc::ptr_eq(&setup.recorder, &erased));
 
-#[test]
-fn a_setup_starts_without_streaming_and_the_setter_turns_it_on() {
-    let setup = RunSetup::new(MemoryRecorder::new(), OfflineBroker, Pinned(INSTANT));
-    assert!(
-        setup.streaming.is_none(),
-        "a setup starts without streaming"
-    );
-    assert!(
-        format!("{setup:?}").contains("streaming: false"),
-        "`Debug` shows that streaming is off: {setup:?}"
-    );
-
+    assert!(setup.streaming.is_none());
+    assert!(format!("{setup:?}").contains("streaming: false"));
     let setup = setup.streaming(|_round, _piece| {});
-    assert!(setup.streaming.is_some(), "the setter stores the callback");
+    assert!(setup.streaming.is_some());
+    assert!(format!("{setup:?}").contains("streaming: true"));
+}
+
+#[tokio::test]
+async fn current_model_resolves_catalog_selections_and_reports_absent_or_failed_lookups() {
+    // 1. Empty catalog with no selection -> Ok(None)
     assert!(
-        format!("{setup:?}").contains("streaming: true"),
-        "`Debug` shows that streaming is on: {setup:?}"
+        current_model(None, &OfflineBroker)
+            .await
+            .expect("empty list is not a failure")
+            .is_none()
     );
-}
 
-#[tokio::test]
-async fn no_selection_and_an_empty_broker_catalog_bind_no_model() {
-    // No selection and a broker that lists nothing: nothing to resolve,
-    // so the roles stay unbound rather than the run failing.
-    let model = current_model(None, &OfflineBroker)
-        .await
-        .expect("an empty list is not a failure");
-    assert!(model.is_none());
-}
-
-/// Fails its model list as `Transport`; a round is never made.
-struct UnlistedBroker;
-
-impl InferenceBroker for UnlistedBroker {
-    fn models(&self) -> BoxFuture<'static, Result<ModelCatalog, Error>> {
+    // 2. Failed catalog fetch preserves broker's error code and prose
+    let failing = ModelsBroker(|| {
         let code = ErrorCode::Transport;
-        Box::pin(async move { Err(make_completion_error(code, phrase(code))) })
-    }
-
-    fn supports_streaming(&self) -> bool {
-        OfflineBroker.supports_streaming()
-    }
-
-    fn chat(
-        &self,
-        binding: ModelBinding,
-        messages: Vec<Message>,
-        tools: Vec<ToolSchema>,
-        options: CompletionOptions,
-        round: Round,
-        on_piece: Option<PieceSink>,
-    ) -> BoxFuture<'static, Result<Box<Completion>, Error>> {
-        OfflineBroker.chat(binding, messages, tools, options, round, on_piece)
-    }
-}
-
-#[tokio::test]
-async fn a_model_list_the_broker_cannot_fetch_keeps_the_brokers_failure() {
-    let error = current_model(None, &UnlistedBroker)
+        async move { Err(make_completion_error(code, phrase(code))) }
+    });
+    let error = current_model(None, &failing)
         .await
-        .expect_err("a failed listing fails the lookup");
-    let phrase = phrase(ErrorCode::Transport);
+        .expect_err("failed listing fails lookup");
+    let expected_phrase = phrase(ErrorCode::Transport);
     assert_eq!(error.code, ErrorCode::Transport);
     assert_eq!(
         error.message,
-        format!("the model catalog could not be fetched: {phrase}")
+        format!("the model catalog could not be fetched: {expected_phrase}")
     );
-    assert_eq!(error.prose, phrase, "the broker's prose stays");
-}
+    assert_eq!(error.prose, expected_phrase);
 
-#[tokio::test]
-async fn a_selection_the_list_lacks_is_an_unmet_requirement_naming_the_selection() {
-    let absent = ModelId::gateway("absent").expect("valid model id");
-    let error = current_model(Some(&absent), &OfflineBroker)
-        .await
-        .expect_err("an absent selection fails the lookup");
-    assert_eq!(error.code, ErrorCode::RequirementsUnmet);
-    assert_eq!(
-        error.message,
-        "the selected model `gateway/absent` is absent from the fetched catalog"
-    );
-    assert_eq!(error.prose, ErrorCode::RequirementsUnmet.prose());
-    assert_eq!(
-        error.facts.get(&ErrorFact::Name),
-        Some(&json!("gateway/absent"))
-    );
-    assert_eq!(
-        error.facts.get(&ErrorFact::Reason),
-        Some(&json!("model_absent"))
-    );
-}
-
-#[tokio::test]
-async fn a_non_gateway_model_id_selection_resolves_from_catalog() {
-    struct LocalBroker(ModelCatalog);
-    impl InferenceBroker for LocalBroker {
-        fn models(&self) -> BoxFuture<'static, Result<ModelCatalog, Error>> {
-            let catalog = self.0.clone();
-            Box::pin(async move { Ok(catalog) })
-        }
-        fn supports_streaming(&self) -> bool {
-            false
-        }
-        fn chat(
-            &self,
-            binding: ModelBinding,
-            messages: Vec<Message>,
-            tools: Vec<ToolSchema>,
-            options: CompletionOptions,
-            round: Round,
-            on_piece: Option<PieceSink>,
-        ) -> BoxFuture<'static, Result<Box<Completion>, Error>> {
-            OfflineBroker.chat(binding, messages, tools, options, round, on_piece)
-        }
-    }
-
-    let id = ModelId::new("local", "llama").expect("valid non-gateway id");
-    let info = ModelInfo::new(
-        id.clone(),
+    // 3. Non-gateway model selection resolves when present
+    let local_id = ModelId::new("local", "llama").expect("valid non-gateway id");
+    let local_info = ModelInfo::new(
+        local_id.clone(),
         "local model",
-        std::num::NonZeroU32::new(8192).expect("non-zero"),
+        NonZeroU32::new(8192).expect("non-zero"),
         ThinkingMode::Never,
     );
-    let catalog = ModelCatalog::new([info]).expect("valid catalog");
-    let resolved = current_model(Some(&id), &LocalBroker(catalog))
-        .await
-        .expect("lookup succeeds")
-        .expect("model selected");
-    assert_eq!(resolved.id(), &id);
-}
+    let local_catalog = ModelCatalog::new([local_info]).expect("valid catalog");
+    let resolved = current_model(
+        Some(&local_id),
+        &ModelsBroker(move || {
+            let catalog = local_catalog.clone();
+            async move { Ok(catalog) }
+        }),
+    )
+    .await
+    .expect("lookup succeeds")
+    .expect("model selected");
+    assert_eq!(resolved.id(), &local_id);
 
-/// Panics either synchronously in `models()` or when the returned future is
-/// polled.
-struct PanickingModelsBroker {
-    in_future: bool,
-}
-
-impl InferenceBroker for PanickingModelsBroker {
-    fn models(&self) -> BoxFuture<'static, Result<ModelCatalog, Error>> {
-        assert!(self.in_future, "broker panicked synchronously in models()");
-        Box::pin(async {
-            panic!("broker panicked while polling models()");
-        })
-    }
-
-    fn supports_streaming(&self) -> bool {
-        OfflineBroker.supports_streaming()
-    }
-
-    fn chat(
-        &self,
-        binding: ModelBinding,
-        messages: Vec<Message>,
-        tools: Vec<ToolSchema>,
-        options: CompletionOptions,
-        round: Round,
-        on_piece: Option<PieceSink>,
-    ) -> BoxFuture<'static, Result<Box<Completion>, Error>> {
-        OfflineBroker.chat(binding, messages, tools, options, round, on_piece)
-    }
-}
-
-#[tokio::test]
-async fn a_panicking_models_call_becomes_an_internal_error() {
-    for in_future in [false, true] {
-        let error = current_model(None, &PanickingModelsBroker { in_future })
+    // 4. Absent gateway and non-gateway selections report `model_absent` with full `server/name`
+    let gw_info = ModelInfo::new(
+        ModelId::gateway("present").expect("valid id"),
+        "gw model",
+        NonZeroU32::new(4096).expect("non-zero"),
+        ThinkingMode::Never,
+    );
+    let gw_catalog = ModelCatalog::new([gw_info]).expect("valid catalog");
+    let gw_broker = ModelsBroker(move || {
+        let catalog = gw_catalog.clone();
+        async move { Ok(catalog) }
+    });
+    for (absent_id, expected_label) in [
+        (ModelId::gateway("absent").expect("valid"), "gateway/absent"),
+        (local_id, "local/llama"),
+    ] {
+        let error = current_model(Some(&absent_id), &gw_broker)
             .await
-            .expect_err("a panicking broker returns an Internal error");
+            .expect_err("absent selection fails");
+        assert_eq!(error.code, ErrorCode::RequirementsUnmet);
+        assert_eq!(
+            error.message,
+            format!("the selected model `{expected_label}` is absent from the fetched catalog")
+        );
+        assert_eq!(error.prose, ErrorCode::RequirementsUnmet.prose());
+        assert_eq!(
+            error.facts.get(&ErrorFact::Name),
+            Some(&json!(expected_label))
+        );
+        assert_eq!(
+            error.facts.get(&ErrorFact::Reason),
+            Some(&json!("model_absent"))
+        );
+    }
+
+    // 5. Synchronous and in-future panics inside `models()` become `Internal` errors
+    for in_future in [false, true] {
+        let panicking = ModelsBroker(move || {
+            assert!(in_future, "broker panicked synchronously in models()");
+            async {
+                panic!("broker panicked while polling models()");
+            }
+        });
+        let error = current_model(None, &panicking)
+            .await
+            .expect_err("panicking broker returns Internal error");
         assert_eq!(error.code, ErrorCode::Internal, "in_future={in_future}");
         assert!(
             error

@@ -1,54 +1,20 @@
 //! A task's inbox at the run's boundary: an owner's `tasks.send` queues a
 //! message for a task it spawned, wakes the task's `tasks.receive()`, and
-//! reports `InboxMessage` under the task's provenance, right after the
-//! task's start for a task still waiting for admission, while a non-owner,
-//! an ended task, and a text that is not a string are refused. A task's
-//! inbox goes when the task stops being live. A chain that parks on its
-//! empty inbox reports `InboxWaiting` and gives back its slot, and a run
-//! whose only waits are on inboxes no one can fill ends as `stalled`.
+//! reports `InboxMessage` under the task's provenance.
 
 use runvil_types::error::ErrorFact;
-use runvil_types::ids::{ChainId, TaskId};
+use runvil_types::ids::TaskId;
 use runvil_vfs::VfsOutcome;
 use serde_json::json;
 
-use super::inbox::{answer_store, done, main_task, pending, run_of_sections};
 use super::*;
-
-/// The `index`th task the main chain spawned.
-fn spawned(index: u32) -> TaskId {
-    TaskId::from(ChainId::root().child(index))
-}
-
-/// The coordinates of every `InboxWaiting` event in `events`.
-fn inbox_waits(events: &[Event]) -> Vec<(String, TaskId)> {
-    events
-        .iter()
-        .filter(|event| matches!(event, Event::InboxWaiting { .. }))
-        .map(|event| (event.section().to_owned(), event.provenance().task.clone()))
-        .collect()
-}
-
-/// The receiving task and text of every `InboxMessage` event in `events`.
-fn inbox_messages(events: &[Event]) -> Vec<(TaskId, String)> {
-    events
-        .iter()
-        .filter_map(|event| match event {
-            Event::InboxMessage {
-                provenance, text, ..
-            } => Some((provenance.task.clone(), text.clone())),
-            _ => None,
-        })
-        .collect()
-}
 
 #[test]
 fn inbox_waiting_reports_the_main_chain_parking_on_an_empty_inbox_and_not_a_read_that_finds_one() {
-    let mut run = run_of(
+    let mut run = rig_of(
         "local first = tasks.receive()\nlocal second = tasks.receive()\nreturn first .. second",
-        run_params(),
     );
-    let (_, events, waiting) = pending(&mut run);
+    let (_, events, waiting) = run.pending();
     assert!(waiting, "the main chain waits on its inbox");
     assert_eq!(
         inbox_waits(&events),
@@ -57,9 +23,7 @@ fn inbox_waiting_reports_the_main_chain_parking_on_an_empty_inbox_and_not_a_read
     );
     let _ = run.deliver("a".to_owned());
     let _ = run.deliver("b".to_owned());
-    let Step::Done { result, events, .. } = run.step() else {
-        panic!("both messages are read, which ends the run");
-    };
+    let (result, events) = run.finish();
     assert_eq!(result.expect("the run returns both messages"), "ab");
     assert!(
         inbox_waits(&events).is_empty(),
@@ -69,7 +33,7 @@ fn inbox_waiting_reports_the_main_chain_parking_on_an_empty_inbox_and_not_a_read
 
 #[test]
 fn an_owners_send_returns_true_resumes_its_tasks_receive_and_reports_under_the_task() {
-    let mut run = run_of_sections(&[
+    let mut run = rig_of_sections(&[
         (
             "Main",
             "local t = tasks.spawn('../Worker')\n\
@@ -80,12 +44,10 @@ fn an_owners_send_returns_true_resumes_its_tasks_receive_and_reports_under_the_t
         ),
         ("Worker", "return 'got ' .. tasks.receive()"),
     ]);
-    let (effects, _, waiting) = pending(&mut run);
+    let (effects, _, waiting) = run.pending();
     assert!(!waiting, "the main chain waits on its store call");
-    answer_store(&mut run, &effects, VfsOutcome::Bool(false));
-    let Step::Done { result, events, .. } = run.step() else {
-        panic!("the send wakes the worker, whose end ends the run");
-    };
+    run.answer_store(&effects, VfsOutcome::Bool(false));
+    let (result, events) = run.finish();
     assert_eq!(
         result.expect("the worker returns the message"),
         "true true got also cover the tests"
@@ -104,7 +66,7 @@ fn an_owners_send_returns_true_resumes_its_tasks_receive_and_reports_under_the_t
 
 #[test]
 fn a_non_owner_sending_by_id_string_raises_task_not_owned() {
-    let mut run = run_of_sections(&[
+    let mut run = rig_of_sections(&[
         (
             "Main",
             "local a = tasks.spawn('../A')\n\
@@ -122,7 +84,7 @@ fn a_non_owner_sending_by_id_string_raises_task_not_owned() {
              return tostring(ok) .. ' ' .. err.kind",
         ),
     ]);
-    let (result, _) = done(&mut run);
+    let (result, _) = run.done();
     assert_eq!(
         result.expect("every refusal is caught"),
         "false task_not_owned|task_not_owned|task_not_owned",
@@ -132,7 +94,7 @@ fn a_non_owner_sending_by_id_string_raises_task_not_owned() {
 
 #[test]
 fn a_send_to_a_task_that_returned_returns_false_and_queues_nothing() {
-    let mut run = run_of_sections(&[
+    let mut run = rig_of_sections(&[
         (
             "Main",
             "local t = tasks.spawn('../Worker')\n\
@@ -141,9 +103,7 @@ fn a_send_to_a_task_that_returned_returns_false_and_queues_nothing() {
         ),
         ("Worker", "return 'done'"),
     ]);
-    let Step::Done { result, events, .. } = run.step() else {
-        panic!("the run ends in its first step");
-    };
+    let (result, events) = run.finish();
     assert_eq!(result.expect("the late send is no failure"), "false");
     assert!(
         inbox_messages(&events).is_empty(),
@@ -153,7 +113,7 @@ fn a_send_to_a_task_that_returned_returns_false_and_queues_nothing() {
 
 #[test]
 fn a_send_to_a_task_waiting_for_admission_is_reported_right_after_its_start() {
-    let mut run = run_of_sections(&[
+    let mut run = rig_of_sections(&[
         (
             "Main",
             "local t = tasks.spawn('../Worker')\n\
@@ -164,9 +124,7 @@ fn a_send_to_a_task_waiting_for_admission_is_reported_right_after_its_start() {
         ),
         ("Worker", "return tasks.receive() .. '|' .. tasks.receive()"),
     ]);
-    let Step::Done { result, events, .. } = run.step() else {
-        panic!("the worker reads both messages and returns, which ends the run");
-    };
+    let (result, events) = run.finish();
     assert_eq!(result.expect("the worker returns both messages"), "one|two");
     let started = events
         .iter()
@@ -195,7 +153,7 @@ fn a_send_to_a_task_waiting_for_admission_is_reported_right_after_its_start() {
 
 #[test]
 fn a_task_canceled_before_admission_reports_neither_its_start_nor_a_message_sent_to_it() {
-    let mut run = run_of_sections(&[
+    let mut run = rig_of_sections(&[
         (
             "Main",
             "local t = tasks.spawn('../Worker')\n\
@@ -205,9 +163,7 @@ fn a_task_canceled_before_admission_reports_neither_its_start_nor_a_message_sent
         ),
         ("Worker", "return tasks.receive()"),
     ]);
-    let Step::Done { result, events, .. } = run.step() else {
-        panic!("the run ends in its first step");
-    };
+    let (result, events) = run.finish();
     assert_eq!(
         result.expect("the send and the cancel both succeed"),
         "true canceled"
@@ -226,7 +182,7 @@ fn a_task_canceled_before_admission_reports_neither_its_start_nor_a_message_sent
 
 #[test]
 fn a_task_that_stops_being_live_drops_the_messages_left_in_its_inbox() {
-    let mut run = run_of_sections(&[
+    let mut run = rig_of_sections(&[
         (
             "Main",
             "local a = tasks.spawn('../Returns')\n\
@@ -241,7 +197,7 @@ fn a_task_that_stops_being_live_drops_the_messages_left_in_its_inbox() {
         ("Returns", "store.exists('returns')\nreturn 'returned'"),
         ("Canceled", "store.exists('canceled')\nreturn 'never'"),
     ]);
-    let (effects, _, _) = pending(&mut run);
+    let (effects, _, _) = run.pending();
     let issued_by = |task: &TaskId| {
         effects
             .iter()
@@ -255,7 +211,7 @@ fn a_task_that_stops_being_live_drops_the_messages_left_in_its_inbox() {
         issued_by(&spawned(1)),
     );
     run.resume(main, EffectAnswer::Vfs(Ok(VfsOutcome::Bool(false))));
-    let (effects, _, _) = pending(&mut run);
+    let (effects, _, _) = run.pending();
     assert!(effects.is_empty(), "{effects:?}");
     let scheduler = run.scheduler_for_test();
     assert_eq!(
@@ -270,7 +226,7 @@ fn a_task_that_stops_being_live_drops_the_messages_left_in_its_inbox() {
     );
     run.resume(canceled, EffectAnswer::Dropped);
     run.resume(returns, EffectAnswer::Vfs(Ok(VfsOutcome::Bool(false))));
-    let (result, unread) = done(&mut run);
+    let (result, unread) = run.done();
     assert_eq!(result.expect("the returning task ends the wait"), "done");
     assert!(unread.is_empty(), "{unread:?}");
     assert_eq!(
@@ -282,7 +238,7 @@ fn a_task_that_stops_being_live_drops_the_messages_left_in_its_inbox() {
 
 #[test]
 fn a_send_whose_text_is_not_a_string_raises_a_lua_error() {
-    let mut run = run_of_sections(&[
+    let mut run = rig_of_sections(&[
         (
             "Main",
             "local t = tasks.spawn('../Worker')\n\
@@ -292,7 +248,7 @@ fn a_send_whose_text_is_not_a_string_raises_a_lua_error() {
         ),
         ("Worker", "return tasks.receive()"),
     ]);
-    let (result, _) = done(&mut run);
+    let (result, _) = run.done();
     let text = result.expect("the refusal is caught");
     let parts: Vec<&str> = text.split('|').collect();
     assert_eq!(parts[..2], ["false", "lua"], "{text}");
@@ -304,7 +260,7 @@ fn a_send_whose_text_is_not_a_string_raises_a_lua_error() {
 
 #[test]
 fn a_task_waiting_on_its_inbox_reads_blocked_inbox_and_reports_its_wait_under_its_provenance() {
-    let mut run = run_of_sections(&[
+    let mut run = rig_of_sections(&[
         (
             "Main",
             "local t = tasks.spawn('../Waiter')\n\
@@ -316,7 +272,7 @@ fn a_task_waiting_on_its_inbox_reads_blocked_inbox_and_reports_its_wait_under_it
         ),
         ("Waiter", "return tasks.receive()"),
     ]);
-    let (effects, events, waiting) = pending(&mut run);
+    let (effects, events, waiting) = run.pending();
     assert!(
         !waiting,
         "the waiter waits on its own inbox, not the main chain's"
@@ -326,8 +282,8 @@ fn a_task_waiting_on_its_inbox_reads_blocked_inbox_and_reports_its_wait_under_it
         [("Waiter".to_owned(), spawned(0))],
         "the waiter's park is reported under its own provenance"
     );
-    answer_store(&mut run, &effects, VfsOutcome::Bool(false));
-    let (result, _) = done(&mut run);
+    run.answer_store(&effects, VfsOutcome::Bool(false));
+    let (result, _) = run.done();
     assert_eq!(
         result.expect("the send wakes the waiter"),
         "inbox go",
@@ -337,7 +293,7 @@ fn a_task_waiting_on_its_inbox_reads_blocked_inbox_and_reports_its_wait_under_it
 
 #[test]
 fn a_task_waiting_on_its_inbox_frees_its_slot_so_a_queued_spawn_starts() {
-    let mut run = run_of_sections(&[
+    let mut run = rig_of_sections(&[
         (
             "Main",
             "tasks.concurrency(1)\n\
@@ -351,7 +307,7 @@ fn a_task_waiting_on_its_inbox_frees_its_slot_so_a_queued_spawn_starts() {
         ("Waiter", "return tasks.receive()"),
         ("Worker", "return 'worked'"),
     ]);
-    let (result, _) = done(&mut run);
+    let (result, _) = run.done();
     assert_eq!(
         result.expect("the worker runs in the waiter's slot, then the waiter takes it back"),
         "worked woken"
@@ -360,7 +316,7 @@ fn a_task_waiting_on_its_inbox_frees_its_slot_so_a_queued_spawn_starts() {
 
 #[test]
 fn a_main_chain_joining_a_task_that_waits_on_its_inbox_with_nothing_else_to_run_ends_stalled() {
-    let mut run = run_of_sections(&[
+    let mut run = rig_of_sections(&[
         (
             "Main",
             "local t = tasks.spawn('../Worker')\n\
@@ -369,7 +325,7 @@ fn a_main_chain_joining_a_task_that_waits_on_its_inbox_with_nothing_else_to_run_
         ),
         ("Worker", "return tasks.receive()"),
     ]);
-    let (result, unread) = done(&mut run);
+    let (result, unread) = run.done();
     let error = result.expect_err("nothing can move, and only the worker's owner could send");
     assert_eq!(error.code, ErrorCode::Stalled, "{error:?}");
     assert!(

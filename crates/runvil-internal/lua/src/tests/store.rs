@@ -11,312 +11,182 @@ fn a_chunk_that_does_not_compile_is_an_error_not_a_panic() {
 }
 
 #[test]
-fn store_exists_returns_boolean() {
-    let access = fresh_access();
-    let store = store_view(&access);
-    assert_eq!(
-        run_with("return tostring(store.exists('missing.txt'))", &access)
-            .unwrap()
-            .returned
-            .as_deref(),
-        Some("false")
-    );
-    store
-        .write("a.txt", b"hi")
-        .expect("the memory store can seed a file");
-    assert_eq!(
-        run_with("return tostring(store.exists('a.txt'))", &access)
-            .unwrap()
-            .returned
-            .as_deref(),
-        Some("true")
-    );
-    assert_eq!(
-        run_with(
+fn store_write_append_str_replace_exists_and_delete() {
+    let vm = TestVm::new().shims().build();
+    for (source, want) in [
+        ("return tostring(store.exists('missing.txt'))", "false"),
+        (
+            "store.write('a.txt', 'first\\nsecond')\n\
+             return tostring(store.exists('a.txt')) .. '|' .. store.read_numbered('a.txt')",
+            "true|1| first\n2| second",
+        ),
+        (
+            "store.append('log.txt', 'one\\n')\n\
+             store.append('log.txt', 'two')\n\
+             return store.read_numbered('log.txt')",
+            "1| one\n2| two",
+        ),
+        (
+            "store.write('a.txt', 'the quick brown fox')\n\
+             store.str_replace('a.txt', 'quick', 'slow')\n\
+             return store.read_numbered('a.txt')",
+            "1| the slow brown fox",
+        ),
+        (
             "store.delete('a.txt')\nreturn tostring(store.exists('a.txt'))",
-            &access,
-        )
-        .unwrap()
-        .returned
-        .as_deref(),
-        Some("false")
-    );
-}
-
-#[test]
-fn store_write_then_read_numbered_returns_numbered_content() {
-    let out = run(
-        "store.write('a.txt', 'first\\nsecond')\nreturn store.read_numbered('a.txt')",
-        &json!({}),
-    )
-    .unwrap();
-    assert_eq!(out.returned.as_deref(), Some("1| first\n2| second"));
-}
-
-#[test]
-fn store_append_extends_the_file() {
-    let out = run(
-            "store.append('log.txt', 'one\\n')\nstore.append('log.txt', 'two')\nreturn store.read_numbered('log.txt')",
-            &json!({}),
-        )
-        .unwrap();
-    assert_eq!(out.returned.as_deref(), Some("1| one\n2| two"));
-}
-
-#[test]
-fn store_str_replace_edits_in_place() {
-    let out = run(
-            "store.write('a.txt', 'the quick brown fox')\nstore.str_replace('a.txt', 'quick', 'slow')\nreturn store.read_numbered('a.txt')",
-            &json!({}),
-        )
-        .unwrap();
-    assert_eq!(out.returned.as_deref(), Some("1| the slow brown fox"));
-}
-
-#[test]
-fn store_delete_then_read_raises() {
-    let err = run(
-        "store.write('a.txt', 'gone soon')\nstore.delete('a.txt')\nreturn store.read('a.txt')",
-        &json!({}),
-    )
-    .expect_err("reading a deleted file must raise");
-    assert_eq!(
-        store_failure_message(&err, ErrorCode::NotFound),
-        "file not found in store: a.txt"
-    );
-}
-
-#[test]
-fn store_read_with_start_only_reads_to_eof() {
-    let out = run(
-        "store.write('a.txt', 'one\\ntwo\\nthree')\nreturn store.read('a.txt', 2)",
-        &json!({}),
-    )
-    .unwrap();
-    assert_eq!(out.returned.as_deref(), Some("two\nthree"));
-}
-
-#[test]
-fn store_read_with_start_and_end_slices_inclusively() {
-    let out = run(
-        "store.write('a.txt', 'one\\ntwo\\nthree')\nreturn store.read('a.txt', 2, 2)",
-        &json!({}),
-    )
-    .unwrap();
-    assert_eq!(out.returned.as_deref(), Some("two"));
-}
-
-#[test]
-fn store_read_clamps_end_to_the_last_line() {
-    let out = run(
-        "store.write('a.txt', 'one\\ntwo\\nthree')\nreturn store.read('a.txt', 2, 99)",
-        &json!({}),
-    )
-    .unwrap();
-    assert_eq!(out.returned.as_deref(), Some("two\nthree"));
-}
-
-#[test]
-fn store_read_beyond_eof_returns_empty() {
-    let out = run(
-        "store.write('a.txt', 'one\\ntwo\\nthree')\nreturn store.read('a.txt', 99)",
-        &json!({}),
-    )
-    .unwrap();
-    assert_eq!(out.returned.as_deref(), Some(""));
-}
-
-#[test]
-fn store_read_start_below_one_raises() {
-    for source in [
-        "store.write('a.txt', 'one')\nreturn store.read('a.txt', 0)",
-        "store.write('a.txt', 'one')\nreturn store.read('a.txt', -1)",
+            "false",
+        ),
     ] {
-        let err = run(source, &json!({})).expect_err("a start below 1 must raise");
         assert_eq!(
-            store_failure_message(&err, ErrorCode::InvalidRange),
-            "invalid line range for a.txt: start must be at least 1",
+            drive_scalar(&vm, source).unwrap().as_deref(),
+            Some(want),
             "{source}"
+        );
+    }
+    vm.assert_block_raises(&[(
+        "return store.read('a.txt')",
+        ErrorCode::NotFound,
+        "file not found in store: a.txt",
+    )]);
+}
+
+#[test]
+fn store_read_and_read_numbered_slice_lines_and_pad_numbers_symmetrically() {
+    let vm = TestVm::new().shims().build();
+    let store = store_view(&vm.access);
+    for (seed, bounds, plain_want, numbered_want) in [
+        ("first\nsecond", "", "first\nsecond", "1| first\n2| second"),
+        ("one\ntwo\nthree", ", 2", "two\nthree", "2| two\n3| three"),
+        ("one\ntwo\nthree", ", 2, 2", "two", "2| two"),
+        (
+            "one\ntwo\nthree",
+            ", 2.0, 3.0",
+            "two\nthree",
+            "2| two\n3| three",
+        ),
+        (
+            "one\ntwo\nthree",
+            ", 2, 99",
+            "two\nthree",
+            "2| two\n3| three",
+        ),
+        ("one\ntwo\nthree", ", 99", "", ""),
+        ("one\ntwo\nthree", ", 99, 150", "", ""),
+        (
+            "one\r\ntwo\r\nthree\r\n",
+            ", 2, 3",
+            "two\r\nthree",
+            "2| two\n3| three",
+        ),
+    ] {
+        store
+            .write("a.txt", seed.as_bytes())
+            .expect("the memory store can seed a file");
+        let plain = drive_scalar(&vm, &format!("return store.read('a.txt'{bounds})"))
+            .expect("store.read runs");
+        assert_eq!(plain.as_deref(), Some(plain_want), "read({bounds})");
+        let numbered = drive_scalar(&vm, &format!("return store.read_numbered('a.txt'{bounds})"))
+            .expect("store.read_numbered runs");
+        assert_eq!(
+            numbered.as_deref(),
+            Some(numbered_want),
+            "read_numbered({bounds})"
+        );
+    }
+
+    let mut thousand = String::new();
+    for n in 1..=1000 {
+        use std::fmt::Write as _;
+        let _ = writeln!(thousand, "line{n}");
+    }
+    store
+        .write("a.txt", thousand.as_bytes())
+        .expect("the memory store can seed a 1000-line file");
+    for (bounds, plain_want, numbered_want) in [
+        (", 84, 85", "line84\nline85", "84| line84\n85| line85"),
+        (", 98, 99", "line98\nline99", "98| line98\n99| line99"),
+        (", 99, 100", "line99\nline100", " 99| line99\n100| line100"),
+        (
+            ", 998, 999",
+            "line998\nline999",
+            "998| line998\n999| line999",
+        ),
+        (
+            ", 999, 1000",
+            "line999\nline1000",
+            " 999| line999\n1000| line1000",
+        ),
+    ] {
+        let plain = drive_scalar(&vm, &format!("return store.read('a.txt'{bounds})"))
+            .expect("store.read runs");
+        assert_eq!(plain.as_deref(), Some(plain_want), "read({bounds})");
+        let numbered = drive_scalar(&vm, &format!("return store.read_numbered('a.txt'{bounds})"))
+            .expect("store.read_numbered runs");
+        assert_eq!(
+            numbered.as_deref(),
+            Some(numbered_want),
+            "read_numbered({bounds})"
         );
     }
 }
 
 #[test]
-fn store_read_end_before_start_raises() {
-    let err = run(
-        "store.write('a.txt', 'one\\ntwo\\nthree')\nreturn store.read('a.txt', 3, 2)",
-        &json!({}),
-    )
-    .expect_err("an end before start must raise");
-    assert_eq!(
-        store_failure_message(&err, ErrorCode::InvalidRange),
-        "invalid line range for a.txt: end must not be before start"
-    );
-}
-
-#[test]
-fn store_read_end_without_start_raises() {
-    let err = run(
-        "store.write('a.txt', 'one')\nreturn store.read('a.txt', nil, 1)",
-        &json!({}),
-    )
-    .expect_err("an end without a start must raise");
-    assert_eq!(
-        store_failure_message(&err, ErrorCode::InvalidRange),
-        "invalid line range for a.txt: start is required when end is given"
-    );
-}
-
-#[test]
-fn store_read_numbered_without_bounds_numbers_from_one() {
-    let access = fresh_access();
-    let out = run_with(
-        "store.write('a.txt', 'first\\nsecond')\nreturn store.read_numbered('a.txt')",
-        &access,
-    )
-    .unwrap();
-    assert_eq!(out.returned.as_deref(), Some("1| first\n2| second"));
-}
-
-#[test]
-fn store_read_numbered_numbers_a_slice_absolutely() {
-    let access = fresh_access();
-    let store = store_view(&access);
-    let mut body = String::new();
-    for n in 1..=85 {
-        use std::fmt::Write as _;
-        let _ = writeln!(body, "line{n}");
-    }
-    store
-        .write("a.txt", body.as_bytes())
-        .expect("the memory store can seed a file");
-    let out = run_with("return store.read_numbered('a.txt', 84, 85)", &access).unwrap();
-    assert_eq!(out.returned.as_deref(), Some("84| line84\n85| line85"));
-}
-
-#[test]
-fn store_read_numbered_pads_across_the_hundred_boundary() {
-    let access = fresh_access();
-    let store = store_view(&access);
-    let mut body = String::new();
-    for n in 1..=100 {
-        use std::fmt::Write as _;
-        let _ = writeln!(body, "line{n}");
-    }
-    store
-        .write("a.txt", body.as_bytes())
-        .expect("the memory store can seed a file");
-    let out = run_with("return store.read_numbered('a.txt', 99, 100)", &access).unwrap();
-    assert_eq!(out.returned.as_deref(), Some(" 99| line99\n100| line100"));
-    let out = run_with("return store.read_numbered('a.txt', 98, 99)", &access).unwrap();
-    assert_eq!(
-        out.returned.as_deref(),
-        Some("98| line98\n99| line99"),
-        "a slice that ends below the boundary is not padded"
-    );
-}
-
-#[test]
-fn store_read_numbered_clamps_end_to_the_last_line() {
-    let out = run(
-        "store.write('a.txt', 'one\\ntwo\\nthree')\nreturn store.read_numbered('a.txt', 2, 99)",
-        &json!({}),
-    )
-    .unwrap();
-    assert_eq!(out.returned.as_deref(), Some("2| two\n3| three"));
-}
-
-#[test]
-fn store_read_numbered_beyond_eof_returns_empty() {
-    let out = run(
-        "store.write('a.txt', 'one\\ntwo\\nthree')\nreturn store.read_numbered('a.txt', 99)",
-        &json!({}),
-    )
-    .unwrap();
-    assert_eq!(out.returned.as_deref(), Some(""));
-}
-
-#[test]
-fn store_read_numbered_start_below_one_raises() {
-    for source in [
-        "store.write('a.txt', 'one')\nreturn store.read_numbered('a.txt', 0)",
-        "store.write('a.txt', 'one')\nreturn store.read_numbered('a.txt', -1)",
-    ] {
-        let err = run(source, &json!({})).expect_err("a start below 1 must raise");
-        assert_eq!(
-            store_failure_message(&err, ErrorCode::InvalidRange),
-            "invalid line range for a.txt: start must be at least 1",
-            "{source}"
-        );
-    }
-}
-
-#[test]
-fn store_read_numbered_end_before_start_raises() {
-    let err = run(
-        "store.write('a.txt', 'one\\ntwo\\nthree')\nreturn store.read_numbered('a.txt', 3, 2)",
-        &json!({}),
-    )
-    .expect_err("an end before start must raise");
-    assert_eq!(
-        store_failure_message(&err, ErrorCode::InvalidRange),
-        "invalid line range for a.txt: end must not be before start"
-    );
-}
-
-#[test]
-fn store_read_numbered_end_without_start_raises() {
-    let err = run(
-        "store.write('a.txt', 'one')\nreturn store.read_numbered('a.txt', nil, 1)",
-        &json!({}),
-    )
-    .expect_err("an end without a start must raise");
-    assert_eq!(
-        store_failure_message(&err, ErrorCode::InvalidRange),
-        "invalid line range for a.txt: start is required when end is given"
-    );
-}
-
-#[test]
-fn installed_store_read_honors_line_bounds() {
+fn store_read_and_read_numbered_refuse_invalid_ranges_and_bounds_symmetrically() {
     let vm = TestVm::new().shims().build();
     store_view(&vm.access)
-        .write("a.txt", b"one\ntwo\nthree\n")
-        .expect("the memory store can prepare a file");
-
-    let sliced =
-        drive_scalar(&vm, "return store.read('a.txt', 2, 2)").expect("a bounded read must run");
-    assert_eq!(sliced.as_deref(), Some("two"));
-
-    let err =
-        drive_scalar(&vm, "return store.read('a.txt', 0)").expect_err("a start below 1 must raise");
-    assert_eq!(
-        store_failure_message(&err, ErrorCode::InvalidRange),
-        "invalid line range for a.txt: start must be at least 1"
-    );
-}
-
-#[test]
-fn installed_store_read_numbered_honors_line_bounds() {
-    let vm = TestVm::new().shims().build();
-    store_view(&vm.access)
-        .write("a.txt", b"one\ntwo\nthree\n")
-        .expect("the memory store can prepare a file");
-
-    let numbered = drive_scalar(&vm, "return store.read_numbered('a.txt', 2, 3)")
-        .expect("a bounded numbered read must run");
-    assert_eq!(numbered.as_deref(), Some("2| two\n3| three"));
-
-    let whole = drive_scalar(&vm, "return store.read_numbered('a.txt')")
-        .expect("an unbounded numbered read must run");
-    assert_eq!(whole.as_deref(), Some("1| one\n2| two\n3| three"));
-
-    let err = drive_scalar(&vm, "return store.read_numbered('a.txt', 0)")
-        .expect_err("a start below 1 must raise");
-    assert_eq!(
-        store_failure_message(&err, ErrorCode::InvalidRange),
-        "invalid line range for a.txt: start must be at least 1"
-    );
+        .write("a.txt", b"one\ntwo\nthree")
+        .expect("the memory store can seed a file");
+    for op in ["store.read", "store.read_numbered"] {
+        for (bounds, code, expected) in [
+            (
+                ", 0",
+                ErrorCode::InvalidRange,
+                "invalid line range for a.txt: start must be at least 1",
+            ),
+            (
+                ", -1",
+                ErrorCode::InvalidRange,
+                "invalid line range for a.txt: start must be at least 1",
+            ),
+            (
+                ", 1, 0",
+                ErrorCode::InvalidRange,
+                "invalid line range for a.txt: end must not be before start",
+            ),
+            (
+                ", 3, 2",
+                ErrorCode::InvalidRange,
+                "invalid line range for a.txt: end must not be before start",
+            ),
+            (
+                ", nil, 1",
+                ErrorCode::InvalidRange,
+                "invalid line range for a.txt: start is required when end is given",
+            ),
+            (
+                ", 1.5",
+                ErrorCode::LuaRuntime,
+                "start must be an integer, got number",
+            ),
+            (
+                ", 1, 2.5",
+                ErrorCode::LuaRuntime,
+                "end must be an integer, got number",
+            ),
+            (
+                ", '2'",
+                ErrorCode::LuaRuntime,
+                "start must be an integer, got string",
+            ),
+            (
+                ", math.huge",
+                ErrorCode::LuaRuntime,
+                "start must be an integer, got number",
+            ),
+        ] {
+            vm.assert_block_raises(&[(&format!("return {op}('a.txt'{bounds})"), code, expected)]);
+        }
+    }
 }
 
 #[test]
@@ -351,9 +221,12 @@ fn an_uncaught_store_failure_ends_the_block_as_that_store_failure() {
     )
     .expect_err("an ambiguous anchor must raise");
     assert_eq!(
-        store_failure_message(&err, ErrorCode::Anchor),
-        "anchor \"na\" occurs 3 times in a.txt, expected exactly one; \
-         include more surrounding text so it matches once"
+        (err.code, err.message.as_str()),
+        (
+            ErrorCode::Anchor,
+            "anchor \"na\" occurs 3 times in a.txt, expected exactly one; \
+             include more surrounding text so it matches once",
+        ),
     );
     let call_line = NonZeroU32::new(2).expect("2 is non-zero");
     assert_eq!(

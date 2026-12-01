@@ -3,8 +3,6 @@
 //! says what was wrong and what to do next, reports a failed tool call,
 //! and leaves the loop running.
 
-use super::super::context::Recorder;
-use super::super::models_loop::loop_events;
 use super::*;
 
 /// Each refused call as its wire name, its arguments, and the text it is
@@ -111,13 +109,13 @@ fn every_refusal_answers_trusted_text_reports_a_failed_call_and_the_loop_goes_on
         "each refusal reports trusted Engine text under the binding its call named"
     );
     assert!(issued_calls(&rig).is_empty(), "no refusal issues a call");
-    let recorder = Recorder::default();
-    rig.trace().replay(&recorder);
     let (failed, succeeded) = (
         detail::TOOL_CALL_FAILED.to_string(),
         detail::TOOL_CALL_SUCCEEDED.to_string(),
     );
-    let outcomes: Vec<String> = loop_events(&recorder)
+    let outcomes: Vec<String> = rig
+        .trace()
+        .loop_details()
         .into_iter()
         .filter(|outcome| *outcome == failed || *outcome == succeeded)
         .collect();

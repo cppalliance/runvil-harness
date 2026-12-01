@@ -11,7 +11,6 @@ use runvil_types::ids::ChainId;
 use runvil_vfs::Store;
 
 use super::*;
-use crate::execute::run::{AnswerRecord, EffectRecord, VfsAsker};
 use crate::test_support::rig::Rig;
 use crate::test_support::scenario::fresh_store_view;
 

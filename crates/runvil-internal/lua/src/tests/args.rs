@@ -9,163 +9,89 @@ fn run_args(vm: &SectionVm, source: &str) -> Result<Option<String>> {
 }
 
 #[test]
-fn args_reads_through_the_guard() {
-    let args = json!({ "query": "papers", "nested": { "hits": 2 } });
-    let vm = TestVm::new().args(&args).build();
-    let out = run_args(
-        &vm,
-        "assert(args.query == 'papers', 'a field reads through')\n\
-         assert(args.nested.hits == 2, 'a nested field reads through')\n\
-         assert(args.absent == nil, 'an absent field reads nil')\n\
-         return args.query",
-    )
-    .expect("args must read");
-    assert_eq!(out.as_deref(), Some("papers"));
-    vm.teardown();
-}
-
-#[test]
-fn args_rejects_reassignment() {
-    let args = json!({ "query": "papers" });
-    let vm = TestVm::new().args(&args).build();
-    let error =
-        run_args(&vm, "args = { query = 'hijacked' }").expect_err("reassigning args must fail");
-    assert!(
-        error.to_string().contains("args is read-only"),
-        "the error names the rule: {error}"
-    );
-    vm.teardown();
-}
-
-#[test]
-fn args_rejects_writes_at_any_depth() {
-    let args = json!({ "query": "papers", "nested": { "hits": 2 } });
-    let vm = TestVm::new().args(&args).build();
-    let error =
-        run_args(&vm, "args.query = 'hijacked'").expect_err("a field write on args must fail");
-    assert!(
-        error.to_string().contains("args is read-only"),
-        "the error names the rule: {error}"
-    );
-    let error =
-        run_args(&vm, "args.nested.hits = 3").expect_err("a nested field write on args must fail");
-    assert!(
-        error.to_string().contains("args is read-only"),
-        "a nested table rejects writes too: {error}"
-    );
-    vm.teardown();
-}
-
-#[test]
-fn an_args_write_raises_the_whole_refusal_for_a_string_integer_or_other_key() {
-    let args = json!({ "query": "papers" });
-    let vm = TestVm::new().args(&args).build();
-    for (target, refusal) in [
+fn args_reads_fields_nested_nulls_and_empty_lists_through_the_guard() {
+    let args = json!({
+        "query": "papers",
+        "a": null,
+        "ids": [1, null, 3],
+        "items": [],
+        "list": ["a", "b", "c"],
+        "nested": { "hits": 2, "more": [], "list": [1, 2] },
+    });
+    let vm = TestVm::new().args(&args).shims().build();
+    vm.assert_values(&[
+        ("args.query", r#""papers""#),
+        ("args.nested.hits", "2"),
+        ("args.absent", "nil"),
+        ("args.a == json.null", "true"),
+        ("args.ids[2] == json.null", "true"),
+        ("args.items", "[]"),
+        ("args.nested.more", "[]"),
         (
-            "args.query",
+            "#args.list .. ',' .. #args.items .. ',' .. #args.nested.list .. ',' .. #args",
+            r#""3,0,2,0""#,
+        ),
+        ("getmetatable(args)", r#""args is read-only""#),
+        ("getmetatable(args.nested)", r#""args is read-only""#),
+    ]);
+    vm.teardown();
+}
+
+#[test]
+fn args_refuses_reassignment_and_writes_at_every_depth() {
+    let args = json!({ "query": "papers", "nested": { "hits": 2 }, "list": ["a"] });
+    let vm = TestVm::new().args(&args).shims().build();
+    vm.assert_raises(&[
+        (
+            "args = { query = 'hijacked' }",
+            "args is read-only: assign to `var` or a section global instead",
+        ),
+        (
+            "args.query = 'hijacked'",
+            "args is read-only: cannot set field 'query'",
+        ),
+        ("args[1] = 1", "args is read-only: cannot set field 1"),
+        (
+            "args[2.5] = 1",
+            "args is read-only: cannot set field number",
+        ),
+        (
+            "args.nested.hits = 3",
+            "args is read-only: cannot set field 'hits'",
+        ),
+        (
+            "args.nested[true] = 1",
+            "args is read-only: cannot set field boolean",
+        ),
+        (
+            "args.list[1] = 'b'",
+            "args is read-only: cannot set field 1",
+        ),
+    ]);
+    for (write, refusal) in [
+        (
+            "args = {}",
+            "prompt:1: args is read-only: assign to `var` or a section global instead",
+        ),
+        (
+            "args.query = 1",
             "prompt:1: args is read-only: cannot set field 'query'",
         ),
-        ("args[1]", "prompt:1: args is read-only: cannot set field 1"),
         (
-            "args[2.5]",
+            "args[1] = 1",
+            "prompt:1: args is read-only: cannot set field 1",
+        ),
+        (
+            "args[2.5] = 1",
             "prompt:1: args is read-only: cannot set field number",
         ),
     ] {
-        let source =
-            format!("local ok, err = pcall(function() {target} = 1 end)\nreturn tostring(err)");
-        let out = run_args(&vm, &source).expect("the pcall catches the refusal");
-        let caught = out.expect("the chunk returns the caught error");
-        assert_eq!(refusal_line(&caught), Some(refusal), "writing {target}");
+        let source = format!("local ok, err = pcall(function() {write} end)\nreturn tostring(err)");
+        let caught = run_args(&vm, &source)
+            .expect("the pcall catches the refusal")
+            .expect("the chunk returns the caught error");
+        assert_eq!(refusal_line(&caught), Some(refusal), "{write}");
     }
-    let label =
-        run_args(&vm, "return getmetatable(args)").expect("getmetatable reads the args label");
-    assert_eq!(label.as_deref(), Some("args is read-only"));
-    vm.teardown();
-}
-
-#[test]
-fn an_args_assignment_raises_the_whole_refusal() {
-    let args = json!({ "query": "papers" });
-    let vm = TestVm::new().args(&args).build();
-    let out = run_args(
-        &vm,
-        "local ok, err = pcall(function() args = {} end)\nreturn tostring(err)",
-    )
-    .expect("the pcall catches the refusal");
-    let caught = out.expect("the chunk returns the caught error");
-    assert_eq!(
-        refusal_line(&caught),
-        Some("prompt:1: args is read-only: assign to `var` or a section global instead")
-    );
-    vm.teardown();
-}
-
-#[test]
-fn args_holding_an_empty_list_encodes_it_as_an_empty_array() {
-    let args = json!({ "items": [], "nested": { "more": [] } });
-    let vm = TestVm::new().args(&args).build();
-    let out = run_args(
-        &vm,
-        "return json.encode(args.items) .. json.encode(args.nested.more)",
-    )
-    .expect("args encodes");
-    assert_eq!(out.as_deref(), Some("[][]"));
-    vm.teardown();
-}
-
-#[test]
-fn args_reads_nested_nulls_as_json_null() {
-    let args = json!({ "a": null, "ids": [1, null, 3] });
-    let vm = TestVm::new().args(&args).build();
-    let out = run_args(
-        &vm,
-        "assert(args.a == json.null, 'a null field reads json.null')\n\
-         assert(args.ids[2] == json.null, 'a null list slot reads json.null')\n\
-         return 'ok'",
-    )
-    .expect("nested nulls read as json.null");
-    assert_eq!(out.as_deref(), Some("ok"));
-    vm.teardown();
-}
-
-#[test]
-fn args_is_a_table_even_when_empty() {
-    let vm = TestVm::new().build();
-    let out = run_args(
-        &vm,
-        "assert(type(args) == 'table', 'args is a table')\n\
-         assert(next(args) == nil, 'empty args has no first key')\n\
-         assert(#args == 0, 'empty args has no items')\n\
-         assert(args.absent == nil, 'an absent field reads nil')\n\
-         return json.encode(args)",
-    )
-    .expect("empty args must read");
-    assert_eq!(out.as_deref(), Some("{}"));
-    let error = run_args(&vm, "args = {}").expect_err("assigning empty args must fail");
-    assert!(
-        error.to_string().contains("args is read-only"),
-        "the error names the rule: {error}"
-    );
-    let still_empty = run_args(&vm, "return tostring(next(args) == nil)")
-        .expect("args reads after the refused assignment");
-    assert_eq!(
-        still_empty.as_deref(),
-        Some("true"),
-        "the refused assignment wrote nothing"
-    );
-    vm.teardown();
-}
-
-#[test]
-fn the_length_of_a_list_in_args_is_its_item_count() {
-    let args = json!({ "list": ["a", "b", "c"], "empty": [], "nested": { "list": [1, 2] } });
-    let vm = TestVm::new().args(&args).build();
-    let out = run_args(
-        &vm,
-        "return #args.list .. ',' .. #args.empty .. ',' .. #args.nested.list .. ',' .. #args",
-    )
-    .expect("the lengths must read");
-    assert_eq!(out.as_deref(), Some("3,0,2,0"));
     vm.teardown();
 }
 

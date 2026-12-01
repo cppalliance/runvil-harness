@@ -18,9 +18,6 @@ use super::fixtures::echo_tool;
 use super::models_loop::{loop_model_name, loop_scenario};
 use super::scheduler::scheduler_scenario;
 use super::*;
-use crate::execute::run::{
-    AnswerRecord, EffectRecord, PackToolSets, Round, ToolCallOrigin, ToolCaller, VfsAsker,
-};
 use crate::test_support::rig::Rig;
 use crate::test_support::scenario::{fresh_store_view, round_trip};
 

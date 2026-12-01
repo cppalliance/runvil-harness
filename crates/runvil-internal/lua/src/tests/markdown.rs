@@ -103,26 +103,3 @@ fn bind_samples(vm: &BuiltVm) {
          nested = markdown.parse(nested_text)",
     );
 }
-
-/// Asserts that each Lua expression gives the value its JSON text names,
-/// where `nil` stands for a nil result.
-#[track_caller]
-fn assert_values(vm: &BuiltVm, cases: &[(&str, &str)]) {
-    for (expression, want) in cases {
-        let got: String = vm.eval(&format!(
-            "local value = {expression}\n\
-             if value == nil then return 'nil' end\n\
-             return json.encode(value)"
-        ));
-        assert_eq!(got, *want, "{expression}");
-    }
-}
-
-/// Asserts that each Lua expression raises a `lua` error whose text is
-/// the message beside it.
-#[track_caller]
-fn assert_raises(vm: &BuiltVm, cases: &[(&str, &str)]) {
-    for (expression, message) in cases {
-        assert_eq!(caught(vm, expression), lua_error(message), "{expression}");
-    }
-}

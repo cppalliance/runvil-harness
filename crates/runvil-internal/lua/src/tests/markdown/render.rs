@@ -7,34 +7,31 @@ use super::*;
 #[test]
 fn a_parsed_document_is_written_back_as_the_text_it_was_read_from() {
     let vm = markdown_vm();
-    assert_values(
-        &vm,
-        &[
-            ("markdown.render(md) == guide_text", "true"),
-            ("markdown.render(log) == log_text", "true"),
-            ("markdown.render(items) == items_text", "true"),
-            ("markdown.render(nested) == nested_text", "true"),
-            ("markdown.render({})", r#""""#),
-            // Whatever a rewriting writer would change comes back as it
-            // was: numbers, markers, fences, rules, headings, blank lines.
-            (
-                "(function()\n\
+    vm.assert_values(&[
+        ("markdown.render(md) == guide_text", "true"),
+        ("markdown.render(log) == log_text", "true"),
+        ("markdown.render(items) == items_text", "true"),
+        ("markdown.render(nested) == nested_text", "true"),
+        ("markdown.render({})", r#""""#),
+        // Whatever a rewriting writer would change comes back as it
+        // was: numbers, markers, fences, rules, headings, blank lines.
+        (
+            "(function()\n\
                    local text = '3) c\\n4) d\\n\\n\\n* x\\n\\n~~~ ~`\\ncode\\n~~~\\n\
                  ___\\nTitle\\n=====\\n\\n\\n\\nlast'\n\
                    return markdown.render(markdown.parse(text)) == text\n\
                  end)()",
-                "true",
-            ),
-            // Line endings are written as they were read, as `\n`, and a
-            // byte order mark is not written.
-            (
-                "markdown.render(markdown.parse('\\239\\187\\191# T\\r\\n\\r\\nx\\r\\n'))",
-                r##""# T\n\nx\n""##,
-            ),
-            // Text of blank lines alone has no block, so nothing is written.
-            ("markdown.render(markdown.parse('\\n\\n'))", r#""""#),
-        ],
-    );
+            "true",
+        ),
+        // Line endings are written as they were read, as `\n`, and a
+        // byte order mark is not written.
+        (
+            "markdown.render(markdown.parse('\\239\\187\\191# T\\r\\n\\r\\nx\\r\\n'))",
+            r##""# T\n\nx\n""##,
+        ),
+        // Text of blank lines alone has no block, so nothing is written.
+        ("markdown.render(markdown.parse('\\n\\n'))", r#""""#),
+    ]);
 }
 
 #[test]
@@ -49,54 +46,48 @@ fn the_sources_of_every_block_in_file_order_join_to_the_text() {
            return table.concat(parts)\n\
          end",
     );
-    assert_values(
-        &vm,
-        &[
-            ("joined(md) == guide_text", "true"),
-            ("joined(log) == log_text", "true"),
-            ("joined(items) == items_text", "true"),
-            ("joined(nested) == nested_text", "true"),
-            // The join of a section's blocks is what render writes for them.
-            (
-                "joined(templates.blocks) == markdown.render(templates.blocks)",
-                "true",
-            ),
-        ],
-    );
+    vm.assert_values(&[
+        ("joined(md) == guide_text", "true"),
+        ("joined(log) == log_text", "true"),
+        ("joined(items) == items_text", "true"),
+        ("joined(nested) == nested_text", "true"),
+        // The join of a section's blocks is what render writes for them.
+        (
+            "joined(templates.blocks) == markdown.render(templates.blocks)",
+            "true",
+        ),
+    ]);
 }
 
 #[test]
 fn a_sections_blocks_are_written_without_its_heading() {
     let vm = markdown_vm();
-    assert_values(
-        &vm,
-        &[
-            (
-                "markdown.render(usage.blocks)",
-                r#""1. first\n2. second\n""#,
-            ),
-            // Wrapping the section in a list writes the heading too.
-            (
-                "markdown.render({ usage })",
-                r###""## Usage\n\n1. first\n2. second\n""###,
-            ),
-            (
-                "markdown.render({ md[1], md[2] })",
-                r#""---\ntitle: Notes\ntags: [a, b]\n---\n\nPreface paragraph.\n\n""#,
-            ),
-            (
-                "markdown.render(markdown.section(md, '//Extras').blocks)",
-                r#""---\n\n```lua\nreturn 2\n```\n\n""#,
-            ),
-            // The blocks of a section and of its subsections, in order.
-            (
-                "markdown.render({ templates }) == \
+    vm.assert_values(&[
+        (
+            "markdown.render(usage.blocks)",
+            r#""1. first\n2. second\n""#,
+        ),
+        // Wrapping the section in a list writes the heading too.
+        (
+            "markdown.render({ usage })",
+            r###""## Usage\n\n1. first\n2. second\n""###,
+        ),
+        (
+            "markdown.render({ md[1], md[2] })",
+            r#""---\ntitle: Notes\ntags: [a, b]\n---\n\nPreface paragraph.\n\n""#,
+        ),
+        (
+            "markdown.render(markdown.section(md, '//Extras').blocks)",
+            r#""---\n\n```lua\nreturn 2\n```\n\n""#,
+        ),
+        // The blocks of a section and of its subsections, in order.
+        (
+            "markdown.render({ templates }) == \
                  guide_text:sub(guide_text:find('## Templates', 1, true), \
                  guide_text:find('## Usage', 1, true) - 1)",
-                "true",
-            ),
-        ],
-    );
+            "true",
+        ),
+    ]);
 }
 
 #[test]
@@ -111,19 +102,16 @@ fn only_the_source_is_written_so_an_edit_of_another_field_changes_nothing() {
          templates.blocks[2].text = 'return 99'\n\
          md[1].data.title = 'Other'",
     );
-    assert_values(&vm, &[("markdown.render(md) == guide_text", "true")]);
+    vm.assert_values(&[("markdown.render(md) == guide_text", "true")]);
     // An edit of the source is what is written.
     vm.exec(
         "usage.source = '## How to use it\\n\\n'\n\
          usage.blocks[1].source = '1. first\\n2. second\\n3. third\\n'",
     );
-    assert_values(
-        &vm,
-        &[(
-            "markdown.render({ usage })",
-            r###""## How to use it\n\n1. first\n2. second\n3. third\n""###,
-        )],
-    );
+    vm.assert_values(&[(
+        "markdown.render({ usage })",
+        r###""## How to use it\n\n1. first\n2. second\n3. third\n""###,
+    )]);
 }
 
 #[test]
@@ -133,37 +121,29 @@ fn a_document_with_one_sections_blocks_replaced_is_written_back_otherwise_unchan
         "local entry = markdown.section(log, '/Log/Entry[1]')\n\
          entry.blocks = { { kind = 'prose', source = 'changed\\n\\n' } }",
     );
-    assert_values(
-        &vm,
-        &[(
-            "markdown.render(log)",
-            r##""# Log\n\n## Entry\n\nchanged\n\n## Entry\n\nsecond\n""##,
-        )],
-    );
+    vm.assert_values(&[(
+        "markdown.render(log)",
+        r##""# Log\n\n## Entry\n\nchanged\n\n## Entry\n\nsecond\n""##,
+    )]);
     // A heading rewritten with the blank line after it, and a block added
     // to the end of the section's list.
     vm.exec(
         "usage.source = '## How to use it\\n\\n'\n\
          table.insert(usage.blocks, { kind = 'prose', source = '\\nDone.\\n' })",
     );
-    assert_values(
-        &vm,
-        &[
-            (
-                "markdown.render({ usage })",
-                r###""## How to use it\n\n1. first\n2. second\n\nDone.\n""###,
-            ),
-            ("#usage.blocks", "2"),
-        ],
-    );
+    vm.assert_values(&[
+        (
+            "markdown.render({ usage })",
+            r###""## How to use it\n\n1. first\n2. second\n\nDone.\n""###,
+        ),
+        ("#usage.blocks", "2"),
+    ]);
 }
 
 #[test]
 fn a_block_built_by_hand_is_written_by_its_source_alone() {
     let vm = markdown_vm();
-    assert_values(
-        &vm,
-        &[
+    vm.assert_values(&[
             // No field but the source is needed, a kind included.
             (
                 "markdown.render({ { source = '# T\\n\\n' }, { kind = 'note', source = 'x\\n' } })",
@@ -203,9 +183,7 @@ fn every_block_starts_on_a_new_line() {
         "one = markdown.parse('# A\\nlast')\n\
          two = markdown.parse('# B\\n\\n- x')",
     );
-    assert_values(
-        &vm,
-        &[
+    vm.assert_values(&[
             ("one[1].blocks[1].source", r#""last""#),
             (
                 "markdown.render({ one[1], two[1], one[1] })",
@@ -231,9 +209,7 @@ fn every_block_starts_on_a_new_line() {
 fn a_blank_line_sits_between_two_prose_blocks_and_nowhere_else() {
     let vm = markdown_vm();
     vm.exec("mixed = markdown.parse('one\\n***\\ntwo\\n```\\nx\\n```\\nthree')");
-    assert_values(
-        &vm,
-        &[
+    vm.assert_values(&[
             // No prose block of this text has a blank line after it.
             ("#markdown.select(mixed, 'prose')", "3"),
             (
@@ -274,13 +250,10 @@ fn a_blank_line_sits_between_two_prose_blocks_and_nowhere_else() {
 fn assert_refused(cases: &[(&str, &str)]) {
     let vm = markdown_vm();
     for (blocks, message) in cases {
-        assert_raises(
-            &vm,
-            &[(
-                &format!("markdown.render({blocks})"),
-                &format!("markdown.render: {message}"),
-            )],
-        );
+        vm.assert_raises(&[(
+            &format!("markdown.render({blocks})"),
+            &format!("markdown.render: {message}"),
+        )]);
     }
 }
 

@@ -1,5 +1,6 @@
 //! Seeded pseudo-random test input, so a randomized test replays exactly
 //! and every failure names the seed that produced it.
+#![cfg(test)]
 
 use std::fmt::{self, Display};
 

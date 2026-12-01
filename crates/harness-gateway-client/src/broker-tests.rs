@@ -6,7 +6,6 @@
 //! catalog the gateway serves under the broker's key. Its `Debug` never
 //! prints the bearer key.
 
-use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex};
 
 use crate::{GatewayEndpoint, SecretString};
@@ -14,41 +13,12 @@ use runvil::effect::Round;
 use runvil::event::ReplyOrigin;
 use runvil::harness::{Delta, InferenceBroker, PieceSink};
 use runvil::ids::RoundId;
-use runvil::model::{
-    CompletionOptions, CompletionResult, Message, ModelBinding, ModelId, ModelInvocation,
-    ThinkingMode,
-};
+use runvil::model::{CompletionOptions, CompletionResult, Message, ModelId, ThinkingMode};
 use serde_json::Value;
 
 use super::GatewayBroker;
-use crate::test_support::{content_chunk, serve, sse_app, sse_body};
+use crate::test_support::{binding, broker_for, content_chunk, sse_app, sse_body};
 
-/// The bearer key every mock gateway here is keyed with.
-const KEY: &str = "tok";
-
-/// Serves `app` on a loopback port and returns a broker keyed for its
-/// `/v1` root.
-async fn broker_for(app: axum::Router) -> GatewayBroker {
-    GatewayBroker::new(
-        GatewayEndpoint::new(&serve(app).await).expect("valid test endpoint"),
-        SecretString::new(KEY).expect("non-empty test key"),
-    )
-}
-
-/// A binding for the round; the broker runs the round under the effect's
-/// frozen options, so the binding's own fields are inert here.
-fn binding() -> ModelBinding {
-    ModelBinding::new(
-        "writer",
-        "the round's model",
-        ModelId::gateway("m").expect("a literal model name is valid"),
-        ModelInvocation::new(),
-        NonZeroU32::new(4096).expect("4096 is non-zero"),
-    )
-}
-
-/// A reply that reasons once and then answers in three fragments, closed
-/// by a stop finish.
 fn three_fragments() -> String {
     sse_body(&[
         serde_json::json!({
@@ -63,8 +33,6 @@ fn three_fragments() -> String {
     ])
 }
 
-/// A piece callback that keeps every piece it is handed, beside what it
-/// kept.
 fn recording() -> (PieceSink, Arc<Mutex<Vec<Delta>>>) {
     let kept: Arc<Mutex<Vec<Delta>>> = Arc::default();
     let sink = Arc::clone(&kept);
@@ -74,7 +42,6 @@ fn recording() -> (PieceSink, Arc<Mutex<Vec<Delta>>>) {
     )
 }
 
-/// The run's first round, dispatched from `origin`.
 fn round(origin: ReplyOrigin) -> Round {
     Round::new(RoundId::new(0), origin)
 }
@@ -87,11 +54,12 @@ fn reply_of(result: &CompletionResult) -> &str {
 }
 
 #[tokio::test]
-async fn chat_hands_each_piece_to_its_callback_in_wire_order() {
+async fn chat_streams_pieces_in_order_and_always_returns_the_whole_reply() {
     let broker = broker_for(sse_app(three_fragments())).await;
-    let (on_piece, kept) = recording();
-
     assert!(broker.supports_streaming(), "the Gateway broker streams");
+
+    // 1. Streaming callback receives all pieces in wire order
+    let (on_piece, kept) = recording();
     let completion = broker
         .chat(
             binding(),
@@ -111,16 +79,11 @@ async fn chat_hands_each_piece_to_its_callback_in_wire_order() {
             Delta::Text("one ".to_owned()),
             Delta::Text("two ".to_owned()),
             Delta::Text("three".to_owned()),
-        ],
-        "each piece, reasoning and text alike, reaches the callback as it arrives, in the stream's order"
+        ]
     );
-}
 
-#[tokio::test]
-async fn a_round_without_a_callback_answers_with_the_whole_reply() {
-    let broker = broker_for(sse_app(three_fragments())).await;
-
-    let completion = broker
+    // 2. Round without callback answers with the whole reply
+    let whole = broker
         .chat(
             binding(),
             vec![Message::user("hi")],
@@ -131,27 +94,17 @@ async fn a_round_without_a_callback_answers_with_the_whole_reply() {
         )
         .await
         .expect("the mock round completes");
-    assert_eq!(
-        reply_of(completion.result()),
-        "one two three",
-        "a round without a callback streams nowhere, and the completed reply travels in the answer"
-    );
-}
+    assert_eq!(reply_of(whole.result()), "one two three");
 
-#[tokio::test]
-async fn a_callback_that_keeps_one_piece_still_leaves_the_whole_reply() {
-    let broker = broker_for(sse_app(three_fragments())).await;
-    let kept: Arc<Mutex<Vec<Delta>>> = Arc::default();
-    // The callback moves into the round, so the test keeps this second
-    // handle to read what the callback kept.
-    let sink = Arc::clone(&kept);
-    let on_piece: PieceSink = Arc::new(move |piece| {
+    // 3. Callback that keeps only the first piece still leaves the whole reply intact
+    let first_only: Arc<Mutex<Vec<Delta>>> = Arc::default();
+    let sink = Arc::clone(&first_only);
+    let partial_cb: PieceSink = Arc::new(move |piece| {
         let mut pieces = sink.lock().unwrap();
         if pieces.is_empty() {
             pieces.push(piece);
         }
     });
-
     let completion = broker
         .chat(
             binding(),
@@ -159,23 +112,17 @@ async fn a_callback_that_keeps_one_piece_still_leaves_the_whole_reply() {
             Vec::new(),
             CompletionOptions::new("m"),
             round(ReplyOrigin::Chat),
-            Some(on_piece),
+            Some(partial_cb),
         )
         .await
         .expect("the mock round completes");
     assert_eq!(
-        *kept.lock().unwrap(),
-        vec![Delta::Reasoning("hmm".to_owned())],
-        "the callback kept the first piece alone"
+        *first_only.lock().unwrap(),
+        vec![Delta::Reasoning("hmm".to_owned())]
     );
-    assert_eq!(
-        reply_of(completion.result()),
-        "one two three",
-        "the finished reply is whole whatever the callback kept"
-    );
+    assert_eq!(reply_of(completion.result()), "one two three");
 }
 
-/// A one-chunk reply whose chunks name `model`, or no model at all.
 fn reply_naming(model: Option<&str>) -> String {
     let mut chunks = vec![
         serde_json::json!({
@@ -221,17 +168,12 @@ async fn every_round_whole_or_streamed_is_labeled_with_the_model_its_request_nam
             .await
             .expect("the mock round completes");
         for completion in [&whole, &streamed] {
-            assert_eq!(
-                completion.model(),
-                "routed-to",
-                "the label is the requested model, whatever the body named ({body_model:?})"
-            );
+            assert_eq!(completion.model(), "routed-to", "{body_model:?}");
         }
         if body_model.is_none() {
             assert_eq!(
                 streamed.metadata_diagnostics(),
-                ["completion response named no string `model`; labeled with the requested model"],
-                "the diagnostic says where the label came from"
+                ["completion response named no string `model`; labeled with the requested model"]
             );
         }
     }
@@ -245,18 +187,9 @@ fn debug_never_leaks_the_bearer_key() {
         SecretString::new("super-secret-token").expect("non-empty test key"),
     );
     let rendered = format!("{broker:?}");
-    assert!(
-        !rendered.contains("super-secret-token"),
-        "the bearer key must never appear in Debug output, got: {rendered}"
-    );
-    assert!(
-        rendered.contains("<redacted>"),
-        "the key field must be redacted, got: {rendered}"
-    );
-    assert!(
-        rendered.contains(api_root),
-        "the API root is not a secret and should still appear, got: {rendered}"
-    );
+    assert!(!rendered.contains("super-secret-token"), "{rendered}");
+    assert!(rendered.contains("<redacted>"), "{rendered}");
+    assert!(rendered.contains(api_root), "{rendered}");
 }
 
 #[tokio::test]
@@ -288,7 +221,7 @@ async fn models_lists_the_catalog_the_gateway_serves_under_the_brokers_key() {
         .models()
         .await
         .expect("the keyed mock serves its catalog");
-    assert_eq!(catalog.models().len(), 1, "the one served model");
+    assert_eq!(catalog.models().len(), 1);
     let info = catalog
         .get(&ModelId::gateway("mock-model").expect("a literal model name is valid"))
         .expect("the served model is listed under its gateway id");

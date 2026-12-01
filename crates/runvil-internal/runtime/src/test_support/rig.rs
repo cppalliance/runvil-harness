@@ -9,15 +9,16 @@
 //! effects in a seeded permutation instead of issue order.
 //! The scenario fills in the run's model set and tool set and chooses its
 //! store and limits; a test that observes the run replays the trace.
+#![cfg(test)]
 
 use runvil_types::event::Event;
 use runvil_types::ids::TaskId;
 
-use super::scenario::{Driving, Scenario, Trace};
+use super::scenario::{Driving, EffectRecord, Scenario, Trace};
 use super::seeded::Seeded;
 use crate::execute::scheduler::Scheduler;
 use crate::execute::scheduler::test_hooks::TaskState;
-use crate::execute::{Effect, EffectRecord, Round, Run};
+use crate::execute::{Effect, Round, Run};
 
 /// What the rig keeps of the effects a run issues, in issue order.
 #[derive(Default)]

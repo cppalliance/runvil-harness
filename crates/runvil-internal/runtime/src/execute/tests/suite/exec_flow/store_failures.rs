@@ -7,9 +7,10 @@ use runvil_vfs::VfsOp;
 
 use super::*;
 
-use crate::execute::{Effect, EffectRecord};
+use crate::execute::Effect;
 use crate::test_support::at_line;
 use crate::test_support::rig::Rig;
+use crate::test_support::scenario::EffectRecord;
 
 /// A store failure the author caught with `pcall` is an error table of
 /// kind `store`: its `code`, `reason`, `path`, and `anchor` fields and its

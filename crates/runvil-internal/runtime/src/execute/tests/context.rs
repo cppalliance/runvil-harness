@@ -1,5 +1,5 @@
-//! Shared params builders, prompt sources, parsers, stores, task ids, and
-//! recorders for the execution suites.
+//! Shared params builders, prompt sources, parsers, stores, and task ids
+//! for the execution suites.
 
 use runvil_prompt::test_support::PromptSource;
 use runvil_types::ids::TaskId;
@@ -41,14 +41,8 @@ pub(super) fn test_params() -> RunParams {
 }
 
 /// Compile-time proof that the public execution types are thread-safe.
-///
-/// `RunParams` holds the cancel flag and the filesystem handle, which the
-/// caller shares through its own clones, and must be `Send + Sync + 'static`
-/// to cross the run's task boundaries; the typed limit and result surfaces
-/// must be too.
 const fn _public_execution_types_are_send_sync_static() {
     const fn assert_send_sync_static<T: Send + Sync + 'static>() {}
-    const fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync_static::<RunParams>();
     assert_send_sync_static::<RunLimits>();
     assert_send_sync_static::<Result<String, crate::Error>>();
@@ -57,28 +51,4 @@ const fn _public_execution_types_are_send_sync_static() {
 /// Parses `md` as the prompt `prompt`.
 pub(super) fn parse(md: &str) -> Prompt {
     Prompt::parse(&|_: &str| Ok(md.to_owned()), "prompt").unwrap()
-}
-
-/// An [`Observer`] that keeps every observation it is handed, in order, so a test
-/// can assert on the whole sequence rather than on a count.
-#[derive(Default)]
-pub(super) struct Recorder(Mutex<Vec<(String, String)>>);
-
-impl Observer for Recorder {
-    fn observe(&self, section: &str, event: Observation) {
-        self.0
-            .lock()
-            .expect("the recorder mutex must not be poisoned")
-            .push((section.to_owned(), event.to_string()));
-    }
-}
-
-impl Recorder {
-    /// The observations recorded so far, in order.
-    pub(super) fn events(&self) -> Vec<(String, String)> {
-        self.0
-            .lock()
-            .expect("the recorder mutex must not be poisoned")
-            .clone()
-    }
 }

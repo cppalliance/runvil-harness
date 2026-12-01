@@ -2,21 +2,15 @@
 //! round reaches it with origin `Chat`, and a nested `models.infer` round
 //! with origin `Infer`, each under its run-wide round id.
 
-use std::num::NonZeroU32;
-use std::sync::{Arc, Mutex, PoisonError};
-
 use harness_gateway_client::TokioTimer;
+use runvil::RunSetup;
 use runvil::effect::Round;
 use runvil::event::ReplyOrigin;
-use runvil::harness::{InferenceBroker, MemoryRecorder, PieceSink};
+use runvil::harness::MemoryRecorder;
 use runvil::ids::RoundId;
-use runvil::model::{
-    Completion, CompletionOptions, CompletionResult, Message, ModelBinding, ModelCatalog, ModelId,
-    ModelInfo, ThinkingMode, ToolSchema,
-};
-use runvil::{BoxFuture, Error, RunSetup};
+use runvil::model::ModelId;
 
-use crate::support::launch;
+use crate::support::{SuiteBroker, launch};
 
 /// The one model the scripted broker lists and the Host selects.
 const MODEL: &str = "scripted-model";
@@ -32,62 +26,12 @@ const INFERS_THEN_CHATS: &str = "---\nname: rounds\ndescription: infers then cha
     return inferred .. '|' .. messages[#messages].content\n\
     ```\n";
 
-/// Lists its catalog, notes each round it serves, and replies
-/// `re: <last message>` to every round.
-struct ScriptedBroker {
-    catalog: ModelCatalog,
-    rounds: Mutex<Vec<Round>>,
-}
-
-impl InferenceBroker for ScriptedBroker {
-    fn models(&self) -> BoxFuture<'static, Result<ModelCatalog, Error>> {
-        let catalog = self.catalog.clone();
-        Box::pin(async move { Ok(catalog) })
-    }
-
-    fn supports_streaming(&self) -> bool {
-        false
-    }
-
-    fn chat(
-        &self,
-        _binding: ModelBinding,
-        messages: Vec<Message>,
-        _tools: Vec<ToolSchema>,
-        _options: CompletionOptions,
-        round: Round,
-        _on_piece: Option<PieceSink>,
-    ) -> BoxFuture<'static, Result<Box<Completion>, Error>> {
-        self.rounds
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(round);
-        let asked = messages
-            .last()
-            .map(|message| message.content().to_owned())
-            .unwrap_or_default();
-        Box::pin(async move {
-            Completion::from_result(CompletionResult::Text(format!("re: {asked}")), MODEL)
-                .map(Box::new)
-        })
-    }
-}
-
 #[tokio::test]
 async fn a_sections_round_reaches_the_broker_as_chat_and_a_nested_infer_round_as_infer() {
-    let catalog = ModelCatalog::new([ModelInfo::new(
-        ModelId::gateway(MODEL).expect("a literal model name is valid"),
-        "the scripted model",
-        NonZeroU32::new(131_072).expect("131072 is non-zero"),
-        ThinkingMode::Never,
-    )])
-    .expect("one model is a valid catalog");
-    let broker = Arc::new(ScriptedBroker {
-        catalog,
-        rounds: Mutex::new(Vec::new()),
-    });
-    let setup = RunSetup::new(MemoryRecorder::new(), broker.clone(), TokioTimer)
-        .selected_model(ModelId::gateway(MODEL).expect("valid model id"));
+    let model_id = ModelId::gateway(MODEL).expect("valid model id");
+    let broker = SuiteBroker::echo(model_id.clone(), MODEL);
+    let setup =
+        RunSetup::new(MemoryRecorder::new(), broker.clone(), TokioTimer).selected_model(model_id);
     let report = launch(INFERS_THEN_CHATS, setup)
         .run()
         .await
@@ -110,17 +54,7 @@ async fn a_sections_round_reaches_the_broker_as_chat_and_a_nested_infer_round_as
 #[tokio::test]
 async fn a_non_gateway_model_id_can_be_selected_from_the_brokers_catalog() {
     let local_id = ModelId::new("local", "llama").expect("valid non-gateway model id");
-    let catalog = ModelCatalog::new([ModelInfo::new(
-        local_id.clone(),
-        "a local model",
-        NonZeroU32::new(8192).expect("non-zero"),
-        ThinkingMode::Never,
-    )])
-    .expect("valid catalog");
-    let broker = Arc::new(ScriptedBroker {
-        catalog,
-        rounds: Mutex::new(Vec::new()),
-    });
+    let broker = SuiteBroker::echo(local_id.clone(), MODEL);
     let setup = RunSetup::new(MemoryRecorder::new(), broker, TokioTimer).selected_model(local_id);
     let report = launch(INFERS_THEN_CHATS, setup)
         .run()

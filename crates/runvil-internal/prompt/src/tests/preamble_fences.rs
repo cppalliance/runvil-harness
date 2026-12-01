@@ -3,8 +3,6 @@
 
 use super::*;
 
-const LABEL_NEAR_MISSES: [&str; 4] = ["lua extra", "Lua", "LUA", "luau"];
-
 /// The preamble of `prompt`: its first top-level section, whose name is
 /// empty.
 #[track_caller]
@@ -204,73 +202,29 @@ fn an_unclosed_preamble_lua_fence_is_refused_naming_the_preamble() {
     }
 }
 
-#[track_caller]
-fn assert_unrecognized_label(src: &str, label: &str) {
-    let error = parse_err(src);
-    assert_eq!(error.code, ErrorCode::FenceInvalid, "{error}");
-    assert_eq!(
-        error.to_string(),
-        format!("unrecognized fence label `{label}`; the only Lua fence label is `lua`")
-    );
-}
-
 #[test]
-fn unrecognized_lua_label_in_the_preamble_fails_the_parse() {
-    let src = "---\r\nname: x\r\ndescription: d\r\n---\r\n\r\n \t\r\n```lua extra\r\nfunction answer() return 42 end\r\n```\r\n\r\nDescription.\r\n\r\n## S\r\n\r\np\r\n";
-    assert_unrecognized_label(src, "lua extra");
-}
-
-#[test]
-fn unrecognized_lua_label_in_a_section_fails_the_parse() {
-    let body = "Prose.\n\n```lua extra\nlocal a = 1\n```";
-    assert_unrecognized_label(&PromptSource::new().prose("S", body).build(), "lua extra");
-}
-
-#[test]
-fn the_first_unrecognized_label_is_the_one_reported() {
-    let preamble = "```Lua\nlocal a = 1\n```\n\n```lua extra\nlocal b = 2\n```";
-    let src = PromptSource::new().preamble_prose(preamble);
-    assert_unrecognized_label(&src.prose("S", "p").build(), "Lua");
-}
-
-#[test]
-fn preamble_label_near_misses_fail_whatever_the_opener_shape() {
-    // Each opener shape here is one pulldown-cmark reports as a fence, so
-    // the label alone decides, leading or after prose.
-    for label in LABEL_NEAR_MISSES {
-        for opener in [
-            format!("```{label}\nreturn 1\n```"),
-            format!("````{label}\nreturn 1\n````"),
-            format!(" ```{label}\nreturn 1\n ```"),
-        ] {
-            for intro in ["", "Intro.\n\n"] {
-                let src =
-                    format!("---\nname: x\ndescription: d\n---\n\n{intro}{opener}\n\n## S\n\np\n");
-                assert_unrecognized_label(&src, label);
-            }
-        }
-    }
-
-    let unclosed =
-        "---\nname: x\ndescription: d\n---\n\n```lua extra\nreturn 1\n````\n\n## S\n\np\n";
-    assert_unrecognized_label(unclosed, "lua extra");
-}
-
-#[track_caller]
-fn assert_opener_violation(src: &str) {
-    let error = parse_err(src);
-    assert_eq!(error.code, ErrorCode::FenceInvalid, "{error}");
-    assert_eq!(error.to_string(), OPENER_MESSAGE, "{src:?}");
-}
-
-#[test]
-fn non_exact_lua_openers_fail_in_the_preamble() {
-    for fence in NON_EXACT_LUA_OPENERS {
-        for intro in ["", "Intro.\n\n"] {
-            assert_opener_violation(&format!(
-                "---\nname: x\ndescription: d\n---\n\n{intro}{fence}\n\n## S\n\np\n"
-            ));
-        }
+fn non_exact_openers_lookalikes_label_near_misses_and_bad_closers_fail_in_the_preamble() {
+    assert_fence_refusals(|content| {
+        format!("---\nname: x\ndescription: d\n---\n\n{content}\n\n## S\n\np\n")
+    });
+    for (src, label) in [
+        (
+            "---\r\nname: x\r\ndescription: d\r\n---\r\n\r\n \t\r\n```lua extra\r\nfunction answer() return 42 end\r\n```\r\n\r\nDescription.\r\n\r\n## S\r\n\r\np\r\n",
+            "lua extra",
+        ),
+        (
+            "---\nname: x\ndescription: d\n---\n\n```lua extra\nreturn 1\n````\n\n## S\n\np\n",
+            "lua extra",
+        ),
+        (
+            &PromptSource::new()
+                .preamble_prose("```Lua\nlocal a = 1\n```\n\n```lua extra\nlocal b = 2\n```")
+                .prose("S", "p")
+                .build(),
+            "Lua",
+        ),
+    ] {
+        assert_unrecognized_label(src, label);
     }
 }
 
@@ -289,25 +243,17 @@ fn label_near_misses_inside_longer_fences_remain_prose() {
 }
 
 #[test]
-fn unrecognized_lua_label_fails_before_any_lua_compiles() {
-    // The preamble block ahead of the near-miss does not compile, so a
+fn fence_rule_violations_fail_before_any_lua_compiles() {
+    // The preamble block ahead of the bad fence does not compile, so a
     // parse that compiled any Lua first would fail with `LuaCompile`.
     let source = "private_payload =";
-    let body = format!("```lua extra\n{source}\n```");
-    let src = PromptSource::new().preamble("local broken =");
-    let error = parse_err(&src.prose("S", &body).build());
-    assert_eq!(error.code, ErrorCode::FenceInvalid, "{error}");
-    assert!(!error.to_string().contains(source), "{error}");
-}
-
-#[test]
-fn non_exact_lua_opener_fails_before_any_lua_compiles() {
-    // The preamble block ahead of the opener does not compile, so a parse
-    // that compiled any Lua first would fail with `LuaCompile`.
-    let source = "private_payload =";
-    let body = format!("~~~lua\n{source}\n~~~");
-    let src = PromptSource::new().preamble("local broken =");
-    let error = parse_err(&src.prose("S", &body).build());
-    assert_eq!(error.code, ErrorCode::FenceInvalid, "{error}");
-    assert!(!error.to_string().contains(source), "{error}");
+    for body in [
+        format!("```lua extra\n{source}\n```"),
+        format!("~~~lua\n{source}\n~~~"),
+    ] {
+        let src = PromptSource::new().preamble("local broken =");
+        let error = parse_err(&src.prose("S", &body).build());
+        assert_eq!(error.code, ErrorCode::FenceInvalid, "{error}");
+        assert!(!error.to_string().contains(source), "{error}");
+    }
 }

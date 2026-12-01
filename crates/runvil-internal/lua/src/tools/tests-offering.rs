@@ -4,8 +4,7 @@
 
 use runvil_types::packs::{PackId, Prelude};
 
-use crate::error::root_text;
-use crate::test_vm::{catalog_set, lua_over, offer_set, offers, raised, scoped, tool_at};
+use crate::test_vm::{catalog_set, for_each_vm_seed, lua_over, offer_set, offers, scoped, tool_at};
 use crate::{RenderedTools, install_preludes};
 
 /// The adhoc tool `grab` the forms below offer as an object.
@@ -112,11 +111,7 @@ fn a_string_with_a_slash_is_a_tool_id_and_one_without_is_a_pack_id() {
             "tools.offer: \"adhoc/other\" is not a tool in this run".to_owned(),
         ),
     ] {
-        let error = raised(&vm, call);
-        assert!(
-            error.contains(&expected),
-            "an invalid id takes the message of an unknown one of its shape: {call}: {error}"
-        );
+        vm.assert_raises(&[(call, &expected)]);
     }
 }
 
@@ -231,7 +226,7 @@ fn each_refusal_names_its_verb_and_a_refused_call_records_nothing() {
             ("{ 'web', 'mcp' }", unavailable.clone()),
             ("{ 'web/search', 'wbe' }", unknown_pack("wbe")),
         ] {
-            let error = raised(&vm, &format!("{verb}({call})"));
+            let error = vm.refusal(&format!("{verb}({call})"));
             assert!(error.contains(&expected), "{verb}({call}): {error}");
         }
         assert!(
@@ -246,8 +241,7 @@ fn an_array_with_several_keys_outside_it_is_refused_for_the_same_one_in_every_vm
     // Each VM walks the table under its own hash seed. The refusal names
     // the first key in the shared order, where a number comes before a
     // string.
-    for state in 0..16 {
-        let vm = lua_over(offer_set());
+    for_each_vm_seed(16, |vm| {
         for (array, key) in [
             (
                 "{ 'web', zulu = 1, mike = 1, alpha = 1, oscar = 1, [7] = 1 }",
@@ -275,13 +269,12 @@ fn an_array_with_several_keys_outside_it_is_refused_for_the_same_one_in_every_vm
                 "5",
             ),
         ] {
-            assert_eq!(
-                root_text(&vm.eval_err(&format!("tools.offer({array})"))),
-                format!("tools.offer takes an array, got a table with the key {key}"),
-                "state {state}"
-            );
+            vm.assert_raises(&[(
+                &format!("tools.offer({array})"),
+                &format!("tools.offer takes an array, got a table with the key {key}"),
+            )]);
         }
-    }
+    });
 }
 
 #[test]
@@ -293,18 +286,16 @@ fn a_sealed_global_of_a_pack_prelude_is_read_as_the_table_behind_it() {
     let kit = PackId::parse("kit").expect("a valid Pack id");
     let source = "LIST = { 'gh', 'web/fetch' } \
                   GAP = { [1] = 'web', [2] = 'web', [3] = 'web', [5] = 'web' }";
-    for state in 0..16 {
-        let vm = lua_over(offer_set());
+    for_each_vm_seed(16, |vm| {
         install_preludes(vm.lua(), &[Prelude::new(kit.clone(), source)])
             .expect("the prelude installs");
-        assert_eq!(
-            root_text(&vm.eval_err("tools.offer(GAP)")),
+        vm.assert_raises(&[(
+            "tools.offer(GAP)",
             "tools.offer takes an array, got a table with the key 5",
-            "state {state}"
-        );
+        )]);
         vm.exec("tools.offer(LIST)");
         assert_eq!(offers(&vm), ["static:gh", "static:web/fetch"]);
-    }
+    });
 }
 
 #[test]
@@ -357,14 +348,13 @@ fn the_render_refusal_comes_before_every_other_check_and_defining_still_works() 
         .attach_rendered_tools(RenderedTools::default());
     for verb in ["tools.offer", "tools.offer_dynamic"] {
         for args in ["'gh'", "'web/search'", "'wbe'", "42", "", "'web', 'gh'"] {
-            let error = raised(&vm, &format!("{verb}({args})"));
-            assert!(
-                error.contains(&format!(
+            vm.assert_raises(&[(
+                &format!("{verb}({args})"),
+                &format!(
                     "{verb}: the section's tool list is fixed at its first models.loop \
                      round; make every offer before the first loop, or offer in another section"
-                )),
-                "{verb}({args}) raises the fixed-list refusal first: {error}"
-            );
+                ),
+            )]);
         }
     }
     let defined: bool = vm.eval(

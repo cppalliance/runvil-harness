@@ -88,13 +88,7 @@ fn tool_turns(bodies: &[ScriptedCall]) -> Vec<String> {
     bodies
         .last()
         .expect("the loop sends a closing round")
-        .messages_json()
-        .as_array()
-        .expect("a round's messages serialize to an array")
-        .iter()
-        .filter(|message| message["role"] == Role::Tool.as_str())
-        .filter_map(|message| message["content"].as_str().map(str::to_owned))
-        .collect()
+        .tool_contents()
 }
 
 /// The run of a section whose loop the model answers with `requested`,

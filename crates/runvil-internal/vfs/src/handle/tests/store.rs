@@ -3,6 +3,7 @@
 //! access's identity and scope.
 
 use super::*;
+use crate::test_support::assert_all_ops_refused;
 use crate::{PathReason, Store};
 
 /// A view of `store` under a fresh identity in a scope of its own.
@@ -220,20 +221,9 @@ fn an_ended_scope_refuses_every_store_operation_and_every_new_view() -> Result<(
     let view = store.view(&access)?;
     view.write("notes.md", b"kept")?;
     scope.end();
-    refused(view.read("notes.md"), "notes.md");
-    refused(view.read_string("notes.md"), "notes.md");
-    refused(view.read_range("notes.md", 0, 4), "notes.md");
-    refused(view.write("notes.md", b"late"), "notes.md");
-    refused(view.append("notes.md", b"late"), "notes.md");
-    refused(view.str_replace("notes.md", "kept", "late"), "notes.md");
-    refused(view.remove("notes.md", false), "notes.md");
-    refused(view.exists("notes.md"), "notes.md");
-    refused(view.glob("*.md"), "*.md");
-    refused(view.list("dir"), "dir");
-    refused(view.stat("notes.md"), "notes.md");
-    refused(view.mkdir("dir", true), "dir");
-    refused(view.rename("notes.md", "moved.md"), "notes.md");
-    refused(view.copy("notes.md", "copy.md"), "notes.md");
+    assert_all_ops_refused(&view, "notes.md", "dir", "*.md", |err, expected| {
+        refused::<()>(Err(err), expected);
+    });
     // The store gives no view of an access whose scope has ended, and
     // the view it gave forks no identity. Neither names a path, so each
     // refusal names `/`.

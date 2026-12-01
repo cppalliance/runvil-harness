@@ -9,7 +9,6 @@ use runvil_prompt::test_support::{one_section, prompt};
 use super::fixtures::echo_tool;
 use super::models_loop::{loop_model_name, loop_scenario};
 use super::*;
-use crate::execute::run::{EffectRecord, ToolCallOrigin, ToolCaller};
 use crate::test_support::rig::{Rig, RigTrace};
 /// Runs `source` over the loop models with `echo` in the catalog, its
 /// model rounds answered by `replies` in order.

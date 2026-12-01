@@ -262,61 +262,32 @@ mod tests {
     const CHARSET: &str =
         "invalid Pack id: segments may contain only lowercase ASCII letters, digits, '-', '_', '.'";
 
-    fn message_of(input: &str, why: &str) -> String {
-        PackId::parse(input).expect_err(why).to_string()
-    }
+    const INVALID_PACK_IDS: &[(&str, &str)] = &[
+        ("runvil/web", SEGMENT_COUNT),
+        ("web/fetch", SEGMENT_COUNT),
+        ("", EMPTY),
+        ("Web", CHARSET),
+        ("web@2", CHARSET),
+        ("w\u{e9}b", CHARSET),
+        ("we\tb", CONTROL),
+    ];
 
     #[test]
-    fn pack_id_requires_exactly_one_segment() {
+    fn pack_id_parses_one_segment_and_rejects_invalid_inputs() {
         let id = PackId::parse("web").expect("one segment parses");
         assert_eq!(id.to_string(), "web");
+        assert_eq!("web".parse::<PackId>().expect("one segment parses"), id);
 
-        assert_eq!(
-            message_of(
-                "runvil/web",
-                "a vendor/name pair is a fully qualified name, not a Pack id"
-            ),
-            SEGMENT_COUNT
-        );
-        assert_eq!(
-            message_of("web/fetch", "two segments are a tool id"),
-            SEGMENT_COUNT
-        );
-    }
-
-    #[test]
-    fn pack_id_rejects_empty_and_control_segments() {
-        assert_eq!(message_of("", "an empty id is rejected"), EMPTY);
-        assert_eq!(
-            message_of(
-                "Web",
-                "comparison is case-sensitive: uppercase is outside the charset"
-            ),
-            CHARSET
-        );
-        assert_eq!(
-            message_of("web@2", "v1 is unversioned: '@' is a parse error"),
-            CHARSET
-        );
-        assert_eq!(
-            message_of("w\u{e9}b", "non-ASCII is outside the charset"),
-            CHARSET
-        );
-        assert_eq!(message_of("we\tb", "a control byte is rejected"), CONTROL);
-    }
-
-    #[test]
-    fn pack_id_from_str_parses_like_parse() {
-        let parsed: PackId = "web".parse().expect("one segment parses");
-        assert_eq!(parsed, PackId::parse("web").expect("one segment parses"));
-        let error = "web/fetch"
-            .parse::<PackId>()
-            .expect_err("two segments are a tool id");
-        assert_eq!(
-            error,
-            PackId::parse("web/fetch").expect_err("two segments are a tool id")
-        );
-        assert_eq!(error.to_string(), SEGMENT_COUNT);
+        for &(raw, expected_message) in INVALID_PACK_IDS {
+            let error = PackId::parse(raw).expect_err("invalid Pack id");
+            assert_eq!(error.to_string(), expected_message, "{raw:?}");
+            assert_eq!(
+                raw.parse::<PackId>()
+                    .expect_err("FromStr agrees with parse"),
+                error,
+                "{raw:?}"
+            );
+        }
     }
 
     #[test]

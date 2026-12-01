@@ -216,6 +216,16 @@ impl ScriptedCall {
     pub(crate) fn tool_names(&self) -> Vec<&str> {
         self.tools.iter().map(ToolSchema::name).collect()
     }
+
+    /// The content of every `tool`-role message in this round, in order.
+    #[must_use]
+    pub(crate) fn tool_contents(&self) -> Vec<String> {
+        self.messages
+            .iter()
+            .filter(|message| message.role() == runvil_model_client::client::Role::Tool)
+            .map(|message| message.content().to_owned())
+            .collect()
+    }
 }
 
 /// A scripted model that answers rounds from its script in order.
@@ -291,6 +301,29 @@ impl ScriptedChat {
             .unwrap_or_else(PoisonError::into_inner)
             .last()
             .cloned()
+    }
+
+    /// The content of the first message in each recorded round, in arrival
+    /// order.
+    #[must_use]
+    pub(crate) fn user_prompts(&self) -> Vec<String> {
+        self.requests()
+            .iter()
+            .map(|body| body.messages[0].content().to_owned())
+            .collect()
+    }
+
+    /// The content of every `tool`-role message in the most recently recorded
+    /// round, in order.
+    ///
+    /// # Panics
+    /// When no round has been recorded.
+    #[must_use]
+    #[track_caller]
+    pub(crate) fn last_tool_contents(&self) -> Vec<String> {
+        self.last_request()
+            .unwrap_or_else(|| panic!("the loop sends a closing round"))
+            .tool_contents()
     }
 
     /// The replies of the script that no round has asked for yet; 0 for a

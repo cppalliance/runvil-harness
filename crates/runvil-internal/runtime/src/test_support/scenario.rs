@@ -11,6 +11,7 @@
 //!
 //! The serial helpers the scheduler-level suites drive a bare [`Run`] with
 //! sit beside it in `scenario_serial`.
+#![cfg(test)]
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -21,31 +22,32 @@ use std::thread::{self, JoinHandle};
 
 use runvil_lua::ToolOutputKind;
 use runvil_model_client::model::ModelInvocation;
+use runvil_prompt::test_support::{PromptSource, one_section, prompt};
 use runvil_types::cancel::CancelHandle;
 use runvil_types::error::ErrorCode;
 use runvil_types::event::Event;
+use runvil_types::ids::TaskId;
 use runvil_types::seed::RunSeed;
 use runvil_types::timestamp::Timestamp;
 use runvil_types::tools::{ToolCatalog, ToolId, ToolInfo, make_tool_error};
 use runvil_vfs::{Access, Origin, Store, VfsError, VfsRef};
 
 use super::recording::{
-    DebugCapture, DebugEvent, NullObserver, Observation, Observer, forward_one,
+    DebugCapture, DebugEvent, NullObserver, Observation, Observer, detail, forward_one,
 };
 use super::scripted_chat::ScriptedChat;
 use super::{FnTool, answer_vfs, drive_step, forward};
 use crate::Error;
-use crate::execute::{
-    AnswerRecord, Effect, EffectAnswer, EffectId, EffectRecord, Run, RunLimits, RunParams,
-};
+use crate::execute::{Effect, EffectAnswer, EffectId, Run, RunLimits, RunParams};
 use runvil_lua::ToolBinding;
 use runvil_model_client::model::{ModelBinding, ModelSet, make_completion_error};
 use runvil_prompt::Prompt;
 use runvil_types::models::{ModelId, ModelInfo, ModelRole, ThinkingMode};
 
 pub(crate) use super::scenario_serial::{
-    Batching, chat_answer, drive_batched, echo_chat, infer_prompt, only_effect, pass_through,
-    round_trip, text_of,
+    AnswerRecord, Batching, ChatAnswerRecord, EffectRecord, StepRig, chat_answer, drive_batched,
+    echo_chat, ended, inbox_messages, inbox_waits, infer_prompt, main_task, only_effect,
+    only_effect_id, pass_through, reply_turns_in, round_trip, spawned, spawned_by, text_of,
 };
 
 /// The fixed caller inputs every test run shares: a seed and a start instant
@@ -290,6 +292,21 @@ pub(crate) struct Scenario {
     cancel: CancelHandle,
 }
 
+/// Writes a prompt with `sections`: an empty heading `""` writes a preamble
+/// `lua` fence, and any other heading writes a section `lua` fence.
+#[must_use]
+pub(crate) fn sections_prompt(sections: &[(&str, &str)]) -> String {
+    let mut source = PromptSource::new();
+    for &(heading, lua) in sections {
+        if heading.is_empty() {
+            source = source.preamble(lua);
+        } else {
+            source = source.section(heading, lua);
+        }
+    }
+    source.build()
+}
+
 impl Scenario {
     /// A run of `source` under [`TEST_SEED`] and [`TEST_STARTED_AT`], with
     /// the empty object `{}` as its args, a fresh memory filesystem, no tools,
@@ -311,6 +328,27 @@ impl Scenario {
             roles: BTreeMap::new(),
             cancel: CancelHandle::new(),
         }
+    }
+
+    /// A run of one section, `Only`, whose body is `lua`.
+    pub(crate) fn one(lua: &str) -> Scenario {
+        Scenario::new(one_section(lua))
+    }
+
+    /// A run of [`sections_prompt`]`(sections)`.
+    pub(crate) fn sections(sections: &[(&str, &str)]) -> Scenario {
+        Scenario::new(sections_prompt(sections))
+    }
+
+    /// A run of a prompt declaring `front` whose one section `Only` runs `lua`.
+    pub(crate) fn declaring(front: &str, lua: &str) -> Scenario {
+        Scenario::new(prompt(front, &[("Only", lua)]))
+    }
+
+    /// Replaces the scenario's cancel handle with `cancel`.
+    pub(crate) fn with_cancel(mut self, cancel: CancelHandle) -> Scenario {
+        self.cancel = cancel;
+        self
     }
 
     /// Serves `source` to the parse under `name`, so the run's prompt, or
@@ -533,6 +571,12 @@ impl Scenario {
     pub(crate) fn into_run(mut self) -> Run {
         let (prompt, ctx) = self.params_of();
         self.prefill.start(Arc::new(prompt), &self.args, ctx)
+    }
+
+    /// Builds the run and wraps it in a [`StepRig`] for boundary stepping.
+    #[track_caller]
+    pub(crate) fn into_rig(self) -> StepRig {
+        StepRig::new(self.into_run())
     }
 
     /// Parses the source, with every prompt it links, and builds the run's
@@ -853,14 +897,88 @@ impl Trace {
         &self.effects
     }
 
-    /// Replays the events onto `observer`, in order.
-    pub(crate) fn replay(&self, observer: &dyn Observer) {
-        forward(self.events.clone(), observer);
+    /// Every [`Event::ToolResult`] the run reported, in order.
+    pub(crate) fn tool_results(&self) -> Vec<&Event> {
+        self.events
+            .iter()
+            .filter(|event| matches!(event, Event::ToolResult { .. }))
+            .collect()
     }
 
     /// The events as the suites' observer sees them, in order.
     pub(crate) fn records(&self) -> Vec<Record> {
         records_of(&self.events)
+    }
+
+    /// The `(section, Observation)` pairs the run reported, in order.
+    pub(crate) fn observations(&self) -> Vec<(String, Observation)> {
+        observations_of(&self.events)
+    }
+
+    /// The `log(...)` messages reported under `section`, in order.
+    pub(crate) fn lua_logs(&self, section: &str) -> Vec<&str> {
+        self.events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Lua {
+                    section: seen,
+                    message,
+                    ..
+                } if seen == section => Some(message.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The model-turn and tool-call boundary details reported across the run,
+    /// in order, with chunk, section, and run boundaries filtered out.
+    pub(crate) fn loop_details(&self) -> Vec<String> {
+        let kept = [
+            detail::MODEL_TURN_COMPLETED,
+            detail::MODEL_TURN_FAILED,
+            detail::MODEL_TURN_TRUNCATED,
+            detail::TOOL_CALL_SUCCEEDED,
+            detail::TOOL_CALL_FAILED,
+        ]
+        .map(|obs| obs.to_string());
+        self.records()
+            .into_iter()
+            .map(|record| record.detail)
+            .filter(|detail| kept.contains(detail))
+            .collect()
+    }
+
+    /// Every task observation naming `task`, in order.
+    pub(crate) fn task_observations(&self, task: &TaskId) -> Vec<Observation> {
+        self.observations()
+            .into_iter()
+            .map(|(_, event)| event)
+            .filter(|event| match event {
+                Observation::TaskStarted { task: seen, .. }
+                | Observation::TaskSucceeded { task: seen }
+                | Observation::TaskFailed { task: seen }
+                | Observation::TaskCanceled { task: seen }
+                | Observation::TaskAbandoned { task: seen, .. } => seen == task,
+                _ => false,
+            })
+            .collect()
+    }
+
+    /// The position of the first observation whose section and value match
+    /// `(section, event)`, or a panic naming what was recorded.
+    #[track_caller]
+    pub(crate) fn observation_position(&self, section: &str, event: &Observation) -> usize {
+        let records = self.observations();
+        records
+            .iter()
+            .position(|(seen_section, seen)| seen_section == section && seen == event)
+            .unwrap_or_else(|| panic!("no record ({section}, {event:?}) in {records:?}"))
+    }
+
+    /// The `turn` of every [`Event::AssistantReply`] the run reported, in
+    /// order.
+    pub(crate) fn reply_turns(&self) -> Vec<u32> {
+        super::scenario_serial::reply_turns_in(&self.events)
     }
 
     /// The debug pair of every model turn the run reported, request before
@@ -896,14 +1014,22 @@ impl Trace {
     }
 }
 
-/// `events` as the suites' observer sees them, in order.
-fn records_of(events: &[Event]) -> Vec<Record> {
-    let recorder = RecordObserver::default();
+/// `events` as `(section, Observation)` pairs, in order.
+fn observations_of(events: &[Event]) -> Vec<(String, Observation)> {
+    let recorder = ObservationRecorder::default();
     forward(events.to_vec(), &recorder);
     recorder
         .0
         .into_inner()
-        .expect("the record lock is not poisoned")
+        .expect("the observation lock is not poisoned")
+}
+
+/// `events` as the suites' observer sees them, in order.
+pub(crate) fn records_of(events: &[Event]) -> Vec<Record> {
+    observations_of(events)
+        .into_iter()
+        .map(|(section, event)| Record::new(&section, &event.to_string()))
+        .collect()
 }
 
 /// One observation: which section emitted it, plus the rendered event
@@ -924,16 +1050,16 @@ impl Record {
     }
 }
 
-/// The observer [`Trace::records`] replays the events onto.
+/// The observer [`observations_of`] replays the events onto.
 #[derive(Default)]
-struct RecordObserver(Mutex<Vec<Record>>);
+struct ObservationRecorder(Mutex<Vec<(String, Observation)>>);
 
-impl Observer for RecordObserver {
+impl Observer for ObservationRecorder {
     fn observe(&self, section: &str, event: Observation) {
         self.0
             .lock()
-            .expect("the record lock is not poisoned")
-            .push(Record::new(section, &event.to_string()));
+            .expect("the observation lock is not poisoned")
+            .push((section.to_owned(), event));
     }
 }
 

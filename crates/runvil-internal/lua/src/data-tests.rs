@@ -8,6 +8,7 @@ use mlua::{Function, Lua, LuaSerdeExt, Value};
 use serde_json::{Value as Json, json};
 
 use super::{WALKS_MADE, data_of};
+use crate::test_vm::for_each_vm_seed;
 use crate::walk_budget::{DEPTH_LIMIT, HeapCeiling};
 
 /// How many VMs a test reads a value in: each has its own hash seed, so
@@ -20,131 +21,136 @@ fn a_list_with_a_gap_is_refused_and_names_the_missing_item_in_every_vm() {
         "value.{}... (100 bytes) is missing list item [1]",
         "k".repeat(64)
     );
-    for state in 0..STATES {
-        let lua = Lua::new();
-        for (source, reason) in [
-            // `#t` is 3 in one VM and 5 in another.
-            (
-                "return { [1] = 1, [2] = 2, [3] = 3, [5] = 5 }",
-                "value is missing list item [4]",
-            ),
-            (
-                "return { a = { 'x', nil, 'z' } }",
-                "value.a is missing list item [2]",
-            ),
-            ("return { [2] = 'b' }", "value is missing list item [1]"),
-            // The step of a name quotes 64 bytes of it at the most.
-            (
-                "return { [string.rep('k', 100)] = { [2] = 1 } }",
-                quoted.as_str(),
-            ),
-        ] {
-            assert_eq!(refusal(&lua, source), reason, "state {state}: {source}");
-        }
+    for_each_vm_seed(STATES, |vm| {
+        let lua = vm.lua();
+        assert_data_refused(
+            lua,
+            &[
+                // `#t` is 3 in one VM and 5 in another.
+                (
+                    "return { [1] = 1, [2] = 2, [3] = 3, [5] = 5 }",
+                    "value is missing list item [4]",
+                ),
+                (
+                    "return { a = { 'x', nil, 'z' } }",
+                    "value.a is missing list item [2]",
+                ),
+                ("return { [2] = 'b' }", "value is missing list item [1]"),
+                // The step of a name quotes 64 bytes of it at the most.
+                (
+                    "return { [string.rep('k', 100)] = { [2] = 1 } }",
+                    quoted.as_str(),
+                ),
+            ],
+        );
         // What any other key of a list holds is left out of the data, so
         // a gap there refuses nothing.
         assert_eq!(
-            converted(&lua, "return { 'a', extra = { [2] = 1 } }"),
+            converted(lua, "return { 'a', extra = { [2] = 1 } }"),
             json!(["a"]),
-            "state {state}"
         );
-    }
+    });
 }
 
 #[test]
 fn of_several_faults_the_one_under_the_first_key_is_named_in_every_vm() {
-    for state in 0..STATES {
-        let lua = Lua::new();
-        for (source, reason) in [
-            (
-                "return { a = function() end, b = coroutine.create(function() end) }",
-                "unsupported value type `function`",
-            ),
-            (
-                "return { zulu = 1, mike = 1, alpha = 1, oscar = 1, [true] = 1 }",
-                "invalid type: boolean `true`, expected a string key",
-            ),
-            // The fault of a key comes before the fault of its value.
-            (
-                "return { [true] = function() end }",
-                "invalid type: boolean `true`, expected a string key",
-            ),
-            // A string key that is not UTF-8 is a fault of its own, which
-            // comes before the fault under a key after it.
-            (
-                "return { ['\\255'] = 1, ['\\255\\255'] = function() end }",
-                "invalid type: byte array, expected a string key",
-            ),
-            (
-                "return { a = { [1] = 1, [3] = 3 }, b = function() end }",
-                "value.a is missing list item [2]",
-            ),
-            (
-                "return { z = { y = function() end }, a = { b = { [0] = 1 } } }",
-                "invalid type: integer `0`, expected a string key",
-            ),
-            // A table with a list converts as its list alone, so a fault
-            // under a name of such a table is none of the conversion's.
-            (
-                "return { rows = { 'a', bad = { [1] = 1, [3] = 3 } }, z = function() end }",
-                "unsupported value type `function`",
-            ),
-            // The path of a fault some tables down reads from the value
-            // to the fault, a step for each table.
-            (
-                "return {\n\
-                   b = { 1, nil, 3 },\n\
-                   a = { 'x', { z = { [{}] = 1 }, k = { [1] = 1, [3] = 3 } } },\n\
-                 }",
-                "value.a[2].k is missing list item [2]",
-            ),
-            // `from_value` says `map` of a key table without a list and
-            // `sequence` of one with a list, and the two keys have no
-            // order.
-            (
-                "local t = {}\n\
-                 for i = 1, 32 do\n\
-                   local k = {}\n\
-                   if i % 2 == 0 then k[1] = 1 end\n\
-                   t[k] = 1\n\
-                 end\n\
-                 return { rows = t }",
-                "value.rows has a table key; object keys must be strings",
-            ),
-            (
-                "return { [{}] = 1, [function() end] = 1, [coroutine.create(function() end)] = 1 }",
-                "value has a function key; object keys must be strings",
-            ),
-            (
-                "return { [io.stdout] = 1 }",
-                "value has a userdata key; object keys must be strings",
-            ),
-            (
-                "return { [coroutine.create(function() end)] = 1 }",
-                "value has a thread key; object keys must be strings",
-            ),
-            // A float key, text that is not UTF-8, a thread, and a userdata are
-            // each a fault that comes before the fault under a key after it.
-            (
-                "return { a = { [1.5] = 1 }, b = function() end }",
-                "invalid type: floating point `1.5`, expected a string key",
-            ),
-            (
-                "return { a = '\\255', b = function() end }",
-                "invalid type: byte array, expected any valid JSON value",
-            ),
-            (
-                "return { a = coroutine.create(function() end), b = function() end }",
-                "unsupported value type `thread`",
-            ),
-            (
-                "return { a = io.stdout, b = function() end }",
-                "unsupported value type `userdata`",
-            ),
-        ] {
-            assert_eq!(refusal(&lua, source), reason, "state {state}: {source}");
-        }
-    }
+    for_each_vm_seed(STATES, |vm| {
+        let lua = vm.lua();
+        let co = lua
+            .create_thread(lua.create_function(|_, ()| Ok(())).expect("thread body"))
+            .expect("thread");
+        lua.globals().raw_set("co", co).expect("co installs");
+        assert_data_refused(
+            lua,
+            &[
+                (
+                    "return { a = function() end, b = co }",
+                    "unsupported value type `function`",
+                ),
+                (
+                    "return { zulu = 1, mike = 1, alpha = 1, oscar = 1, [true] = 1 }",
+                    "invalid type: boolean `true`, expected a string key",
+                ),
+                // The fault of a key comes before the fault of its value.
+                (
+                    "return { [true] = function() end }",
+                    "invalid type: boolean `true`, expected a string key",
+                ),
+                // A string key that is not UTF-8 is a fault of its own, which
+                // comes before the fault under a key after it.
+                (
+                    "return { ['\\255'] = 1, ['\\255\\255'] = function() end }",
+                    "invalid type: byte array, expected a string key",
+                ),
+                (
+                    "return { a = { [1] = 1, [3] = 3 }, b = function() end }",
+                    "value.a is missing list item [2]",
+                ),
+                (
+                    "return { z = { y = function() end }, a = { b = { [0] = 1 } } }",
+                    "invalid type: integer `0`, expected a string key",
+                ),
+                // A table with a list converts as its list alone, so a fault
+                // under a name of such a table is none of the conversion's.
+                (
+                    "return { rows = { 'a', bad = { [1] = 1, [3] = 3 } }, z = function() end }",
+                    "unsupported value type `function`",
+                ),
+                // The path of a fault some tables down reads from the value
+                // to the fault, a step for each table.
+                (
+                    "return {\n\
+                       b = { 1, nil, 3 },\n\
+                       a = { 'x', { z = { [{}] = 1 }, k = { [1] = 1, [3] = 3 } } },\n\
+                     }",
+                    "value.a[2].k is missing list item [2]",
+                ),
+                // `from_value` says `map` of a key table without a list and
+                // `sequence` of one with a list, and the two keys have no
+                // order.
+                (
+                    "local t = {}\n\
+                     for i = 1, 32 do\n\
+                       local k = {}\n\
+                       if i % 2 == 0 then k[1] = 1 end\n\
+                       t[k] = 1\n\
+                     end\n\
+                     return { rows = t }",
+                    "value.rows has a table key; object keys must be strings",
+                ),
+                (
+                    "return { [{}] = 1, [function() end] = 1, [co] = 1 }",
+                    "value has a function key; object keys must be strings",
+                ),
+                (
+                    "return { [messages] = 1 }",
+                    "value has a userdata key; object keys must be strings",
+                ),
+                (
+                    "return { [co] = 1 }",
+                    "value has a thread key; object keys must be strings",
+                ),
+                // A float key, text that is not UTF-8, a thread, and a userdata are
+                // each a fault that comes before the fault under a key after it.
+                (
+                    "return { a = { [1.5] = 1 }, b = function() end }",
+                    "invalid type: floating point `1.5`, expected a string key",
+                ),
+                (
+                    "return { a = '\\255', b = function() end }",
+                    "invalid type: byte array, expected any valid JSON value",
+                ),
+                (
+                    "return { a = co, b = function() end }",
+                    "unsupported value type `thread`",
+                ),
+                (
+                    "return { a = messages, b = function() end }",
+                    "unsupported value type `userdata`",
+                ),
+            ],
+        );
+    });
 }
 
 #[test]
@@ -165,7 +171,9 @@ fn a_value_with_one_fault_is_refused_in_the_words_of_from_value() {
             .expect_err("the value has no JSON form")
             .to_string();
         assert_eq!(
-            format!("deserialize error: {}", refusal(&lua, source)),
+            data_of(&lua, value(&lua, source))
+                .expect_err("the value has no JSON form")
+                .to_string(),
             direct,
             "{source}"
         );
@@ -191,25 +199,23 @@ fn a_key_that_serde_json_keeps_for_itself_is_a_name_in_every_vm() {
     // on, `serde_json::Value` reads a map whose first key is this name as
     // the JSON text under the key. Lua's own walk says which key comes
     // first.
-    for state in 0..STATES {
-        let lua = Lua::new();
+    for_each_vm_seed(STATES, |vm| {
+        let lua = vm.lua();
         assert_eq!(
             converted(
-                &lua,
-                r#"return { ["$serde_json::private::RawValue"] = "[1,2]" }"#
+                lua,
+                r#"return { ["$serde_json::private::RawValue"] = "[1,2]" }"#,
             ),
             json!({ "$serde_json::private::RawValue": "[1,2]" }),
-            "state {state}"
         );
         assert_eq!(
             converted(
-                &lua,
-                r#"return { ["$serde_json::private::RawValue"] = "[1,2]", a = 1 }"#
+                lua,
+                r#"return { ["$serde_json::private::RawValue"] = "[1,2]", a = 1 }"#,
             ),
             json!({ "$serde_json::private::RawValue": "[1,2]", "a": 1 }),
-            "state {state}"
         );
-    }
+    });
 }
 
 #[test]
@@ -222,19 +228,6 @@ fn a_value_nested_past_the_depth_limit_is_refused_and_a_shallower_one_reads_back
         serde_json::from_str::<Json>(&deepest.to_string()).expect("the text reads back"),
         deepest
     );
-    // Without the limit the second value overflows the stack.
-    for levels in [DEPTH_LIMIT + 1, 100_000] {
-        assert_eq!(
-            refusal(&lua, &nested(levels)),
-            format!(
-                "value{} is nested more than {DEPTH_LIMIT} levels deep",
-                "[1]".repeat(DEPTH_LIMIT)
-            ),
-            "{levels} levels"
-        );
-    }
-    // A view whose data only a function can read converts to an empty
-    // object, so it is a level like any table.
     let around_opaque = |tables: usize| {
         format!(
             "local t = setmetatable({{}}, {{ __metatable = false, __index = function() end }})\n\
@@ -242,25 +235,28 @@ fn a_value_nested_past_the_depth_limit_is_refused_and_a_shallower_one_reads_back
         )
     };
     assert_eq!(converted(&lua, &around_opaque(DEPTH_LIMIT - 1)), deepest);
-    assert_eq!(
-        refusal(&lua, &around_opaque(DEPTH_LIMIT)),
-        format!(
-            "value{} is nested more than {DEPTH_LIMIT} levels deep",
-            "[1]".repeat(DEPTH_LIMIT)
-        )
+    let too_deep = format!(
+        "value{} is nested more than {DEPTH_LIMIT} levels deep",
+        "[1]".repeat(DEPTH_LIMIT)
     );
-    // The deepest table holds the first, which is one level past the
-    // limit there and on the path: it is refused as a table that holds
-    // itself.
-    assert_eq!(
-        refusal(
-            &lua,
-            &format!(
-                "local deepest = {{}}\nlocal t = deepest\n\
-                 for _ = 2, {DEPTH_LIMIT} do t = {{ t }} end\ndeepest[1] = t\nreturn t"
-            )
-        ),
-        "recursive table detected"
+    assert_data_refused(
+        &lua,
+        &[
+            // Without the limit the second value overflows the stack.
+            (&nested(DEPTH_LIMIT + 1), &too_deep),
+            (&nested(100_000), &too_deep),
+            (&around_opaque(DEPTH_LIMIT), &too_deep),
+            // The deepest table holds the first, which is one level past the
+            // limit there and on the path: it is refused as a table that holds
+            // itself.
+            (
+                &format!(
+                    "local deepest = {{}}\nlocal t = deepest\n\
+                     for _ = 2, {DEPTH_LIMIT} do t = {{ t }} end\ndeepest[1] = t\nreturn t"
+                ),
+                "recursive table detected",
+            ),
+        ],
     );
 }
 
@@ -283,15 +279,15 @@ fn a_table_that_holds_itself_through_a_view_is_refused() {
     install_engine_view(&lua);
     // The conversion reads a copy of the data of a view, and in the copy
     // `top` is a table it has not met.
-    assert_eq!(
-        refusal(
-            &lua,
+    assert_data_refused(
+        &lua,
+        &[(
             "local top = {}\n\
              local data = { top = top }\n\
              top.view = engine_view(data)\n\
-             return top"
-        ),
-        "recursive table detected"
+             return top",
+            "recursive table detected",
+        )],
     );
     // A view of a table on the path is that table, where views alone hold
     // it: in a value that the conversion reads, which is refused, and in
@@ -306,9 +302,9 @@ fn a_table_that_holds_itself_through_a_view_is_refused() {
         )
     };
     lua.set_app_data(HeapCeiling(64 * 1024));
-    assert_eq!(
-        refusal(&lua, &views("engine_view(data)")),
-        "recursive table detected"
+    assert_data_refused(
+        &lua,
+        &[(&views("engine_view(data)"), "recursive table detected")],
     );
     assert_eq!(
         converted(&lua, &views("{ 'a', x = engine_view(data) }")),
@@ -387,11 +383,7 @@ fn what_a_list_holds_beside_its_items_is_left_out_and_not_checked() {
         "return { function() end, [true] = '\\255' }",
         "local t = { function() end } t[true] = t return t",
     ] {
-        assert_eq!(
-            refusal(&lua, source),
-            "unsupported value type `function`",
-            "{source}"
-        );
+        assert_data_refused(&lua, &[(source, "unsupported value type `function`")]);
     }
 }
 
@@ -442,19 +434,18 @@ fn a_value_past_the_budget_is_too_large_whatever_else_it_holds() {
     // A 4 MiB heap gives a walk 524,288 values, and `t` holds about a
     // million. A walk that stopped at the gap would refuse the value for
     // the gap in the VMs that met it first.
-    for state in 0..STATES / 2 {
-        let lua = Lua::new();
+    for_each_vm_seed(STATES / 2, |vm| {
+        let lua = vm.lua();
         lua.set_app_data(HeapCeiling(4 * 1024 * 1024));
-        assert_eq!(
-            refusal(
-                &lua,
+        assert_data_refused(
+            lua,
+            &[(
                 "local t = { 1 }\nfor _ = 1, 19 do t = { t, t } end\n\
-                 return { a = t, b = { [2] = 1 }, c = t, d = { [2] = 1 } }"
-            ),
-            "the value is too large to convert",
-            "state {state}"
+                 return { a = t, b = { [2] = 1 }, c = t, d = { [2] = 1 } }",
+                "the value is too large to convert",
+            )],
         );
-    }
+    });
 }
 
 #[test]
@@ -475,14 +466,16 @@ fn an_unread_table_past_the_depth_limit_or_on_the_path_spends_no_budget() {
         )
     };
     assert_eq!(converted(&lua, &deep("'a'")), json!(["a"]));
-    assert_eq!(
-        refusal(&lua, &deep("function() end")),
-        "unsupported value type `function`"
-    );
-    // A walk into the list at `x` would visit it twice at each level.
-    assert_eq!(
-        refusal(&lua, "local t = { function() end } t.x = { t, t } return t"),
-        "unsupported value type `function`"
+    assert_data_refused(
+        &lua,
+        &[
+            (&deep("function() end"), "unsupported value type `function`"),
+            // A walk into the list at `x` would visit it twice at each level.
+            (
+                "local t = { function() end } t.x = { t, t } return t",
+                "unsupported value type `function`",
+            ),
+        ],
     );
 }
 
@@ -529,67 +522,60 @@ fn text_past_the_byte_budget_is_too_large_with_a_fault_and_without_in_every_vm()
                 for i = 1, 5 do held[string.rep('k', 1024 * 1024) .. i] = 1 end";
     let values = "local leaf, held = { 1, 2, 3, 4, 5, 6 }, {}\n\
                   for i = 1, 1171 do held[i] = leaf end";
-    for state in 0..STATES / 2 {
-        let lua = Lua::new();
+    for_each_vm_seed(STATES / 2, |vm| {
+        let lua = vm.lua();
         lua.set_app_data(HeapCeiling(4 * 1024 * 1024));
-        assert_eq!(
-            refusal(&lua, &shared(64)),
-            "the value is too large to convert",
-            "state {state}"
+        assert_data_refused(
+            lua,
+            &[
+                (&shared(64), "the value is too large to convert"),
+                (&unread("'a'", text), "the value is too large to convert"),
+                (
+                    &unread("function() end", text),
+                    "the value is too large to convert",
+                ),
+                (&unread("'a'", keys), "the value is too large to convert"),
+                (
+                    &unread("function() end", keys),
+                    "the value is too large to convert",
+                ),
+                // The names of a list that the conversion reads count too.
+                (
+                    &format!("{keys}\nheld[1] = 'a'\nreturn held"),
+                    "the value is too large to convert",
+                ),
+                (
+                    &format!("{keys}\nheld[1] = function() end\nreturn held"),
+                    "the value is too large to convert",
+                ),
+                (
+                    &keyed(64, "f = function() end"),
+                    "the value is too large to convert",
+                ),
+                (&keyed(5, ""), "the value is too large to convert"),
+                (&shared(3), "unsupported value type `function`"),
+                (&clean(5), "the value is too large to convert"),
+            ],
         );
-        for (item, held) in [
-            ("'a'", text),
-            ("function() end", text),
-            ("'a'", keys),
-            ("function() end", keys),
-        ] {
-            assert_eq!(
-                refusal(&lua, &unread(item, held)),
-                "the value is too large to convert",
-                "state {state}, {item}, {held}"
-            );
-        }
-        // The names of a list that the conversion reads count too.
-        for item in ["'a'", "function() end"] {
-            assert_eq!(
-                refusal(&lua, &format!("{keys}\nheld[1] = {item}\nreturn held")),
-                "the value is too large to convert",
-                "state {state}, {item}"
-            );
-        }
-        for (tables, fault) in [(64, "f = function() end"), (5, "")] {
-            assert_eq!(
-                refusal(&lua, &keyed(tables, fault)),
-                "the value is too large to convert",
-                "state {state}, {tables} tables, {fault}"
-            );
-        }
-        assert_eq!(
-            refusal(&lua, &shared(3)),
-            "unsupported value type `function`",
-            "state {state}"
-        );
-        assert_eq!(
-            refusal(&lua, &clean(5)),
-            "the value is too large to convert",
-            "state {state}"
-        );
-        let lengths = converted(&lua, &clean(3))
+        let lengths = converted(lua, &clean(3))
             .as_object()
             .into_iter()
             .flatten()
             .map(|(_, text)| text.as_str().map(str::len))
             .collect::<Vec<_>>();
-        assert_eq!(lengths, [Some(1024 * 1024); 3], "state {state}");
+        assert_eq!(lengths, [Some(1024 * 1024); 3]);
         lua.set_app_data(HeapCeiling(64 * 1024));
-        for item in ["'a'", "function() end"] {
-            assert_eq!(
-                refusal(&lua, &unread(item, values)),
-                "the value is too large to convert",
-                "state {state}, {item}"
-            );
-        }
-    }
+        assert_data_refused(
+            lua,
+            &[
+                (&unread("'a'", values), "the value is too large to convert"),
+                (
+                    &unread("function() end", values),
+                    "the value is too large to convert",
+                ),
+            ],
+        );
+    });
 }
 
 #[test]
@@ -622,11 +608,11 @@ fn a_table_to_refuse_beside_a_view_too_large_to_copy_is_refused_in_every_order()
     // and it differs from one VM to the next. No copy is made before the
     // whole value is passed, so the copy that does not fit the memory
     // left never comes before the refusal.
-    for _ in 0..16 {
-        let lua = Lua::new();
-        install_engine_view(&lua);
+    for_each_vm_seed(STATES, |vm| {
+        let lua = vm.lua();
+        install_engine_view(lua);
         let held = value(
-            &lua,
+            lua,
             "local data = {}\n\
              for i = 1, 50000 do data[i] = 'x' end\n\
              local view = engine_view(data)\n\
@@ -635,12 +621,12 @@ fn a_table_to_refuse_beside_a_view_too_large_to_copy_is_refused_in_every_order()
         lua.set_memory_limit(lua.used_memory() + 256 * 1024)
             .expect("the limit is set");
         assert_eq!(
-            data_of(&lua, held)
+            data_of(lua, held)
                 .expect_err("the list has a gap")
                 .to_string(),
             "deserialize error: value.fault is missing list item [1]"
         );
-    }
+    });
 }
 
 #[test]
@@ -657,15 +643,19 @@ fn a_key_that_is_refused_makes_nothing_in_the_lua_heap() {
          for i = 1, 1000 do keys[i + 0.5] = 1 end\n\
          return keys",
     );
-    let refused = |held: Value| match data_of(&lua, held) {
-        Err(mlua::Error::DeserializeError(reason)) => reason,
-        other => panic!("not a refusal: {other:?}"),
-    };
-    let reason = "invalid type: boolean `true`, expected a string key";
-    assert_eq!(refused(held.clone()), reason);
+    let reason = "deserialize error: invalid type: boolean `true`, expected a string key";
+    assert_eq!(
+        data_of(&lua, held.clone())
+            .expect_err("refused")
+            .to_string(),
+        reason
+    );
     lua.gc_stop();
     let before = lua.used_memory();
-    assert_eq!(refused(held), reason);
+    assert_eq!(
+        data_of(&lua, held).expect_err("refused").to_string(),
+        reason
+    );
     assert_eq!(lua.used_memory(), before);
 }
 
@@ -679,10 +669,14 @@ fn converted(lua: &Lua, source: &str) -> Json {
     data_of(lua, value(lua, source)).expect("the value has a JSON form")
 }
 
-/// Why the value `source` returns has no JSON form.
-fn refusal(lua: &Lua, source: &str) -> String {
-    match data_of(lua, value(lua, source)).expect_err("the value has no JSON form") {
-        mlua::Error::DeserializeError(reason) => reason,
-        other => panic!("not a refusal: {other}"),
+/// Asserts that each Lua value `source` returns is refused by [`data_of`]
+/// with the deserialize reason beside it.
+#[track_caller]
+fn assert_data_refused(lua: &Lua, cases: &[(&str, &str)]) {
+    for (source, reason) in cases {
+        match data_of(lua, value(lua, source)).expect_err("the value has no JSON form") {
+            mlua::Error::DeserializeError(actual) => assert_eq!(actual, *reason, "{source}"),
+            other => panic!("{source}: not a refusal: {other}"),
+        }
     }
 }

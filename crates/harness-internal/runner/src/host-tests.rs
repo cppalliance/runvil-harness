@@ -1,16 +1,4 @@
-//! Tests for `Host::parse`: a prompt found by its name parses and names
-//! itself by that name, a finder or parse failure comes back as given, a
-//! `uses:` entry naming a Pack not installed or inserted unavailable is
-//! refused naming the Pack and its reason, and one naming a Pack whose
-//! factory refuses parses, since parsing makes no Pack. A prompt that
-//! links others parses with them, and an entry of a linked prompt is
-//! refused the same way, naming that prompt.
-//!
-//! Tests for the build: a Host built with no Plugin has the two built-in
-//! Packs and no report, Rust Plugins run in the order written, so the
-//! first one keeps a Pack id that two of them insert, a Rust Plugin that
-//! fails is the one failure of its report while the Packs it inserted
-//! stay, and `Host::packs` lists a Pack inserted unavailable.
+//! Tests for `Host::parse` and `HostBuilder::build`.
 
 use std::collections::BTreeMap;
 use std::num::NonZeroU32;
@@ -23,7 +11,6 @@ use serde_json::Value;
 use super::{Host, HostBuilder};
 use crate::prompt_finders::PromptSet;
 
-/// A Pack with no tools that answers no call.
 struct Idle;
 
 impl Pack for Idle {
@@ -60,9 +47,6 @@ fn fails(_id: &PackId) -> Result<Arc<dyn Pack>, Error> {
     ))
 }
 
-/// A Host holding `acme/kit`, whose factory makes it, `acme/broken`,
-/// whose factory refuses, and `acme/offline`, inserted unavailable, that
-/// finds each prompt in `sources` by its name.
 fn host(sources: &[(&str, String)]) -> Arc<Host> {
     let sources: BTreeMap<String, String> = sources
         .iter()
@@ -89,24 +73,19 @@ fn host(sources: &[(&str, String)]) -> Arc<Host> {
         .build()
 }
 
-/// The builder of a Host whose finder serves no prompt.
 fn builder() -> HostBuilder {
     Host::builder(Arc::new(PromptSet::new()))
 }
 
-/// The name of each of `host`'s Packs, in the order `Host::packs` lists
-/// them.
 fn fqns(host: &Host) -> Vec<&'static str> {
     host.packs().map(|info| info.fqn).collect()
 }
 
-/// The finder's failure for a prompt it has no source for.
 fn missing_prompt(name: &str) -> Error {
     let code = ErrorCode::NotFound;
     Error::new(code, format!("no prompt named {name}"), code.prose())
 }
 
-/// A prompt declaring the given `uses:` lines.
 fn declaring(uses: &str) -> String {
     format!(
         "---\nname: research\ndescription: d\nrunvil: 0\n{uses}---\n\n\
@@ -115,58 +94,15 @@ fn declaring(uses: &str) -> String {
 }
 
 #[test]
-fn a_prompt_whose_declared_packs_are_all_installed_parses_under_its_name() {
-    let host = host(&[("research.md", declaring("uses:\n  - acme/kit\n"))]);
-    let prompt = host
-        .parse("research.md")
-        .expect("every declared Pack is installed");
-    assert_eq!(prompt.file(), "research.md");
-    assert_eq!(prompt.frontmatter().name(), "research");
-}
+fn host_parse_accepts_installed_or_factory_refusing_packs_and_links_graphs() {
+    for uses in ["uses:\n  - acme/kit\n", "uses:\n  - acme/broken\n"] {
+        let h = host(&[("research.md", declaring(uses))]);
+        let prompt = h.parse("research.md").expect("parses");
+        assert_eq!(prompt.file(), "research.md");
+        assert_eq!(prompt.frontmatter().name(), "research");
+    }
 
-#[test]
-fn a_uses_entry_naming_an_uninstalled_pack_is_refused_naming_it() {
-    let host = host(&[(
-        "research.md",
-        declaring("uses:\n  - acme/kit\n  - acme/gone\n"),
-    )]);
-    let error = host
-        .parse("research.md")
-        .expect_err("acme/gone is not installed");
-    assert_eq!(error.code, ErrorCode::RequirementsUnmet, "{error:?}");
-    assert_eq!(
-        error.message,
-        "the environment cannot satisfy this prompt:\n\
-         - gone is unavailable: acme/gone is not installed"
-    );
-}
-
-#[test]
-fn a_uses_entry_naming_a_pack_whose_factory_refuses_parses_since_parsing_makes_no_pack() {
-    let host = host(&[("research.md", declaring("uses:\n  - acme/broken\n"))]);
-    let prompt = host
-        .parse("research.md")
-        .expect("only a run calls acme/broken's factory");
-    assert_eq!(prompt.file(), "research.md");
-}
-
-#[test]
-fn a_uses_entry_naming_a_pack_inserted_unavailable_is_refused_with_its_reason() {
-    let host = host(&[("research.md", declaring("uses:\n  - acme/offline\n"))]);
-    let error = host
-        .parse("research.md")
-        .expect_err("acme/offline was inserted unavailable");
-    assert_eq!(error.code, ErrorCode::RequirementsUnmet, "{error:?}");
-    assert_eq!(
-        error.message,
-        "the environment cannot satisfy this prompt:\n\
-         - offline is unavailable: offline takes no configuration"
-    );
-}
-
-#[test]
-fn a_prompt_parses_with_every_prompt_it_links_when_their_packs_are_installed() {
-    let host = host(&[
+    let h = host(&[
         (
             "research.md",
             declaring("uses:\n  - acme/kit\nprompts: [review.md]\n"),
@@ -176,110 +112,112 @@ fn a_prompt_parses_with_every_prompt_it_links_when_their_packs_are_installed() {
             declaring("uses:\n  - acme/broken\nprompts: [research.md]\n"),
         ),
     ]);
-    let prompt = host
-        .parse("research.md")
-        .expect("every Pack the two prompts declare is installed");
+    let prompt = h.parse("research.md").expect("cyclic linked prompts parse");
     let linked: Vec<&str> = prompt.linked().map(|linked| linked.file()).collect();
     assert_eq!(linked, ["review.md"]);
 }
 
 #[test]
-fn a_linked_prompts_uses_entry_the_host_cannot_serve_is_refused_naming_that_prompt() {
-    let host = host(&[
+fn host_parse_refuses_uninstalled_and_unavailable_packs_across_single_and_diamond_linked_prompts() {
+    for (label, sources, expected_msg) in [
         (
-            "research.md",
-            declaring("uses:\n  - acme/gone\nprompts: [review.md]\n"),
+            "uninstalled pack",
+            vec![(
+                "research.md",
+                declaring("uses:\n  - acme/kit\n  - acme/gone\n"),
+            )],
+            "the environment cannot satisfy this prompt:\n\
+             - gone is unavailable: acme/gone is not installed",
         ),
         (
-            "review.md",
-            declaring("uses:\n  - acme/kit\n  - acme/offline\n  - acme/gone\n  - web\n"),
+            "inserted unavailable pack",
+            vec![("research.md", declaring("uses:\n  - acme/offline\n"))],
+            "the environment cannot satisfy this prompt:\n\
+             - offline is unavailable: offline takes no configuration",
         ),
-    ]);
-    let error = host
-        .parse("research.md")
-        .expect_err("the linked prompt requires Packs this Host cannot serve");
-    assert_eq!(error.code, ErrorCode::RequirementsUnmet, "{error:?}");
-    assert_eq!(
-        error.message,
-        "the environment cannot satisfy this prompt:\n\
-         - gone is unavailable: acme/gone is not installed\n\
-         - review.md: offline is unavailable: offline takes no configuration\n\
-         - review.md: web is unavailable: runvil/web is not installed",
-        "the parsed prompt's own entry has no prompt name, and the entry both declare is \
-         listed once"
-    );
+        (
+            "linked prompt refusals deduplicated",
+            vec![
+                (
+                    "research.md",
+                    declaring("uses:\n  - acme/gone\nprompts: [review.md]\n"),
+                ),
+                (
+                    "review.md",
+                    declaring("uses:\n  - acme/kit\n  - acme/offline\n  - acme/gone\n  - web\n"),
+                ),
+            ],
+            "the environment cannot satisfy this prompt:\n\
+             - gone is unavailable: acme/gone is not installed\n\
+             - review.md: offline is unavailable: offline takes no configuration\n\
+             - review.md: web is unavailable: runvil/web is not installed",
+        ),
+        (
+            "diamond linked graph reports leaf refusal once",
+            vec![
+                ("research.md", declaring("prompts: [b.md, c.md]\n")),
+                ("b.md", declaring("prompts: [d.md]\n")),
+                ("c.md", declaring("prompts: [d.md]\n")),
+                ("d.md", declaring("uses:\n  - acme/gone\n")),
+            ],
+            "the environment cannot satisfy this prompt:\n\
+             - d.md: gone is unavailable: acme/gone is not installed",
+        ),
+    ] {
+        let h = host(&sources);
+        let error = h.parse("research.md").expect_err(label);
+        assert_eq!(
+            error.code,
+            ErrorCode::RequirementsUnmet,
+            "{label}: {error:?}"
+        );
+        assert_eq!(error.message, expected_msg, "{label}");
+    }
 }
 
 #[test]
-fn a_linked_prompt_the_finder_lacks_fails_the_parse_where_it_is_listed() {
-    let host = host(&[("research.md", declaring("prompts: [absent.md]\n"))]);
-    let error = host
-        .parse("research.md")
-        .expect_err("the finder has no absent.md");
+fn finder_and_syntax_failures_propagate_before_uses_checks() {
+    // Missing root prompt
+    let h = host(&[]);
+    assert_eq!(h.parse("absent.md"), Err(missing_prompt("absent.md")));
+
+    // Missing linked prompt carries SourceLoc on `prompts:` line
+    let h = host(&[("research.md", declaring("prompts: [absent.md]\n"))]);
     let mut expected = missing_prompt("absent.md");
     expected.at = Some(SourceLoc::line(
         "research.md",
         NonZeroU32::new(5).expect("5 is non-zero"),
     ));
-    assert_eq!(
-        error, expected,
-        "the finder's failure, placed on the `prompts:` line that lists the name"
-    );
+    assert_eq!(h.parse("research.md"), Err(expected));
+
+    // Syntax error returned before `uses:` check
+    let bad_source = declaring("uses:\n  - acme/gone\n").replace("## Only", "##");
+    let expected = Prompt::parse(&|_: &str| Ok(bad_source.clone()), "research.md")
+        .expect_err("empty heading fails to parse");
+    let h = host(&[("research.md", bad_source)]);
+    assert_eq!(h.parse("research.md"), Err(expected));
 }
 
 #[test]
-fn a_finder_failure_comes_back_as_given() {
-    let host = host(&[]);
-    let error = host
-        .parse("absent.md")
-        .expect_err("the finder has no such prompt");
-    assert_eq!(error, missing_prompt("absent.md"));
-}
+fn host_builder_runs_plugins_in_order_and_records_plugin_reports() {
+    let bare = builder().build();
+    assert_eq!(fqns(&bare), ["runvil/subagents", "runvil/user"]);
+    assert!(bare.plugin_reports().is_empty());
 
-#[test]
-fn a_parse_failure_comes_back_as_given_before_any_uses_check() {
-    let source = declaring("uses:\n  - acme/gone\n").replace("## Only", "##");
-    let expected = Prompt::parse(&|_: &str| Ok(source.clone()), "research.md")
-        .expect_err("a prompt with an empty heading fails to parse");
-    let host = host(&[("research.md", source)]);
-    let error = host
-        .parse("research.md")
-        .expect_err("the parse fails first");
-    assert_eq!(error, expected);
-}
-
-#[test]
-fn a_host_built_with_no_plugin_has_the_two_builtin_packs_and_an_empty_list_of_reports() {
-    let host = builder().build();
-    assert_eq!(fqns(&host), ["runvil/subagents", "runvil/user"]);
-    assert!(
-        host.plugin_reports().is_empty(),
-        "no step named a Plugin: {:?}",
-        host.plugin_reports()
-    );
-}
-
-#[test]
-fn rust_plugins_run_in_the_order_written_and_the_first_keeps_a_pack_id() {
-    let host = builder()
+    let ordered = builder()
         .with_rust_plugin(|packs| packs.insert(PackInfo::new("acme/web"), builds))
         .with_rust_plugin(|packs| packs.insert(PackInfo::new("runvil/web"), builds))
         .build();
     assert_eq!(
-        fqns(&host),
-        ["acme/web", "runvil/subagents", "runvil/user"],
-        "the Plugin written first inserted `web` first"
+        fqns(&ordered),
+        ["acme/web", "runvil/subagents", "runvil/user"]
     );
-    let [first, second] = host.plugin_reports() else {
-        panic!("one report for each Plugin: {:?}", host.plugin_reports());
+    let [first, second] = ordered.plugin_reports() else {
+        panic!("expected two reports");
     };
-    assert!(
-        first.plugins().is_empty() && first.failures().is_empty(),
-        "the first Plugin's function returned `Ok`: {first:?}"
-    );
-    assert!(second.plugins().is_empty(), "{second:?}");
+    assert!(first.plugins().is_empty() && first.failures().is_empty());
     let [refusal] = second.failures() else {
-        panic!("the registry's refusal is the second report's one failure: {second:?}");
+        panic!("expected one refusal");
     };
     assert_eq!(
         refusal.facts.get(&ErrorFact::Reason),
@@ -289,50 +227,33 @@ fn rust_plugins_run_in_the_order_written_and_the_first_keeps_a_pack_id() {
         refusal.message,
         "Pack `runvil/web` cannot take the Pack id web, which `acme/web` holds"
     );
-}
 
-#[test]
-fn a_rust_plugin_that_fails_is_the_failure_of_its_report_and_its_earlier_packs_stay() {
     let failure = make_tool_error(ErrorCode::ToolOther, "the kit's second Pack has no backend");
     let returned = failure.clone();
-    let host = builder()
+    let partial = builder()
         .with_rust_plugin(move |packs| {
             packs.insert(PackInfo::new("acme/kit"), builds)?;
             Err(returned)
         })
         .build();
     assert_eq!(
-        fqns(&host),
-        ["acme/kit", "runvil/subagents", "runvil/user"],
-        "the Pack the function inserted before it failed stays"
+        fqns(&partial),
+        ["acme/kit", "runvil/subagents", "runvil/user"]
     );
-    let [report] = host.plugin_reports() else {
-        panic!("one report for the one Plugin: {:?}", host.plugin_reports());
+    let [report] = partial.plugin_reports() else {
+        panic!("expected one report");
     };
-    assert!(
-        report.plugins().is_empty(),
-        "a Rust Plugin leaves no Plugin in its report: {report:?}"
-    );
-    assert_eq!(
-        report.failures(),
-        [failure],
-        "the function's error, as it returned it"
-    );
-}
+    assert!(report.plugins().is_empty());
+    assert_eq!(report.failures(), [failure]);
 
-#[test]
-fn a_pack_inserted_as_unavailable_is_among_the_hosts_packs() {
-    let host = host(&[]);
     assert_eq!(
-        fqns(&host),
+        fqns(&host(&[])),
         [
             "acme/broken",
             "acme/kit",
             "acme/offline",
             "runvil/subagents",
             "runvil/user",
-        ],
-        "every Pack in the order of their names: `acme/offline`, which was inserted \
-         unavailable, and the two built-ins among them"
+        ]
     );
 }

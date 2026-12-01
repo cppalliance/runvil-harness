@@ -98,6 +98,75 @@ fn lua_table_with(lua: &Lua, chunk: &str, args: impl IntoLuaMulti) -> mlua::Tabl
         .expect("test table chunk returns a table")
 }
 
+/// Asserts that each [`Answer`] renders to an `(ok, result)` envelope with
+/// no retained error, `ok == true`, and `result` equal to `expected` when
+/// converted to JSON (`nil` for `serde_json::Value::Null`).
+#[track_caller]
+fn assert_ok_answers(cases: impl IntoIterator<Item = (Answer, serde_json::Value)>) {
+    let lua = Lua::new();
+    for (answer, expected) in cases {
+        let label = format!("{answer:?}");
+        let (envelope, retained) = answer_envelope(&lua, Ok(answer)).expect("the envelope renders");
+        assert!(retained.is_none(), "{label}");
+        let (ok, result) = echo_through_lua(&lua, envelope);
+        assert!(ok, "{label}");
+        if expected.is_null() {
+            assert!(
+                matches!(result, Value::Nil),
+                "expected nil for {label}, got {result:?}"
+            );
+        } else {
+            let actual: serde_json::Value = lua
+                .from_value(result)
+                .expect("the resumed Lua value converts to JSON");
+            assert_eq!(actual, expected, "{label}");
+        }
+    }
+}
+
+/// Asserts that each Lua table expression parses to the [`Request`] beside
+/// it.
+#[track_caller]
+fn assert_parsed_requests(cases: impl IntoIterator<Item = (&'static str, Request)>) {
+    let lua = Lua::new();
+    for (source, expected) in cases {
+        let table = lua_table(&lua, source);
+        let actual = expect_request(Request::from_yield(&lua, &Value::Table(table)));
+        assert_eq!(format!("{actual:?}"), format!("{expected:?}"), "{source}");
+    }
+}
+
+/// Asserts that each Lua table expression is refused with a `LuaRuntime`
+/// call error whose message is `expected`.
+#[track_caller]
+fn assert_refused_yields(cases: &[(&str, &str)]) {
+    let lua = Lua::new();
+    for (source, expected) in cases {
+        let table = lua_table(&lua, source);
+        match Request::from_yield(&lua, &Value::Table(table)) {
+            YieldParse::Refused(Error {
+                code: ErrorCode::LuaRuntime,
+                message,
+                ..
+            }) => {
+                assert_eq!(message, *expected, "{source}");
+            }
+            other => panic!("expected the call error {expected:?} for {source}, got {other:?}"),
+        }
+    }
+}
+
+/// Asserts that each Lua table expression is rejected as a malformed
+/// direct yield.
+#[track_caller]
+fn assert_malformed_yields(sources: &[&str]) {
+    let lua = Lua::new();
+    for source in sources {
+        let table = lua_table(&lua, source);
+        assert_direct_yield(Request::from_yield(&lua, &Value::Table(table)));
+    }
+}
+
 mod answer;
 mod answer_retained;
 mod parse;

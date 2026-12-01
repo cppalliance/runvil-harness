@@ -8,6 +8,7 @@ use super::*;
 use crate::handle::VfsRef;
 use crate::observe::Origin;
 use crate::path::VfsPath;
+use crate::stat::FileType;
 use crate::traits::{Op, Policy, Verdict};
 
 /// Creates a directory link. Windows uses a junction (no privilege

@@ -8,8 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::{RealBackend, Writability, atomic_write, map_io};
 use crate::error::VfsError;
-use crate::stat::FileType;
-use crate::test_support::{context, path};
+use crate::test_support::{assert_backend_crud_parity, assert_mutations_refused, context, path};
 use crate::traits::{Vfs, VfsAccess};
 
 mod atomicity;
@@ -78,51 +77,18 @@ fn rooted_access(dir: &Path) -> Result<Box<dyn VfsAccess>, VfsError> {
 
 #[test]
 fn a_rooted_backend_round_trips_files_and_directories() -> Result<(), VfsError> {
-    let temp = TempRoot::new("a_rooted_backend_round_trips_files_and_directories");
-    let mut access = rooted_access(temp.path())?;
-    // Writes materialize ancestor directories, as the memory
-    // backend does: no mkdir is needed first.
-    access.write(&path("/a/b/f.txt")?, b"hello")?;
-    assert_eq!(access.read(&path("/a/b/f.txt")?)?, b"hello");
-    access.append(&path("/a/b/f.txt")?, b" world")?;
-    assert_eq!(access.read(&path("/a/b/f.txt")?)?, b"hello world");
-    // The seek override serves byte ranges without a whole read.
-    assert_eq!(access.read_range(&path("/a/b/f.txt")?, 6, 5)?, b"world");
-    assert!(access.exists(&path("/a")?)?);
-    assert!(access.exists(&path("/a/b")?)?);
-    assert!(!access.exists(&path("/a/missing.txt")?)?);
-    let stat = access.stat(&path("/a/b/f.txt")?)?;
-    assert_eq!(stat.file_type, FileType::File);
-    assert_eq!(stat.size, 11);
-    // The OS tracks modification times; honesty permits Some here.
-    assert!(stat.modified.is_some());
-    let entries = access.list(&path("/a/b")?)?;
-    assert_eq!(entries.len(), 1);
-    assert_eq!(entries[0].name, "f.txt");
-    assert_eq!(entries[0].stat.file_type, FileType::File);
-    assert!(entries[0].description.is_none());
-    access.mkdir(&path("/a/c")?, false)?;
-    assert!(matches!(
-        access.mkdir(&path("/a/c")?, false),
-        Err(VfsError::AlreadyExists { .. })
-    ));
-    access.rename(&path("/a/b/f.txt")?, &path("/a/b/g.txt")?)?;
-    assert!(!access.exists(&path("/a/b/f.txt")?)?);
-    access.copy(&path("/a/b/g.txt")?, &path("/a/c/h.txt")?)?;
-    assert_eq!(access.read(&path("/a/c/h.txt")?)?, b"hello world");
-    assert_eq!(
-        access.glob("/a/**/*.txt")?,
-        vec!["/a/b/g.txt".to_owned(), "/a/c/h.txt".to_owned()]
-    );
-    // The mounted root itself cannot be removed, renamed, or replaced.
-    let root = || VfsError::RootProtected {
-        path: "/".to_owned(),
-    };
-    assert_eq!(access.remove(&path("/")?, true), Err(root()));
-    assert_eq!(access.rename(&path("/")?, &path("/b")?), Err(root()));
-    assert_eq!(access.rename(&path("/a")?, &path("/")?), Err(root()));
-    access.remove(&path("/a")?, true)?;
-    assert!(!access.exists(&path("/a")?)?);
+    let mut roots = Vec::new();
+    assert_backend_crud_parity(|label| {
+        let temp = TempRoot::new(label);
+        let mut access = rooted_access(temp.path())?;
+        access.write(&path("/probe.txt")?, b"x")?;
+        // The OS tracks modification times; honesty permits Some here.
+        assert!(access.stat(&path("/probe.txt")?)?.modified.is_some());
+        access.remove(&path("/probe.txt")?, false)?;
+        roots.push(temp);
+        Ok(access)
+    })?;
+    drop(roots);
     Ok(())
 }
 
@@ -137,20 +103,12 @@ fn a_read_only_backend_rejects_every_mutation_but_serves_reads() -> Result<(), V
     assert_eq!(access.read(&path("/keep.txt")?)?, b"keep");
     assert!(access.exists(&path("/keep.txt")?)?);
     assert_eq!(access.stat(&path("/keep.txt")?)?.size, 4);
-    for result in [
-        access.write(&path("/keep.txt")?, b"x"),
-        access.write(&path("/new.txt")?, b"x"),
-        access.append(&path("/keep.txt")?, b"x"),
-        access.remove(&path("/keep.txt")?, false),
-        access.mkdir(&path("/dir")?, false),
-        access.rename(&path("/keep.txt")?, &path("/moved.txt")?),
-        access.copy(&path("/keep.txt")?, &path("/copy.txt")?),
-    ] {
+    assert_mutations_refused(access.as_mut(), "/keep.txt", |err| {
         assert!(
-            matches!(result, Err(VfsError::ReadOnly { .. })),
-            "expected a read-only refusal, got {result:?}"
+            matches!(err, VfsError::ReadOnly { .. }),
+            "expected a read-only refusal, got {err:?}"
         );
-    }
+    })?;
     assert_eq!(access.read(&path("/keep.txt")?)?, b"keep");
     assert!(!temp.path().join("new.txt").exists());
     Ok(())
@@ -170,20 +128,6 @@ fn an_identity_backend_maps_virtual_paths_directly_to_real_paths() -> Result<(),
     );
     assert_eq!(access.read(&path(&virtual_spelling)?)?, b"direct");
     assert!(access.exists(&path(&virtual_spelling)?)?);
-    Ok(())
-}
-
-#[test]
-fn a_literal_glob_pattern_matches_the_file_itself() -> Result<(), VfsError> {
-    let temp = TempRoot::new("a_literal_glob_pattern_matches_the_file_itself");
-    let mut access = rooted_access(temp.path())?;
-    access.write(&path("/d/a.txt")?, b"x")?;
-    // A wildcard-free pattern matches the literal path itself, at
-    // parity with the memory backend.
-    assert_eq!(access.glob("/d/a.txt")?, vec!["/d/a.txt".to_owned()]);
-    assert_eq!(access.glob("/d/missing.txt")?, Vec::<String>::new());
-    // A literal directory matches itself as well.
-    assert_eq!(access.glob("/d")?, vec!["/d".to_owned()]);
     Ok(())
 }
 

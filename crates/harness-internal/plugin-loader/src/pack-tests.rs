@@ -3,8 +3,9 @@
 //! `refuse` accept, and that RV_PACK_DELETE and RV_PLUGIN_UNLOAD each
 //! come once, in that order.
 
+use std::ptr;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use runvil_plugin::{ErrorCode, ErrorFact, PackRegistry};
 use serde_json::json;
@@ -15,19 +16,9 @@ use crate::plugin::{HostResources, insert_plugin};
 #[path = "pack-tests-render.rs"]
 mod render;
 
-/// The reason a run goes without a Pack whose Plugin misused the Pack
-/// functions.
-macro_rules! misuse_reason {
-    ($detail:expr) => {
-        concat!("the Plugin fake misused the Pack functions: ", $detail)
-    };
-}
-
 pack_fake!(
     good,
     {
-        /// Whether the RV_PACK_NEW call carried the contract's fields, and
-        /// the Pack name it was sent.
         pub(super) static WELL_FORMED: AtomicUsize = AtomicUsize::new(0);
         pub(super) static PACK_NAME: Mutex<String> = Mutex::new(String::new());
     },
@@ -52,7 +43,7 @@ pack_fake!(
 );
 
 #[test]
-fn a_plugins_pack_goes_into_the_registry_under_its_name_with_its_description() {
+fn a_plugins_pack_goes_into_the_registry_and_makes_instances_with_tools_and_flags() {
     let mut packs = PackRegistry::new();
     let plugin =
         insert_into(&mut packs, good::entry, &HostResources::new()).expect("the Plugin loads");
@@ -62,10 +53,7 @@ fn a_plugins_pack_goes_into_the_registry_under_its_name_with_its_description() {
         .map(|info| (info.fqn, info.description))
         .collect();
     assert_eq!(listed, [(FAKE_PACK, "A fake Pack")]);
-}
 
-#[test]
-fn an_instance_holds_the_tools_the_plugin_added_under_the_pack_id() {
     let pack = made(good::entry);
     assert_eq!(good::WELL_FORMED.load(Ordering::SeqCst), 1);
     assert_eq!(*good::PACK_NAME.lock().expect("the lock holds"), FAKE_PACK);
@@ -91,35 +79,24 @@ fn an_instance_holds_the_tools_the_plugin_added_under_the_pack_id() {
         tools[0].parameters_schema,
         json!({ "type": "object", "properties": { "url": { "type": "string" } } })
     );
-    assert!(
-        tools.iter().all(|tool| !tool.structured_output
-            && !tool.survives_stop
-            && !tool.describes_tools
-            && !tool.model_only_call
-            && !tool.changes_files),
-        "a tool that sets no flag of the contract has every flag clear"
-    );
-}
+    assert!(tools.iter().all(|tool| !tool.structured_output
+        && !tool.survives_stop
+        && !tool.describes_tools
+        && !tool.model_only_call
+        && !tool.changes_files));
 
-#[test]
-fn a_tool_whose_flags_say_so_changes_files_and_no_other_tool_of_the_instance_does() {
-    pack_fake!(
-        plug,
-        {},
-        new: |call| {
-            set_pack_run(call, instance(PACK_TAG));
-            add_tool(call, "read");
-            add_tool_info(
-                call,
-                &RvToolInfo {
-                    flags: RV_TOOL_CHANGES_FILES,
-                    ..tool_info("write")
-                },
-            )
-        },
-        step: |_call| RV_ERR_UNSUPPORTED
-    );
-    let pack = made(plug::entry);
+    // Tool with `RV_TOOL_CHANGES_FILES` sets `changes_files` and nothing else.
+    let pack = made(script_pack_new(|call| {
+        set_pack_run(call, instance(PACK_TAG));
+        add_tool(call, "read");
+        add_tool_info(
+            call,
+            &RvToolInfo {
+                flags: RV_TOOL_CHANGES_FILES,
+                ..tool_info("write")
+            },
+        )
+    }));
     let flagged: Vec<(String, bool)> = pack
         .tools()
         .iter()
@@ -132,48 +109,22 @@ fn a_tool_whose_flags_say_so_changes_files_and_no_other_tool_of_the_instance_doe
             ("fake/write".to_owned(), true)
         ]
     );
-    assert!(
-        pack.tools().iter().all(|tool| !tool.structured_output
-            && !tool.survives_stop
-            && !tool.describes_tools
-            && !tool.model_only_call),
-        "the contract has no other tool flag"
-    );
-}
 
-pack_fake!(
-    dropped,
-    {},
-    new: |call| {
+    // Instance with no tools is made.
+    let empty_pack = made(script_pack_new(|call| {
         set_pack_run(call, instance(PACK_TAG));
-        add_tool(call, "fetch")
-    },
-    step: |_call| RV_ERR_UNSUPPORTED
-);
-
-#[test]
-fn dropping_an_instance_sends_one_delete_with_the_pointer_it_set_and_then_the_unload() {
-    let pack = made(dropped::entry);
-    assert_eq!(dropped::DELETES.load(Ordering::SeqCst), 0);
-    assert_eq!(
-        dropped::UNLOADS.load(Ordering::SeqCst),
-        0,
-        "the instance keeps its Plugin loaded"
-    );
-    drop(pack);
-    assert_eq!(dropped::DELETES.load(Ordering::SeqCst), 1);
-    assert_eq!(dropped::DELETED.load(Ordering::SeqCst), instance(PACK_TAG));
-    assert_eq!(
-        *dropped::ORDER.lock().expect("the lock holds"),
-        [RV_PACK_DELETE, RV_PLUGIN_UNLOAD],
-        "the Plugin unloads only after its last Pack instance is deleted"
-    );
+        RV_OK
+    }));
+    assert!(empty_pack.tools().is_empty());
 }
 
 pack_fake!(
     kept,
-    {},
+    {
+        pub(super) static PACK_CTX: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+    },
     new: |call| {
+        PACK_CTX.store(ctx(call), Ordering::SeqCst);
         set_pack_run(call, instance(PACK_TAG));
         add_tool(call, "fetch")
     },
@@ -181,14 +132,10 @@ pack_fake!(
 );
 
 #[test]
-fn a_pack_in_the_registry_keeps_its_plugin_loaded_and_each_run_gets_its_own_instance() {
+fn pack_instances_keep_plugin_loaded_delete_once_with_pointer_and_unload_last() {
     let mut packs = PackRegistry::new();
     drop(insert_into(&mut packs, kept::entry, &HostResources::new()).expect("the Plugin loads"));
-    assert_eq!(
-        kept::UNLOADS.load(Ordering::SeqCst),
-        0,
-        "the registry's Pack holds the Plugin"
-    );
+    assert_eq!(kept::UNLOADS.load(Ordering::SeqCst), 0);
     let (_info, id, factory) = packs
         .into_entries()
         .find(|(info, _, _)| info.fqn == FAKE_PACK)
@@ -200,14 +147,30 @@ fn a_pack_in_the_registry_keeps_its_plugin_loaded_and_each_run_gets_its_own_inst
     drop(factory);
     drop(first);
     assert_eq!(kept::DELETES.load(Ordering::SeqCst), 1);
-    assert_eq!(
-        kept::UNLOADS.load(Ordering::SeqCst),
-        0,
-        "the second instance still holds the Plugin"
-    );
+    assert_eq!(kept::DELETED.load(Ordering::SeqCst), instance(PACK_TAG));
+    assert_eq!(kept::UNLOADS.load(Ordering::SeqCst), 0);
+
+    // Calling callbacks through a stashed `RV_PACK_NEW` ctx after `RV_PACK_DELETE` answers misuse.
+    let stashed = kept::PACK_CTX.load(Ordering::SeqCst);
+    let tool = tool_info("late");
+    let done = result(RV_RESULT_TRUSTED, rv_str("done"));
+    // SAFETY: callbacks validate the open session before reading `stashed`.
+    unsafe {
+        assert_eq!(
+            crate::pack::add_tool::<RV_PACK_NEW>(stashed, &raw const tool),
+            RV_ERR_MISUSE
+        );
+        assert_eq!(describe_with(stashed, "acme-url", "1.0.0"), RV_ERR_MISUSE);
+        assert_eq!(crate::call::finish(stashed, &raw const done), RV_ERR_MISUSE);
+    }
+
     drop(second);
     assert_eq!(kept::DELETES.load(Ordering::SeqCst), 2);
     assert_eq!(kept::UNLOADS.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        *kept::ORDER.lock().expect("the lock holds"),
+        [RV_PACK_DELETE, RV_PACK_DELETE, RV_PLUGIN_UNLOAD]
+    );
 }
 
 #[test]
@@ -230,356 +193,140 @@ fn a_pack_the_registry_refuses_is_a_failure_and_its_plugin_stays_in_the_report()
     let [plugin] = report.plugins() else {
         panic!("the Plugin loaded, got {:?}", report.plugins());
     };
-    assert_eq!(
-        plugin.name(),
-        "fake",
-        "a Plugin whose Pack was refused did load, so the report holds it"
-    );
+    assert_eq!(plugin.name(), "fake");
 }
 
 #[test]
-fn an_instance_with_no_tools_is_made() {
-    pack_fake!(
-        plug,
-        {},
-        new: |call| {
-            set_pack_run(call, instance(PACK_TAG));
-            RV_OK
-        },
-        step: |_call| RV_ERR_UNSUPPORTED
-    );
-    assert!(made(plug::entry).tools().is_empty());
-}
-
-#[test]
-fn a_refusal_is_the_reason_the_run_goes_without_the_pack_and_gets_no_delete() {
-    pack_fake!(
-        plug,
-        {},
-        new: |call| {
-            set_pack_run(call, instance(PACK_TAG));
-            refuse_pack(call, "this run has no network")
-        },
-        step: |_call| RV_ERR_UNSUPPORTED
-    );
-    let failure = new_pack(plug::entry).err().expect("the Plugin refuses");
+fn pack_new_refusals_and_non_ok_statuses_fail_instance_without_delete() {
+    // 1. Single refusal
+    let failure = new_pack(script_pack_new(|call| {
+        set_pack_run(call, instance(PACK_TAG));
+        refuse(call, "this run has no network")
+    }))
+    .err()
+    .expect("the Plugin refuses");
     assert_eq!(failure.message, "this run has no network");
     assert_eq!(failure.prose, "this run has no network");
-    assert_eq!(plug::DELETES.load(Ordering::SeqCst), 0);
-    assert_eq!(
-        plug::UNLOADS.load(Ordering::SeqCst),
-        1,
-        "nothing holds the Plugin once the factory and the failed instance are gone"
-    );
-}
+    let (unloads, deletes, _, well_formed) = scripted_counts();
+    assert_eq!((deletes, unloads, well_formed), (0, 1, true));
 
-#[test]
-fn a_status_other_than_ok_fails_the_instance_and_gets_no_delete() {
-    pack_fake!(
-        plug,
-        {},
-        new: |call| {
-            set_pack_run(call, instance(PACK_TAG));
-            add_tool(call, "fetch");
-            ODD_STATUS
-        },
-        step: |_call| RV_ERR_UNSUPPORTED
-    );
-    let failure = new_pack(plug::entry).err().expect("the call fails");
+    // 2. Second refusal answers misuse while preserving first reason
+    let second_status = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&second_status);
+    let failure = new_pack(script_pack_new(move |call| {
+        refuse(call, "first");
+        seen.store(refuse(call, "second") as usize, Ordering::SeqCst);
+        RV_ERR_REFUSED
+    }))
+    .err()
+    .expect("the Plugin refuses");
+    assert_eq!(failure.message, "first");
+    assert_eq!(second_status.load(Ordering::SeqCst), RV_ERR_MISUSE as usize);
+
+    // 3. Non-OK status
+    let failure = new_pack(script_pack_new(|call| {
+        set_pack_run(call, instance(PACK_TAG));
+        add_tool(call, "fetch");
+        ODD_STATUS
+    }))
+    .err()
+    .expect("the call fails");
     assert_eq!(
         failure.message,
         "the Plugin fake answered RV_PACK_NEW with status 77"
     );
-    assert_eq!(plug::DELETES.load(Ordering::SeqCst), 0);
+    assert_eq!(scripted_counts().1, 0);
 }
-
-/// Defines a test whose fake RV_PACK_NEW sets an instance, runs `$misuse`,
-/// a Pack function call that must answer RV_ERR_MISUSE, and then returns
-/// RV_OK. The instance must fail with `$detail`, and a failed
-/// RV_PACK_NEW is never deleted.
-macro_rules! misuse_test {
-    ($test:ident, $detail:expr, |$call:ident| $misuse:expr) => {
-        #[test]
-        fn $test() {
-            pack_fake!(
-                plug,
-                {
-                    pub(super) static SEEN: AtomicUsize = AtomicUsize::new(0);
-                },
-                new: |$call| {
-                    set_pack_run($call, instance(PACK_TAG));
-                    let status: RvStatus = $misuse;
-                    SEEN.store(status as usize, Ordering::SeqCst);
-                    RV_OK
-                },
-                step: |_call| RV_ERR_UNSUPPORTED
-            );
-            let failure = new_pack(plug::entry).err().expect("the instance fails");
-            assert_eq!(failure.message, misuse_reason!($detail));
-            assert_eq!(plug::SEEN.load(Ordering::SeqCst), RV_ERR_MISUSE as usize);
-            assert_eq!(plug::DELETES.load(Ordering::SeqCst), 0);
-        }
-    };
-}
-
-misuse_test!(
-    a_tool_name_with_two_segments_is_misuse,
-    "the tool's name is not one name segment, such as `fetch`",
-    |call| add_tool(call, "web/fetch")
-);
-
-misuse_test!(
-    an_empty_tool_name_is_misuse,
-    "the tool's name is not one name segment, such as `fetch`",
-    |call| add_tool(call, "")
-);
-
-misuse_test!(
-    a_tool_name_over_64_bytes_is_misuse,
-    "the tool's name is longer than 64 bytes",
-    |call| add_tool(call, &"a".repeat(65))
-);
-
-misuse_test!(
-    a_tool_added_twice_is_misuse,
-    "two tools of one Pack instance share a name",
-    |call| {
-        add_tool(call, "fetch");
-        add_tool(call, "fetch")
-    }
-);
-
-misuse_test!(
-    a_wire_name_with_a_slash_is_misuse,
-    "the tool's wire name must start with an ASCII letter and hold only ASCII letters, digits, `_`, and `-`",
-    |call| add_tool_info(
-        call,
-        &RvToolInfo {
-            wire_name: rv_str("web/fetch"),
-            ..tool_info("fetch")
-        }
-    )
-);
-
-misuse_test!(
-    a_wire_name_starting_with_a_digit_is_misuse,
-    "the tool's wire name must start with an ASCII letter and hold only ASCII letters, digits, `_`, and `-`",
-    |call| add_tool_info(
-        call,
-        &RvToolInfo {
-            wire_name: rv_str("0_fetch"),
-            ..tool_info("fetch")
-        }
-    )
-);
-
-misuse_test!(
-    a_wire_name_starting_with_an_underscore_is_misuse,
-    "the tool's wire name must start with an ASCII letter and hold only ASCII letters, digits, `_`, and `-`",
-    |call| add_tool_info(
-        call,
-        &RvToolInfo {
-            wire_name: rv_str("_fetch"),
-            ..tool_info("fetch")
-        }
-    )
-);
-
-misuse_test!(
-    a_wire_name_starting_with_a_hyphen_is_misuse,
-    "the tool's wire name must start with an ASCII letter and hold only ASCII letters, digits, `_`, and `-`",
-    |call| add_tool_info(
-        call,
-        &RvToolInfo {
-            wire_name: rv_str("-fetch"),
-            ..tool_info("fetch")
-        }
-    )
-);
-
-misuse_test!(
-    a_wire_name_over_64_bytes_is_misuse,
-    "the tool's wire name is longer than 64 bytes",
-    |call| add_tool_info(
-        call,
-        &RvToolInfo {
-            wire_name: rv_str(&"A".repeat(65)),
-            ..tool_info("fetch")
-        }
-    )
-);
-
-misuse_test!(
-    an_empty_description_is_misuse,
-    "the tool's description is empty",
-    |call| add_tool_info(
-        call,
-        &RvToolInfo {
-            description: rv_str(""),
-            ..tool_info("fetch")
-        }
-    )
-);
-
-misuse_test!(
-    a_description_over_65536_bytes_is_misuse,
-    "the tool's description is longer than 65536 bytes",
-    |call| add_tool_info(
-        call,
-        &RvToolInfo {
-            description: rv_str(&"d".repeat(65537)),
-            ..tool_info("fetch")
-        }
-    )
-);
-
-misuse_test!(
-    parameters_that_are_not_json_are_misuse,
-    "the tool's parameter schema is not the JSON text of an object",
-    |call| add_tool_info(
-        call,
-        &RvToolInfo {
-            parameters: rv_str("{"),
-            ..tool_info("fetch")
-        }
-    )
-);
-
-misuse_test!(
-    parameters_that_are_not_an_object_are_misuse,
-    "the tool's parameter schema is not the JSON text of an object",
-    |call| add_tool_info(
-        call,
-        &RvToolInfo {
-            parameters: rv_str("[]"),
-            ..tool_info("fetch")
-        }
-    )
-);
-
-misuse_test!(
-    parameters_over_65536_bytes_are_misuse,
-    "the tool's parameter schema is longer than 65536 bytes",
-    |call| add_tool_info(
-        call,
-        &RvToolInfo {
-            parameters: rv_str(&" ".repeat(65537)),
-            ..tool_info("fetch")
-        }
-    )
-);
-
-misuse_test!(
-    a_short_tool_info_size_is_misuse,
-    "the info's size is shorter than RvToolInfo",
-    |call| add_tool_info(
-        call,
-        &RvToolInfo {
-            size: 71,
-            ..tool_info("fetch")
-        }
-    )
-);
-
-misuse_test!(
-    a_flag_bit_that_is_no_tool_constant_is_misuse,
-    "the tool's flags set a bit that is not one of the RV_TOOL constants",
-    |call| add_tool_info(
-        call,
-        &RvToolInfo {
-            flags: 2,
-            ..tool_info("fetch")
-        }
-    )
-);
-
-misuse_test!(
-    a_flag_bit_that_is_no_tool_constant_is_misuse_beside_one_that_is,
-    "the tool's flags set a bit that is not one of the RV_TOOL constants",
-    |call| add_tool_info(
-        call,
-        &RvToolInfo {
-            flags: RV_TOOL_CHANGES_FILES | 0x8000_0000,
-            ..tool_info("fetch")
-        }
-    )
-);
-
-misuse_test!(
-    the_flags_of_a_tool_are_checked_before_its_name,
-    "the tool's flags set a bit that is not one of the RV_TOOL constants",
-    |call| add_tool_info(
-        call,
-        &RvToolInfo {
-            flags: 2,
-            ..tool_info("web/fetch")
-        }
-    )
-);
-
-misuse_test!(
-    a_null_tool_info_is_misuse,
-    "add_tool was handed a NULL info",
-    |call| {
-        // SAFETY: the loader's function accepts a NULL info and answers
-        // misuse; the `ctx` is the open call's.
-        unsafe { crate::pack::add_tool::<RV_PACK_NEW>(pack_args(call).ctx, ptr::null()) }
-    }
-);
-
-misuse_test!(
-    a_tool_added_through_another_ctx_is_misuse,
-    "a Pack function was handed a ctx other than the open RV_PACK_NEW call's",
-    |call| add_tool_as(call, ptr::null_mut(), &tool_info("fetch"))
-);
 
 #[test]
-fn a_second_refusal_of_an_instance_is_misuse_and_the_first_is_the_reason() {
-    pack_fake!(
-        plug,
-        {
-            pub(super) static SEEN: AtomicUsize = AtomicUsize::new(0);
-        },
-        new: |call| {
-            refuse_pack(call, "first");
-            let second = refuse_pack(call, "second");
-            SEEN.store(second as usize, Ordering::SeqCst);
-            RV_ERR_REFUSED
-        },
-        step: |_call| RV_ERR_UNSUPPORTED
-    );
-    let failure = new_pack(plug::entry).err().expect("the Plugin refuses");
-    assert_eq!(failure.message, "first");
-    assert_eq!(plug::SEEN.load(Ordering::SeqCst), RV_ERR_MISUSE as usize);
-}
+fn every_pack_new_misuse_fails_instance_without_deleting_it() {
+    type ExtraCase = (&'static str, &'static str, fn(*mut RvCall) -> RvStatus);
+    let assert_pack_misuse =
+        |label: &str, detail: &str, f: Box<dyn FnMut(*mut RvCall) -> RvStatus>| {
+            let seen = Arc::new(AtomicUsize::new(0));
+            let seen_clone = Arc::clone(&seen);
+            let mut f = f;
+            let entry = script_pack_new(move |call| {
+                set_pack_run(call, instance(PACK_TAG));
+                let status = f(call);
+                seen_clone.store(status as usize, Ordering::SeqCst);
+                RV_OK
+            });
+            let failure = new_pack(entry).err().expect(label);
+            assert_eq!(
+                failure.message,
+                format!("the Plugin fake misused the Pack functions: {detail}"),
+                "{label}"
+            );
+            assert_eq!(
+                seen.load(Ordering::SeqCst),
+                RV_ERR_MISUSE as usize,
+                "{label}"
+            );
+            let (unloads, deletes, _, well_formed) = scripted_counts();
+            assert_eq!(deletes, 0, "{label}");
+            assert_eq!(unloads, 1, "{label}");
+            assert!(well_formed, "{label}");
+        };
 
-misuse_test!(
-    a_load_function_called_during_pack_new_is_misuse,
-    "a load function was called outside RV_PLUGIN_LOAD",
-    |call| describe_with(pack_args(call).ctx, "acme-url", "1.0.0")
-);
+    for (label, bad_info, detail) in bad_tool_info_cases() {
+        assert_pack_misuse(
+            label,
+            detail,
+            Box::new(move |call| add_tool_info(call, &bad_info)),
+        );
+    }
+
+    let extra_cases: &[ExtraCase] = &[
+        (
+            "duplicate tool name",
+            "two tools of one Pack instance share a name",
+            |call| {
+                add_tool(call, "fetch");
+                add_tool(call, "fetch")
+            },
+        ),
+        (
+            "null tool info",
+            "add_tool was handed a NULL info",
+            |call| add_tool_as(call, ctx(call), ptr::null()),
+        ),
+        (
+            "misaligned tool info",
+            "add_tool was handed a misaligned info",
+            |call| add_tool_as(call, ctx(call), ptr::without_provenance(1)),
+        ),
+        (
+            "wrong ctx",
+            "a Pack function was handed a ctx other than the open RV_PACK_NEW call's",
+            |call| add_tool_as(call, ptr::null_mut(), &tool_info("fetch")),
+        ),
+        (
+            "load function during pack_new",
+            "a load function was called outside RV_PLUGIN_LOAD",
+            |call| describe_with(ctx(call), "acme-url", "1.0.0"),
+        ),
+    ];
+    for &(label, detail, func) in extra_cases {
+        assert_pack_misuse(label, detail, Box::new(func));
+    }
+}
 
 #[test]
 fn tool_texts_at_their_bounds_are_accepted() {
-    pack_fake!(
-        plug,
-        {},
-        new: |call| {
-            set_pack_run(call, instance(PACK_TAG));
-            let padding = " ".repeat(65536 - NO_PARAMETERS.len());
-            add_tool_info(
-                call,
-                &RvToolInfo {
-                    wire_name: rv_str(&"W".repeat(64)),
-                    description: rv_str(&"d".repeat(65536)),
-                    parameters: rv_str(&format!("{NO_PARAMETERS}{padding}")),
-                    ..tool_info(&"t".repeat(64))
-                },
-            )
-        },
-        step: |_call| RV_ERR_UNSUPPORTED
-    );
-    let pack = made(plug::entry);
+    let pack = made(script_pack_new(|call| {
+        set_pack_run(call, instance(PACK_TAG));
+        let padding = " ".repeat(65536 - NO_PARAMETERS.len());
+        add_tool_info(
+            call,
+            &RvToolInfo {
+                wire_name: rv_str(&"W".repeat(64)),
+                description: rv_str(&"d".repeat(65536)),
+                parameters: rv_str(&format!("{NO_PARAMETERS}{padding}")),
+                ..tool_info(&"t".repeat(64))
+            },
+        )
+    }));
     let tools = pack.tools();
     assert_eq!(tools.len(), 1);
     assert_eq!(tools[0].id.name(), "t".repeat(64));

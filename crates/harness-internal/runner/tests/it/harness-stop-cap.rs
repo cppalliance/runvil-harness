@@ -11,7 +11,7 @@ use harness_runner::recorder::MemoryRecorder;
 use runvil_engine::model::{Completion, CompletionResult, ToolCall};
 use serde_json::json;
 
-use super::{answers_to, answers_where, calls, launch, run_beside, setup, until};
+use super::{answers_to, answers_where, calls, launch, run_beside, settle, setup, until};
 use crate::scripted::{
     Held, MODEL, ScriptedBroker, hold_host, keeping_hold_host, reply, surviving_hold_host,
 };
@@ -61,14 +61,6 @@ fn calls_once(wire_names: Vec<&'static str>) -> ScriptedBroker {
             Completion::from_result(CompletionResult::ToolCalls(calls), MODEL).map(Box::new)
         })
     })
-}
-
-/// Yields enough for the run beside the test to settle, so a check that
-/// a call has not started is not vacuous.
-async fn settle() {
-    for _ in 0..16 {
-        tokio::task::yield_now().await;
-    }
 }
 
 /// Main spawns Child, which makes a held call that survives stops; Main

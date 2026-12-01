@@ -1,627 +1,486 @@
-//! Tests for the load boundary: the `RvHost` table, what `describe_plugin`
-//! and `refuse` accept, what they answer RV_ERR_MISUSE, which `ctx` they
-//! answer, and which failure the loader reports when a Plugin misuses
-//! them.
+//! Tests for the load boundary: the `RvHost` table, what `describe_plugin`,
+//! `refuse`, and `insert_pack` accept, what they answer `RV_ERR_MISUSE`,
+//! which `ctx` they answer, and which failure the loader reports when a
+//! Plugin misuses them.
 
-use std::sync::atomic::Ordering;
+use std::ffi::c_void;
+use std::ptr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::HOST;
 use crate::fakes::*;
 
-/// What a name that is not one name segment is reported as.
-macro_rules! bad_name {
-    () => {
-        "the name is not one name segment, such as `acme-url`"
-    };
+const BAD_NAME: &str = "the name is not one name segment, such as `acme-url`";
+const BAD_PACK_NAME: &str =
+    "the Pack's name is not a vendor and a Pack id joined by `/`, such as `acme/url`";
+const OTHER_CTX: &str =
+    "a load function was handed a ctx other than the open RV_PLUGIN_LOAD call's";
+
+#[track_caller]
+fn check_load_misuse(
+    label: &str,
+    detail: &str,
+    misuse_fn: impl FnMut(*mut RvCall) -> RvStatus + 'static,
+) {
+    let seen = Arc::new(AtomicUsize::new(0));
+    let seen_clone = Arc::clone(&seen);
+    let mut misuse_fn = misuse_fn;
+    let entry = script_load(move |call| {
+        let status = misuse_fn(call);
+        seen_clone.store(status as usize, Ordering::SeqCst);
+        RV_OK
+    });
+    let err = failure(entry);
+    assert_eq!(
+        err.message,
+        format!("the Plugin misused the load functions: {detail}"),
+        "{label}"
+    );
+    assert_eq!(reason(&err), Some("misuse"), "{label}");
+    assert_eq!(
+        seen.load(Ordering::SeqCst),
+        RV_ERR_MISUSE as usize,
+        "{label}"
+    );
+    let (unloads, _, _, well_formed) = scripted_counts();
+    assert_eq!(unloads, 0, "{label}");
+    assert!(well_formed, "{label}");
 }
 
-/// What a Pack name that is not a vendor and a Pack id is reported as.
-macro_rules! bad_pack_name {
-    () => {
-        "the Pack's name is not a vendor and a Pack id joined by `/`, such as `acme/url`"
-    };
-}
-
-/// The reason of a failure caused by misused load functions.
-macro_rules! misuse_reason {
-    ($detail:expr) => {
-        concat!("the Plugin misused the load functions: ", $detail)
-    };
-}
-
-/// What a load function handed a `ctx` other than the open load's is
-/// reported as.
-macro_rules! other_ctx {
-    () => {
-        "a load function was handed a ctx other than the open RV_PLUGIN_LOAD call's"
-    };
-}
-
-/// Defines a test whose fake load runs `$misuse`, a load function call
-/// that must answer RV_ERR_MISUSE, and then returns RV_OK. The load must
-/// fail with `$detail`, and a failed load is never unloaded.
-macro_rules! misuse_test {
-    ($test:ident, $detail:expr, |$call:ident| $misuse:expr) => {
-        #[test]
-        fn $test() {
-            fake!(
-                plug,
-                {
-                    pub(super) static SEEN: AtomicUsize = AtomicUsize::new(0);
-                },
-                |$call| {
-                    let status: RvStatus = $misuse;
-                    SEEN.store(status as usize, Ordering::SeqCst);
-                    RV_OK
-                }
-            );
-            let failure = failure(plug::entry);
-            assert_eq!(failure.message, misuse_reason!($detail));
-            assert_eq!(reason(&failure), Some("misuse"));
-            assert_eq!(plug::SEEN.load(Ordering::SeqCst), RV_ERR_MISUSE as usize);
-            assert_eq!(plug::UNLOADS.load(Ordering::SeqCst), 0);
-        }
-    };
-}
-
-misuse_test!(
-    a_name_over_64_bytes_is_misuse,
-    "the name is longer than 64 bytes",
-    |call| describe(call, &"a".repeat(65), "1.0.0")
-);
-
-misuse_test!(
-    a_name_with_a_null_pointer_and_a_length_is_misuse,
-    "the name has a NULL pointer and a nonzero length",
-    |call| describe_info(
-        call,
-        &info(
-            RvStr {
-                ptr: ptr::null(),
-                len: 4
-            },
-            rv_str("1.0.0")
-        )
-    )
-);
-
-misuse_test!(a_null_empty_name_is_misuse, bad_name!(), |call| {
-    describe_info(
-        call,
-        &info(
-            RvStr {
-                ptr: ptr::null(),
-                len: 0,
-            },
-            rv_str("1.0.0"),
+#[test]
+fn describe_plugin_and_refuse_misuses_fail_load_without_unloading() {
+    type Case = (&'static str, &'static str, fn(*mut RvCall) -> RvStatus);
+    let cases: &[Case] = &[
+        (
+            "name over 64 bytes",
+            "the name is longer than 64 bytes",
+            |call| describe(call, &"a".repeat(65), "1.0.0"),
         ),
-    )
-});
-
-misuse_test!(a_name_with_two_segments_is_misuse, bad_name!(), |call| {
-    describe(call, "acme/url", "1.0.0")
-});
-
-misuse_test!(
-    a_name_with_an_uppercase_letter_is_misuse,
-    bad_name!(),
-    |call| describe(call, "Acme", "1.0.0")
-);
-
-misuse_test!(
-    a_name_that_is_not_utf8_is_misuse,
-    "the name is not UTF-8",
-    |call| describe_info(call, &info(rv_str_bytes(&[0xff, 0xfe]), rv_str("1.0.0")))
-);
-
-misuse_test!(an_empty_version_is_misuse, "the version is empty", |call| {
-    describe(call, "acme-url", "")
-});
-
-misuse_test!(
-    a_version_over_64_bytes_is_misuse,
-    "the version is longer than 64 bytes",
-    |call| describe(call, "acme-url", &"1".repeat(65))
-);
-
-misuse_test!(
-    a_version_with_a_control_character_is_misuse,
-    "the version has a control character",
-    |call| describe(call, "acme-url", "1.0\n0")
-);
-
-misuse_test!(
-    a_version_with_a_null_pointer_and_a_length_is_misuse,
-    "the version has a NULL pointer and a nonzero length",
-    |call| describe_info(
-        call,
-        &info(
-            rv_str("acme-url"),
-            RvStr {
-                ptr: ptr::null(),
-                len: 3
-            }
-        )
-    )
-);
-
-misuse_test!(
-    a_short_info_size_is_misuse,
-    "the info's size is shorter than RvPluginInfo",
-    |call| describe_info(
-        call,
-        &RvPluginInfo {
-            size: 0,
-            ..info(rv_str("acme-url"), rv_str("1.0.0"))
-        }
-    )
-);
-
-misuse_test!(
-    an_info_size_one_byte_short_is_misuse,
-    "the info's size is shorter than RvPluginInfo",
-    |call| {
-        let whole = info(rv_str("acme-url"), rv_str("1.0.0"));
-        describe_info(
-            call,
-            &RvPluginInfo {
-                size: whole.size - 1,
-                ..whole
+        (
+            "name null with nonzero length",
+            "the name has a NULL pointer and a nonzero length",
+            |call| {
+                describe_info(
+                    call,
+                    &info(
+                        RvStr {
+                            ptr: ptr::null(),
+                            len: 4,
+                        },
+                        rv_str("1.0.0"),
+                    ),
+                )
             },
-        )
+        ),
+        ("null empty name", BAD_NAME, |call| {
+            describe_info(
+                call,
+                &info(
+                    RvStr {
+                        ptr: ptr::null(),
+                        len: 0,
+                    },
+                    rv_str("1.0.0"),
+                ),
+            )
+        }),
+        ("two-segment name", BAD_NAME, |call| {
+            describe(call, "acme/url", "1.0.0")
+        }),
+        ("uppercase name", BAD_NAME, |call| {
+            describe(call, "Acme", "1.0.0")
+        }),
+        ("non-utf8 name", "the name is not UTF-8", |call| {
+            describe_info(call, &info(rv_str_bytes(&[0xff, 0xfe]), rv_str("1.0.0")))
+        }),
+        ("empty version", "the version is empty", |call| {
+            describe(call, "acme-url", "")
+        }),
+        (
+            "version over 64 bytes",
+            "the version is longer than 64 bytes",
+            |call| describe(call, "acme-url", &"1".repeat(65)),
+        ),
+        (
+            "version with control char",
+            "the version has a control character",
+            |call| describe(call, "acme-url", "1.0\n0"),
+        ),
+        (
+            "version null with nonzero length",
+            "the version has a NULL pointer and a nonzero length",
+            |call| {
+                describe_info(
+                    call,
+                    &info(
+                        rv_str("acme-url"),
+                        RvStr {
+                            ptr: ptr::null(),
+                            len: 3,
+                        },
+                    ),
+                )
+            },
+        ),
+        (
+            "zero RvPluginInfo size",
+            "the info's size is shorter than RvPluginInfo",
+            |call| {
+                describe_info(
+                    call,
+                    &RvPluginInfo {
+                        size: 0,
+                        ..info(rv_str("acme-url"), rv_str("1.0.0"))
+                    },
+                )
+            },
+        ),
+        (
+            "one-byte-short RvPluginInfo size",
+            "the info's size is shorter than RvPluginInfo",
+            |call| {
+                let whole = info(rv_str("acme-url"), rv_str("1.0.0"));
+                describe_info(
+                    call,
+                    &RvPluginInfo {
+                        size: whole.size - 1,
+                        ..whole
+                    },
+                )
+            },
+        ),
+        (
+            "nonzero reserved field",
+            "the info's reserved field is not zero",
+            |call| {
+                describe_info(
+                    call,
+                    &RvPluginInfo {
+                        reserved: 1,
+                        ..info(rv_str("acme-url"), rv_str("1.0.0"))
+                    },
+                )
+            },
+        ),
+        (
+            "null RvPluginInfo",
+            "describe_plugin was handed a NULL info",
+            |call| describe_as(call, ctx(call), ptr::null()),
+        ),
+        (
+            "misaligned RvPluginInfo",
+            "describe_plugin was handed a misaligned info",
+            |call| describe_as(call, ctx(call), ptr::without_provenance(1)),
+        ),
+        (
+            "second description",
+            "describe_plugin was called twice",
+            |call| {
+                describe(call, "acme-url", "1.0.0");
+                describe(call, "acme-url", "1.0.0")
+            },
+        ),
+        (
+            "refusal reason over 1024 bytes",
+            "the refusal reason is longer than 1024 bytes",
+            |call| refuse(call, &"r".repeat(1025)),
+        ),
+        (
+            "refusal reason not utf8",
+            "the refusal reason is not UTF-8",
+            |call| refuse_as(call, ctx(call), rv_str_bytes(&[0xc3, 0x28])),
+        ),
+        (
+            "refusal reason null with nonzero length",
+            "the refusal reason has a NULL pointer and a nonzero length",
+            |call| {
+                refuse_as(
+                    call,
+                    ctx(call),
+                    RvStr {
+                        ptr: ptr::null(),
+                        len: 5,
+                    },
+                )
+            },
+        ),
+        ("other stack ctx", OTHER_CTX, |call| {
+            let mut other = 0_u64;
+            let other: *mut c_void = (&raw mut other).cast();
+            describe_as(call, other, &info(rv_str("acme-url"), rv_str("1.0.0")))
+        }),
+        ("null ctx", OTHER_CTX, |call| {
+            refuse_as(call, ptr::null_mut(), rv_str("no"))
+        }),
+    ];
+
+    for &(label, detail, func) in cases {
+        check_load_misuse(label, detail, func);
     }
-);
+}
 
-misuse_test!(
-    a_nonzero_reserved_field_is_misuse,
-    "the info's reserved field is not zero",
-    |call| describe_info(
-        call,
-        &RvPluginInfo {
-            reserved: 1,
-            ..info(rv_str("acme-url"), rv_str("1.0.0"))
-        }
-    )
-);
+#[test]
+fn insert_pack_and_cross_verb_misuses_fail_load_without_unloading() {
+    type Case = (&'static str, &'static str, fn(*mut RvCall) -> RvStatus);
+    let cases: &[Case] = &[
+        ("pack without vendor", BAD_PACK_NAME, |call| {
+            insert_pack(call, "url", "")
+        }),
+        ("pack with three segments", BAD_PACK_NAME, |call| {
+            insert_pack(call, "acme/url/extra", "")
+        }),
+        ("pack with empty segment", BAD_PACK_NAME, |call| {
+            insert_pack(call, "acme/", "")
+        }),
+        ("pack with uppercase letter", BAD_PACK_NAME, |call| {
+            insert_pack(call, "acme/Url", "")
+        }),
+        ("pack segment over 64 bytes", BAD_PACK_NAME, |call| {
+            insert_pack(call, &format!("acme/{}", "a".repeat(65)), "")
+        }),
+        (
+            "pack name over 129 bytes",
+            "the Pack's name is longer than 129 bytes",
+            |call| insert_pack(call, &"a".repeat(130), ""),
+        ),
+        (
+            "pack name not utf8",
+            "the Pack's name is not UTF-8",
+            |call| insert_pack_info(call, &pack_info(rv_str_bytes(&[0xff, 0xfe]), rv_str(""))),
+        ),
+        (
+            "duplicate pack name",
+            "two Packs of one Plugin share a name",
+            |call| {
+                insert_pack(call, "acme/url", "");
+                insert_pack(call, "acme/url", "again")
+            },
+        ),
+        (
+            "pack description over 1024 bytes",
+            "the Pack's description is longer than 1024 bytes",
+            |call| insert_pack(call, "acme/url", &"d".repeat(1025)),
+        ),
+        (
+            "pack description with control char",
+            "the Pack's description has a control character",
+            |call| insert_pack(call, "acme/url", "two\nlines"),
+        ),
+        (
+            "short RvPackInfo size",
+            "the info's size is shorter than RvPackInfo",
+            |call| {
+                insert_pack_info(
+                    call,
+                    &RvPackInfo {
+                        size: 8,
+                        ..pack_info(rv_str("acme/url"), rv_str(""))
+                    },
+                )
+            },
+        ),
+        (
+            "nonzero reserved field in RvPackInfo",
+            "the info's reserved field is not zero",
+            |call| {
+                insert_pack_info(
+                    call,
+                    &RvPackInfo {
+                        reserved: 1,
+                        ..pack_info(rv_str("acme/url"), rv_str(""))
+                    },
+                )
+            },
+        ),
+        (
+            "null RvPackInfo",
+            "insert_pack was handed a NULL info",
+            |call| insert_pack_info(call, ptr::null()),
+        ),
+        (
+            "misaligned RvPackInfo",
+            "insert_pack was handed a misaligned info",
+            |call| insert_pack_info(call, ptr::without_provenance(1)),
+        ),
+        (
+            "pack function called during load",
+            "a Pack function was called outside RV_PACK_NEW",
+            |call| {
+                let tool = tool_info("fetch");
+                // SAFETY: `add_tool` checks the open verb before reading `tool`.
+                unsafe { crate::pack::add_tool::<RV_PACK_NEW>(ctx(call), &raw const tool) }
+            },
+        ),
+        (
+            "finish called during load",
+            "a tool call function was called outside RV_TOOL_CALL",
+            |call| {
+                let res = result(RV_RESULT_TRUSTED, rv_str("done"));
+                // SAFETY: `finish` checks the open verb before reading `res`.
+                unsafe { crate::call::finish(ctx(call), &raw const res) }
+            },
+        ),
+    ];
 
-misuse_test!(
-    a_null_info_is_misuse,
-    "describe_plugin was handed a NULL info",
-    |call| {
-        // SAFETY: the loader's function accepts a NULL info and answers
-        // misuse; the call's `ctx` is the open load's.
-        unsafe { crate::plugin::describe_plugin(ctx(call), ptr::null()) }
+    for &(label, detail, func) in cases {
+        check_load_misuse(label, detail, move |call| {
+            describe(call, "acme-url", "1.0.0");
+            func(call)
+        });
     }
-);
+}
 
-misuse_test!(
-    a_misaligned_info_is_misuse,
-    "describe_plugin was handed a misaligned info",
-    |call| {
-        // SAFETY: the loader's function answers misuse for a misaligned
-        // info without reading it, so address 1 is safe to hand it; the
-        // call's `ctx` is the open load's.
-        unsafe { crate::plugin::describe_plugin(ctx(call), ptr::without_provenance(1)) }
-    }
-);
-
-misuse_test!(
-    a_second_description_is_misuse,
-    "describe_plugin was called twice",
-    |call| {
-        describe(call, "acme-url", "1.0.0");
-        describe(call, "acme-url", "1.0.0")
-    }
-);
-
-misuse_test!(
-    a_refusal_reason_over_1024_bytes_is_misuse,
-    "the refusal reason is longer than 1024 bytes",
-    |call| refuse(call, &"r".repeat(1025))
-);
-
-misuse_test!(
-    a_refusal_reason_that_is_not_utf8_is_misuse,
-    "the refusal reason is not UTF-8",
-    |call| refuse_str(call, rv_str_bytes(&[0xc3, 0x28]))
-);
-
-misuse_test!(
-    a_refusal_reason_with_a_null_pointer_and_a_length_is_misuse,
-    "the refusal reason has a NULL pointer and a nonzero length",
-    |call| refuse_str(
-        call,
-        RvStr {
-            ptr: ptr::null(),
-            len: 5
-        }
-    )
-);
-
-misuse_test!(
-    a_ctx_other_than_the_open_loads_is_misuse,
-    other_ctx!(),
-    |call| {
-        let mut other = 0_u64;
-        let other: *mut c_void = (&raw mut other).cast();
-        describe_as(call, other, &info(rv_str("acme-url"), rv_str("1.0.0")))
-    }
-);
-
-misuse_test!(a_null_ctx_is_misuse, other_ctx!(), |call| refuse_as(
-    call,
-    ptr::null_mut(),
-    rv_str("no")
-));
-
-// A Plugin that stays loaded while `the_ctx_of_another_loaded_plugin_is_misuse`
-// loads a second one, which hands this one's `ctx` to its load functions.
 fake!(kept, |call| describe(call, "kept-one", "1.0.0"));
 
 #[test]
-fn the_ctx_of_another_loaded_plugin_is_misuse() {
+fn cross_plugin_ctx_other_thread_ctx_and_stashed_load_ctx_are_misuse() {
+    // 1. Another loaded plugin's ctx
     let kept = loaded(kept::entry);
-    fake!(
-        plug,
-        {
-            pub(super) static SEEN: AtomicUsize = AtomicUsize::new(0);
-        },
-        |call| {
-            let kept_ctx = super::kept::LOAD_CTX.load(Ordering::SeqCst);
-            let status = describe_as(call, kept_ctx, &info(rv_str("acme-url"), rv_str("1.0.0")));
-            SEEN.store(status as usize, Ordering::SeqCst);
-            RV_OK
-        }
-    );
-    let failure = failure(plug::entry);
-    assert_eq!(failure.message, misuse_reason!(other_ctx!()));
-    assert_eq!(reason(&failure), Some("misuse"));
-    assert_eq!(plug::SEEN.load(Ordering::SeqCst), RV_ERR_MISUSE as usize);
-    assert_ne!(
-        plug::LOAD_CTX.load(Ordering::SeqCst),
-        kept::LOAD_CTX.load(Ordering::SeqCst),
-        "two loads with a Plugin still loaded get two ctx pointers"
-    );
-    assert_eq!(kept.name(), "kept-one", "the kept Plugin is untouched");
+    let kept_addr = kept::LOAD_CTX.load(Ordering::SeqCst).addr();
+    let plug_addr = Arc::new(AtomicUsize::new(0));
+    let seen_plug = Arc::clone(&plug_addr);
+    check_load_misuse("another loaded plugin ctx", OTHER_CTX, move |call| {
+        seen_plug.store(ctx(call).addr(), Ordering::SeqCst);
+        let kept_ctx = ptr::without_provenance_mut::<c_void>(kept_addr);
+        describe_as(call, kept_ctx, &info(rv_str("acme-url"), rv_str("1.0.0")))
+    });
+    assert_ne!(plug_addr.load(Ordering::SeqCst), kept_addr);
+    assert_eq!(kept.name(), "kept-one");
     assert_eq!(kept::UNLOADS.load(Ordering::SeqCst), 0);
-}
 
-#[test]
-fn a_name_and_a_version_of_exactly_64_bytes_are_accepted() {
-    fake!(plug, |call| describe(
-        call,
-        &"a".repeat(64),
-        &"1".repeat(64)
-    ));
-    let plugin = loaded(plug::entry);
-    assert_eq!(plugin.name(), "a".repeat(64));
-    assert_eq!(plugin.version(), "1".repeat(64));
-}
-
-#[test]
-fn a_refusal_reason_of_exactly_1024_bytes_is_accepted() {
-    fake!(plug, |call| refuse(call, &"r".repeat(1024)));
-    let failure = failure(plug::entry);
-    assert_eq!(
-        failure.message,
-        format!("the Plugin refused: {}", "r".repeat(1024))
-    );
-}
-
-#[test]
-fn a_refusal_with_no_reason_is_accepted() {
-    fake!(
-        plug,
-        {
-            pub(super) static SEEN: AtomicUsize = AtomicUsize::new(0);
-        },
-        |call| {
-            let status = refuse_str(
-                call,
-                RvStr {
-                    ptr: ptr::null(),
-                    len: 0,
-                },
-            );
-            SEEN.store(status as usize, Ordering::SeqCst);
-            RV_ERR_REFUSED
-        }
-    );
-    let failure = failure(plug::entry);
-    assert_eq!(failure.message, "the Plugin refused: ");
-    assert_eq!(plug::SEEN.load(Ordering::SeqCst), RV_ERR_REFUSED as usize);
-}
-
-#[test]
-fn a_second_refusal_is_misuse_and_the_first_is_reported() {
-    fake!(
-        plug,
-        {
-            pub(super) static SEEN: AtomicUsize = AtomicUsize::new(0);
-        },
-        |call| {
-            refuse(call, "first");
-            let second = refuse(call, "second");
-            SEEN.store(second as usize, Ordering::SeqCst);
-            RV_ERR_REFUSED
-        }
-    );
-    let failure = failure(plug::entry);
-    assert_eq!(failure.message, "the Plugin refused: first");
-    assert_eq!(plug::SEEN.load(Ordering::SeqCst), RV_ERR_MISUSE as usize);
-}
-
-#[test]
-fn a_refusal_wins_over_a_misuse_made_before_it() {
-    fake!(plug, |call| {
-        describe(call, "", "1.0.0");
-        refuse(call, "no thanks")
-    });
-    assert_eq!(
-        failure(plug::entry).message,
-        "the Plugin refused: no thanks"
-    );
-}
-
-#[test]
-fn a_misuse_followed_by_a_non_ok_status_reports_the_misuse() {
-    fake!(plug, |call| {
-        describe(call, "", "1.0.0");
-        ODD_STATUS
-    });
-    assert_eq!(failure(plug::entry).message, misuse_reason!(bad_name!()));
-}
-
-#[test]
-fn a_misuse_is_reported_even_when_a_good_description_follows() {
-    fake!(
-        plug,
-        {
-            pub(super) static SEEN: AtomicUsize = AtomicUsize::new(0);
-        },
-        |call| {
-            let status = describe(call, "Not A Name", "1.0.0");
-            SEEN.store(status as usize, Ordering::SeqCst);
-            describe(call, "acme-url", "1.0.0")
-        }
-    );
-    let failure = failure(plug::entry);
-    assert_eq!(failure.message, misuse_reason!(bad_name!()));
-    assert_eq!(plug::SEEN.load(Ordering::SeqCst), RV_ERR_MISUSE as usize);
-}
-
-#[test]
-fn a_load_function_called_from_another_thread_during_the_load_is_misuse() {
-    fake!(
-        plug,
-        {
-            pub(super) static SEEN: AtomicUsize = AtomicUsize::new(0);
-        },
-        |call| {
-            let address = ctx(call) as usize;
-            let (described, refused) = std::thread::spawn(move || {
-                let ctx = ptr::with_exposed_provenance_mut::<c_void>(address);
-                (
-                    describe_with(ctx, "acme-url", "1.0.0"),
-                    refuse_with(ctx, "from another thread"),
-                )
-            })
-            .join()
-            .expect("the thread finishes");
-            SEEN.store(
-                usize::from(described == RV_ERR_MISUSE && refused == RV_ERR_MISUSE),
-                Ordering::SeqCst,
-            );
-            describe(call, "acme-url", "1.0.0")
-        }
-    );
-    let plugin = loaded(plug::entry);
-    assert_eq!(
-        plug::SEEN.load(Ordering::SeqCst),
-        1,
-        "both calls from the other thread got misuse"
-    );
+    // 2. Load function called from another thread during load
+    let seen = Arc::new(AtomicUsize::new(0));
+    let seen_thread = Arc::clone(&seen);
+    let plugin = loaded(script_load(move |call| {
+        let address = ctx(call).addr();
+        let (described, refused) = std::thread::spawn(move || {
+            let other_ctx = ptr::with_exposed_provenance_mut::<c_void>(address);
+            // SAFETY: `refuse` validates thread-local session before reading `other_ctx`.
+            let refused = unsafe {
+                crate::session::refuse::<RV_PLUGIN_LOAD>(other_ctx, rv_str("from another thread"))
+            };
+            (describe_with(other_ctx, "acme-url", "1.0.0"), refused)
+        })
+        .join()
+        .expect("the thread finishes");
+        seen_thread.store(
+            usize::from(described == RV_ERR_MISUSE && refused == RV_ERR_MISUSE),
+            Ordering::SeqCst,
+        );
+        describe(call, "acme-url", "1.0.0")
+    }));
+    assert_eq!(seen.load(Ordering::SeqCst), 1);
     assert_eq!(plugin.name(), "acme-url");
-}
 
-#[test]
-fn a_late_call_through_a_ctx_stashed_during_a_successful_load_is_misuse() {
-    fake!(plug, |call| describe(call, "acme-url", "1.0.0"));
-    let plugin = loaded(plug::entry);
-    let stashed = plug::LOAD_CTX.load(Ordering::SeqCst);
-    assert!(!stashed.is_null(), "the load was handed a ctx");
+    // 3. Stashed ctx after successful load and after rejected load
+    let stashed = kept::LOAD_CTX.load(Ordering::SeqCst);
+    assert!(!stashed.is_null());
     assert_eq!(describe_with(stashed, "other", "2.0.0"), RV_ERR_MISUSE);
-    assert_eq!(refuse_with(stashed, "too late"), RV_ERR_MISUSE);
-    assert_eq!(plugin.name(), "acme-url", "the late calls changed nothing");
-    assert_eq!(plug::UNLOADS.load(Ordering::SeqCst), 0);
-}
+    // SAFETY: `refuse` validates open session before reading `stashed`.
+    let refused_late =
+        unsafe { crate::session::refuse::<RV_PLUGIN_LOAD>(stashed, rv_str("too late")) };
+    assert_eq!(refused_late, RV_ERR_MISUSE);
+    assert_eq!(kept.name(), "kept-one");
 
-#[test]
-fn a_late_call_through_a_rejected_loads_ctx_is_misuse() {
-    fake!(plug, |call| refuse(call, "no"));
-    drop(failure(plug::entry));
-    let stashed = plug::LOAD_CTX.load(Ordering::SeqCst);
-    assert!(!stashed.is_null(), "the load was handed a ctx");
-    assert_eq!(describe_with(stashed, "acme-url", "1.0.0"), RV_ERR_MISUSE);
-}
-
-#[test]
-fn the_load_call_carries_the_contract_fields() {
-    fake!(
-        plug,
-        {
-            pub(super) static SEEN: AtomicUsize = AtomicUsize::new(0);
-        },
-        |call| {
-            SEEN.store(
-                usize::from(contract_holds(call, RV_PLUGIN_LOAD)),
-                Ordering::SeqCst,
-            );
-            describe(call, "acme-url", "1.0.0")
-        }
+    let rejected_addr = Arc::new(AtomicUsize::new(0));
+    let seen_rejected = Arc::clone(&rejected_addr);
+    drop(failure(script_load(move |call| {
+        seen_rejected.store(ctx(call).addr(), Ordering::SeqCst);
+        refuse(call, "no")
+    })));
+    let rejected_ctx = ptr::without_provenance_mut::<c_void>(rejected_addr.load(Ordering::SeqCst));
+    assert!(!rejected_ctx.is_null());
+    assert_eq!(
+        describe_with(rejected_ctx, "acme-url", "1.0.0"),
+        RV_ERR_MISUSE
     );
-    let _plugin = loaded(plug::entry);
-    assert_eq!(plug::SEEN.load(Ordering::SeqCst), 1);
 }
 
 #[test]
-fn the_table_reports_version_0_7_in_16_bytes() {
-    assert_eq!(HOST.api_major, 0);
-    assert_eq!(HOST.api_minor, 7);
-    assert_eq!(HOST.reserved, 0);
-    assert_eq!(HOST.size, 16);
-    assert_eq!(usize::try_from(HOST.size), Ok(size_of::<RvHost>()));
-}
-
-/// Defines a test whose fake load describes itself, runs `$misuse`, an
-/// `insert_pack` call that must answer RV_ERR_MISUSE, and then returns
-/// RV_OK. The load must fail with `$detail`, and a failed load is never
-/// unloaded.
-macro_rules! pack_misuse_test {
-    ($test:ident, $detail:expr, |$call:ident| $misuse:expr) => {
-        misuse_test!($test, $detail, |$call| {
-            describe($call, "acme-url", "1.0.0");
-            $misuse
-        });
-    };
-}
-
-pack_misuse_test!(
-    a_pack_name_without_a_vendor_is_misuse,
-    bad_pack_name!(),
-    |call| insert_pack(call, "url", "")
-);
-
-pack_misuse_test!(
-    a_pack_name_with_three_segments_is_misuse,
-    bad_pack_name!(),
-    |call| insert_pack(call, "acme/url/extra", "")
-);
-
-pack_misuse_test!(
-    a_pack_name_with_an_empty_segment_is_misuse,
-    bad_pack_name!(),
-    |call| insert_pack(call, "acme/", "")
-);
-
-pack_misuse_test!(
-    a_pack_name_with_an_uppercase_letter_is_misuse,
-    bad_pack_name!(),
-    |call| insert_pack(call, "acme/Url", "")
-);
-
-pack_misuse_test!(
-    a_pack_name_with_a_segment_over_64_bytes_is_misuse,
-    bad_pack_name!(),
-    |call| insert_pack(call, &format!("acme/{}", "a".repeat(65)), "")
-);
-
-pack_misuse_test!(
-    a_pack_name_over_129_bytes_is_misuse,
-    "the Pack's name is longer than 129 bytes",
-    |call| insert_pack(call, &"a".repeat(130), "")
-);
-
-pack_misuse_test!(
-    a_pack_name_that_is_not_utf8_is_misuse,
-    "the Pack's name is not UTF-8",
-    |call| insert_pack_info(call, &pack_info(rv_str_bytes(&[0xff, 0xfe]), rv_str("")))
-);
-
-pack_misuse_test!(
-    a_pack_inserted_twice_is_misuse,
-    "two Packs of one Plugin share a name",
-    |call| {
-        insert_pack(call, "acme/url", "");
-        insert_pack(call, "acme/url", "again")
-    }
-);
-
-pack_misuse_test!(
-    a_pack_description_over_1024_bytes_is_misuse,
-    "the Pack's description is longer than 1024 bytes",
-    |call| insert_pack(call, "acme/url", &"d".repeat(1025))
-);
-
-pack_misuse_test!(
-    a_pack_description_with_a_control_character_is_misuse,
-    "the Pack's description has a control character",
-    |call| insert_pack(call, "acme/url", "two\nlines")
-);
-
-pack_misuse_test!(
-    a_short_pack_info_size_is_misuse,
-    "the info's size is shorter than RvPackInfo",
-    |call| insert_pack_info(
-        call,
-        &RvPackInfo {
-            size: 8,
-            ..pack_info(rv_str("acme/url"), rv_str(""))
-        }
-    )
-);
-
-pack_misuse_test!(
-    a_nonzero_reserved_field_in_a_pack_info_is_misuse,
-    "the info's reserved field is not zero",
-    |call| insert_pack_info(
-        call,
-        &RvPackInfo {
-            reserved: 1,
-            ..pack_info(rv_str("acme/url"), rv_str(""))
-        }
-    )
-);
-
-pack_misuse_test!(
-    a_null_pack_info_is_misuse,
-    "insert_pack was handed a NULL info",
-    |call| {
-        // SAFETY: the loader's function accepts a NULL info and answers
-        // misuse; the call's `ctx` is the open load's.
-        unsafe { crate::plugin::insert_pack(ctx(call), ptr::null()) }
-    }
-);
-
-pack_misuse_test!(
-    a_pack_function_called_during_a_load_is_misuse,
-    "a Pack function was called outside RV_PACK_NEW",
-    |call| {
-        let tool = tool_info("fetch");
-        // SAFETY: the loader's function reads through `ctx` only when it
-        // is the open call's, and answers misuse for a call of another
-        // verb before it reads `tool`.
-        unsafe { crate::pack::add_tool::<RV_PACK_NEW>(ctx(call), &raw const tool) }
-    }
-);
-
-pack_misuse_test!(
-    finish_called_during_a_load_is_misuse,
-    "a tool call function was called outside RV_TOOL_CALL",
-    |call| {
-        let result = result(RV_RESULT_TRUSTED, rv_str("done"));
-        // SAFETY: as in the test above.
-        unsafe { crate::call::finish(ctx(call), &raw const result) }
-    }
-);
-
-#[test]
-fn a_pack_name_and_a_description_at_their_bounds_are_accepted() {
-    fake!(plug, |call| {
-        describe(call, "acme-url", "1.0.0");
-        insert_pack(
-            call,
-            &format!("{}/{}", "v".repeat(64), "p".repeat(64)),
-            &"d".repeat(1024),
-        )
-    });
+fn boundary_lengths_refusal_precedence_and_host_table_shape_hold() {
+    // 1. Exact 64-byte name & version, and exact 64/64 pack name & 1024-byte pack description
     let mut packs = runvil_plugin::PackRegistry::new();
     let resources = super::HostResources::new();
-    let _plugin = insert_into(&mut packs, plug::entry, &resources).expect("the Plugin loads");
+    let plugin = insert_into(
+        &mut packs,
+        script_load(|call| {
+            describe(call, &"a".repeat(64), &"1".repeat(64));
+            insert_pack(
+                call,
+                &format!("{}/{}", "v".repeat(64), "p".repeat(64)),
+                &"d".repeat(1024),
+            )
+        }),
+        &resources,
+    )
+    .expect("the Plugin loads");
+    assert_eq!(plugin.name(), "a".repeat(64));
+    assert_eq!(plugin.version(), "1".repeat(64));
     let fqn = format!("{}/{}", "v".repeat(64), "p".repeat(64));
     let description = packs
         .list()
         .find(|info| info.fqn == fqn)
         .map(|info| info.description);
     assert_eq!(description, Some("d".repeat(1024).as_str()));
+    assert!(scripted_counts().3);
+
+    // 2. Exact 1024-byte refusal reason, empty refusal reason, second refusal, and precedence
+    let err = failure(script_load(|call| refuse(call, &"r".repeat(1024))));
+    assert_eq!(
+        err.message,
+        format!("the Plugin refused: {}", "r".repeat(1024))
+    );
+
+    let err = failure(script_load(|call| {
+        let s = refuse_as(
+            call,
+            ctx(call),
+            RvStr {
+                ptr: ptr::null(),
+                len: 0,
+            },
+        );
+        assert_eq!(s, RV_ERR_REFUSED);
+        RV_ERR_REFUSED
+    }));
+    assert_eq!(err.message, "the Plugin refused: ");
+
+    let err = failure(script_load(|call| {
+        refuse(call, "first");
+        assert_eq!(refuse(call, "second"), RV_ERR_MISUSE);
+        RV_ERR_REFUSED
+    }));
+    assert_eq!(err.message, "the Plugin refused: first");
+
+    let err = failure(script_load(|call| {
+        describe(call, "", "1.0.0");
+        refuse(call, "no thanks")
+    }));
+    assert_eq!(err.message, "the Plugin refused: no thanks");
+
+    let err = failure(script_load(|call| {
+        describe(call, "", "1.0.0");
+        ODD_STATUS
+    }));
+    assert_eq!(
+        err.message,
+        format!("the Plugin misused the load functions: {BAD_NAME}")
+    );
+
+    let err = failure(script_load(|call| {
+        assert_eq!(describe(call, "Not A Name", "1.0.0"), RV_ERR_MISUSE);
+        describe(call, "acme-url", "1.0.0")
+    }));
+    assert_eq!(
+        err.message,
+        format!("the Plugin misused the load functions: {BAD_NAME}")
+    );
+
+    // 3. Host table shape
+    assert_eq!(
+        (HOST.api_major, HOST.api_minor, HOST.reserved, HOST.size),
+        (0, 7, 0, 16)
+    );
+    assert_eq!(usize::try_from(HOST.size), Ok(size_of::<RvHost>()));
 }

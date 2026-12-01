@@ -2,14 +2,15 @@
 //! shortcuts, and the path, context, and origin helpers.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use crate::error::VfsError;
+use crate::error::{PathReason, VfsError};
 use crate::handle::{Access, Scope, VfsRef};
 use crate::memory::MemoryBackend;
 use crate::observe::Origin;
 use crate::path::{VfsPath, canonicalize_absolute};
-use crate::stat::{Entry, Stat};
+use crate::stat::{Entry, FileType, Stat};
 use crate::traits::{AcquireContext, ExecId, Op, Vfs, VfsAccess};
 
 /// One call the test backend received, in arrival order.
@@ -272,4 +273,200 @@ pub(crate) fn handle(backend: impl Vfs + 'static) -> VfsRef {
 #[track_caller]
 pub(crate) fn access(vfs: &VfsRef) -> Result<Access, VfsError> {
     vfs.acquire(test_origin())
+}
+
+/// Asserts that `result` failed and passes `(err, target)` to `check`.
+#[track_caller]
+fn check_err<T: fmt::Debug>(
+    result: Result<T, VfsError>,
+    target: &str,
+    check: &impl Fn(VfsError, &str),
+) {
+    match result {
+        Err(err) => check(err, target),
+        Ok(ok) => panic!("expected an error on {target}, got {ok:?}"),
+    }
+}
+
+/// Calls every single-path and two-path method on `access` and passes each
+/// resulting error and its target path or pattern to `check`.
+#[track_caller]
+pub(crate) fn assert_all_ops_refused(
+    access: &Access,
+    file: &str,
+    dir: &str,
+    pattern: &str,
+    check: impl Fn(VfsError, &str),
+) {
+    check_err(access.read(file), file, &check);
+    check_err(access.read_string(file), file, &check);
+    check_err(access.read_range(file, 0, 4), file, &check);
+    check_err(access.write(file, b"late"), file, &check);
+    check_err(access.append(file, b"late"), file, &check);
+    check_err(access.str_replace(file, "kept", "late"), file, &check);
+    check_err(access.remove(file, false), file, &check);
+    check_err(access.exists(file), file, &check);
+    check_err(access.glob(pattern), pattern, &check);
+    check_err(access.list(dir), dir, &check);
+    check_err(access.stat(file), file, &check);
+    check_err(access.mkdir(dir, true), dir, &check);
+    check_err(access.rename(file, "moved.md"), file, &check);
+    check_err(access.copy(file, "copy.md"), file, &check);
+}
+
+/// Calls every mutating method on `access` and passes each resulting error to
+/// `check`.
+#[track_caller]
+pub(crate) fn assert_mutations_refused(
+    access: &mut dyn VfsAccess,
+    kept: &str,
+    check: impl Fn(VfsError),
+) -> Result<(), VfsError> {
+    let kept = path(kept)?;
+    for result in [
+        access.write(&kept, b"x"),
+        access.write(&path("/new.txt")?, b"x"),
+        access.append(&kept, b"x"),
+        access.remove(&kept, false),
+        access.mkdir(&path("/dir")?, false),
+        access.rename(&kept, &path("/moved.txt")?),
+        access.copy(&kept, &path("/copy.txt")?),
+    ] {
+        match result {
+            Err(err) => check(err),
+            Ok(()) => panic!("expected mutation on {kept} to be refused"),
+        }
+    }
+    Ok(())
+}
+
+/// Runs the shared capability conformance suite (relative path joins, `..`
+/// traversal refusal at root, idempotent `remove`, file vs directory `glob`,
+/// root exclusion from directory globs, relative glob results, and pattern
+/// validation reasons) against capabilities constructed by `make_access`.
+#[track_caller]
+pub(crate) fn assert_capability_semantics(
+    mut make_access: impl FnMut(&str) -> Result<Access, VfsError>,
+) -> Result<(), VfsError> {
+    let access = make_access("a_relative_path_joins_onto_the_access_root")?;
+    access.write("notes/a.txt", b"hi")?;
+    assert_eq!(access.read("/notes/a.txt")?, b"hi");
+    assert_eq!(access.read("notes/a.txt")?, b"hi");
+
+    let access = make_access("dotdot_stops_at_the_access_root")?;
+    access.write("/drafts/f.txt", b"x")?;
+    assert_eq!(access.read("drafts/../drafts/f.txt")?, b"x");
+    assert_eq!(
+        access.read("../f.txt"),
+        Err(VfsError::InvalidPath {
+            path: "../f.txt".to_owned(),
+            reason: PathReason::Traversal,
+        })
+    );
+
+    let access = make_access("removing_a_missing_path_is_ok_false")?;
+    assert!(!access.remove("missing.txt", false)?);
+    access.write("f.txt", b"x")?;
+    assert!(access.remove("f.txt", false)?);
+    assert!(!access.remove("f.txt", false)?);
+
+    let access = make_access("glob_returns_files_and_trailing_slash_selects_dirs")?;
+    access.write("/d/a.txt", b"")?;
+    access.write("/d/b.md", b"")?;
+    access.write("/d/sub/c.txt", b"")?;
+    assert_eq!(access.glob("/d/*")?, vec!["/d/a.txt", "/d/b.md"]);
+    assert_eq!(access.glob("/d/*/")?, vec!["/d/sub"]);
+    assert_eq!(access.glob("d/*.txt")?, vec!["d/a.txt"]);
+    assert_eq!(access.glob("d/*/")?, vec!["d/sub"]);
+
+    let access = make_access("a_directory_glob_never_returns_the_root")?;
+    for pattern in ["/", "/*/", "*/", "/**/"] {
+        assert_eq!(access.glob(pattern)?, Vec::<String>::new(), "{pattern}");
+    }
+    access.write("/d/a.txt", b"")?;
+    assert_eq!(access.glob("/*/")?, vec!["/d"]);
+    assert_eq!(access.glob("*/")?, vec!["d"]);
+
+    let access = make_access("glob_refuses_invalid_patterns_with_their_reasons")?;
+    let over_long = format!("/{}", "a".repeat(1024));
+    for (pattern, reason) in [
+        ("", PathReason::Empty),
+        ("/a\\b", PathReason::Backslash),
+        ("/a/***/b", PathReason::Wildcard),
+        ("/a\u{0}b", PathReason::Control),
+        (over_long.as_str(), PathReason::TooLong),
+    ] {
+        assert_eq!(
+            access.glob(pattern),
+            Err(VfsError::InvalidPath {
+                path: pattern.to_owned(),
+                reason,
+            }),
+            "{pattern:?}"
+        );
+    }
+    Ok(())
+}
+
+/// Runs the shared backend CRUD, `read_range`, literal/wildcard `glob`,
+/// `DirectoryNotEmpty`, and `RootProtected` conformance suite against backend
+/// sessions constructed by `make_session`.
+#[track_caller]
+pub(crate) fn assert_backend_crud_parity(
+    mut make_session: impl FnMut(&str) -> Result<Box<dyn VfsAccess>, VfsError>,
+) -> Result<(), VfsError> {
+    let mut access = make_session("backend_crud_round_trip")?;
+    access.write(&path("/a/b/f.txt")?, b"hello")?;
+    assert_eq!(access.read(&path("/a/b/f.txt")?)?, b"hello");
+    access.append(&path("/a/b/f.txt")?, b" world")?;
+    assert_eq!(access.read(&path("/a/b/f.txt")?)?, b"hello world");
+    assert_eq!(access.read_range(&path("/a/b/f.txt")?, 6, 5)?, b"world");
+    assert_eq!(access.read_range(&path("/a/b/f.txt")?, 6, 100)?, b"world");
+    assert!(access.read_range(&path("/a/b/f.txt")?, 100, 5)?.is_empty());
+    assert!(access.exists(&path("/a")?)?);
+    assert!(access.exists(&path("/a/b")?)?);
+    assert!(!access.exists(&path("/a/missing.txt")?)?);
+    let stat = access.stat(&path("/a/b/f.txt")?)?;
+    assert_eq!((stat.file_type, stat.size), (FileType::File, 11));
+    let entries = access.list(&path("/a/b")?)?;
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].name, "f.txt");
+    assert_eq!(entries[0].stat.file_type, FileType::File);
+    assert!(entries[0].description.is_none());
+
+    access.mkdir(&path("/a/c")?, false)?;
+    assert!(matches!(
+        access.mkdir(&path("/a/c")?, false),
+        Err(VfsError::AlreadyExists { .. })
+    ));
+    assert!(matches!(
+        access.mkdir(&path("/a/b/f.txt")?, false),
+        Err(VfsError::AlreadyExists { .. })
+    ));
+    access.rename(&path("/a/b/f.txt")?, &path("/a/b/g.txt")?)?;
+    assert!(!access.exists(&path("/a/b/f.txt")?)?);
+    access.copy(&path("/a/b/g.txt")?, &path("/a/c/h.txt")?)?;
+    assert_eq!(access.read(&path("/a/c/h.txt")?)?, b"hello world");
+    assert_eq!(
+        access.glob("/a/**/*.txt")?,
+        vec!["/a/b/g.txt", "/a/c/h.txt"]
+    );
+    assert_eq!(access.glob("/a/c/h.txt")?, vec!["/a/c/h.txt"]);
+    assert_eq!(access.glob("/a/c/missing.txt")?, Vec::<String>::new());
+    assert_eq!(access.glob("/a/c")?, vec!["/a/c"]);
+
+    assert!(matches!(
+        access.remove(&path("/a")?, false),
+        Err(VfsError::DirectoryNotEmpty { .. })
+    ));
+    assert_eq!(access.read(&path("/a/c/h.txt")?)?, b"hello world");
+    let root = || VfsError::RootProtected {
+        path: "/".to_owned(),
+    };
+    assert_eq!(access.remove(&path("/")?, true), Err(root()));
+    assert_eq!(access.rename(&path("/")?, &path("/b")?), Err(root()));
+    assert_eq!(access.rename(&path("/a")?, &path("/")?), Err(root()));
+    access.remove(&path("/a")?, true)?;
+    assert!(!access.exists(&path("/a")?)?);
+    Ok(())
 }

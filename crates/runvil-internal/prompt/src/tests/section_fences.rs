@@ -99,32 +99,14 @@ fn one_exact_fence_is_the_prologue_and_two_can_surround_empty_prose() {
 }
 
 #[test]
-fn non_exact_lua_openers_fail_in_a_section() {
-    for fence in NON_EXACT_LUA_OPENERS {
-        for intro in ["", "Intro.\n\n"] {
-            let src = format!("---\nname: x\ndescription: d\n---\n\n## S\n\n{intro}{fence}\n");
-            let error = parse_err(&src);
-            assert_eq!(error.code, ErrorCode::FenceInvalid, "{error}");
-            assert_eq!(error.to_string(), OPENER_MESSAGE, "{src:?}");
-        }
-    }
+fn non_exact_openers_lookalikes_label_near_misses_and_bad_closers_fail_in_a_section() {
+    assert_fence_refusals(|content| {
+        format!("---\nname: x\ndescription: d\n---\n\n## S\n\n{content}\n")
+    });
 }
 
 #[test]
-fn lua_fence_lookalikes_outside_every_fence_are_parse_errors() {
-    for content in [
-        "Intro.\n\n    ```lua\n    return 1\n    ```",
-        "Intro.\n\n    ~~~lua\n    return 1\n    ~~~",
-        "Intro.\n\n    ``` lua\n    return 1\n    ```",
-        "Intro.\n\n    ```\tlua\n    return 1\n    ```",
-        "Intro.\n\n    ```LUA\n    return 1\n    ```",
-        "<div>\n```lua\nreturn 1\n```\n</div>",
-    ] {
-        let src = format!("---\nname: x\ndescription: d\n---\n\n## S\n\n{content}\n");
-        let error = parse_err(&src);
-        assert_eq!(error.code, ErrorCode::FenceInvalid, "{error}");
-        assert_eq!(error.to_string(), OPENER_MESSAGE, "{src:?}");
-    }
+fn non_lua_fences_and_fewer_markers_stay_in_prose() {
     // A Lookalike has three or more markers and then `lua`. Fewer markers
     // before `lua`, or three markers before another label, is prose.
     for content in [
@@ -132,56 +114,18 @@ fn lua_fence_lookalikes_outside_every_fence_are_parse_errors() {
         "``lua`` is the only label.",
         "~~lua",
         "Intro.\n\n    ```python\n    print(1)\n    ```",
-    ] {
-        let src = format!("---\nname: x\ndescription: d\n---\n\n## S\n\n{content}\n");
-        let prompt = parse_ok(&src);
-        let entry = prompt.entry().expect("has sections");
-        assert_eq!(entry.prose(), content, "{src:?}");
-    }
-}
-
-#[test]
-fn section_fence_label_near_misses_are_parse_errors() {
-    for label in ["Lua", "lua extra", "LUA", "luau"] {
-        let body = format!("```{label}\nreturn 1\n```");
-        let error = parse_err(&PromptSource::new().prose("S", &body).build());
-        assert_eq!(error.code, ErrorCode::FenceInvalid, "{error}");
-        assert_eq!(
-            error.to_string(),
-            format!("unrecognized fence label `{label}`; the only Lua fence label is `lua`")
-        );
-    }
-}
-
-#[test]
-fn fence_labels_not_starting_with_lua_stay_in_prose() {
-    for fence in [
         "```\nreturn 1\n```",
         "```json\n{}\n```",
         "```text lua\nreturn 1\n```",
         "```moonlua\nreturn 1\n```",
+        "Here is code:\n\n```python\nprint(1)\n```",
     ] {
-        let prompt = parse_ok(&PromptSource::new().prose("S", fence).build());
+        let src = format!("---\nname: x\ndescription: d\n---\n\n## S\n\n{content}\n");
+        let prompt = parse_ok(&src);
         let entry = prompt.entry().expect("has sections");
-        assert!(entry.prologue().is_none());
-        assert_eq!(entry.prose(), fence);
-    }
-}
-
-#[test]
-fn non_exact_section_closing_lines_fail_the_parse() {
-    for bad_close in ["``` ", "  ```", "````"] {
-        for after in [
-            "```lua\nvar.b = 2\n```",
-            "Prose.\n\n```python\nprint(1)\n```",
-        ] {
-            let src = format!(
-                "---\nname: x\ndescription: d\n---\n\n## S\n\n```lua\nvar.a = 1\n{bad_close}\n\n{after}\n"
-            );
-            let error = parse_err(&src);
-            assert_eq!(error.code, ErrorCode::FenceInvalid, "{error} in {src:?}");
-            assert_eq!(error.to_string(), CLOSER_MESSAGE, "{src:?}");
-        }
+        assert!(entry.prologue().is_none(), "{src:?}");
+        assert!(entry.epilog().is_none(), "{src:?}");
+        assert_eq!(entry.prose(), content, "{src:?}");
     }
 }
 
@@ -335,21 +279,6 @@ fn backtick_lines_that_cannot_close_a_lua_fence_leave_it_unclosed() {
     for last_line in ["    ```", "``` x", "`` ", "\t\t"] {
         let src =
             format!("---\nname: x\ndescription: d\n---\n\n## S\n\n```lua\nreturn 1\n{last_line}\n");
-        let error = parse_err(&src);
-        assert_eq!(error.code, ErrorCode::FenceInvalid, "{error}");
-        assert_eq!(
-            error.to_string(),
-            "section `S` prologue `lua` fence is not closed",
-            "{src:?}"
-        );
+        assert_fence_error(&src, "section `S` prologue `lua` fence is not closed");
     }
-}
-
-#[test]
-fn non_lua_fence_stays_in_prose() {
-    let body = "Here is code:\n\n```python\nprint(1)\n```";
-    let p = parse_ok(&PromptSource::new().prose("S", body).build());
-    assert!(p.sections[0].prologue().is_none());
-    assert!(p.sections[0].epilog().is_none());
-    assert!(p.sections[0].prose().contains("```python"));
 }

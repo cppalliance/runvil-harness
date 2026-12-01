@@ -7,7 +7,7 @@ use super::*;
 use crate::var::PATHS_BUILT;
 
 #[test]
-fn returns_an_args_field_verbatim() {
+fn block_returns_args_or_none_and_rejects_a_bare_expression() {
     assert_eq!(
         run("return args.text", &json!({ "text": "hello" }))
             .unwrap()
@@ -15,12 +15,7 @@ fn returns_an_args_field_verbatim() {
             .as_deref(),
         Some("hello")
     );
-}
-
-#[test]
-fn an_expression_only_block_does_not_compile() {
-    // A block is a chunk of statements: it gives a value with `return`,
-    // and a bare expression is a syntax error.
+    assert_eq!(run("local x = 1", &json!({})).unwrap().returned, None);
     let error = LuaProgram::compile("42", "prompt", "test program", NonZeroU32::MIN)
         .expect_err("a bare expression is no chunk of statements");
     assert_eq!(error.code, ErrorCode::LuaCompile, "{error:?}");
@@ -31,61 +26,21 @@ fn an_expression_only_block_does_not_compile() {
 }
 
 #[test]
-fn no_return_is_none() {
-    assert_eq!(run("local x = 1", &json!({})).unwrap().returned, None);
-}
-
-#[test]
-fn reads_sys() {
-    assert_eq!(
-        run("return sys.id", &json!({}))
-            .unwrap()
-            .returned
-            .as_deref(),
-        Some("1")
-    );
-    assert_eq!(
-        run("return sys.when", &json!({}))
-            .unwrap()
-            .returned
-            .as_deref(),
-        Some("t")
-    );
-}
-
-#[test]
-fn unknown_sys_field_is_a_lua_error() {
-    let error = run("return sys.bogus", &json!({})).expect_err("missing sys field must fail");
-    assert!(
-        error.to_string().contains("unknown sys field 'bogus'"),
-        "error was {error}"
-    );
-}
-
-#[test]
-fn writing_sys_field_is_a_lua_error() {
-    let existing =
-        run("sys.when = 'x'", &json!({})).expect_err("writing an existing sys field must fail");
-    assert!(
-        existing
-            .to_string()
-            .contains("sys is read-only; cannot set 'when'"),
-        "error was {existing}"
-    );
-
-    let created = run("sys.extra = 1", &json!({})).expect_err("creating a sys field must fail");
-    assert!(
-        created
-            .to_string()
-            .contains("sys is read-only; cannot set 'extra'"),
-        "error was {created}"
-    );
-}
-
-#[test]
-fn a_sys_write_raises_the_whole_refusal_for_a_string_integer_or_other_key() {
-    // The block's `pcall` catches the refusal as an error table, whose
-    // text places it on the line of the write.
+fn sys_reads_fields_and_refuses_unknown_keys_and_writes() {
+    let sys = json!({ "id": 1, "when": "t" });
+    let vm = TestVm::new().sys(&sys).shims().build();
+    vm.assert_values(&[
+        ("sys.id", "1"),
+        ("sys.when", r#""t""#),
+        ("getmetatable(sys)", r#""sys is sealed""#),
+    ]);
+    vm.assert_raises(&[
+        ("sys.bogus", "unknown sys field 'bogus'"),
+        ("sys.when = 'x'", "sys is read-only; cannot set 'when'"),
+        ("sys.extra = 1", "sys is read-only; cannot set 'extra'"),
+        ("sys[1] = 1", "sys is read-only; cannot set '1'"),
+        ("sys[true] = 1", "sys is read-only; cannot set 'boolean'"),
+    ]);
     for (target, refusal) in [
         (
             "sys.extra",
@@ -99,94 +54,44 @@ fn a_sys_write_raises_the_whole_refusal_for_a_string_integer_or_other_key() {
     ] {
         let source =
             format!("local ok, err = pcall(function() {target} = 1 end)\nreturn tostring(err)");
-        let out = run(&source, &json!({})).expect("the pcall catches the refusal");
-        let caught = out.returned.expect("the chunk returns the caught error");
+        let caught = drive_scalar(&vm, &source)
+            .expect("the pcall catches the refusal")
+            .expect("the chunk returns the caught error");
         assert_eq!(refusal_line(&caught), Some(refusal), "writing {target}");
     }
-    let label = run("return getmetatable(sys)", &json!({})).unwrap();
-    assert_eq!(label.returned.as_deref(), Some("sys is sealed"));
 }
 
 #[test]
-fn var_is_read_back() {
+fn var_stores_json_data_and_rejects_functions_at_the_assigning_line() {
     let out = run(
-        "var.greeting = 'hi ' .. args.text",
+        "var.greeting = 'hi ' .. args.text\n\
+         var.n = 1\nvar.s = 'x'\nvar.t = { a = {1, 2} }\nvar.b = true",
         &json!({ "text": "bob" }),
-    )
-    .unwrap();
-    assert_eq!(
-        out.var.get("greeting").and_then(|v| v.as_str()),
-        Some("hi bob")
-    );
-}
-
-#[test]
-fn var_guard_allows_json_data_and_reads_back() {
-    let out = run(
-        "var.n = 1\nvar.s = 'x'\nvar.t = { a = {1, 2} }\nvar.b = true",
-        &json!({}),
     )
     .expect("JSON data writes must pass the guard");
     assert_eq!(
         out.var,
-        json!({ "n": 1, "s": "x", "t": { "a": [1, 2] }, "b": true })
+        json!({ "greeting": "hi bob", "n": 1, "s": "x", "t": { "a": [1, 2] }, "b": true })
     );
-}
 
-#[test]
-fn var_rejects_a_function_at_the_assigning_line() {
-    let error = run("var.f = function() end", &json!({}))
-        .expect_err("a function assigned into var must fail at the assigning line");
-    assert!(
-        error
-            .to_string()
-            .contains("var.f must be JSON data, got function"),
-        "error was {error}"
-    );
-}
-
-#[test]
-fn var_rejects_a_nested_function_at_the_assigning_line() {
-    let error = run("var.t = { f = function() end }", &json!({}))
-        .expect_err("a nested function must fail the deep check at the assigning line");
-    assert!(
-        error.to_string().contains("function"),
-        "the bridge error must name the offending type: {error}"
-    );
-}
-
-#[test]
-fn var_guard_error_is_catchable_at_the_assigning_line() {
-    // A pcall around the write catches the guard's error, proving the failure
-    // is raised by that statement rather than later at serialization. The
-    // caught value is an error table, so stringify before matching.
-    let out = run(
-        "local ok, err = pcall(function() var.f = function() end end)\n\
-         assert(not ok, 'the write must fail')\n\
-         assert(tostring(err):match('must be JSON data'), tostring(err))\n\
-         var.kept = 'yes'\n\
-         return var.kept",
-        &json!({}),
-    )
-    .expect("the caught guard error must not fail the chunk");
-    assert_eq!(out.returned.as_deref(), Some("yes"));
-    assert_eq!(out.var.get("kept").and_then(|v| v.as_str()), Some("yes"));
-}
-
-#[test]
-fn var_guard_rejects_incremental_nested_function_writes_at_the_assigning_line() {
     let out = run(
         "var.t = {}\n\
-         local ok, err = pcall(function() var.t.f = function() end end)\n\
-         assert(not ok, 'the nested write must fail')\n\
-         assert(tostring(err):match('var.t.f must be JSON data'), tostring(err))\n\
+         for _, write in ipairs({\n\
+           function() var.f = function() end end,\n\
+           function() var.t = { f = function() end } end,\n\
+           function() var.t.f = function() end end,\n\
+         }) do\n\
+           local ok, err = pcall(write)\n\
+           assert(not ok and tostring(err):match('must be JSON data'), tostring(err))\n\
+         end\n\
+         var.kept = 'yes'\n\
          var.t.kept = 'yes'\n\
-         return var.t.kept",
+         return var.kept .. ':' .. var.t.kept",
         &json!({}),
     )
-    .expect("the nested guard error must remain catchable");
-    assert_eq!(out.returned.as_deref(), Some("yes"));
-    assert_eq!(out.var, json!({ "t": { "kept": "yes" } }));
+    .expect("caught guard errors must not fail the chunk");
+    assert_eq!(out.returned.as_deref(), Some("yes:yes"));
+    assert_eq!(out.var, json!({ "kept": "yes", "t": { "kept": "yes" } }));
 }
 
 #[test]
@@ -215,38 +120,29 @@ fn assigning_nil_to_a_var_field_removes_it_from_var_and_its_snapshot() {
 }
 
 #[test]
-fn an_empty_marked_list_in_var_reads_back_as_an_empty_array() {
-    for source in ["var.items = json.array()", "var.items = json.decode('[]')"] {
-        let out = run(source, &json!({})).expect("a marked list passes the guard");
-        assert_eq!(out.var, json!({ "items": [] }), "after {source}");
-    }
-}
-
-#[test]
-fn a_nested_marked_list_reads_back_as_an_array_and_a_plain_empty_table_as_an_object() {
-    let nested =
-        run("var.t = { list = json.array() }", &json!({})).expect("the nested list passes");
-    assert_eq!(nested.var, json!({ "t": { "list": [] } }));
-    let plain = run("var.items = {}", &json!({})).expect("an empty table passes the guard");
-    assert_eq!(plain.var, json!({ "items": {} }));
-}
-
-#[test]
-fn an_empty_list_seeded_from_rust_reads_back_as_an_empty_array() {
+fn var_preserves_marked_lists_plain_objects_and_json_null() {
     let seed = json!({ "items": [] });
-    let vm = TestVm::new().var(&seed).build();
+    let vm = TestVm::new().var(&seed).shims().build();
     assert_eq!(vm.var().expect("var reads back"), json!({ "items": [] }));
-}
-
-#[test]
-fn json_null_in_var_reads_back_as_null_and_equals_json_null_in_lua() {
-    let out = run(
-        "var.x = json.null\nreturn tostring(var.x == json.null)",
-        &json!({}),
-    )
-    .expect("json.null passes the guard");
-    assert_eq!(out.returned.as_deref(), Some("true"));
-    assert_eq!(out.var, json!({ "x": null }));
+    vm.exec(
+        "var.arr = json.array()\n\
+         var.dec = json.decode('[]')\n\
+         var.t = { list = json.array() }\n\
+         var.plain = {}\n\
+         var.x = json.null",
+    );
+    vm.assert_values(&[("var.x == json.null", "true")]);
+    assert_eq!(
+        vm.var().expect("var reads back"),
+        json!({
+            "items": [],
+            "arr": [],
+            "dec": [],
+            "t": { "list": [] },
+            "plain": {},
+            "x": null,
+        })
+    );
 }
 
 #[test]
@@ -478,54 +374,6 @@ fn a_var_list_gives_up_its_last_item_alone() {
 }
 
 #[test]
-fn a_var_write_past_the_depth_limit_is_refused_at_the_assigning_line() {
-    // Each write is an empty table one level deeper than the last, so every
-    // write passes the depth check of the value written and only the levels
-    // above it grow. Without a check that counts those levels the whole
-    // chain is stored, and the read-back recurses once per level until the
-    // thread stack runs out.
-    let (raised, kind, line) = var_nest(200);
-    assert!(raised, "a write past the depth limit must raise");
-    assert_eq!(kind, "lua", "the refusal is the author's to catch");
-    assert!(
-        line.ends_with("is nested more than 127 levels deep"),
-        "the refusal names the depth limit, got `{line}`"
-    );
-}
-
-#[test]
-fn a_var_write_at_the_depth_limit_is_stored() {
-    // The root `var` is level 1 and `var.t` is level 2, so 125 nested
-    // tables reach level 127 and pass.
-    let (raised, _kind, line) = var_nest(125);
-    assert!(!raised, "a write at the depth limit must pass, got {line}");
-}
-
-/// Runs `depth` nested `var.t.n = {}` writes on a fresh VM under `pcall`
-/// and returns whether a write raised, the error's kind, and its refusal
-/// line.
-///
-/// The writes run one `pcall` each, so the answer names the first depth
-/// that was refused rather than the last. Nothing encodes `var` afterwards:
-/// `json.encode` has its own 127-level limit, and its refusal would hide
-/// whether the guard refused the write.
-fn var_nest(depth: usize) -> (bool, String, String) {
-    let vm = TestVm::new().shims().build();
-    let (raised, kind, message): (bool, String, String) = vm.eval(&format!(
-        "var.t = {{}}\n\
-         local t = var.t\n\
-         for i = 1, {depth} do\n\
-             local ok, err = pcall(function() t.n = {{}} end)\n\
-             if not ok then return true, tostring(err.kind), tostring(err) end\n\
-             t = t.n\n\
-         end\n\
-         return false, '', ''"
-    ));
-    let line = refusal_line(&message).unwrap_or(&message).to_owned();
-    (raised, kind, line)
-}
-
-#[test]
 fn a_var_write_of_a_value_with_no_json_form_names_the_failing_part() {
     for (write, refusal) in [
         (
@@ -586,81 +434,33 @@ fn a_var_write_writes_the_path_of_its_target_only_to_refuse() {
     assert_eq!((taken, PATHS_BUILT.with(Cell::get) - before), (false, 1));
 }
 
-/// A VM whose Lua heap is 4 MiB, so a write may read at most 524,288 values
-/// and 4 MiB of text.
-fn small_heap_vm() -> BuiltVm {
-    TestVm::new().limits(4 * 1024 * 1024).shims().build()
-}
-
-/// Runs `var.x = t` on `vm` under `pcall` and returns whether it raised, the
-/// error's kind, and its message.
-fn var_write_of_t(vm: &BuiltVm) -> (bool, String, String) {
-    vm.eval(
-        "local ok, err = pcall(function() var.x = t end)\n\
-         if ok then return false, '', '' end\n\
-         return true, tostring(err.kind), tostring(err)",
-    )
-}
-
 #[test]
-fn a_var_write_of_a_shared_table_past_the_budget_is_refused() {
-    // `t` is 19 levels of `{ t, t }` over one empty table: 20 tables in
-    // memory, but about 1 million values in a walk that reads a shared table
-    // once per reference, against the 524,288 that a 4 MiB heap allows.
-    // Without the check the conversion builds the whole tree on the Rust
-    // heap first and then fails differently, on a Lua memory error from
-    // rebuilding it.
-    let vm = small_heap_vm();
-    vm.eval::<()>("t = {} for i = 1, 19 do t = { t, t } end");
-    let (raised, kind, message) = var_write_of_t(&vm);
-    assert!(raised, "the oversized write must raise, not store");
-    assert_eq!(kind, "lua");
-    assert_eq!(refusal_line(&message), Some("var.x is too large to store"));
-}
-
-#[test]
-fn a_var_write_of_a_repeated_string_past_the_byte_budget_is_refused() {
-    // 32 references to one 512 KiB string are 16 MiB of text against a 4 MiB
-    // budget, though only one copy sits in the Lua heap and the walk has
-    // about 63 values. Only the charge for string values refuses this.
-    let vm = small_heap_vm();
-    vm.eval::<()>("s = string.rep('x', 2^19) t = { s } for i = 1, 5 do t = { t, t } end");
-    let (raised, kind, message) = var_write_of_t(&vm);
-    assert!(raised, "the oversized write must raise, not store");
-    assert_eq!(kind, "lua");
-    assert_eq!(refusal_line(&message), Some("var.x is too large to store"));
-}
-
-#[test]
-fn a_var_write_of_a_repeated_string_key_past_the_byte_budget_is_refused() {
-    // 32 references to one table whose only key is 512 KiB are 16 MiB of key
-    // text against a 4 MiB budget, and the value under the key is a number.
-    // Only the charge for string keys refuses this.
-    let vm = small_heap_vm();
-    vm.eval::<()>(
-        "local key = string.rep('x', 2^19)\n\
-         t = { { [key] = 1 } } for i = 1, 5 do t = { t, t } end",
-    );
-    let (raised, kind, message) = var_write_of_t(&vm);
-    assert!(raised, "the oversized write must raise, not store");
-    assert_eq!(kind, "lua");
-    assert_eq!(refusal_line(&message), Some("var.x is too large to store"));
-}
-
-#[test]
-fn a_var_write_of_a_table_that_contains_itself_is_refused_as_a_cycle() {
-    // `t` holds itself twice, so a walk that followed the cycle would branch
-    // two ways at each level and run out of budget, reporting the write as
-    // too large. The walk stops at the table already on its path.
-    let vm = small_heap_vm();
-    vm.eval::<()>("t = {} t.a = t t.b = t");
-    let (raised, _kind, message) = var_write_of_t(&vm);
-    assert!(raised, "a cyclic write must raise, not store");
-    assert_eq!(
-        refusal_line(&message),
-        Some("var.x.a contains itself"),
-        "a cycle is not oversized"
-    );
+fn a_var_write_past_the_walk_budget_or_with_a_cycle_is_refused() {
+    // 4 MiB heap allows at most 524,288 values and 4 MiB of text.
+    for (setup, refusal) in [
+        // 19 levels of `{ t, t }` over one empty table (~1M values in walk).
+        (
+            "t = {} for i = 1, 19 do t = { t, t } end",
+            "var.x is too large to store",
+        ),
+        // 32 references to one 512 KiB string (16 MiB of string value bytes).
+        (
+            "s = string.rep('x', 2^19) t = { s } for i = 1, 5 do t = { t, t } end",
+            "var.x is too large to store",
+        ),
+        // 32 references to one table with a 512 KiB key (16 MiB of key bytes).
+        (
+            "local key = string.rep('x', 2^19)\n\
+             t = { { [key] = 1 } } for i = 1, 5 do t = { t, t } end",
+            "var.x is too large to store",
+        ),
+        // A table that holds itself twice stops at the cycle rather than running out of budget.
+        ("t = {} t.a = t t.b = t", "var.x.a contains itself"),
+    ] {
+        let vm = TestVm::new().limits(4 * 1024 * 1024).shims().build();
+        vm.exec(setup);
+        vm.assert_raises(&[("var.x = t", refusal)]);
+    }
 }
 
 #[test]

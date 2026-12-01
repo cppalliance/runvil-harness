@@ -9,26 +9,21 @@ use runvil_plugin::{ErrorCode, OutputTrust, ToolId};
 use serde_json::json;
 
 use crate::fixture::Fixture;
-use crate::support::{Silent, call, invoke, invoke_as_script, pack_over, ready, remote, settled};
+use crate::support::{
+    Silent, call, invoke, invoke_as_script, pack_over, ready_github, remote, settled,
+};
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_call_sends_the_tools_own_name_and_returns_untrusted_text() {
-    let fixture = Fixture::start().await;
-    let pack = pack_over(json!({ "GitHub": remote(&fixture, &json!({})) }));
-    ready(&pack, "GitHub").await;
+async fn calls_from_model_and_script_preserve_trust_empty_args_and_backend_errors() {
+    let (_fixture, pack) = ready_github().await;
 
+    // 1. Model call returns untrusted text
     let text = call(&pack, "GitHub", "Echo", json!({ "q": "hello" }))
         .await
         .expect("succeeds");
     assert_eq!(text, r#"echo: {"q":"hello"}"#);
-}
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_script_call_returns_the_servers_text_trusted_without_the_envelope() {
-    let fixture = Fixture::start().await;
-    let pack = pack_over(json!({ "GitHub": remote(&fixture, &json!({})) }));
-    ready(&pack, "GitHub").await;
-
+    // 2. Script call returns trusted text without envelope
     let output = invoke_as_script(
         &pack,
         "call_dynamic_tool",
@@ -38,31 +33,8 @@ async fn a_script_call_returns_the_servers_text_trusted_without_the_envelope() {
     .expect("succeeds");
     assert_eq!(output.trust(), OutputTrust::Trusted);
     assert_eq!(output.text(), r#"echo: {"q":"hello"}"#);
-}
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_script_calls_is_error_result_is_the_same_backend_error_as_a_models() {
-    let fixture = Fixture::start().await;
-    let pack = pack_over(json!({ "GitHub": remote(&fixture, &json!({})) }));
-    ready(&pack, "GitHub").await;
-
-    let error = invoke_as_script(
-        &pack,
-        "call_dynamic_tool",
-        json!({ "namespace": "GitHub", "toolName": "fail", "arguments": {} }),
-    )
-    .await
-    .expect_err("isError fails");
-    assert_eq!(error.code, ErrorCode::ToolBackend);
-    assert_eq!(error.to_string(), "it failed");
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_call_without_arguments_sends_an_empty_object() {
-    let fixture = Fixture::start().await;
-    let pack = pack_over(json!({ "GitHub": remote(&fixture, &json!({})) }));
-    ready(&pack, "GitHub").await;
-
+    // 3. Omitted or null arguments default to `{}`
     for args in [
         json!({ "namespace": "GitHub", "toolName": "Echo" }),
         json!({ "namespace": "GitHub", "toolName": "Echo", "arguments": null }),
@@ -72,26 +44,28 @@ async fn a_call_without_arguments_sends_an_empty_object() {
             .expect("succeeds");
         assert_eq!(text, "echo: {}");
     }
-}
 
-#[tokio::test(flavor = "multi_thread")]
-async fn an_is_error_result_becomes_a_backend_error() {
-    let fixture = Fixture::start().await;
-    let pack = pack_over(json!({ "GitHub": remote(&fixture, &json!({})) }));
-    ready(&pack, "GitHub").await;
-
-    let error = call(&pack, "GitHub", "fail", json!({}))
+    // 4. `isError` result is a `ToolBackend` error for both model and script callers
+    let model_err = call(&pack, "GitHub", "fail", json!({}))
         .await
         .expect_err("isError fails");
-    assert_eq!(error.code, ErrorCode::ToolBackend);
-    assert_eq!(error.to_string(), "it failed");
+    assert_eq!(model_err.code, ErrorCode::ToolBackend);
+    assert_eq!(model_err.to_string(), "it failed");
+
+    let script_err = invoke_as_script(
+        &pack,
+        "call_dynamic_tool",
+        json!({ "namespace": "GitHub", "toolName": "fail", "arguments": {} }),
+    )
+    .await
+    .expect_err("isError fails");
+    assert_eq!(script_err.code, ErrorCode::ToolBackend);
+    assert_eq!(script_err.to_string(), "it failed");
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn arguments_that_are_not_an_object_are_refused_before_anything_is_sent() {
-    let fixture = Fixture::start().await;
-    let pack = pack_over(json!({ "GitHub": remote(&fixture, &json!({})) }));
-    ready(&pack, "GitHub").await;
+async fn invalid_arguments_and_unknown_namespace_or_tool_are_refused_without_a_call() {
+    let (fixture, pack) = ready_github().await;
 
     let error = call(&pack, "GitHub", "Echo", json!([1]))
         .await
@@ -112,25 +86,19 @@ async fn arguments_that_are_not_an_object_are_refused_before_anything_is_sent() 
             .expect_err("refused");
         assert_eq!(error.code, ErrorCode::ToolInvalidArguments, "{error}");
     }
-    assert!(!fixture.methods().contains(&"tools/call".to_owned()));
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn an_unknown_namespace_or_tool_is_refused_without_a_call() {
-    let fixture = Fixture::start().await;
-    let pack = pack_over(json!({ "GitHub": remote(&fixture, &json!({})) }));
-    ready(&pack, "GitHub").await;
 
     let error = call(&pack, "github", "Echo", json!({}))
         .await
         .expect_err("namespaces match exactly");
     assert_eq!(error.code, ErrorCode::ToolInvalidArguments);
     assert!(error.to_string().contains("namespace `github`"), "{error}");
+
     let error = call(&pack, "GitHub", "echo", json!({}))
         .await
         .expect_err("tool names match exactly");
     assert_eq!(error.code, ErrorCode::ToolInvalidArguments);
     assert!(error.to_string().contains("no tool `echo`"), "{error}");
+
     assert!(!fixture.methods().contains(&"tools/call".to_owned()));
 }
 
@@ -174,9 +142,7 @@ async fn a_call_to_a_server_that_is_not_ready_is_refused_with_its_status() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_dropped_call_makes_the_server_receive_a_cancel_for_its_request_id() {
-    let fixture = Fixture::start().await;
-    let pack = pack_over(json!({ "GitHub": remote(&fixture, &json!({})) }));
-    ready(&pack, "GitHub").await;
+    let (fixture, pack) = ready_github().await;
 
     let test = TestCall::new(ToolId::parse("mcp/call_dynamic_tool").expect("parses"));
     {

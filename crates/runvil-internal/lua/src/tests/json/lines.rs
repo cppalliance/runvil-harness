@@ -39,22 +39,16 @@ fn empty_and_blank_text_return_an_empty_marked_list() {
 #[test]
 fn an_error_names_its_line_and_column_across_the_whole_text() {
     let vm = json_vm();
-    let (kind, message) = caught(&vm, r#"json.decode_lines('{"a":1}\n{"b":2}\n{"c":}')"#);
-    assert_eq!(kind, "lua");
-    assert!(
-        message.contains("at line 3"),
-        "required the line counted across the whole text, actual {message}"
-    );
-    assert_eq!(
-        message,
-        refused("json.decode_lines: expected value at line 3 column 6")
-    );
+    vm.assert_raises(&[(
+        r#"json.decode_lines('{"a":1}\n{"b":2}\n{"c":}')"#,
+        "json.decode_lines: expected value at line 3 column 6",
+    )]);
 }
 
 #[test]
 fn the_argument_and_cap_errors_carry_the_decode_lines_prefix() {
     let vm = json_vm();
-    for (call, message) in [
+    vm.assert_raises(&[
         (
             "json.decode_lines(5)",
             "json.decode_lines expects a string, got integer",
@@ -67,9 +61,7 @@ fn the_argument_and_cap_errors_carry_the_decode_lines_prefix() {
             "json.decode_lines(string.rep(' ', 8388608) .. '1')",
             "json.decode_lines: input exceeds the 8388608-byte limit",
         ),
-    ] {
-        assert_eq!(caught(&vm, call), lua_error(message), "{call}");
-    }
+    ]);
     let count: i64 = vm.eval("return #json.decode_lines(string.rep(' ', 8388607) .. '1')");
     assert_eq!(count, 1, "an 8388608-byte stream decodes");
 }
@@ -128,7 +120,7 @@ fn decode_lines_reads_back_what_encode_lines_writes() {
 #[test]
 fn encode_lines_refuses_what_is_not_a_list() {
     let vm = json_vm();
-    for (call, message) in [
+    vm.assert_raises(&[
         (
             "json.encode_lines('x')",
             "json.encode_lines expects a list, got string",
@@ -174,15 +166,13 @@ fn encode_lines_refuses_what_is_not_a_list() {
             "json.encode_lines({ a = 1 }, { debug = true })",
             "json.encode_lines expects a list, got a table with a string key",
         ),
-    ] {
-        assert_eq!(caught(&vm, call), lua_error(message), "{call}");
-    }
+    ]);
 }
 
 #[test]
 fn encode_lines_names_a_failing_item_under_the_list_path() {
     let vm = json_vm();
-    for (call, message) in [
+    vm.assert_raises(&[
         (
             "json.encode_lines({ { name = 'a' }, { name = function() end } })",
             "json.encode_lines: value[2].name must be JSON data, got function",
@@ -191,9 +181,7 @@ fn encode_lines_names_a_failing_item_under_the_list_path() {
             "(function() local t = {}; t[1] = t; return json.encode_lines(t) end)()",
             "json.encode_lines: value[1] contains itself",
         ),
-    ] {
-        assert_eq!(caught(&vm, call), lua_error(message), "{call}");
-    }
+    ]);
 }
 
 #[test]

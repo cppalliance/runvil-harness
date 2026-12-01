@@ -5,7 +5,6 @@
 //! around the merge.
 
 use super::*;
-use crate::execute::tests::context::Recorder;
 
 /// What a caught refusal of a section that offers both `dup/a/b` and
 /// `dup/a.b`, whose default wire names are both `dup_a_b`, renders: its
@@ -212,17 +211,16 @@ fn the_scope_validation_events_bracket_the_merge_whether_it_holds_or_fails() {
         .chat(&gateway)
         .run();
     assert_eq!(trace.text(), dup_clash());
-    let recorder = Recorder::default();
-    trace.replay(&recorder);
     let validation = [
         detail::TOOL_SCOPE_VALIDATION_STARTED,
         detail::TOOL_SCOPE_VALIDATION_SUCCEEDED,
         detail::TOOL_SCOPE_VALIDATION_FAILED,
     ]
     .map(|observation| observation.to_string());
-    let events: Vec<(String, String)> = recorder
-        .events()
+    let events: Vec<(String, String)> = trace
+        .records()
         .into_iter()
+        .map(|record| (record.section, record.detail))
         .filter(|(_, detail)| validation.contains(detail))
         .collect();
     let event =

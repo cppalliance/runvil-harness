@@ -3,52 +3,35 @@
 //! infer through the run's configured client, and a dispatch failure
 //! caught by `pcall`.
 
+use runvil_prompt::test_support::PromptSource;
+
 use super::*;
 
 #[test]
 fn nested_call_and_inference_run_end_to_end_on_a_current_thread_runtime() {
-    // On the calling thread the nested call and both infers complete in
-    // order.
     let gateway = ScriptedChat::new(vec![text("inner answer"), text("outer answer")]);
-    let md = "---\nname: gate\ndescription: d\nrunvil: 0\n---\n\n\
-        ## Outer\n\n\
-        ```lua\n\
-        local inner = call('../Inner')\n\
-        return models.infer('outer saw: ' .. inner)\n\
-        ```\n\n\
-        ## Inner\n\n\
-        ```lua\n\
-        return models.infer('inner ask')\n\
-        ```\n";
+    let md = sections(&[
+        (
+            "Outer",
+            "local inner = call('../Inner')\n\
+             return models.infer('outer saw: ' .. inner)",
+        ),
+        ("Inner", "return models.infer('inner ask')"),
+    ]);
     let trace = scheduler_scenario(md).chat(&gateway).run();
 
     assert_eq!(trace.text(), "outer answer");
+    assert_eq!(gateway.call_count(), 2);
     assert_eq!(
-        gateway.call_count(),
-        2,
-        "the child's infer and the parent's infer each drive one completion"
-    );
-    let requests = gateway.requests();
-    assert_eq!(
-        requests[0].messages[0].content(),
-        "inner ask",
-        "the contained chain's infer runs first: {requests:?}"
-    );
-    assert_eq!(
-        requests[1].messages[0].content(),
-        "outer saw: inner answer",
-        "the parent resumes with the contained chain's final text: {requests:?}"
+        gateway.user_prompts(),
+        ["inner ask", "outer saw: inner answer"]
     );
 }
 
 #[test]
 fn cancellation_while_suspended_on_infer_cancels_the_run() {
-    // The round is held, so its reply never arrives, and the cancel lands
-    // once the round is issued.
     let gateway = ScriptedChat::new(vec![]);
-    let md = "---\nname: cancel\ndescription: d\nrunvil: 0\n---\n\n\
-        ## Only\n\n\
-        ```lua\nreturn models.infer('hang')\n```\n";
+    let md = sections(&[("Only", "return models.infer('hang')")]);
     let is_round = |effect: &Effect| matches!(effect, Effect::Chat { .. });
     let trace = scheduler_scenario(md)
         .chat(&gateway)
@@ -56,33 +39,19 @@ fn cancellation_while_suspended_on_infer_cancels_the_run() {
         .cancel_when(is_round)
         .run();
 
-    assert!(
-        trace.error().is_canceled(),
-        "canceling a suspended infer must cancel the run, got {:?}",
-        trace.result()
-    );
-    assert!(
-        matches!(
-            trace.effects(),
-            [(EffectRecord::Chat { .. }, AnswerRecord::Dropped)]
-        ),
-        "the cancellation must occur after infer reached the caller: {:?}",
-        trace.effects()
-    );
+    assert!(trace.error().is_canceled());
+    assert!(matches!(
+        trace.effects(),
+        [(EffectRecord::Chat { .. }, AnswerRecord::Dropped)]
+    ));
 }
 
 #[test]
 fn call_depth_cap_reads_the_chain_field() {
-    // Two sections calling each other ping-pong through nested call
-    // chains; the cap must fire from the requesting chain's call-depth
-    // field. The typed error then round-trips through every parent's
-    // answer envelope without flattening, keeping the innermost call's
-    // line and its own code.
-    let md = "---\nname: depth\ndescription: d\nrunvil: 0\n---\n\n\
-        ## Alpha\n\n\
-        ```lua\nreturn call('../Beta')\n```\n\n\
-        ## Beta\n\n\
-        ```lua\nreturn call('../Alpha')\n```\n";
+    let md = sections(&[
+        ("Alpha", "return call('../Beta')"),
+        ("Beta", "return call('../Alpha')"),
+    ]);
     let trace = scheduler_scenario(md).run();
 
     let error = trace.error();
@@ -91,58 +60,38 @@ fn call_depth_cap_reads_the_chain_field() {
         &crate::test_support::with_author_prose(
             crate::error::make_call_depth_exceeded_error(8),
             10
-        ),
-        "expected the typed call-depth error on Alpha's call line"
+        )
     );
-    assert_eq!(error.code, ErrorCode::CallDepthExceeded, "{error}");
+    assert_eq!(error.code, ErrorCode::CallDepthExceeded);
     assert_eq!(error.to_string(), "recursion exceeded cap of 8");
 }
 
 #[test]
 fn a_lua_infer_of_prose_uses_the_run_configured_client() {
-    // The chain's client slot is seeded from the run's configured client, so
-    // a section's explicit `models.infer(prose)` reaches that gateway rather
-    // than falling back to an environment client; the returned text becomes
-    // the run's result.
     let gateway = ScriptedChat::new(vec![text("prose answer")]);
-    let md = "---\nname: prose\ndescription: d\nrunvil: 0\n---\n\n\
-        ## Only\n\n\
-        Say something.\n\n\
-        ```lua\nreturn models.infer(prose)\n```\n";
+    let md = PromptSource::new()
+        .prose(
+            "Only",
+            "Say something.\n\n```lua\nreturn models.infer(prose)\n```",
+        )
+        .build();
     let trace = scheduler_scenario(md).chat(&gateway).run();
 
     assert_eq!(trace.text(), "prose answer");
-    assert_eq!(gateway.call_count(), 1, "the infer drives one completion");
-    let requests = gateway.requests();
-    let content = requests[0].messages[0].content();
-    assert!(
-        content.contains("Say something."),
-        "the prose text reaches the gateway: {requests:?}"
-    );
+    assert_eq!(gateway.call_count(), 1);
+    assert!(gateway.user_prompts()[0].contains("Say something."));
 }
 
 #[test]
 fn a_dispatch_failure_resumes_through_the_envelope_into_pcall() {
-    // A failed dispatch (here an unresolvable call target) is the call's
-    // answer resumed through the error envelope, so an author `pcall`
-    // catches it; a driver that failed the chain instead would error the
-    // run.
-    let md = "---\nname: catch\ndescription: d\nrunvil: 0\n---\n\n\
-        ## Only\n\n\
-        ```lua\n\
-        local ok, err = pcall(call, '../Missing')\n\
-        if ok then return 'uncaught' end\n\
-        return 'caught: ' .. tostring(err)\n\
-        ```\n";
+    let md = sections(&[(
+        "Only",
+        "local ok, err = pcall(call, '../Missing')\n\
+         if ok then return 'uncaught' end\n\
+         return 'caught: ' .. tostring(err)",
+    )]);
     let trace = scheduler_scenario(md).run();
 
     let out = trace.text();
-    assert!(
-        out.starts_with("caught: "),
-        "the pcall catches the dispatch failure, got {out:?}"
-    );
-    assert!(
-        out.contains("not found"),
-        "the caught error is the target resolution failure, got {out:?}"
-    );
+    assert!(out.starts_with("caught: ") && out.contains("not found"));
 }

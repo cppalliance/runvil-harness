@@ -21,7 +21,7 @@ use tokio::sync::{Notify, Semaphore};
 
 use super::FIRST_RUN;
 use crate::scripted::{Kept, MODEL, ScriptedBroker, reply};
-use crate::support::{Unused, assert_canceled};
+use crate::support::{Unused, assert_canceled, settle, until};
 
 /// How long a test waits for a run before it fails.
 const PATIENCE: Duration = Duration::from_secs(10);
@@ -167,27 +167,6 @@ fn parks(names: &[&str]) -> Result<Box<Completion>, Error> {
         .map(|name| ToolCall::from_parts(*name, WIRE, json!({ "name": name })))
         .collect::<Result<Vec<_>, _>>()?;
     Completion::from_result(CompletionResult::ToolCalls(calls), MODEL).map(Box::new)
-}
-
-/// Yields until `condition` holds, or fails naming `what`. Every
-/// performer here is in memory, so the run reaches each state within a
-/// few polls.
-async fn until(what: &str, condition: impl Fn() -> bool) {
-    for _ in 0..10_000 {
-        if condition() {
-            return;
-        }
-        tokio::task::yield_now().await;
-    }
-    panic!("{what}");
-}
-
-/// Yields enough for the run beside the test to settle, so a check that
-/// a call has not started is not vacuous.
-async fn settle() {
-    for _ in 0..16 {
-        tokio::task::yield_now().await;
-    }
 }
 
 /// One run's recorder, tool-call cap, and parking tool, shared by the

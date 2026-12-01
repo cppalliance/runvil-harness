@@ -4,8 +4,7 @@ use mlua::{LuaSerdeExt, MetaMethod, UserData, UserDataMethods, Value};
 use serde_json::json;
 
 use super::{ITERATION_CHUNK_NAME, ITERATION_SOURCE};
-use crate::error::root_text;
-use crate::test_vm::{BuiltVm, TestVm};
+use crate::test_vm::{BuiltVm, TestVm, for_each_vm_seed};
 use crate::tests::assert_chunk_name_resolves;
 use crate::walk_budget::DEFAULT_LUA_MEMORY_BYTES;
 
@@ -377,35 +376,31 @@ fn pairs_and_next_refuse_a_table_with_a_key_only_its_address_tells_apart() {
              {type_name} key, which has no order that is the same in two runs"
         )
     };
-    assert_eq!(refusal(&vm, "pairs(set)"), in_the_table("pairs", "table"));
-    assert_eq!(refusal(&vm, "next(set)"), in_the_table("next", "table"));
-    assert_eq!(
-        refusal(&vm, "next(set, 'a')"),
-        in_the_table("next", "table")
-    );
-    // Of two such keys, Lua's own walk meets either first, and the refusal
-    // names the same one.
-    assert_eq!(
-        refusal(&vm, "pairs({[{}] = 1, [type] = 1, a = 1})"),
-        in_the_table("pairs", "function")
-    );
-    assert_eq!(
-        refusal(&vm, "next({a = 1}, type)"),
-        "'next' walks boolean, number, and string keys only: got a function key to go on from"
-    );
-    // No table holds a NaN, so there is no key after it. The order would
-    // place one by its sign, which is not the same on two processors.
-    for nan in ["0/0", "-(0/0)"] {
-        assert_eq!(
-            refusal(&vm, &format!("next({{a = 1, [1.5] = 2}}, {nan})")),
-            "'next' got NaN as the key to go on from: no table holds a NaN key"
-        );
-    }
-    // The table is refused before the key to go on from is.
-    assert_eq!(
-        refusal(&vm, "next(set, 0/0)"),
-        in_the_table("next", "table")
-    );
+    let table_pair = in_the_table("pairs", "table");
+    let table_next = in_the_table("next", "table");
+    let fn_pair = in_the_table("pairs", "function");
+    vm.assert_raises(&[
+        ("pairs(set)", &table_pair),
+        ("next(set)", &table_next),
+        ("next(set, 'a')", &table_next),
+        // Of two such keys, Lua's own walk meets either first, and the refusal
+        // names the same one.
+        ("pairs({[{}] = 1, [type] = 1, a = 1})", &fn_pair),
+        (
+            "next({a = 1}, type)",
+            "'next' walks boolean, number, and string keys only: got a function key to go on from",
+        ),
+        (
+            "next({a = 1, [1.5] = 2}, 0/0)",
+            "'next' got NaN as the key to go on from: no table holds a NaN key",
+        ),
+        (
+            "next({a = 1, [1.5] = 2}, -(0/0))",
+            "'next' got NaN as the key to go on from: no table holds a NaN key",
+        ),
+        // The table is refused before the key to go on from is.
+        ("next(set, 0/0)", &table_next),
+    ]);
     assert!(vm.eval::<bool>("return set[key]"));
 }
 
@@ -502,8 +497,7 @@ fn a_table_with_a_gap_in_its_indices_walks_the_same_way_in_every_vm() {
     // in the hash part, where Lua looks for the end of the list with the
     // seed of the state. A walk that put the indices up to `#t` first
     // visited `5` before `false` in one VM and after it in another.
-    for state in 0..32 {
-        let vm = TestVm::new().build();
+    for_each_vm_seed(32, |vm| {
         let walks: String = vm.eval(
             "local t = { [1] = 1, [2] = 2, [3] = 3, [5] = 5, [false] = false } \
              local by_pairs, by_next = {}, {} \
@@ -511,8 +505,8 @@ fn a_table_with_a_gap_in_its_indices_walks_the_same_way_in_every_vm() {
              for key in next, t do by_next[#by_next + 1] = tostring(key) end \
              return table.concat(by_pairs, ',') .. ' ' .. table.concat(by_next, ',')",
         );
-        assert_eq!(walks, "1,2,3,5,false 1,2,3,5,false", "state {state}");
-    }
+        assert_eq!(walks, "1,2,3,5,false 1,2,3,5,false");
+    });
 }
 
 #[test]
@@ -558,10 +552,4 @@ fn the_chunk_name_resolves_to_the_embedded_file() {
         ITERATION_CHUNK_NAME,
         ITERATION_SOURCE,
     );
-}
-
-/// The text of the failure `source` raises.
-#[track_caller]
-fn refusal(vm: &BuiltVm, source: &str) -> String {
-    root_text(&vm.eval_err(source))
 }

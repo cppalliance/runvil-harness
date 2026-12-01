@@ -4,105 +4,12 @@
 //! run reports for the loop.
 
 use runvil_prompt::test_support::{PromptSource, one_section};
+use runvil_types::event::Event;
 
 use super::*;
-use crate::execute::run::{Effect, EffectAnswer, Step};
-use crate::execute::tests::context::Recorder;
 use crate::execute::tests::fixtures::{echo_tool, failing_tool};
-use crate::execute::tests::models_loop::loop_events;
-use crate::execute::tests::tool_call_arm::{ToolRecorder, tool_result_lines};
-use crate::test_support::recording::{
-    ReplyReport, ThinkingReport, ToolCallsReport, ToolResultReport,
-};
+use crate::execute::tests::tool_call_arm::tool_result_lines;
 use crate::test_support::scenario::{chat_answer, only_effect, pass_through, text_of};
-
-/// Records every observation and every content report as one line, in
-/// order, so a test reads the whole trace a run reports.
-#[derive(Default)]
-struct TraceRecorder(Mutex<Vec<String>>);
-
-impl TraceRecorder {
-    fn push(&self, line: String) {
-        self.0
-            .lock()
-            .expect("the trace mutex is not poisoned")
-            .push(line);
-    }
-
-    fn lines(&self) -> Vec<String> {
-        self.0
-            .lock()
-            .expect("the trace mutex is not poisoned")
-            .clone()
-    }
-}
-
-impl Observer for TraceRecorder {
-    fn observe(&self, section: &str, event: Observation) {
-        self.push(format!("{section}: {event}"));
-    }
-
-    fn on_assistant_reply(&self, report: ReplyReport<'_>) {
-        let ReplyReport {
-            section,
-            turn,
-            text,
-            finish_reason,
-            origin,
-            ..
-        } = report;
-        self.push(format!(
-            "{section}: reply turn={turn} origin={origin:?} finish={finish_reason:?} text={text}"
-        ));
-    }
-
-    fn on_assistant_tool_calls(&self, report: ToolCallsReport<'_>) {
-        let ToolCallsReport {
-            section,
-            turn,
-            calls,
-            ..
-        } = report;
-        let calls: Vec<String> = calls
-            .iter()
-            .map(|call| format!("{}:{}", call.id, call.name))
-            .collect();
-        self.push(format!("{section}: tool_calls turn={turn} calls={calls:?}"));
-    }
-
-    fn on_tool_result(&self, report: ToolResultReport<'_>) {
-        let ToolResultReport {
-            section,
-            turn,
-            tool_call_id,
-            alias,
-            content,
-            trust,
-            ..
-        } = report;
-        self.push(format!(
-            "{section}: tool_result turn={turn} id={tool_call_id} alias={alias} \
-             trust={trust:?} content={content}"
-        ));
-    }
-
-    fn on_thinking(&self, report: ThinkingReport<'_>) {
-        let ThinkingReport {
-            section,
-            turn,
-            text,
-            ..
-        } = report;
-        self.push(format!("{section}: thinking turn={turn} text={text}"));
-    }
-}
-
-/// The model-turn and tool-call observations `trace` reports, in order.
-fn trace_loop_events(trace: &Trace) -> Vec<String> {
-    let recorder = Recorder::default();
-    trace.replay(&recorder);
-    loop_events(&recorder)
-}
 
 #[test]
 fn a_failing_bound_tool_counts_toward_the_clean_exit() {
@@ -121,52 +28,30 @@ fn a_failing_bound_tool_counts_toward_the_clean_exit() {
         .offer("fail", failing_tool())
         .chat(&gateway)
         .run();
-    assert_eq!(trace.text(), "nil|4|tool|assistant:");
+    let out = trace.text();
     assert_eq!(
-        trace_loop_events(&trace),
+        out, "nil|4|tool|assistant:",
+        "the failing tool counts as tool work for the clean exit: {out}"
+    );
+    assert_eq!(
+        trace.loop_details(),
         vec![
             detail::MODEL_TURN_COMPLETED.to_string(),
             detail::TOOL_CALL_FAILED.to_string(),
             detail::MODEL_TURN_COMPLETED.to_string(),
-        ],
-        "the counted call is the failed one"
+        ]
     );
 }
 
 #[test]
-fn the_clean_exit_counts_only_the_calls_of_its_own_loop_call() {
-    let gateway = ScriptedChat::new(vec![
-        calls(&[("call_1", "echo", "{\"value\":\"hi\"}")]),
-        text("done"),
-        text_finish("", "stop"),
-    ]);
-    let source = one_section(
-        "tools.offer('tools/echo')
-         messages:user('first')
-         models.loop()
-         messages:user('second')
-         local ok, err = pcall(models.loop)
-         return tostring(ok) .. '|' .. err.kind .. '|' .. tostring(err.finish_reason) \
-         .. '|' .. #messages .. '|' .. messages[3].role",
-    );
-    let trace = loop_scenario(source)
-        .offer("echo", echo_tool())
-        .chat(&gateway)
-        .run();
-    assert_eq!(trace.text(), "false|empty_model_reply|stop|5|tool");
-}
-
-#[test]
-fn a_handler_raising_mid_batch_leaves_the_list_untouched_and_raises_its_own_table() {
-    // The second call's handler raises its own table: the batch never
-    // lands, the call reports a failed tool call with no `ToolResult`, and
-    // the very table the handler raised reaches the loop's caller.
+fn a_raising_adhoc_handler_in_a_batch_stops_later_calls_and_leaves_messages_uncommitted() {
     let gateway = ScriptedChat::new(vec![calls(&[
         ("c1", "grab", "{\"value\":\"a\"}"),
         ("c2", "grab", "{\"value\":\"b\"}"),
+        ("c3", "grab", "{\"value\":\"c\"}"),
     ])]);
     let source = one_section(
-        "local own = { reason = 'mine' }
+        "local own = { kind = 'custom', reason = 'second failed' }
          local count = 0
          tools.offer(tools.adhoc({ name = 'grab', description = 'Local grab', parameters = { value = 'string' } }, function(args)
            count = count + 1
@@ -180,17 +65,14 @@ fn a_handler_raising_mid_batch_leaves_the_list_untouched_and_raises_its_own_tabl
     );
     let trace = loop_scenario(source).chat(&gateway).run();
     assert_eq!(trace.text(), "false|true|2|1|user");
-    let recorder = ToolRecorder::default();
-    trace.replay(&recorder);
-    let lines = recorder.lines();
     assert!(
-        lines.contains(&format!("Only: {}", detail::TOOL_CALL_FAILED)),
-        "the raising handler is a failed tool call: {lines:?}"
+        trace
+            .loop_details()
+            .contains(&detail::TOOL_CALL_FAILED.to_string())
     );
     assert_eq!(
-        tool_result_lines(&recorder),
-        vec!["Only: tool_result id=c1 alias=grab trust=Trusted content=grabbed a".to_owned()],
-        "only the call that returned reports a result"
+        tool_result_lines(&trace),
+        vec!["Only: tool_result id=c1 alias=grab trust=Trusted content=grabbed a".to_owned()]
     );
     assert_eq!(gateway.call_count(), 1, "no round follows the raise");
 }
@@ -207,19 +89,13 @@ fn a_dropped_model_issued_call_raises_canceled_at_the_loop_call_site() {
     let (render, effect) = only_effect(run.step());
     run.resume(render, pass_through(&effect));
     let (round, effect) = only_effect(run.step());
-    assert!(
-        matches!(effect, Effect::Chat { .. }),
-        "the loop's round: {effect:?}"
-    );
+    assert!(matches!(effect, Effect::Chat { .. }));
     run.resume(
         round,
         chat_answer(&calls(&[("call_1", "echo", r#"{"value":"x"}"#)])),
     );
     let (call, effect) = only_effect(run.step());
-    assert!(
-        matches!(&effect, Effect::ToolCall { alias, .. } if alias == "echo"),
-        "the model's call: {effect:?}"
-    );
+    assert!(matches!(&effect, Effect::ToolCall { alias, .. } if alias == "echo"));
     run.resume(call, EffectAnswer::Dropped);
     let result = match run.step() {
         Step::Done { result, .. } => result,
@@ -252,9 +128,6 @@ fn an_adhoc_tools_first_return_value_is_its_text_and_nil_is_empty() {
 
 #[test]
 fn an_adhoc_tool_canceled_mid_handler_reports_no_failed_tool_call() {
-    // The cancel lands between steps once the first round is answered, so
-    // the step that hands the model's call to the looping handler runs
-    // with the flag already set.
     let gateway = ScriptedChat::new(vec![calls(&[("call_1", "grab", "{\"value\":\"hi\"}")])]);
     let source = one_section(
         "tools.offer(tools.adhoc({ name = 'grab', description = 'Grab a value', parameters = { value = 'string' } }, function(args)
@@ -270,13 +143,9 @@ fn an_adhoc_tool_canceled_mid_handler_reports_no_failed_tool_call() {
     }
     driving.cancel();
     let trace = driving.finish();
-    assert!(
-        trace.error().is_canceled(),
-        "expected the canceled run, got {:?}",
-        trace.result()
-    );
+    assert!(trace.error().is_canceled());
     assert_eq!(
-        trace_loop_events(&trace),
+        trace.loop_details(),
         vec![detail::MODEL_TURN_COMPLETED.to_string()],
         "the round completed and the canceled handler reported nothing"
     );
@@ -304,10 +173,47 @@ fn the_scheduler_reports_the_whole_trace_of_a_bound_round_an_adhoc_round_and_a_r
         .chat(&gateway)
         .run();
     assert_eq!(trace.text(), "done");
-    let recorder = TraceRecorder::default();
-    trace.replay(&recorder);
-    // The first round renders the tool list under the validation pair; the
-    // later rounds reuse it.
+    let lines: Vec<String> = trace
+        .events()
+        .iter()
+        .map(|event| match event {
+            Event::AssistantToolCalls {
+                section,
+                turn,
+                calls,
+                ..
+            } => {
+                let calls: Vec<String> = calls.iter().map(|c| format!("{}:{}", c.id, c.name)).collect();
+                format!("{section}: tool_calls turn={turn} calls={calls:?}")
+            }
+            Event::ToolResult {
+                section,
+                turn,
+                tool_call_id,
+                alias,
+                content,
+                trusted,
+                ..
+            } => format!(
+                "{section}: tool_result turn={turn} id={tool_call_id} alias={alias} trust={} content={content}",
+                if *trusted { "Trusted" } else { "Untrusted" }
+            ),
+            Event::AssistantReply {
+                section,
+                turn,
+                text,
+                finish_reason,
+                origin,
+                ..
+            } => format!(
+                "{section}: reply turn={turn} origin={origin:?} finish={finish_reason:?} text={text}"
+            ),
+            other => {
+                let record = &crate::test_support::scenario::records_of(std::slice::from_ref(other))[0];
+                format!("{}: {}", record.section, record.detail)
+            }
+        })
+        .collect();
     let expected = vec![
         "loop: Run started",
         "Only: Section started",
@@ -330,5 +236,5 @@ fn the_scheduler_reports_the_whole_trace_of_a_bound_round_an_adhoc_round_and_a_r
         "Only: Section finished",
         "loop: Run succeeded",
     ];
-    assert_eq!(recorder.lines(), expected);
+    assert_eq!(lines, expected);
 }

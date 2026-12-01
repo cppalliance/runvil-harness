@@ -12,35 +12,22 @@ use runvil_vfs::VfsOp;
 
 use super::context::task;
 use super::scheduler::{asks, is_timer, scheduler_scenario};
-use super::tasks::TaskRecorder;
+use super::tasks::assert_aborted_with_its_owner;
 use super::*;
 use crate::execute::scheduler::test_hooks::TaskState;
 use crate::test_support::rig::Rig;
 
-/// A prompt whose first section drives the tasks it spawns over the
-/// remaining sections.
-pub(super) fn tasks_prompt(main: &str, sections: &[(&str, &str)]) -> String {
-    let mut md = format!(
-        "---\nname: waits\ndescription: d\nrunvil: 0\n---\n\n\
-         ## Main\n\n\
-         ```lua\n{main}\n```\n"
-    );
-    for (name, body) in sections {
-        md.push_str("\n## ");
-        md.push_str(name);
-        md.push_str("\n\n```lua\n");
-        md.push_str(body);
-        md.push_str("\n```\n");
-    }
-    md
+/// A prompt whose first section `Main` drives the tasks it spawns over the
+/// remaining `sections`.
+pub(super) fn main_with_tasks(main: &str, sections: &[(&str, &str)]) -> Scenario {
+    let mut all = vec![("Main", main)];
+    all.extend_from_slice(sections);
+    scheduler_scenario(sections_prompt(&all))
 }
 
 #[test]
 fn join_reports_a_failed_member_without_raising() {
-    // One member returns, one raises: `join` returns both outcomes in
-    // input order and the caller decides; the failed member's result is
-    // the error table, and nothing leaks at chain end.
-    let md = tasks_prompt(
+    let scenario = main_with_tasks(
         "local a = tasks.spawn('../Alpha')\n\
          local b = tasks.spawn('../Beta')\n\
          local results = tasks.join({ b, a })\n\
@@ -58,17 +45,16 @@ fn join_reports_a_failed_member_without_raising() {
             ("Beta", "error('beta boom')"),
         ],
     );
-    let trace = scheduler_scenario(md).run();
-    assert_eq!(trace.text(), "done", "join never raises for a member");
+    assert_eq!(
+        scenario.run().text(),
+        "done",
+        "join never raises for a member"
+    );
 }
 
 #[test]
 fn join_fills_every_position_of_a_member_named_twice() {
-    // A set naming one task twice: the task is waited on once and its
-    // outcome lands at both positions, so the result sequence has no hole
-    // and `#results` is the input's length; the second wait would have
-    // raised the `task_consumed` code had the shim waited twice.
-    let md = tasks_prompt(
+    let scenario = main_with_tasks(
         "local a = tasks.spawn('../Alpha')\n\
          local b = tasks.spawn('../Beta')\n\
          local results = tasks.join({ a, b, a })\n\
@@ -84,9 +70,8 @@ fn join_fills_every_position_of_a_member_named_twice() {
          return 'done'",
         &[("Alpha", "return 'alpha'"), ("Beta", "return 'beta'")],
     );
-    let trace = scheduler_scenario(md).run();
     assert_eq!(
-        trace.text(),
+        scenario.run().text(),
         "done",
         "a duplicated member is waited on once"
     );
@@ -94,12 +79,7 @@ fn join_fills_every_position_of_a_member_named_twice() {
 
 #[test]
 fn join_any_returns_the_first_finished_member_and_the_rest_keep_running() {
-    // Alpha finishes at once; Beta parks on a store write. `join_any` over
-    // both delivers Alpha and leaves Beta live, so the caller must still
-    // wait on Beta before it ends - which it does. Two more Alphas then
-    // both finish while the caller is parked on a store read, and the
-    // wait over them delivers the first in set order.
-    let md = tasks_prompt(
+    let scenario = main_with_tasks(
         "local a = tasks.spawn('../Alpha')\n\
          local b = tasks.spawn('../Beta')\n\
          local first, ok, result = tasks.join_any({ a, b })\n\
@@ -120,53 +100,47 @@ fn join_any_returns_the_first_finished_member_and_the_rest_keep_running() {
             ("Beta", "store.write('park', 'x')\nreturn 'beta'"),
         ],
     );
-    let trace = scheduler_scenario(md).run();
-    assert_eq!(trace.text(), "done", "both members are delivered");
+    assert_eq!(scenario.run().text(), "done");
 }
 
 #[test]
-fn status_reports_a_parked_task_and_then_a_finished_one() {
-    // The child parks on a held model round; the spawner reads its status
-    // at once - the child is still queued for admission, so it reads
-    // `blocked = 'queued'` with no section - then resumes from a store
-    // write answered at once, reads the mid-flight status (running,
-    // blocked on `chat`, inside its section, with its note), and waits on
-    // it; the round is released, and the spawner reads the terminal
-    // status (done, ok). The key lists pin the table's shape: every key
-    // across the two reads, and no `origin`. The child reads depth 1; a
-    // task spawned from a `call` child of the spawner runs one level
-    // deeper and reads depth 2.
+fn status_reads_a_queued_a_parked_and_a_finished_task() {
     let gateway = ScriptedChat::new(vec![text("slow answer")]);
-    let md = tasks_prompt(
-        "local function keys(t)\n\
-           local names = {}\n\
-           for name in pairs(t) do names[#names + 1] = name end\n\
-           table.sort(names)\n\
-           return table.concat(names, ',')\n\
+    let scenario = main_with_tasks(
+        "local function sorted_keys(tbl)\n\
+           local keys = {}\n\
+           for k in pairs(tbl) do keys[#keys + 1] = k end\n\
+           table.sort(keys)\n\
+           return table.concat(keys, ',')\n\
          end\n\
          local t = tasks.spawn('../Child')\n\
          local fresh = tasks.status(t)\n\
          log('fresh state=' .. fresh.state .. ' section=' .. tostring(fresh.section)\n\
            .. ' blocked=' .. tostring(fresh.blocked))\n\
          store.write('park', 'x')\n\
-         local s = tasks.status(t)\n\
-         log('parked target=' .. s.target .. ' state=' .. s.state\n\
-           .. ' ok=' .. tostring(s.ok) .. ' section=' .. tostring(s.section)\n\
-           .. ' blocked=' .. tostring(s.blocked) .. ' turns=' .. s.turns\n\
-           .. ' tasks=' .. #s.tasks .. ' depth=' .. s.depth .. ' note=' .. tostring(s.note))\n\
-         log('parked keys=' .. keys(s))\n\
+         local parked = tasks.status(t)\n\
+         log('parked target=' .. parked.target .. ' state=' .. parked.state\n\
+           .. ' ok=' .. tostring(parked.ok) .. ' section=' .. tostring(parked.section)\n\
+           .. ' blocked=' .. tostring(parked.blocked) .. ' turns=' .. parked.turns\n\
+           .. ' tasks=' .. #parked.tasks .. ' depth=' .. parked.depth\n\
+           .. ' note=' .. tostring(parked.note))\n\
+         log('parked keys=' .. sorted_keys(parked))\n\
          local _, ok, result = tasks.join_any({ t })\n\
          assert(ok and result == 'slow answer', tostring(result))\n\
-         local d = tasks.status(t)\n\
-         log('done state=' .. d.state .. ' ok=' .. tostring(d.ok) .. ' section=' .. tostring(d.section)\n\
-           .. ' blocked=' .. tostring(d.blocked) .. ' turns=' .. d.turns .. ' note=' .. tostring(d.note))\n\
-         log('done keys=' .. keys(d))\n\
-         log('nested depth=' .. call('../Caller'))\n\
+         local done = tasks.status(t)\n\
+         log('done state=' .. done.state .. ' ok=' .. tostring(done.ok)\n\
+           .. ' section=' .. tostring(done.section) .. ' blocked=' .. tostring(done.blocked)\n\
+           .. ' turns=' .. done.turns .. ' note=' .. tostring(done.note))\n\
+         log('done keys=' .. sorted_keys(done))\n\
+         local nested = call('../Caller')\n\
+         log('nested depth=' .. nested)\n\
          return 'done'",
         &[
             (
                 "Child",
-                "tasks.note('working')\nreturn models.infer('slow please')",
+                "tasks.note('first note')\n\
+                 tasks.note('working')\n\
+                 return models.infer('slow please')",
             ),
             (
                 "Caller",
@@ -177,42 +151,29 @@ fn status_reports_a_parked_task_and_then_a_finished_one() {
             ("Leaf", "return 'leaf'"),
         ],
     );
-    let mut rig = Rig::start(
-        scheduler_scenario(md)
-            .chat(&gateway)
-            .hold(asks("slow please")),
-    );
+    let mut rig = Rig::start(scenario.chat(&gateway).hold(asks("slow please")));
     rig.settle();
     rig.release(asks("slow please"));
     let rig = rig.finish();
     assert_eq!(rig.trace().text(), "done");
-
-    let logs = TaskRecorder::replayed(rig.trace()).logs("Main");
     assert_eq!(
-        logs,
-        vec![
-            "fresh state=running section=nil blocked=queued".to_owned(),
+        rig.trace().lua_logs("Main"),
+        [
+            "fresh state=running section=nil blocked=queued",
             "parked target=Child state=running ok=nil section=Child blocked=chat \
-             turns=0 tasks=0 depth=1 note=working"
-                .to_owned(),
-            "parked keys=blocked,depth,note,section,state,target,tasks,turns".to_owned(),
-            "done state=done ok=true section=nil blocked=nil turns=1 note=working".to_owned(),
-            "done keys=depth,note,ok,state,target,tasks,turns".to_owned(),
-            "nested depth=2".to_owned(),
-        ],
-        "status fields before the child runs, while it is parked, and after it finished"
+             turns=0 tasks=0 depth=1 note=working",
+            "parked keys=blocked,depth,note,section,state,target,tasks,turns",
+            "done state=done ok=true section=nil blocked=nil turns=1 note=working",
+            "done keys=depth,note,ok,state,target,tasks,turns",
+            "nested depth=2",
+        ]
     );
 }
 
 #[test]
 fn status_reports_no_block_for_a_task_whose_answer_arrived() {
-    // The spawner's timed wait and the child's model round are both held.
-    // The timer is released and then the round, before the run steps, so
-    // the spawner runs first and reads the child's status while the child
-    // holds its reply and has not run since: the round is counted, and the
-    // child waits on nothing.
     let gateway = ScriptedChat::new(vec![text("slow answer")]);
-    let md = tasks_prompt(
+    let scenario = main_with_tasks(
         "local t = tasks.spawn('../Child')\n\
          local first = tasks.join_any({ t }, { timeout = 30 })\n\
          assert(first == nil, 'the timer fires first')\n\
@@ -226,7 +187,7 @@ fn status_reports_no_block_for_a_task_whose_answer_arrived() {
     );
     let slow = asks("slow please");
     let mut rig = Rig::start(
-        scheduler_scenario(md)
+        scenario
             .chat(&gateway)
             .hold(move |effect| is_timer(effect) || slow(effect)),
     );
@@ -236,21 +197,14 @@ fn status_reports_no_block_for_a_task_whose_answer_arrived() {
     let rig = rig.finish();
     assert_eq!(rig.trace().text(), "done");
     assert_eq!(
-        TaskRecorder::replayed(rig.trace()).logs("Main"),
-        vec!["state=running section=Child blocked=nil turns=1".to_owned()],
-        "a task that holds its reply is not blocked on the round"
+        rig.trace().lua_logs("Main"),
+        ["state=running section=Child blocked=nil turns=1"]
     );
 }
 
 #[test]
 fn a_non_owner_is_refused_with_task_not_owned() {
-    // The child may read and annotate its own task (the self exception),
-    // but waiting on, checking with `ready`, or canceling it is the owner's
-    // alone, and a task id the caller never spawned is refused the same
-    // way. The child's sibling, task `0.1`, is a real task the child does
-    // not own and does not run inside, so `ready` and `status` refuse the
-    // child there too: an unknown id would be refused for having no entry.
-    let md = tasks_prompt(
+    let scenario = main_with_tasks(
         "local t = tasks.spawn('../Child')\n\
          local sibling = tasks.spawn('../Sibling')\n\
          assert(sibling.task == '0.1', sibling.task)\n\
@@ -284,21 +238,15 @@ fn a_non_owner_is_refused_with_task_not_owned() {
             ("Sibling", "return 'sibling'"),
         ],
     );
-    let trace = scheduler_scenario(md).run();
+    let trace = scenario.run();
     let out = trace.text();
-    assert!(
-        out.starts_with("refused:"),
-        "the child's refusals are the run's result: {out}"
-    );
-    assert!(
-        out.contains("0.0"),
-        "the refusal names the task the caller reached for: {out}"
-    );
+    assert!(out.starts_with("refused:"), "{out}");
+    assert!(out.contains("0.0"), "{out}");
 }
 
 #[test]
 fn waiting_on_a_delivered_task_raises_task_consumed() {
-    let md = tasks_prompt(
+    let scenario = main_with_tasks(
         "local t = tasks.spawn('../Child')\n\
          local _, ok, result = tasks.join_any({ t })\n\
          assert(ok and result == 'once', tostring(result))\n\
@@ -308,36 +256,18 @@ fn waiting_on_a_delivered_task_raises_task_consumed() {
          return err.kind .. '|' .. err.task .. '|' .. tostring(err)",
         &[("Child", "return 'once'")],
     );
-    let trace = scheduler_scenario(md).run();
+    let trace = scenario.run();
     let (kind, rest) = trace.text().split_once('|').expect("kind|task|message");
     let (task_field, message) = rest.split_once('|').expect("task|message");
     assert_eq!(kind, "task_consumed");
     assert_eq!(task_field, "0.0");
-    assert!(
-        message.contains("0.0"),
-        "the message names the consumed task: {message}"
-    );
+    assert!(message.contains("0.0"), "{message}");
 }
 
 #[test]
 fn cancel_ends_a_parked_task_idempotently_and_reports_task_canceled_once() {
-    // The child spawns a task of its own and parks on a store write, and
-    // the grandchild parks on one too; the owner cancels the child twice
-    // (the second is a no-op), reads the terminal state, and ends with no
-    // live task - so no the `tasks_live` code. A wait on the canceled entry
-    // delivers `ok = false` with a `canceled` error value. The cancel
-    // takes the grandchild with the child: the grandchild started, so it
-    // reports one terminal, which names the abort of its owner and comes
-    // before the child's own.
-    //
-    // The rig holds both writes, so the child and the grandchild are still
-    // parked on them when the cancel lands. The cancel withdraws the
-    // writes, so the rig drops them unperformed while the run is still
-    // live. The owner's own yields are `exists`: the one before the cancel
-    // lets the child and then the grandchild run, and the one after it
-    // keeps the run undecided past the step that cancels.
     let parked_write = |effect: &Effect| matches!(effect, Effect::Vfs { op: VfsOp::Write { path, .. }, .. } if path == "child-park" || path == "grandchild-park");
-    let md = tasks_prompt(
+    let scenario = main_with_tasks(
         "local t = tasks.spawn('../Child')\n\
          store.exists('park')\n\
          tasks.cancel(t)\n\
@@ -363,7 +293,7 @@ fn cancel_ends_a_parked_task_idempotently_and_reports_task_canceled_once() {
             ),
         ],
     );
-    let mut rig = Rig::start(scheduler_scenario(md).hold(parked_write));
+    let mut rig = Rig::start(scenario.hold(parked_write));
     while !rig
         .events()
         .iter()
@@ -372,11 +302,7 @@ fn cancel_ends_a_parked_task_idempotently_and_reports_task_canceled_once() {
         assert!(rig.step(), "the run stopped before the child's cancel");
     }
     let mut rig = rig.finish();
-    assert_eq!(
-        rig.trace().text(),
-        "done",
-        "a canceled task is not a leaked one"
-    );
+    assert_eq!(rig.trace().text(), "done");
     let effects = rig.trace().effects();
     for parked in ["child-park", "grandchild-park"] {
         assert!(
@@ -384,7 +310,7 @@ fn cancel_ends_a_parked_task_idempotently_and_reports_task_canceled_once() {
                 effect,
                 EffectRecord::Vfs { op: VfsOp::Write { path, .. }, .. } if path == parked
             ) && *answer == AnswerRecord::Dropped),
-            "the cancel withdrew the held write of {parked}, which the caller dropped: {effects:?}"
+            "the cancel withdrew the held write of {parked}: {effects:?}"
         );
     }
     assert_eq!(
@@ -393,15 +319,11 @@ fn cancel_ends_a_parked_task_idempotently_and_reports_task_canceled_once() {
     );
     assert_eq!(
         rig.task_state_for_test(&task("0.0.0")),
-        Some(TaskState::Abandoned),
-        "the task under the canceled task ended with it"
+        Some(TaskState::Abandoned)
     );
-    let recorder = TaskRecorder::replayed(rig.trace());
-    assert_eq!(
-        recorder.logs("Main"),
-        vec!["state=canceled ok=false".to_owned()]
-    );
-    let records = recorder.records();
+    let trace = rig.trace();
+    assert_eq!(trace.lua_logs("Main"), ["state=canceled ok=false"]);
+    let records = trace.observations();
     assert_eq!(
         records
             .iter()
@@ -413,7 +335,7 @@ fn cancel_ends_a_parked_task_idempotently_and_reports_task_canceled_once() {
         "the cancellation reports exactly once under the target: {records:?}"
     );
     let canceled = Observation::TaskCanceled { task: task("0.0") };
-    let observations = recorder.observations_of(&task("0.0"));
+    let observations = trace.task_observations(&task("0.0"));
     assert!(
         matches!(
             observations.as_slice(),
@@ -421,17 +343,12 @@ fn cancel_ends_a_parked_task_idempotently_and_reports_task_canceled_once() {
         ),
         "a canceled task reports no other terminal event: {observations:?}"
     );
-    recorder.assert_aborted_with_its_owner(&task("0.0.0"), "Grandchild", "Child", &canceled);
+    assert_aborted_with_its_owner(trace, &task("0.0.0"), "Grandchild", "Child", &canceled);
 }
 
 #[test]
 fn pending_lists_the_callers_live_tasks_in_spawn_order() {
-    // Two live children and one finished: `pending` names the live two in
-    // spawn order as handles every `tasks.*` accepts. `pending` takes no
-    // argument: an empty table, a table naming an origin, and a table
-    // after a leading nil are each the call's error, naming the argument's
-    // type.
-    let md = tasks_prompt(
+    let scenario = main_with_tasks(
         "local a = tasks.spawn('../Parked')\n\
          local b = tasks.spawn('../Quick')\n\
          local c = tasks.spawn('../Parked')\n\
@@ -455,23 +372,16 @@ fn pending_lists_the_callers_live_tasks_in_spawn_order() {
             ("Quick", "return 'quick'"),
         ],
     );
-    let trace = scheduler_scenario(md).run();
     assert_eq!(
-        trace.text(),
+        scenario.run().text(),
         "tasks.pending takes no arguments, got table|tasks.pending takes no arguments, got table|\
-         tasks.pending takes no arguments, got table",
-        "every argument is refused and the canceled tasks do not leak"
+         tasks.pending takes no arguments, got table"
     );
 }
 
 #[test]
 fn the_waits_old_names_are_not_defined() {
-    // The waits are `join_any` and `join`: a prompt calling
-    // `tasks.when_any` or `tasks.when_all` reaches a nil field, so the
-    // call fails as a plain string error, never a shim's structured one.
-    // The spawned children are canceled, so nothing stays live at chain
-    // end.
-    let md = tasks_prompt(
+    let scenario = main_with_tasks(
         "local a = tasks.spawn('../Child')\n\
          local b = tasks.spawn('../Child')\n\
          local ok1, e1 = pcall(tasks.when_any, { a })\n\
@@ -481,17 +391,12 @@ fn the_waits_old_names_are_not_defined() {
          return tostring(ok1) .. '|' .. tostring(ok2) .. '|' .. type(e1) .. '|' .. type(e2)",
         &[("Child", "return 'child'")],
     );
-    let trace = scheduler_scenario(md).run();
-    assert_eq!(
-        trace.text(),
-        "false|false|string|string",
-        "the caught nil calls end the run normally"
-    );
+    assert_eq!(scenario.run().text(), "false|false|string|string");
 }
 
 #[test]
 fn the_wait_shims_validate_their_arguments_at_the_call_site() {
-    let md = tasks_prompt(
+    let scenario = main_with_tasks(
         "local ok1, e1 = pcall(tasks.join_any, {})\n\
          assert(not ok1 and e1.kind == 'lua', tostring(e1))\n\
          local ok2, e2 = pcall(tasks.join_any, 'nope')\n\
@@ -508,7 +413,7 @@ fn the_wait_shims_validate_their_arguments_at_the_call_site() {
            .. '|' .. tostring(e5) .. '|' .. tostring(e6)",
         &[],
     );
-    let trace = scheduler_scenario(md).run();
+    let trace = scenario.run();
     let out = trace.text();
     let parts: Vec<&str> = out.split('|').collect();
     assert_eq!(parts.len(), 6, "{out}");

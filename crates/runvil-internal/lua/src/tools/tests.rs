@@ -5,7 +5,7 @@ use mlua::{Lua, Value};
 use serde_json::json;
 
 use super::{LuaToolHandle, adhoc_params_schema, model_tool_name, tool_id};
-use crate::test_vm::{TestVm, echo_tool};
+use crate::test_vm::{TestVm, echo_tool, for_each_vm_seed};
 use crate::walk_budget::HeapCeiling;
 
 #[path = "tests-adhoc.rs"]
@@ -194,15 +194,15 @@ fn adhoc_params_schema_refuses_the_entry_whose_key_comes_first_on_every_state() 
             "tools.adhoc: a parameter's name must be a string, got boolean",
         ),
     ] {
-        for state in 0..16 {
-            let lua = Lua::new();
+        for_each_vm_seed(16, |vm| {
+            let lua = vm.lua();
             let table = lua
                 .load(params)
                 .eval::<mlua::Table>()
                 .expect("params table evaluates");
-            let error = adhoc_params_schema(&lua, &table).expect_err("every entry is refused");
-            assert_eq!(error.to_string(), expected, "state {state}: {params}");
-        }
+            let error = adhoc_params_schema(lua, &table).expect_err("every entry is refused");
+            assert_eq!(error.to_string(), expected, "{params}");
+        });
     }
 }
 
@@ -235,31 +235,29 @@ fn adhoc_params_schema_refuses_parameters_past_the_budget_of_the_vm() {
     // table shares one description of 16 KiB among eight parameters, so its
     // schema would hold 128 KiB that the Lua heap holds once, which is too
     // large in every state, with an entry to refuse beside it or without.
-    for params in ["local spec = { 'string', string.rep('x', 16 * 1024) } \
+    let params = "local spec = { 'string', string.rep('x', 16 * 1024) } \
          local params = {} \
          for i = 1, 8 do params['p' .. i] = spec end \
-         return params"]
-    {
-        for state in 0..8 {
-            let lua = Lua::new();
-            lua.set_app_data(HeapCeiling(64 * 1024));
-            let table = lua
-                .load(params)
-                .eval::<mlua::Table>()
-                .expect("params table evaluates");
-            for refused in [false, true] {
-                if refused {
-                    table.raw_set(1, false).expect("the entry sets");
-                }
-                let error = adhoc_params_schema(&lua, &table).expect_err("the table is refused");
-                assert_eq!(
-                    error.to_string(),
-                    "tools.adhoc: parameters are too large to convert",
-                    "state {state}, refused {refused}: {params}"
-                );
+         return params";
+    for_each_vm_seed(8, |vm| {
+        let lua = vm.lua();
+        lua.set_app_data(HeapCeiling(64 * 1024));
+        let table = lua
+            .load(params)
+            .eval::<mlua::Table>()
+            .expect("params table evaluates");
+        for refused in [false, true] {
+            if refused {
+                table.raw_set(1, false).expect("the entry sets");
             }
+            let error = adhoc_params_schema(lua, &table).expect_err("the table is refused");
+            assert_eq!(
+                error.to_string(),
+                "tools.adhoc: parameters are too large to convert",
+                "refused {refused}: {params}"
+            );
         }
-    }
+    });
 }
 
 #[test]

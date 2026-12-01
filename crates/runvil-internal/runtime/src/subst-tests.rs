@@ -6,12 +6,10 @@ use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
 use runvil_types::error::SourceLoc;
-
-use super::*;
 use serde_json::json;
 
-/// The lookup for prose with no section VM behind it: every bare-global
-/// name comes back unset.
+use super::*;
+
 #[expect(
     clippy::unnecessary_wraps,
     reason = "the signature must match the globals-lookup callback type"
@@ -20,11 +18,8 @@ fn no_globals(_: &[&str]) -> Result<GlobalLookup> {
     Ok(GlobalLookup::MissingGlobal)
 }
 
-/// The prompt line the stock sources' prose starts on.
 const PROSE_LINE: NonZeroU32 = NonZeroU32::new(7).expect("7 is non-zero");
 
-/// The stock args object: a string, an integer, a nested object, a list,
-/// and a null.
 static STOCK_ARGS: LazyLock<Value> = LazyLock::new(|| {
     json!({
         "name": "Acme Corp",
@@ -49,13 +44,20 @@ fn sub_stock(prose: &str, var: &Value, sys: &Value) -> Result<String> {
 }
 
 fn run(prose: &str) -> Result<String> {
-    let var = json!({ "kind": "library", "count": 3, "row": { "a": 1 } });
+    let var = json!({
+        "kind": "library",
+        "count": 3,
+        "row": { "a": 1 },
+        "arr": [1, 2, 3],
+        "empty_obj": {},
+        "empty_arr": [],
+    });
     let sys = json!({ "when": "2026-07-29T00:00:00Z", "id": 1 });
     sub_stock(prose, &var, &sys)
 }
 
 fn err_of(prose: &str) -> Error {
-    let var = json!({ "kind": "library", "row": { "a": 1 }, "arr": [1, 2] });
+    let var = json!({ "kind": "library", "row": { "a": 1 }, "arr": [1, 2], "n": Value::Null });
     let sys = json!({ "id": 1 });
     let item = json!("i");
     substitute(
@@ -71,7 +73,6 @@ fn err_of(prose: &str) -> Error {
     .expect_err("expected substitution failure")
 }
 
-/// The `Reason` fact of a substitution failure.
 fn reason(error: &Error) -> Option<&str> {
     error.facts.get(&ErrorFact::Reason)?.as_str()
 }
@@ -80,64 +81,66 @@ fn reason(error: &Error) -> Option<&str> {
 fn substitution_diagnostics_escape_and_bound_the_placeholder() {
     let hostile = format!("var.{}", "x".repeat(500));
     let preview = path_preview(&hostile);
-    assert!(
-        preview.chars().count() <= 83,
-        "preview must be bounded, got {} chars",
-        preview.chars().count()
-    );
-    assert!(preview.ends_with("..."), "over-long preview must be elided");
+    assert!(preview.chars().count() <= 83);
+    assert!(preview.ends_with("..."));
+
+    let multibyte = format!("var.{}", "é".repeat(90));
+    let preview_utf8 = path_preview(&multibyte);
+    assert_eq!(preview_utf8.chars().count(), 83);
+    assert!(preview_utf8.ends_with("..."));
 
     let with_controls = path_preview("var.a\nb\tc");
-    assert!(
-        !with_controls.contains('\n') && !with_controls.contains('\t'),
-        "control characters must be escaped, got: {with_controls}"
-    );
+    assert!(!with_controls.contains('\n') && !with_controls.contains('\t'));
     assert!(with_controls.contains("\\n") && with_controls.contains("\\t"));
-    assert_eq!(
-        path_preview("var.a\u{1b}b"),
-        "var.a\\u{001b}b",
-        "a control character with no short escape is written as its code point"
-    );
+    assert_eq!(path_preview("var.a\u{1b}b"), "var.a\\u{001b}b");
 
     let at_the_bound = "x".repeat(80);
-    assert_eq!(
-        path_preview(&at_the_bound),
-        at_the_bound,
-        "a path of exactly the bound is whole, with no ellipsis"
-    );
+    assert_eq!(path_preview(&at_the_bound), at_the_bound);
 }
 
-#[test]
-fn resolves_an_args_field() {
-    assert_eq!(run("hi {{ args.name }}!").unwrap(), "hi Acme Corp!");
-    assert_eq!(run("at most {{ args.limit }}").unwrap(), "at most 3");
-}
+const SUBST_OK: &[(&str, &str)] = &[
+    ("hi {{ args.name }}!", "hi Acme Corp!"),
+    ("at most {{ args.limit }}", "at most 3"),
+    (
+        "cell={{ args.row.a }} row={{ args.row }} tags={{ args.tags }}",
+        "cell=1 row={\"a\":1} tags=[\"x\",\"y\"]",
+    ),
+    (
+        "got {{ args }}",
+        "got {\"limit\":3,\"name\":\"Acme Corp\",\"none\":null,\"row\":{\"a\":1},\"tags\":[\"x\",\"y\"]}",
+    ),
+    ("a {{ var.kind }} paper", "a library paper"),
+    ("{{ var.count }}", "3"),
+    ("{{ var.row }}", "{\"a\":1}"),
+    ("{{ var.row.a }}", "1"),
+    ("{{ var.arr }}", "[1,2,3]"),
+    ("{{ var.empty_obj }}", "{}"),
+    ("{{ var.empty_arr }}", "[]"),
+    ("id {{ sys.id }}", "id 1"),
+    ("at {{ sys.when }}", "at 2026-07-29T00:00:00Z"),
+    ("plain text", "plain text"),
+    ("a { b } c {", "a { b } c {"),
+    (r"literal \{{ args }} here", "literal {{ args }} here"),
+    (r"close \}} brace", "close }} brace"),
+    (r"back \\ slash", r"back \ slash"),
+    (r"\{{x}}{{ args.name }}", "{{x}}Acme Corp"),
+    (r"a\b", r"a\b"),
+    ("trailing\\", "trailing\\"),
+];
 
 #[test]
-fn resolves_an_args_dotted_path() {
-    assert_eq!(
-        run("cell={{ args.row.a }} row={{ args.row }} tags={{ args.tags }}").unwrap(),
-        "cell=1 row={\"a\":1} tags=[\"x\",\"y\"]"
-    );
-}
-
-#[test]
-fn bare_args_renders_the_whole_object_as_compact_json() {
-    assert_eq!(
-        run("got {{ args }}").unwrap(),
-        "got {\"limit\":3,\"name\":\"Acme Corp\",\"none\":null,\
-         \"row\":{\"a\":1},\"tags\":[\"x\",\"y\"]}"
-    );
-    let var = json!({});
-    let sys = json!({});
+fn resolves_placeholders_and_escapes() {
+    for &(prose, expected) in SUBST_OK {
+        assert_eq!(run(prose).unwrap(), expected, "prose: {prose:?}");
+    }
     let empty = json!({});
     assert_eq!(
         substitute(
             "got {{ args }}",
             &empty,
             None,
-            &var,
-            &sys,
+            &empty,
+            &empty,
             &no_globals,
             "prompt",
             Some(PROSE_LINE),
@@ -147,92 +150,73 @@ fn bare_args_renders_the_whole_object_as_compact_json() {
     );
 }
 
+const SUBST_ERR: &[(&str, &str, Option<&str>)] = &[
+    (
+        "{{ args.query }}",
+        "missing_key",
+        Some("missing {{ args.query }} [MissingKey at byte 0]"),
+    ),
+    (
+        "{{ args.row.b }}",
+        "missing_key",
+        Some("missing {{ args.row.b }} [MissingKey at byte 0]"),
+    ),
+    (
+        "{{ args.name.x }}",
+        "missing_key",
+        Some("missing {{ args.name.x }} [MissingKey at byte 0]"),
+    ),
+    (
+        "{{ args.none }}",
+        "null_value",
+        Some("missing {{ args.none }} [NullValue at byte 0]"),
+    ),
+    ("{{ var.n }}", "null_value", None),
+    ("{{ var.nope }}", "missing_key", None),
+    ("{{ var.empty_obj.a.b }}", "missing_key", None),
+    ("{{ var.empty_arr.0 }}", "missing_key", None),
+    (
+        "{{ sys.bogus }}",
+        "missing_key",
+        Some("missing {{ sys.bogus }} [MissingKey at byte 0]"),
+    ),
+    ("open {{ args", "unclosed", None),
+    ("{{ var. }}", "empty_segment", None),
+    ("{{ var..x }}", "empty_segment", None),
+    ("{{ var. .x }}", "empty_segment", None),
+    ("{{ var.x. }}", "empty_segment", None),
+    ("{{ var. .x .y }}", "empty_segment", None),
+    (
+        "prefix {{ ghost.x }}",
+        "unknown_namespace",
+        Some("unknown namespace or global 'ghost' in {{ ghost.x }} [UnknownNamespace at byte 7]"),
+    ),
+    ("{{ ghost }}", "unknown_namespace", None),
+    ("{{ reply }}", "unknown_namespace", None),
+    ("{{ var }}", "bad_path", None),
+    ("{{ sys }}", "bad_path", None),
+    (
+        "{{ item.x }}",
+        "not_a_table",
+        Some("item takes no key path; {{ item }} renders the whole item [NotATable at byte 0]"),
+    ),
+];
+
 #[test]
-fn an_args_field_the_object_lacks_is_a_missing_key() {
-    for prose in ["{{ args.query }}", "{{ args.row.b }}", "{{ args.name.x }}"] {
+fn rejects_invalid_placeholders_with_structured_reasons() {
+    for &(prose, expected_reason, expected_msg) in SUBST_ERR {
         let e = err_of(prose);
-        assert_eq!(reason(&e), Some("missing_key"), "path {prose:?}");
-        assert_eq!(e.message, format!("missing {prose} [MissingKey at byte 0]"));
+        assert_eq!(reason(&e), Some(expected_reason), "prose: {prose:?}");
+        if let Some(msg) = expected_msg {
+            assert_eq!(e.message, msg, "prose: {prose:?}");
+        }
     }
-}
-
-#[test]
-fn a_null_args_field_is_a_null_value() {
-    let var = json!({});
-    let sys = json!({});
-    let e = sub_stock("{{ args.none }}", &var, &sys).unwrap_err();
-    assert_eq!(reason(&e), Some("null_value"));
-    assert_eq!(e.message, "missing {{ args.none }} [NullValue at byte 0]");
-}
-
-#[test]
-fn resolves_var_scalar() {
-    assert_eq!(run("a {{ var.kind }} paper").unwrap(), "a library paper");
-    assert_eq!(run("{{ var.count }}").unwrap(), "3");
-}
-
-#[test]
-fn resolves_sys() {
-    assert_eq!(run("id {{ sys.id }}").unwrap(), "id 1");
-    assert_eq!(run("at {{ sys.when }}").unwrap(), "at 2026-07-29T00:00:00Z");
-}
-
-#[test]
-fn table_renders_as_json() {
-    assert_eq!(run("{{ var.row }}").unwrap(), "{\"a\":1}");
-}
-
-#[test]
-fn missing_key_is_error() {
-    assert!(run("{{ var.nope }}").is_err());
-    assert!(run("{{ ghost.x }}").is_err());
-    let sys_error = run("{{ sys.bogus }}").expect_err("unknown sys field must fail");
-    assert!(
-        sys_error.to_string().contains("missing {{ sys.bogus }}"),
-        "error was {sys_error}"
-    );
-}
-
-#[test]
-fn no_placeholders_passthrough() {
-    assert_eq!(run("plain text").unwrap(), "plain text");
-    // One brace opens no placeholder, the prose's last character included.
-    assert_eq!(run("a { b } c {").unwrap(), "a { b } c {");
-}
-
-#[test]
-fn unclosed_is_error() {
-    assert_eq!(reason(&err_of("open {{ args")), Some("unclosed"));
-}
-
-#[test]
-fn escaped_delimiters_are_literal() {
-    assert_eq!(
-        run(r"literal \{{ args }} here").unwrap(),
-        "literal {{ args }} here"
-    );
-    assert_eq!(run(r"close \}} brace").unwrap(), "close }} brace");
-    assert_eq!(run(r"back \\ slash").unwrap(), r"back \ slash");
-}
-
-#[test]
-fn escape_then_real_placeholder_adjacent() {
-    // First delimiter escaped, second one live and resolved.
-    assert_eq!(run(r"\{{x}}{{ args.name }}").unwrap(), "{{x}}Acme Corp");
-}
-
-#[test]
-fn lone_backslash_is_literal() {
-    assert_eq!(run(r"a\b").unwrap(), r"a\b");
-    assert_eq!(run("trailing\\").unwrap(), "trailing\\");
 }
 
 #[test]
 fn replacement_produced_delimiters_are_not_resubstituted() {
     let var = json!({ "payload": "{{ args.name }}" });
     let sys = json!({});
-    // `var.payload` renders text that looks like a placeholder; it must be
-    // emitted verbatim, never resolved against args.
     let args = json!({ "name": "SECRET" });
     let out = substitute(
         "value: {{ var.payload }}",
@@ -249,36 +233,7 @@ fn replacement_produced_delimiters_are_not_resubstituted() {
 }
 
 #[test]
-fn empty_or_padded_segments_are_rejected() {
-    for bad in ["var.", "var..x", "var. .x", "var.x.", "var. .x .y"] {
-        let prose = format!("{{{{ {bad} }}}}");
-        let e = err_of(&prose);
-        assert_eq!(
-            reason(&e),
-            Some("empty_segment"),
-            "path {bad:?} must be an empty-segment error, got {e:?}"
-        );
-    }
-}
-
-#[test]
-fn valid_nested_segment_still_resolves() {
-    assert_eq!(run("{{ var.row.a }}").unwrap(), "1");
-}
-
-#[test]
-fn error_has_reason_and_offset() {
-    let e = err_of("prefix {{ ghost.x }}");
-    assert_eq!(reason(&e), Some("unknown_namespace"));
-    assert!(
-        e.message.ends_with("[UnknownNamespace at byte 7]"),
-        "offset must point at the '{{{{': {e}"
-    );
-    assert!(e.message.contains("ghost.x"));
-}
-
-#[test]
-fn a_failure_is_a_substitution_error_with_its_reason_fact() {
+fn a_failure_is_a_substitution_error_with_its_reason_fact_and_lua_kind() {
     let e = err_of("see {{ var.nope }}");
     let detail = "missing {{ var.nope }}";
     assert_eq!(e.code, ErrorCode::Substitution);
@@ -291,22 +246,19 @@ fn a_failure_is_a_substitution_error_with_its_reason_fact() {
         e.facts,
         BTreeMap::from([(ErrorFact::Reason, Value::from("missing_key"))])
     );
-    assert_eq!(
-        e.at,
-        Some(SourceLoc::line("prompt", PROSE_LINE)),
-        "a placeholder on the prose's first line fails there"
-    );
+    assert_eq!(e.at, Some(SourceLoc::line("prompt", PROSE_LINE)));
+    assert_eq!(runvil_lua::error_kind(&e), runvil_lua::ErrorKind::Lua);
+    assert_eq!(runvil_lua::error_fields(&e), Vec::new());
 }
 
 #[test]
 fn a_failure_is_placed_on_its_placeholders_line_of_the_prose() {
-    let var = json!({});
-    let sys = json!({});
+    let empty = json!({});
     for (prose, newlines) in [
         ("one\ntwo {{ var.nope }}", 1),
         ("one\n\nthree\n{{ unclosed", 3),
     ] {
-        let e = sub_stock(prose, &var, &sys).expect_err("the placeholder fails");
+        let e = sub_stock(prose, &empty, &empty).expect_err("the placeholder fails");
         assert_eq!(
             e.at.map(|at| at.start_line.get()),
             Some(PROSE_LINE.get() + newlines),
@@ -318,8 +270,8 @@ fn a_failure_is_placed_on_its_placeholders_line_of_the_prose() {
             "{{ var.nope }}",
             &STOCK_ARGS,
             None,
-            &var,
-            &sys,
+            &empty,
+            &empty,
             &no_globals,
             "prompt",
             None,
@@ -327,117 +279,46 @@ fn a_failure_is_placed_on_its_placeholders_line_of_the_prose() {
         .expect_err("the placeholder fails")
         .at,
         None,
-        "prose whose line is unknown places nothing"
     );
 }
 
 #[test]
-fn a_failure_is_a_substitution_error_that_lua_reads_as_lua() {
-    let error = run("{{ var.nope }}").expect_err("a missing key fails the substitution");
-    assert_eq!(error.code, ErrorCode::Substitution);
-    assert_eq!(reason(&error), Some("missing_key"));
-    assert_eq!(runvil_lua::error_kind(&error), runvil_lua::ErrorKind::Lua);
-    assert_eq!(runvil_lua::error_fields(&error), Vec::new());
-}
-
-#[test]
-fn bare_global_resolves_a_scalar() {
-    let var = json!({});
-    let sys = json!({});
-    let globals = |segments: &[&str]| {
-        Ok(if segments == ["answer"] {
-            GlobalLookup::Found(json!(42))
-        } else {
-            GlobalLookup::MissingGlobal
-        })
-    };
-    let out = substitute(
-        "the answer is {{ answer }}",
-        &STOCK_ARGS,
-        None,
-        &var,
-        &sys,
-        &globals,
-        "prompt",
-        Some(PROSE_LINE),
-    )
-    .unwrap();
-    assert_eq!(out, "the answer is 42");
-}
-
-#[test]
-fn bare_global_dotted_path_indexes_the_json() {
-    let var = json!({});
-    let sys = json!({});
-    let globals = |segments: &[&str]| {
-        Ok(if segments == ["row", "a", "b"] {
-            GlobalLookup::Found(json!(2))
-        } else {
-            GlobalLookup::MissingGlobal
-        })
-    };
-    let out = substitute(
-        "cell {{ row.a.b }}",
-        &STOCK_ARGS,
-        None,
-        &var,
-        &sys,
-        &globals,
-        "prompt",
-        Some(PROSE_LINE),
-    )
-    .unwrap();
-    assert_eq!(out, "cell 2");
-}
-
-#[test]
-fn bare_global_table_renders_as_json() {
-    let var = json!({});
-    let sys = json!({});
-    let globals = |segments: &[&str]| {
-        Ok(if segments == ["row"] {
-            GlobalLookup::Found(json!({ "a": 1 }))
-        } else {
-            GlobalLookup::MissingGlobal
-        })
-    };
-    let out = substitute(
-        "{{ row }}",
-        &STOCK_ARGS,
-        None,
-        &var,
-        &sys,
-        &globals,
-        "prompt",
-        Some(PROSE_LINE),
-    )
-    .unwrap();
-    assert_eq!(out, "{\"a\":1}");
-}
-
-#[test]
-fn missing_bare_global_is_unknown_namespace() {
-    let e = err_of("{{ ghost }}");
-    assert_eq!(reason(&e), Some("unknown_namespace"));
-    assert!(e.to_string().contains("global 'ghost'"));
-}
-
-#[test]
-fn non_json_bare_global_is_an_error() {
-    let var = json!({});
-    let sys = json!({});
-    let globals = |segments: &[&str]| {
-        assert_eq!(segments, ["f"]);
-        Err(crate::error::make_lua_runtime_error(
+fn bare_global_resolves_scalars_dotted_paths_and_tables_and_rejects_non_json() {
+    let empty = json!({});
+    let globals = |segments: &[&str]| match segments {
+        ["answer"] => Ok(GlobalLookup::Found(json!(42))),
+        ["row", "a", "b"] => Ok(GlobalLookup::Found(json!(2))),
+        ["row"] => Ok(GlobalLookup::Found(json!({ "a": 1 }))),
+        ["f"] => Err(crate::error::make_lua_runtime_error(
             "global `f` is a function",
-        ))
+        )),
+        _ => Ok(GlobalLookup::MissingGlobal),
     };
+    for (prose, expected) in [
+        ("the answer is {{ answer }}", "the answer is 42"),
+        ("cell {{ row.a.b }}", "cell 2"),
+        ("{{ row }}", "{\"a\":1}"),
+    ] {
+        let out = substitute(
+            prose,
+            &STOCK_ARGS,
+            None,
+            &empty,
+            &empty,
+            &globals,
+            "prompt",
+            Some(PROSE_LINE),
+        )
+        .unwrap();
+        assert_eq!(out, expected);
+    }
+
     let e = substitute(
         "{{ f }}",
         &STOCK_ARGS,
         None,
-        &var,
-        &sys,
+        &empty,
+        &empty,
         &globals,
         "prompt",
         Some(PROSE_LINE),
@@ -446,112 +327,32 @@ fn non_json_bare_global_is_an_error() {
     assert_eq!(reason(&e), Some("serialize"));
     assert_eq!(
         e.message,
-        "global 'f' in {{ f }} is not JSON data [Serialize at byte 0]: global `f` is a function",
-        "the lookup failure must be preserved in the message"
+        "global 'f' in {{ f }} is not JSON data [Serialize at byte 0]: global `f` is a function"
     );
-    assert!(
-        !e.prose.contains("is a function"),
-        "the lookup failure must stay out of the prose: {e:?}"
-    );
+    assert!(!e.prose.contains("is a function"));
 }
 
 #[test]
-fn bare_namespaces_still_require_a_key() {
-    // `{{ var }}` and `{{ sys }}` are `bad_path`; only `args` and a bare
-    // global render whole values.
-    for prose in ["{{ var }}", "{{ sys }}"] {
-        let e = err_of(prose);
-        assert_eq!(reason(&e), Some("bad_path"), "path {prose:?}");
-    }
-}
-
-#[test]
-fn reply_is_no_longer_a_namespace() {
-    // `{{ reply }}` resolves as a bare global like any other name, and is
-    // unset here.
-    let e = err_of("{{ reply }}");
-    assert_eq!(reason(&e), Some("unknown_namespace"));
-}
-
-#[test]
-fn null_value_and_nil_item_reasons() {
-    let var = json!({ "n": Value::Null });
-    let sys = json!({});
-    let e = sub_stock("{{ var.n }}", &var, &sys).unwrap_err();
-    assert_eq!(reason(&e), Some("null_value"));
-
-    let e = sub_stock("{{ item }}", &var, &sys).unwrap_err();
-    assert_eq!(reason(&e), Some("nil_item"));
-}
-
-#[test]
-fn not_a_table_reason() {
-    let e = err_of("{{ item.x }}");
-    assert_eq!(reason(&e), Some("not_a_table"));
-    assert_eq!(
-        e.message,
-        "item takes no key path; {{ item }} renders the whole item [NotATable at byte 0]"
-    );
-}
-
-#[test]
-fn array_renders_as_json() {
-    let var = json!({ "arr": [1, 2, 3] });
-    let sys = json!({});
-    let out = sub_stock("{{ var.arr }}", &var, &sys).unwrap();
-    assert_eq!(out, "[1,2,3]");
-}
-
-#[test]
-fn resolves_item_when_present() {
-    let var = json!({});
-    let sys = json!({});
+fn item_resolves_when_present_and_fails_when_nil() {
+    let empty = json!({});
     let item = json!("the angle");
     let out = substitute(
         "topic: {{ item }}",
         &STOCK_ARGS,
         Some(&item),
-        &var,
-        &sys,
+        &empty,
+        &empty,
         &no_globals,
         "prompt",
         Some(PROSE_LINE),
     )
     .unwrap();
     assert_eq!(out, "topic: the angle");
-}
 
-#[test]
-fn item_nil_is_error() {
-    let var = json!({});
-    let sys = json!({});
-    let err = sub_stock("{{ item }}", &var, &sys).expect_err("nil item must fail");
+    let err = sub_stock("{{ item }}", &empty, &empty).expect_err("nil item must fail");
+    assert_eq!(reason(&err), Some("nil_item"));
     assert!(
         err.to_string()
-            .contains("{{ item }} is nil (no item is seeded into this section)"),
-        "error must say no item is seeded: {err}"
-    );
-}
-
-#[test]
-fn item_dot_path_is_error() {
-    let var = json!({});
-    let sys = json!({});
-    let item = json!("text");
-    let err = substitute(
-        "{{ item.x }}",
-        &STOCK_ARGS,
-        Some(&item),
-        &var,
-        &sys,
-        &no_globals,
-        "prompt",
-        Some(PROSE_LINE),
-    )
-    .expect_err("item takes no key path");
-    assert!(
-        err.to_string()
-            .contains("item takes no key path; {{ item }} renders the whole item"),
-        "error must say item renders whole: {err}"
+            .contains("{{ item }} is nil (no item is seeded into this section)")
     );
 }

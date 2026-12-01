@@ -1,34 +1,23 @@
 //! Adhoc tools: a handler runs inside the calling block coroutine
 //! with no leaf work of its own and reports its trusted result under
-//! the model's call id or none; it uses the store, raises to a script
-//! caller that catches it, calls another adhoc tool innermost first,
-//! and dispatches a bound tool as one leaf request, whose failure
-//! raises kind `tool` in the handler and whose untrusted wrapper
-//! survives. A model-issued call resolves in the section's frozen sets,
-//! so those cases run one loop round first.
+//! the model's call id or none.
 
 use runvil_prompt::test_support::prompt;
 
 use super::*;
 use crate::execute::tests::fixtures::{echo_tool, failing_tool, untrusted_echo_tool};
 
-/// The `grab` adhoc tool definition every adhoc-tool test opens with,
-/// offered to the section.
 const ADD_ADHOC_GRAB: &str = "tools.offer(tools.adhoc({ name = 'grab', description = 'Grab a \
      value', parameters = { value = 'string' } }, function(args) return 'got ' .. args.value \
      end))\n";
 
-/// One loop round the model answers with text, which freezes the
-/// section's sets so a model-issued call can resolve in them.
 const RENDER: &str = "messages:user('go')\nmodels.loop()\n";
 
-/// The arm scenario over `source` with one text round for [`RENDER`].
 fn rendered_scenario(source: impl Into<String>) -> (Scenario, ScriptedChat) {
     let gateway = ScriptedChat::new(vec![text("rendered")]);
     (arm_scenario(source), gateway)
 }
 
-/// How many tool-call effects `trace` issued.
 fn tool_call_effects(trace: &Trace) -> usize {
     trace
         .effects()
@@ -45,28 +34,16 @@ fn an_adhoc_tool_call_issues_no_leaf_work() {
          return out .. '|' .. tostring(tools.stats.tools['adhoc/grab'])"
     ));
     let trace = arm_scenario(source).run();
-    assert_eq!(
-        trace.text(),
-        "got hi|1",
-        "the handler's text resumes and the call counts"
-    );
-    assert_eq!(
-        trace.effects().len(),
-        0,
-        "an adhoc tool call spawns no leaf request"
-    );
-    let lines = tool_lines(&trace).lines();
+    assert_eq!(trace.text(), "got hi|1");
+    assert_eq!(trace.effects().len(), 0);
     assert!(
-        lines
-            .iter()
-            .any(|line| line == &format!("Only: {}", detail::TOOL_CALL_SUCCEEDED)),
-        "the adhoc call is observed as a succeeded tool call: {lines:?}"
+        trace
+            .loop_details()
+            .contains(&detail::TOOL_CALL_SUCCEEDED.to_string())
     );
-    assert!(
-        lines
-            .iter()
-            .any(|line| line == "Only: tool_result id= alias=grab trust=Trusted content=got hi"),
-        "a script-initiated adhoc call reports its trusted result under no call id: {lines:?}"
+    assert_eq!(
+        tool_result_lines(&trace),
+        vec!["Only: tool_result id= alias=grab trust=Trusted content=got hi".to_owned()]
     );
 }
 
@@ -81,15 +58,8 @@ fn a_script_calls_an_unoffered_adhoc_tool_by_id_or_object_before_and_after_the_r
          return before .. '|' .. after .. '|' .. tostring(tools.stats.tools['adhoc/grab'])"
     )));
     let trace = scenario.chat(&gateway).run();
-    assert_eq!(
-        trace.text(),
-        "got a|got b|2",
-        "an adhoc tool needs no offer to be called, and the render leaves it callable"
-    );
-    assert!(
-        gateway.requests()[0].tools.is_empty(),
-        "an unoffered adhoc tool is never rendered"
-    );
+    assert_eq!(trace.text(), "got a|got b|2");
+    assert!(gateway.requests()[0].tools.is_empty());
 }
 
 #[test]
@@ -100,18 +70,10 @@ fn a_model_issued_adhoc_tool_call_reports_under_its_call_id() {
     )));
     let trace = scenario.chat(&gateway).run();
     assert_eq!(trace.text(), "got hi");
+    assert_eq!(tool_call_effects(&trace), 0);
     assert_eq!(
-        tool_call_effects(&trace),
-        0,
-        "a model-issued adhoc call spawns no leaf request"
-    );
-    let lines = tool_lines(&trace).lines();
-    assert!(
-        lines
-            .iter()
-            .any(|line| line
-                == "Only: tool_result id=call_7 alias=grab trust=Trusted content=got hi"),
-        "ToolResult fires under the model's call id: {lines:?}"
+        tool_result_lines(&trace),
+        vec!["Only: tool_result id=call_7 alias=grab trust=Trusted content=got hi".to_owned()]
     );
 }
 
@@ -127,7 +89,7 @@ fn a_script_called_adhoc_handler_uses_the_store() {
     let trace = arm_scenario(source).run();
     assert_eq!(trace.text(), "kept hi");
     assert_eq!(
-        tool_result_lines(&tool_lines(&trace)),
+        tool_result_lines(&trace),
         vec!["Only: tool_result id= alias=grab trust=Trusted content=kept hi".to_owned()]
     );
 }
@@ -142,22 +104,13 @@ fn a_script_caller_catches_the_handlers_own_error_and_jump_is_restored() {
                 jump('../Other')";
     let source = prompt("", &[("Only", only), ("Other", "return 'jumped'")]);
     let trace = arm_scenario(source).run();
-    assert_eq!(
-        trace.text(),
-        "jumped",
-        "after the caught failure the block's `jump` transfers"
-    );
-    let lines = tool_lines(&trace).lines();
+    assert_eq!(trace.text(), "jumped");
     assert!(
-        lines
-            .iter()
-            .any(|line| line == &format!("Only: {}", detail::TOOL_CALL_FAILED)),
-        "the raising handler is observed as a failed tool call: {lines:?}"
+        trace
+            .loop_details()
+            .contains(&detail::TOOL_CALL_FAILED.to_string())
     );
-    assert!(
-        !lines.iter().any(|line| line.contains("tool_result")),
-        "a raising handler reports no ToolResult: {lines:?}"
-    );
+    assert!(trace.tool_results().is_empty());
 }
 
 #[test]
@@ -174,13 +127,12 @@ fn a_nested_adhoc_call_reports_both_results_innermost_first() {
     let trace = scenario.chat(&gateway).run();
     assert_eq!(trace.text(), "outer inner hi");
     assert_eq!(
-        tool_result_lines(&tool_lines(&trace)),
+        tool_result_lines(&trace),
         vec![
             "Only: tool_result id= alias=inner trust=Trusted content=inner hi".to_owned(),
             "Only: tool_result id=call_1 alias=outer trust=Trusted content=outer inner hi"
                 .to_owned(),
-        ],
-        "each call reports under its own id, the inner call closing first"
+        ]
     );
 }
 
@@ -195,12 +147,8 @@ fn a_handler_dispatches_a_bound_tool_as_one_leaf_request() {
          return out .. '|' .. tostring(tools.stats.tools['adhoc/grab']) .. '|' .. tostring(tools.stats.tools['tools/echo'])",
     );
     let trace = arm_scenario(source).offer("echo", echo_tool()).run();
-    assert_eq!(trace.text(), "echoed: hi|1|1", "both calls count once");
-    assert_eq!(
-        trace.effects().len(),
-        1,
-        "the echo call is the one leaf request; the adhoc call issues none"
-    );
+    assert_eq!(trace.text(), "echoed: hi|1|1");
+    assert_eq!(trace.effects().len(), 1);
 }
 
 #[test]
@@ -215,15 +163,10 @@ fn a_bound_failure_inside_a_model_issued_adhoc_call_raises_kind_tool_in_the_hand
          {RENDER}return tools.call_as_model('call_1', 'grab', {{}}, 1)",
     )));
     let trace = scenario.offer("fail", failing_tool()).chat(&gateway).run();
+    assert_eq!(trace.text(), "tool");
     assert_eq!(
-        trace.text(),
-        "tool",
-        "the handler's call is a script call, raising kind `tool`"
-    );
-    assert_eq!(
-        tool_result_lines(&tool_lines(&trace)),
-        vec!["Only: tool_result id=call_1 alias=grab trust=Trusted content=tool".to_owned()],
-        "the inner failure fires no ToolResult; only the adhoc call reports under call_1"
+        tool_result_lines(&trace),
+        vec!["Only: tool_result id=call_1 alias=grab trust=Trusted content=tool".to_owned()]
     );
 }
 
@@ -244,25 +187,19 @@ fn a_handlers_text_stays_trusted_and_a_bound_tools_wrapper_survives() {
         .text()
         .split_once("||")
         .expect("the block joins both results");
-    assert_eq!(plain, "plain text", "a handler's own text gets no wrapper");
+    assert_eq!(plain, "plain text");
     assert!(
         wrapped.contains("<untrusted_input_")
             && wrapped.contains("</untrusted_input_")
             && wrapped.contains("echoed: hi"),
-        "the bound tool's untrusted output keeps its wrapper through the handler: {wrapped}"
+        "{wrapped}"
     );
-    let lines = tool_result_lines(&tool_lines(&trace));
-    assert!(
-        lines.contains(
-            &"Only: tool_result id= alias=plain trust=Trusted content=plain text".to_owned()
-        ),
-        "the plain handler reports trusted: {lines:?}"
-    );
-    assert!(
-        lines.iter().any(|line| {
-            line.starts_with("Only: tool_result id= alias=grab trust=Trusted content=")
-                && line.contains("<untrusted_input_")
-        }),
-        "the wrapping handler reports trusted, its text still wrapped: {lines:?}"
-    );
+    let lines = tool_result_lines(&trace);
+    assert!(lines.contains(
+        &"Only: tool_result id= alias=plain trust=Trusted content=plain text".to_owned()
+    ));
+    assert!(lines.iter().any(|line| {
+        line.starts_with("Only: tool_result id= alias=grab trust=Trusted content=")
+            && line.contains("<untrusted_input_")
+    }));
 }

@@ -8,8 +8,7 @@ use serde_json::{Value as Json, json};
 
 use super::super::TOOL_OBJECTS_REGISTRY;
 use super::parameters::search_set;
-use crate::error::root_text;
-use crate::test_vm::{TestVm, lua_over, offer_set, raised, scoped};
+use crate::test_vm::{TestVm, for_each_vm_seed, lua_over, offer_set, scoped};
 
 /// The `grab` definition of the listing, held in a local.
 const GRAB: &str = "local grab = tools.adhoc({\n\
@@ -138,7 +137,7 @@ fn each_refusal_raises_on_the_defining_line() {
              must be JSON data, got function",
         ),
     ] {
-        let error = raised(&vm, call);
+        let error = vm.refusal(call);
         assert!(error.contains(expected), "{call}: {error}");
     }
     // Of several unknown keys the refusal names the one that comes first
@@ -147,11 +146,12 @@ fn each_refusal_raises_on_the_defining_line() {
     // the order of their texts it would name `1`.
     let unknown = "tools.adhoc({ name = 'x', description = 'y', zz = 1, [1] = 1, [true] = 1 }, \
                      function() end)";
-    for state in 0..16 {
-        let refusal = root_text(&lua_over(offer_set()).eval_err(unknown));
-        let named = "unknown key \"boolean\"; accepted keys are name, description, parameters";
-        assert_eq!(refusal, format!("tools.adhoc: {named}"), "state {state}");
-    }
+    for_each_vm_seed(16, |vm| {
+        vm.assert_raises(&[(
+            unknown,
+            "tools.adhoc: unknown key \"boolean\"; accepted keys are name, description, parameters",
+        )]);
+    });
     let ids: Vec<String> = vm
         .adhoc_tools()
         .bindings()
@@ -226,7 +226,7 @@ fn a_refusal_quotes_the_start_of_a_long_text_and_its_length() {
                 .to_owned(),
         ),
     ] {
-        assert_eq!(root_text(&vm.eval_err(call)), expected, "{call}");
+        vm.assert_raises(&[(call, &expected)]);
     }
 }
 
@@ -234,17 +234,13 @@ fn a_refusal_quotes_the_start_of_a_long_text_and_its_length() {
 fn the_discovery_tools_wire_names_are_refused() {
     let vm = lua_over(offer_set());
     for name in ["GetDynamicTools", "CallDynamicTool"] {
-        let error = raised(
-            &vm,
+        vm.assert_raises(&[(
             &format!("tools.adhoc({{ name = '{name}', description = 'Mine' }}, function() end)"),
-        );
-        assert!(
-            error.contains(&format!(
+            &format!(
                 "tools.adhoc: the name {name:?} is reserved for a discovery tool; pick another \
                  name"
-            )),
-            "{name}: {error}"
-        );
+            ),
+        )]);
     }
     let lowered: String = vm.eval(
         "return tools.adhoc({ name = 'getdynamictools', description = 'Mine' }, function() end).id",
@@ -414,7 +410,7 @@ fn an_offered_adhoc_tool_counts_from_zero_and_an_unoffered_one_from_its_first_ca
         .expect("the counts install");
     let offered: i64 = vm.eval("return tools.stats.tools['adhoc/grab']");
     assert_eq!(offered, 0, "an offered adhoc tool is seeded");
-    let unoffered = raised(&vm, "return tools.stats.tools['adhoc/other']");
+    let unoffered = vm.refusal("return tools.stats.tools['adhoc/other']");
     assert!(
         unoffered.contains(
             "(an adhoc tool that was neither offered in this section nor called with tools.call)"

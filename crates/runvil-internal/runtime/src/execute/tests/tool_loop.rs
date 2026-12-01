@@ -12,9 +12,8 @@ use runvil_prompt::test_support::{one_section, prompt};
 use runvil_types::error::ErrorCode;
 use runvil_types::event::Event;
 
-use super::context::Recorder;
 use super::fixtures::{echo_tool, failing_tool, untrusted_echo_tool};
-use super::models_loop::{LOOP_TO_TEXT, loop_events, loop_scenario};
+use super::models_loop::{LOOP_TO_TEXT, loop_scenario};
 use super::*;
 use crate::test_support::scenario::assert_model_failure;
 
@@ -222,10 +221,8 @@ fn a_failing_tool_becomes_an_untrusted_error_result_and_the_loop_continues() {
         record,
         "the wire sends the same result record the author's list holds"
     );
-    let recorder = Recorder::default();
-    trace.replay(&recorder);
     assert_eq!(
-        loop_events(&recorder),
+        trace.loop_details(),
         vec![
             detail::MODEL_TURN_COMPLETED.to_string(),
             detail::TOOL_CALL_FAILED.to_string(),
@@ -280,13 +277,11 @@ fn a_failing_model_turn_is_reported_before_the_error_propagates() {
         ErrorCode::ServerError,
         "the model backend reported a fault of its own (status 500)",
     );
-    let recorder = Recorder::default();
-    trace.replay(&recorder);
     assert_eq!(
-        loop_events(&recorder),
+        trace.loop_details(),
         vec![detail::MODEL_TURN_FAILED.to_string()]
     );
-    let observed = format!("{:?}", recorder.events());
+    let observed = format!("{:?}", trace.records());
     for payload in ["private backend response", "private model input"] {
         assert!(
             !observed.contains(payload),

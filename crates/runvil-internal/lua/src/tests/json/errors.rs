@@ -8,7 +8,7 @@ fn values_that_are_not_json_data_raise_naming_their_path_and_type() {
     let vm = json_vm();
     bind_foreign_values(&vm);
     vm.exec("messages:user('u')");
-    for (call, message) in [
+    vm.assert_raises(&[
         (
             "json.encode({ a = { function() end } })",
             "json.encode: value.a[1] must be JSON data, got function",
@@ -49,15 +49,13 @@ fn values_that_are_not_json_data_raise_naming_their_path_and_type() {
             "json.encode(-math.huge)",
             "json.encode: value is not a finite number",
         ),
-    ] {
-        assert_eq!(caught(&vm, call), lua_error(message), "{call}");
-    }
+    ]);
 }
 
 #[test]
 fn tables_that_break_the_key_rules_raise_naming_the_rule() {
     let vm = json_vm();
-    for (call, message) in [
+    vm.assert_raises(&[
         (
             "json.encode((function() local l = json.array({ 1 }); l.x = 2; return l end)())",
             "json.encode: value is marked as a list but has a string key",
@@ -82,15 +80,13 @@ fn tables_that_break_the_key_rules_raise_naming_the_rule() {
             "json.encode({ 1, a = 2 })",
             "json.encode: value mixes list items and named keys",
         ),
-    ] {
-        assert_eq!(caught(&vm, call), lua_error(message), "{call}");
-    }
+    ]);
 }
 
 #[test]
 fn the_key_rules_report_in_order_and_before_any_value() {
     let vm = json_vm();
-    for (call, message) in [
+    vm.assert_raises(&[
         (
             "json.encode({ 1, a = 2, [true] = 3 })",
             "json.encode: value has a boolean key; object keys must be strings",
@@ -115,18 +111,16 @@ fn the_key_rules_report_in_order_and_before_any_value() {
             "json.encode({ [1] = function() end, a = 1 })",
             "json.encode: value mixes list items and named keys",
         ),
-    ] {
-        assert_eq!(caught(&vm, call), lua_error(message), "{call}");
-    }
+    ]);
 }
 
 #[test]
 fn a_table_with_a_table_key_and_a_function_key_reports_the_function_key() {
     let vm = json_vm();
-    assert_eq!(
-        caught(&vm, "json.encode({ [{}] = 1, [function() end] = 2 })"),
-        lua_error("json.encode: value has a function key; object keys must be strings")
-    );
+    vm.assert_raises(&[(
+        "json.encode({ [{}] = 1, [function() end] = 2 })",
+        "json.encode: value has a function key; object keys must be strings",
+    )]);
 }
 
 /// The Lua source of `build(pairs_list, order, marked)`, which builds a
@@ -175,7 +169,7 @@ fn non_utf8_and_infinite_keys_report_the_same_error_however_the_table_was_built(
     ] {
         for order in ["{ 1, 2, 3 }", "{ 3, 2, 1 }", "{ 2, 3, 1 }"] {
             let call = format!("json.encode(build({pairs_list}, {order}, {marked}))");
-            assert_eq!(caught(&vm, &call), lua_error(message), "{call}");
+            vm.assert_raises(&[(&call, message)]);
         }
     }
 }
@@ -183,84 +177,67 @@ fn non_utf8_and_infinite_keys_report_the_same_error_however_the_table_was_built(
 #[test]
 fn one_invalid_table_built_in_two_key_orders_in_two_fresh_vms_raises_one_message() {
     let pairs_list = "{ { {}, 1 }, { function() end, 2 }, { 'x', 3 }, { 2.5, 4 } }";
-    let mut messages = Vec::new();
     for order in ["{ 1, 2, 3, 4 }", "{ 4, 3, 2, 1 }"] {
-        for marked in [false, true] {
+        for (marked, message) in [
+            (
+                false,
+                "json.encode: value has a number key; object keys must be strings",
+            ),
+            (
+                true,
+                "json.encode: value is marked as a list but has a number key",
+            ),
+        ] {
             let vm = json_vm();
             vm.exec(BUILD_IN_ORDER);
-            messages.push(caught(
-                &vm,
+            vm.assert_raises(&[(
                 &format!("json.encode(build({pairs_list}, {order}, {marked}))"),
-            ));
+                message,
+            )]);
         }
     }
-    assert_eq!(
-        messages,
-        [
-            lua_error("json.encode: value has a number key; object keys must be strings"),
-            lua_error("json.encode: value is marked as a list but has a number key"),
-            lua_error("json.encode: value has a number key; object keys must be strings"),
-            lua_error("json.encode: value is marked as a list but has a number key"),
-        ]
-    );
 }
 
 #[test]
 fn a_path_quotes_the_start_of_a_long_key_and_its_length() {
     let vm = json_vm();
-    // A key of 64 bytes is quoted whole.
-    assert_eq!(
-        caught(
-            &vm,
-            "json.encode({ [string.rep('k', 64)] = function() end })"
+    let k64 = "k".repeat(64);
+    vm.assert_raises(&[
+        // A key of 64 bytes is quoted whole.
+        (
+            "json.encode({ [string.rep('k', 64)] = function() end })",
+            &format!("json.encode: value.{k64} must be JSON data, got function"),
         ),
-        lua_error(&format!(
-            "json.encode: value.{} must be JSON data, got function",
-            "k".repeat(64)
-        ))
-    );
-    // One byte more is the shortest key that is cut.
-    assert_eq!(
-        caught(
-            &vm,
-            "json.encode({ [string.rep('k', 65)] = function() end })"
+        // One byte more is the shortest key that is cut.
+        (
+            "json.encode({ [string.rep('k', 65)] = function() end })",
+            &format!("json.encode: value.{k64}... (65 bytes) must be JSON data, got function"),
         ),
-        lua_error(&format!(
-            "json.encode: value.{}... (65 bytes) must be JSON data, got function",
-            "k".repeat(64)
-        ))
-    );
+    ]);
     // A character of two bytes and one of four, each with its last byte
     // past the 64 that a path quotes.
     for (start, character) in [(63, "\u{e9}"), (61, "\u{1f600}")] {
         let bytes = start + character.len() + 100;
-        assert_eq!(
-            caught(
-                &vm,
-                &format!(
-                    "json.encode({{ [string.rep('k', {start}) .. '{character}' .. \
-                     string.rep('k', 100)] = function() end }})"
-                )
+        vm.assert_raises(&[(
+            &format!(
+                "json.encode({{ [string.rep('k', {start}) .. '{character}' .. \
+                 string.rep('k', 100)] = function() end }})"
             ),
-            lua_error(&format!(
+            &format!(
                 "json.encode: value.{}... ({bytes} bytes) must be JSON data, got function",
                 "k".repeat(start)
-            )),
-            "{character:?} after {start} bytes"
-        );
+            ),
+        )]);
     }
 }
 
 #[test]
 fn a_table_that_contains_itself_raises_but_a_shared_table_encodes() {
     let vm = json_vm();
-    assert_eq!(
-        caught(
-            &vm,
-            "(function() local t = {}; t.self = t; return json.encode(t) end)()"
-        ),
-        lua_error("json.encode: value.self contains itself")
-    );
+    vm.assert_raises(&[(
+        "(function() local t = {}; t.self = t; return json.encode(t) end)()",
+        "json.encode: value.self contains itself",
+    )]);
     assert_eq!(
         encoded(
             &vm,
@@ -279,19 +256,16 @@ fn a_loop_of_127_tables_repeating_at_level_128_reports_the_cycle() {
          for _ = 2, 127 do local next_table = {}; last[1] = next_table; last = next_table end\n\
          last[1] = loop",
     );
-    assert_eq!(
-        caught(&vm, "json.encode(loop)"),
-        lua_error(&format!(
-            "json.encode: {} contains itself",
-            nested_path(127)
-        ))
-    );
+    vm.assert_raises(&[(
+        "json.encode(loop)",
+        &format!("json.encode: {} contains itself", nested_path(127)),
+    )]);
 }
 
 #[test]
 fn the_options_argument_is_checked_before_the_value() {
     let vm = json_vm();
-    for (call, message) in [
+    vm.assert_raises(&[
         (
             "json.encode(1, 5)",
             "json.encode: options must be a table, got integer",
@@ -320,9 +294,7 @@ fn the_options_argument_is_checked_before_the_value() {
             "json.encode(1, { debug = 'yes' })",
             "json.encode: option debug must be a boolean, got string",
         ),
-    ] {
-        assert_eq!(caught(&vm, call), lua_error(message), "{call}");
-    }
+    ]);
     assert_eq!(encoded(&vm, "json.encode(1, { debug = false })"), "1");
     assert_eq!(encoded(&vm, "json.encode(1, nil)"), "1");
 }
@@ -330,12 +302,8 @@ fn the_options_argument_is_checked_before_the_value() {
 #[test]
 fn an_encode_error_under_pcall_has_kind_lua() {
     let vm = json_vm();
-    let (kind, message): (String, String) = vm.eval(
-        "local ok, err = pcall(json.encode, function() end)\n\
-         return err.kind, tostring(err)",
-    );
-    assert_eq!(
-        (kind, message),
-        lua_error("json.encode: value must be JSON data, got function")
-    );
+    vm.assert_raises(&[(
+        "json.encode(function() end)",
+        "json.encode: value must be JSON data, got function",
+    )]);
 }

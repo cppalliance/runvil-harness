@@ -6,7 +6,7 @@
 
 use std::fmt;
 
-use crate::test_support::{access, handle, test_origin};
+use crate::test_support::{access, assert_all_ops_refused, handle, test_origin};
 use crate::{MemoryBackend, VfsError, VfsRef};
 
 /// An empty memory handle that checks claims, as a store's handle does.
@@ -191,13 +191,9 @@ fn on_a_handle_that_checks_no_claims_an_end_still_refuses_and_nothing_else_does(
     // An ended identity refuses every operation and spawn, of each kind
     // of claim, while its scope stays open.
     scope.end_access(None, call.id());
-    refused(call.read("/call.txt"), "/call.txt");
-    refused(call.write("/late.txt", b"late"), "/late.txt");
-    refused(call.list("/"), "/");
-    refused(call.glob("/**"), "/**");
-    refused(call.remove("/call.txt", true), "/call.txt");
-    refused(call.rename("/call.txt", "/moved.txt"), "/call.txt");
-    refused(call.copy("/call.txt", "/copied.txt"), "/call.txt");
+    assert_all_ops_refused(&call, "/call.txt", "/", "/**", |err, expected| {
+        refused::<()>(Err(err), expected);
+    });
     refused(scope.spawn(&call, test_origin()), "/");
     assert_eq!(owner.glob("/**")?, ["/call.txt"]);
     // An ended scope refuses every access still held.

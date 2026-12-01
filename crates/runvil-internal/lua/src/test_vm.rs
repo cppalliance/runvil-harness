@@ -1,3 +1,4 @@
+#![cfg(test)]
 //! The lua test hub: the test VM builder, a section VM set up the way
 //! section setup builds one, through construction, the run's limits,
 //! Engine injection, and the persistent Engine globals, with the control
@@ -15,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use mlua::FromLuaMulti;
 use runvil_model_client::model::{ModelBinding, ModelSet};
 use runvil_types::emitter::Emitter;
-use runvil_types::error::place;
+use runvil_types::error::{ErrorCode, place};
 use runvil_types::seed::RunSeed;
 use runvil_types::tools::{ToolCatalog, ToolId, ToolInfo};
 use runvil_types::untrusted::GuardNonce;
@@ -300,24 +301,19 @@ pub(crate) fn offers(vm: &SectionVm) -> Vec<String> {
         .collect()
 }
 
-/// What `source` raises on `vm`, as text, failing the test when it runs
-/// clean.
-#[track_caller]
-pub(crate) fn raised(vm: &SectionVm, source: &str) -> String {
-    vm.lua()
-        .load(format!(
-            "local ok, err = pcall(function() {source} end)\n\
-             assert(not ok, 'the chunk must raise')\n\
-             return tostring(err)"
-        ))
-        .eval()
-        .unwrap_or_else(|error| panic!("{source}: {error}"))
-}
-
 /// A test VM whose `tools` table is installed over `set`.
 #[track_caller]
 pub(crate) fn lua_over(set: ToolSet) -> BuiltVm {
     TestVm::new().tools(set).build()
+}
+
+/// Runs `check` against `count` fresh section VMs, each with its own Lua
+/// hash seed, [`offer_set`] installed, and the coroutine shims active.
+#[track_caller]
+pub(crate) fn for_each_vm_seed(count: usize, mut check: impl FnMut(BuiltVm)) {
+    for _ in 0..count {
+        check(TestVm::new().tools(offer_set()).shims().build());
+    }
 }
 
 /// The wire names of the tools `vm`'s static offers name, in order: a
@@ -350,6 +346,10 @@ pub(crate) fn dynamic(vm: &SectionVm) -> Vec<String> {
 
 type Selection = Arc<Mutex<Option<ModelBinding>>>;
 
+/// One `require` resolver entry: the path as written, and the library it
+/// resolves to.
+pub(crate) type LibraryEntry = (&'static str, crate::Library);
+
 /// A section VM's setup as data. Unset, the VM shares an empty tool and
 /// model set, reports nowhere under [`TEST_SECTION`], is driven over a
 /// fresh store, and gets an empty `args`, `sys`, and `var`.
@@ -366,6 +366,8 @@ pub(crate) struct TestVm<'a> {
     /// The reader behind the `prompt` reads, set when the VM takes the
     /// control globals and the coroutine shims.
     shims: Option<TestRead>,
+    /// The libraries `require` resolves and loads when installed.
+    libraries: Option<Vec<LibraryEntry>>,
 }
 
 /// The reader behind a test VM's `prompt` reads: the path as written, and
@@ -386,6 +388,7 @@ impl<'a> TestVm<'a> {
             var: None,
             limits: None,
             shims: None,
+            libraries: None,
         }
     }
 
@@ -475,6 +478,25 @@ impl<'a> TestVm<'a> {
         self
     }
 
+    /// Installs `require` over `entries`, rendering library prose verbatim.
+    /// Enables [`shims`](Self::shims) when neither it nor
+    /// [`reading`](Self::reading) was set.
+    #[track_caller]
+    pub(crate) fn with_libraries(mut self, entries: Vec<LibraryEntry>) -> Self {
+        if self.shims.is_none() {
+            self = self.shims();
+        }
+        self.libraries = Some(entries);
+        self
+    }
+
+    /// [`with_libraries`](Self::with_libraries) over an empty library set,
+    /// where every path is missing.
+    #[track_caller]
+    pub(crate) fn with_empty_require(self) -> Self {
+        self.with_libraries(Vec::new())
+    }
+
     /// Builds the VM through Engine injection and stops there, so nothing
     /// installs after it, the persistent Engine globals included, failing
     /// the test at the first setup step that fails. [`shims`](Self::shims)
@@ -494,6 +516,7 @@ impl<'a> TestVm<'a> {
         let (mut vm, selection, access) = self.run_injection();
         vm.install_engine_globals(&self.emitter, self.section)
             .expect("the Engine globals install");
+        let shims = self.shims.is_some();
         if let Some(read) = self.shims.take() {
             vm.install_control_globals(move |path, from| {
                 Ok::<SectionRead, std::convert::Infallible>(read(path, from))
@@ -502,12 +525,44 @@ impl<'a> TestVm<'a> {
             vm.install_coro_shims(1)
                 .expect("the coroutine shims install");
         }
+        if let Some(entries) = self.libraries.take() {
+            let entries = Arc::new(entries);
+            let resolved = Arc::clone(&entries);
+            vm.install_require(
+                move |path| {
+                    resolved
+                        .iter()
+                        .find(|(written, _)| *written == path)
+                        .map(|(_, library)| (library.key.clone(), library.path.clone()))
+                        .ok_or_else(|| {
+                            make_lua_runtime_error(format!("section `{path}` not found"))
+                        })
+                },
+                move |key| {
+                    entries
+                        .iter()
+                        .find(|(_, library)| &library.key == key)
+                        .map(|(_, library)| library.clone())
+                        .ok_or_else(|| {
+                            make_lua_runtime_error(format!(
+                                "library `{}` not found",
+                                key.identity()
+                            ))
+                        })
+                },
+                |template, _, _| Ok(template.to_owned()),
+                &self.emitter,
+                self.section,
+            )
+            .expect("require must install");
+        }
         BuiltVm {
             vm,
             selection,
             access,
             emitter: self.emitter,
             section: self.section.to_owned(),
+            shims,
         }
     }
 
@@ -552,6 +607,7 @@ pub(crate) struct BuiltVm {
     pub(crate) access: ScopedAccess,
     emitter: Emitter,
     section: String,
+    shims: bool,
 }
 
 impl BuiltVm {
@@ -600,6 +656,107 @@ impl BuiltVm {
             .set_name("probe")
             .exec()
             .expect_err("the test chunk must raise")
+    }
+
+    /// Runs `source` on the VM and returns the text of the `lua` failure it
+    /// raises, failing the test when it returns cleanly.
+    #[track_caller]
+    pub(crate) fn refusal(&self, source: &str) -> String {
+        let lua = self.vm.lua();
+        let chunk = lua
+            .load(format!("return {source}"))
+            .set_name("probe")
+            .into_function()
+            .or_else(|_| lua.load(source).set_name("probe").into_function())
+            .unwrap_or_else(|error| panic!("{source}: {error}"));
+        if self.shims {
+            let (raised, is_table, kind, message): (bool, bool, String, String) = lua
+                .load(
+                    "local chunk = ...\n\
+                     local ok, err = pcall(chunk)\n\
+                     if ok then return false, false, '', '' end\n\
+                     return true, type(err) == 'table', \
+                       type(err) == 'table' and tostring(err.kind) or 'lua', tostring(err)",
+                )
+                .call(chunk)
+                .unwrap_or_else(|error| panic!("{source}: {error}"));
+            assert!(raised, "required {source} to raise, actual a return");
+            assert_eq!(kind, "lua", "{source}: expected kind `lua`, got {message}");
+            if is_table {
+                let suffix = format!(". {}", ErrorCode::LuaRuntime.prose());
+                return message
+                    .strip_suffix(&suffix)
+                    .unwrap_or_else(|| {
+                        panic!("{source}: expected `{suffix}` suffix on {message:?}")
+                    })
+                    .to_owned();
+            }
+            return message
+                .strip_prefix("[string \"probe\"]:1: ")
+                .unwrap_or(&message)
+                .to_owned();
+        }
+        let error = chunk
+            .call::<mlua::MultiValue>(())
+            .expect_err("the test chunk must raise");
+        let text = crate::error::root_text(&error);
+        let head = text.split("\nstack traceback:").next().unwrap_or(&text);
+        head.strip_prefix("[string \"probe\"]:1: ")
+            .unwrap_or(head)
+            .to_owned()
+    }
+
+    /// Asserts that each Lua expression or chunk gives the value its JSON
+    /// text names, where `nil` stands for a nil result.
+    #[track_caller]
+    pub(crate) fn assert_values(&self, cases: &[(&str, &str)]) {
+        let lua = self.vm.lua();
+        for (expression, want) in cases {
+            let chunk = lua
+                .load(format!("return {expression}"))
+                .set_name("probe")
+                .into_function()
+                .or_else(|_| lua.load(*expression).set_name("probe").into_function())
+                .unwrap_or_else(|error| panic!("{expression}: {error}"));
+            let got: String = lua
+                .load(
+                    "local chunk = ...\n\
+                     local value = chunk()\n\
+                     if value == nil then return 'nil' end\n\
+                     return json.encode(value)",
+                )
+                .call(chunk)
+                .unwrap_or_else(|error| panic!("{expression}: {error}"));
+            assert_eq!(got, *want, "{expression}");
+        }
+    }
+
+    /// Asserts that each Lua chunk raises a `lua` error whose text is the
+    /// message beside it.
+    #[track_caller]
+    pub(crate) fn assert_raises(&self, cases: &[(&str, &str)]) {
+        for (source, message) in cases {
+            assert_eq!(self.refusal(source), *message, "{source}");
+        }
+    }
+
+    /// Drives each source as a block coroutine and asserts that it fails
+    /// with the [`ErrorCode`] and message beside it.
+    #[track_caller]
+    pub(crate) fn assert_block_raises(&self, cases: &[(&str, ErrorCode, &str)]) {
+        for (source, code, message) in cases {
+            let error = self
+                .drive(&block(source))
+                .expect_err("the test block must fail");
+            assert_eq!(error.code, *code, "{source}: {error:?}");
+            let head = error
+                .message
+                .split("\nstack traceback:")
+                .next()
+                .unwrap_or(&error.message);
+            let head = head.strip_prefix("test program:1: ").unwrap_or(head);
+            assert_eq!(head, *message, "{source}");
+        }
     }
 
     /// Tears the VM down through its emitter, under its section.

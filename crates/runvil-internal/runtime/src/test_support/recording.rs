@@ -16,9 +16,10 @@
 //! The `section` coordinate is author-controlled, and
 //! every `on_*` payload is model-, tool-, or user-authored; a recorder
 //! that persists them owns treating them as untrusted.
+#![cfg(test)]
 
 use runvil_types::event::ReplyOrigin;
-use runvil_types::metrics::{CallMetrics, ToolCallEvent};
+use runvil_types::metrics::ToolCallEvent;
 use runvil_types::tools::OutputTrust;
 use serde_json::Value;
 
@@ -27,9 +28,7 @@ mod observation;
 
 pub(crate) use forward::forward;
 pub(crate) use forward::forward_one;
-pub(crate) use observation::Observation;
-#[cfg(test)]
-pub(crate) use observation::detail;
+pub(crate) use observation::{Observation, detail};
 
 /// The recording seam a suite implements, one method per run report.
 ///
@@ -70,8 +69,6 @@ pub(crate) struct ReplyReport<'a> {
     pub(crate) finish_reason: Option<&'a str>,
     /// The model that produced the reply.
     pub(crate) model: &'a str,
-    /// The call's measurements, when any were reported.
-    pub(crate) metrics: Option<&'a CallMetrics>,
     /// The kind of round that produced the reply.
     pub(crate) origin: ReplyOrigin,
 }
@@ -124,7 +121,6 @@ pub(crate) struct ThinkingReport<'a> {
 
 /// An emitter over a sink nobody drains: the silent stand-in a suite
 /// passes a VM seam when it has nothing to assert about the boundaries.
-#[cfg(test)]
 #[must_use]
 pub(crate) fn null_emitter() -> runvil_types::emitter::Emitter {
     runvil_types::emitter::Emitter::root(runvil_types::emitter::EventSink::default(), false)

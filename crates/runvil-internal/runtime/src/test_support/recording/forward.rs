@@ -251,7 +251,6 @@ fn forward_content(event: Event, observer: &dyn Observer) {
             text,
             finish_reason,
             model,
-            metrics,
             origin,
             ..
         } => observer.on_assistant_reply(ReplyReport {
@@ -260,7 +259,6 @@ fn forward_content(event: Event, observer: &dyn Observer) {
             text: &text,
             finish_reason: finish_reason.as_deref(),
             model: &model,
-            metrics: metrics.as_ref(),
             origin,
         }),
         Event::AssistantToolCalls {

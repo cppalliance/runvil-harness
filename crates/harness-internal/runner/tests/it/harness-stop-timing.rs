@@ -14,7 +14,7 @@ use serde_json::json;
 
 use super::{
     FIRST_RUN, HookedRecorder, answers_to, bare_host, hooked_recorder, inbox_waits, is_store_write,
-    launch, main_waits, run_beside, setup, until,
+    launch, main_waits, run_beside, settle, setup, until,
 };
 use crate::scripted::{Held, HeldTimer, ScriptedBroker, held_broker};
 
@@ -190,9 +190,7 @@ async fn a_stop_while_the_main_chain_waits_on_its_inbox_spares_the_round_after_i
         })
         .await;
         control.stop_round();
-        for _ in 0..16 {
-            tokio::task::yield_now().await;
-        }
+        settle().await;
         assert!(control.send("kept".to_owned()));
     })
     .await

@@ -13,10 +13,9 @@ use std::num::NonZeroUsize;
 use runvil_types::event::Event;
 use runvil_types::ids::AbandonReason;
 
-use super::context::Recorder;
 use super::*;
-use crate::execute::EffectRecord;
 use crate::test_support::rig::RigTrace;
+pub(super) use crate::test_support::scenario::sections_prompt as sections;
 use crate::test_support::scenario::{infer_prompt, test_binding};
 
 /// The model set a run with a one-model role map holds: one `default`
@@ -53,21 +52,6 @@ pub(super) fn chain_scenario(md: &str) -> Scenario {
     Scenario::new(md).models(three_models())
 }
 
-/// A prompt with the given sections, each `(heading, lua)`, where the
-/// heading is written as given, such as `## A`. An empty heading writes
-/// its Lua with no heading line, so a first entry with one is the
-/// preamble.
-pub(super) fn sections(sections: &[(&str, &str)]) -> String {
-    let mut md = String::from("---\nname: t\ndescription: d\nrunvil: 0\n---\n\n");
-    for (heading, lua) in sections {
-        md.push_str(heading);
-        md.push_str("\n\n```lua\n");
-        md.push_str(lua);
-        md.push_str("\n```\n\n");
-    }
-    md
-}
-
 /// The run's concurrency ceiling narrowed to `n` admitted tasks.
 #[track_caller]
 pub(super) fn ceiling(n: usize) -> RunLimits {
@@ -92,11 +76,7 @@ pub(super) fn is_timer(effect: &Effect) -> bool {
 
 /// The prompt in each gateway request, in arrival order.
 pub(super) fn request_prompts(gateway: &ScriptedChat) -> Vec<String> {
-    gateway
-        .requests()
-        .iter()
-        .map(|body| body.messages[0].content().to_owned())
-        .collect()
+    gateway.user_prompts()
 }
 
 /// The prompt of each model round the run issued, in issue order, held
@@ -142,13 +122,6 @@ fn task_abandoned_by_run_end(event: &Event) -> bool {
             ..
         }
     )
-}
-
-/// The run's events replayed onto a fresh recorder.
-fn recorded(trace: &Trace) -> Recorder {
-    let recorder = Recorder::default();
-    trace.replay(&recorder);
-    recorder
 }
 
 /// Counts the run's events `is` picks out.

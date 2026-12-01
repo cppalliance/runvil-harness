@@ -82,7 +82,7 @@ return #v.list, v.list[2], v.obj.b, v.added"#,
 #[test]
 fn json_array_refuses_a_non_table_and_a_table_with_another_metatable() {
     let vm = json_vm();
-    for (call, message) in [
+    vm.assert_raises(&[
         (
             "json.array(5)",
             "json.array expects a table or no argument, got integer",
@@ -99,7 +99,5 @@ fn json_array_refuses_a_non_table_and_a_table_with_another_metatable() {
             "json.array(var)",
             "json.array: the table already has a metatable",
         ),
-    ] {
-        assert_eq!(caught(&vm, call), lua_error(message), "{call}");
-    }
+    ]);
 }

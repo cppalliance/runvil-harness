@@ -10,8 +10,6 @@ use mlua::Thread;
 use runvil_lua::{Answer, Blocked, LibraryKey, UsageAnchor};
 use runvil_model_client::client::Message;
 use runvil_model_client::model::ModelBinding;
-#[cfg(test)]
-use runvil_prompt::Prompt;
 use runvil_prompt::{Block, BodyText, Section};
 use runvil_types::error::{ErrorCode, place};
 use runvil_types::ids::{AbandonReason, ChainId, TaskId};
@@ -657,6 +655,8 @@ impl Chain {
         kind: ChainKind,
         concurrency: NonZeroUsize,
     ) -> Chain {
+        use runvil_prompt::Prompt;
+
         use crate::execute::RunParams;
         use crate::test_support::scenario::{TEST_SEED, TEST_STARTED_AT};
 

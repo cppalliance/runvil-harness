@@ -7,6 +7,7 @@
 //! the test double: one tool per value, with its id, description, schema,
 //! and call, which a scenario answers the effect through. Nothing here
 //! reaches the Engine.
+#![cfg(test)]
 
 use std::sync::Arc;
 

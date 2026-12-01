@@ -113,21 +113,24 @@ fn tables_127_deep_encode_and_128_deep_raise_the_depth_message() {
          end)()",
     );
     assert_eq!(text, format!("{}1{}", "[".repeat(127), "]".repeat(127)));
-    vm.exec("deep = 1\nfor _ = 1, 128 do deep = { deep } end");
-    assert_eq!(
-        caught(&vm, "json.encode(deep)"),
-        lua_error(&format!(
-            "json.encode: {} is nested more than 127 levels deep",
-            nested_path(127)
-        ))
+    vm.exec(
+        "deep = 1\nfor _ = 1, 128 do deep = { deep } end\n\
+             keyed = 1\nfor _ = 1, 128 do keyed = { k = keyed } end",
     );
-    vm.exec("keyed = 1\nfor _ = 1, 128 do keyed = { k = keyed } end");
-    assert_eq!(
-        caught(&vm, "json.encode(keyed)"),
-        lua_error(&format!(
-            "json.encode: value{} is nested more than 127 levels deep",
-            ".k".repeat(127)
-        )),
-        "an object counts toward the depth as a list does"
-    );
+    vm.assert_raises(&[
+        (
+            "json.encode(deep)",
+            &format!(
+                "json.encode: {} is nested more than 127 levels deep",
+                nested_path(127)
+            ),
+        ),
+        (
+            "json.encode(keyed)",
+            &format!(
+                "json.encode: value{} is nested more than 127 levels deep",
+                ".k".repeat(127)
+            ),
+        ),
+    ]);
 }

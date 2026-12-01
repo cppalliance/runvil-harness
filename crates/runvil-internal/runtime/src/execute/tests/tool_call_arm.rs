@@ -3,65 +3,16 @@
 //! `ToolResult` under the model's call id; the script form (`model:
 //! None`), which keeps the raise-at-call-site behavior; a malformed
 //! model-issued yield, which fails the block on its call line; adhoc tools,
-//! whose handlers run inside the calling block coroutine - store calls,
-//! nested adhoc calls, and bound calls included - with no leaf work of
-//! their own.
-//! The fixtures reach the
-//! model-issued form through the test-only `tools.call_as_model` install
-//! (`Scenario::raw_shims`); in production only the loop shim yields
-//! a `call_id`. A model-issued call resolves in the section's frozen
-//! sets, so those cases run one loop round first.
-//! The adhoc tool cases sit in `adhoc_handlers`.
+//! whose handlers run inside the calling block coroutine.
 
+use runvil_lua::ToolBinding;
 use runvil_prompt::test_support::one_section;
+use runvil_types::event::Event;
 
 use super::fixtures::{echo_tool, failing_tool};
 use super::models_loop::loop_scenario;
 use super::*;
-use crate::test_support::recording::ToolResultReport;
 use crate::test_support::scenario::Trace;
-use runvil_lua::ToolBinding;
-
-/// Records every observation and every `on_tool_result` report as one
-/// rendered line, so a test reads the arm's whole reporting sequence.
-#[derive(Default)]
-pub(super) struct ToolRecorder(Mutex<Vec<String>>);
-
-impl ToolRecorder {
-    fn push(&self, line: String) {
-        self.0
-            .lock()
-            .expect("the tool recorder mutex is not poisoned")
-            .push(line);
-    }
-
-    pub(super) fn lines(&self) -> Vec<String> {
-        self.0
-            .lock()
-            .expect("the tool recorder mutex is not poisoned")
-            .clone()
-    }
-}
-
-impl Observer for ToolRecorder {
-    fn observe(&self, section: &str, event: Observation) {
-        self.push(format!("{section}: {event}"));
-    }
-
-    fn on_tool_result(&self, report: ToolResultReport<'_>) {
-        let ToolResultReport {
-            section,
-            tool_call_id,
-            alias,
-            content,
-            trust,
-            ..
-        } = report;
-        self.push(format!(
-            "{section}: tool_result id={tool_call_id} alias={alias} trust={trust:?} content={content}"
-        ));
-    }
-}
 
 /// A tool-call arm test's run of `source`: the loop models bound from its
 /// start, nothing offered unless the test offers it, and the raw protocol
@@ -70,11 +21,27 @@ fn arm_scenario(source: impl Into<String>) -> Scenario {
     loop_scenario(source).raw_shims()
 }
 
-/// The `ToolRecorder` replay of `trace`'s events.
-fn tool_lines(trace: &Trace) -> ToolRecorder {
-    let recorder = ToolRecorder::default();
-    trace.replay(&recorder);
-    recorder
+/// Every [`Event::ToolResult`] in `trace` rendered as
+/// `<section>: tool_result id=<id> alias=<alias> trust=<Trusted|Untrusted> content=<content>`.
+pub(super) fn tool_result_lines(trace: &Trace) -> Vec<String> {
+    trace
+        .tool_results()
+        .into_iter()
+        .filter_map(|event| match event {
+            Event::ToolResult {
+                section,
+                tool_call_id,
+                alias,
+                content,
+                trusted,
+                ..
+            } => Some(format!(
+                "{section}: tool_result id={tool_call_id} alias={alias} trust={} content={content}",
+                if *trusted { "Trusted" } else { "Untrusted" }
+            )),
+            _ => None,
+        })
+        .collect()
 }
 
 #[test]
@@ -101,13 +68,14 @@ fn a_failing_bound_tool_with_a_call_id_resumes_with_untrusted_failure_text() {
         out.contains("the tool's own backend failed"),
         "the wrapped text includes the tool's message, got: {out}"
     );
-    let lines = tool_lines(&trace).lines();
     assert!(
-        lines
-            .iter()
-            .any(|line| line == &format!("Only: {}", detail::TOOL_CALL_FAILED)),
-        "the tool's failure is observed: {lines:?}"
+        trace
+            .loop_details()
+            .contains(&detail::TOOL_CALL_FAILED.to_string()),
+        "the tool's failure is observed: {:?}",
+        trace.loop_details()
     );
+    let lines = tool_result_lines(&trace);
     assert!(
         lines
             .iter()
@@ -134,19 +102,15 @@ fn the_same_failing_tool_without_a_call_id_raises_kind_tool() {
         out.contains("the tool's own backend failed"),
         "the raised message is the tool's own, got: {out}"
     );
-    let lines = tool_lines(&trace).lines();
     assert!(
-        !lines.iter().any(|line| line.contains("tool_result")),
-        "a failed script call reports no ToolResult: {lines:?}"
+        trace.tool_results().is_empty(),
+        "a failed script call reports no ToolResult: {:?}",
+        trace.tool_results()
     );
 }
 
 #[test]
 fn a_bound_alias_with_no_implementation_in_the_test_driver_table_resumes_as_a_tool_error() {
-    // The binding names an identity the Engine advertises and journals,
-    // but the scenario holds no tool under it: it answers the effect with
-    // the error instead of a call, and a script call raises it at the
-    // call site.
     let source = one_section(
         "tools.offer('tools/echo')
          local ok, err = pcall(tools.call, 'tools/echo', { value = 'hi' })
@@ -164,18 +128,15 @@ fn a_bound_alias_with_no_implementation_in_the_test_driver_table_resumes_as_a_to
         out.contains("no implementation in the test driver's tool table"),
         "the raised message names the test driver's tool table, got: {out}"
     );
-    let lines = tool_lines(&trace).lines();
     assert!(
-        !lines.iter().any(|line| line.contains("tool_result")),
-        "nothing was called, so no ToolResult is reported: {lines:?}"
+        trace.tool_results().is_empty(),
+        "nothing was called, so no ToolResult is reported: {:?}",
+        trace.tool_results()
     );
 }
 
 #[test]
 fn a_malformed_yield_fails_the_block_on_the_line_that_yielded() {
-    // A `call_id` with no `turn` is a shim-internal field of the wrong
-    // shape, which only a broken shim yields: the block fails before any
-    // dispatch, on the call line its yield recorded.
     let source = one_section(
         "local ready = true
          return tools.call_as_model('call_1', 'tools/echo', {}, nil)",
@@ -185,15 +146,6 @@ fn a_malformed_yield_fails_the_block_on_the_line_that_yielded() {
     assert_eq!(error.code, ErrorCode::LuaRuntime, "{error:?}");
     assert!(error.message.contains("yield directly"), "{error:?}");
     assert_eq!(error.at, at_line(11), "{error:?}");
-}
-
-/// The `tool_result` lines `recorder` saw, in order.
-pub(super) fn tool_result_lines(recorder: &ToolRecorder) -> Vec<String> {
-    recorder
-        .lines()
-        .into_iter()
-        .filter(|line| line.contains("tool_result"))
-        .collect()
 }
 
 #[path = "tool_call_arm-adhoc-handlers.rs"]

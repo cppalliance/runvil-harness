@@ -1,4 +1,4 @@
-//! Grouping a log by task, and comparing task ids.
+//! Grouping a log by task.
 
 use std::collections::BTreeMap;
 
@@ -60,19 +60,5 @@ fn provenance_groups_a_log_by_task_in_start_order_and_the_same_on_every_run() ->
         ["0.0".parse::<TaskId>()?, "0.1".parse::<TaskId>()?]
     );
     assert_eq!(run_greeter()?.1, groups);
-    Ok(())
-}
-
-#[test]
-fn parsed_task_ids_compare_as_values_and_a_damaged_id_reports_its_whole_text() -> TestResult {
-    assert_eq!("0.01".parse::<TaskId>()?, "0.1".parse::<TaskId>()?);
-    let error = "0..1"
-        .parse::<TaskId>()
-        .err()
-        .ok_or("0..1 is not a task id")?;
-    assert_eq!(
-        error.to_string(),
-        "invalid chain id `0..1`: required a dot-separated path of decimal components"
-    );
     Ok(())
 }

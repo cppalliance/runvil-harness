@@ -6,8 +6,10 @@
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
+use runvil_model_client::client::Message;
 use runvil_model_client::detail::tool_schema_new;
-use runvil_model_client::model::{ModelInvocation, Temperature};
+use runvil_model_client::model::{ModelBinding, ModelInvocation, Temperature};
+use runvil_prompt::test_support::one_section;
 use runvil_types::cancel::CancelHandle;
 use runvil_types::error::ErrorCode;
 use runvil_types::event::{Event, ReplyOrigin};
@@ -17,9 +19,14 @@ use runvil_vfs::{VfsOp, VfsOutcome};
 use serde_json::json;
 
 use super::*;
-use crate::test_support::scenario::{TEST_SEED, only_effect, round_trip, test_binding};
-use runvil_model_client::client::Message;
-use runvil_model_client::model::ModelBinding;
+use crate::test_support::FnTool;
+use crate::test_support::scenario::{
+    Scenario, StepRig, TEST_SEED, ended, inbox_messages, inbox_waits, main_task, only_effect,
+    only_effect_id, reply_turns_in, round_trip, spawned, spawned_by, test_binding,
+};
+use crate::test_support::scenario_serial::{
+    AnswerRecord, ChatAnswerRecord, EffectRecord, FailureRecord, ToolAnswerRecord,
+};
 
 #[path = "run-tests-drops.rs"]
 mod drops;
@@ -42,6 +49,29 @@ mod steer;
 /// the seed or `sys.when`.
 fn run_params() -> RunParams {
     RunParams::new(TEST_SEED, runvil_types::timestamp::Timestamp::UNIX_EPOCH)
+}
+
+/// The `tools/echo` catalog fixture for boundary runs stepped by hand.
+fn echo_catalog_tool() -> FnTool {
+    FnTool::new("tools/echo", json!({ "type": "object" }), |_| {
+        unreachable!("boundary tests answer tool effects directly")
+    })
+    .description("Echoes its value.")
+}
+
+/// A run of one section whose only Lua block is `body`, Pack-free.
+fn run_of(body: &str, params: RunParams) -> Run {
+    Scenario::one(body).params(move |_| params).into_run()
+}
+
+/// A [`StepRig`] over one section whose Lua block is `body`.
+fn rig_of(body: &str) -> StepRig {
+    Scenario::one(body).into_rig()
+}
+
+/// A [`StepRig`] over `sections`.
+fn rig_of_sections(sections: &[(&str, &str)]) -> StepRig {
+    Scenario::sections(sections).into_rig()
 }
 
 fn binding() -> ModelBinding {
@@ -120,7 +150,6 @@ fn a_chat_record_serializes_its_round_and_its_alias_and_no_model() {
     assert_eq!(round_trip(&record), record);
 }
 
-/// The origin of a call the model made in section `Only`.
 fn model_origin() -> ToolCallOrigin {
     ToolCallOrigin::new("Only", ToolCaller::Model)
 }
@@ -200,8 +229,6 @@ fn a_store_effect_records_its_store_and_operation_and_drops_the_access_handle() 
             },
         }
     );
-    // The record is the store's id and the operation: nothing of the
-    // handle survives.
     assert_eq!(
         effect.record(),
         json!({
@@ -225,34 +252,10 @@ fn a_timer_effect_records_its_duration_in_seconds() {
     assert_eq!(round_trip(&record), record);
 }
 
-/// A prompt with one section whose only Lua block is `body`, Pack-free.
-fn prompt_of(body: &str) -> Arc<Prompt> {
-    let source =
-        format!("---\nname: t\ndescription: d\nrunvil: 0\n---\n\n## Only\n\n```lua\n{body}\n```\n");
-    let prompt =
-        Prompt::parse(&|_: &str| Ok(source.clone()), "prompt").expect("the run test prompt parses");
-    Arc::new(prompt)
-}
-
-/// A run of [`prompt_of`]`(body)`.
-fn run_of(body: &str, params: RunParams) -> Run {
-    Run::new(prompt_of(body), "{}", params)
-}
-
-/// Whether `events` include the run's end boundary.
-fn ended(events: &[Event]) -> bool {
-    events
-        .iter()
-        .any(|event| matches!(event, Event::RunSucceeded { .. } | Event::RunFailed { .. }))
-}
-
 const fn assert_send<T: Send>() {}
 
 #[test]
 fn a_run_is_send() {
-    // The boundary with the caller: one caller at a time, and the thread
-    // may change between calls, so the run (its Lua VMs included) must
-    // cross threads.
     assert_send::<Run>();
 }
 
@@ -268,9 +271,6 @@ fn done_is_withheld_while_a_store_effect_is_outstanding_and_delivered_after_drop
         matches!(effect, Effect::Vfs { .. }),
         "the store call is one store effect: {effect:?}"
     );
-    // The run is canceled while the store operation is out. The next step
-    // tears the run down and reports its end, but the effect still owes
-    // its answer, so `Done` waits.
     cancel.cancel();
     let step = run.step();
     let Step::Pending {
@@ -321,8 +321,6 @@ fn an_orphaned_effects_real_answer_is_discarded_and_still_counts_as_the_answer()
     let (id, _) = only_effect(run.step());
     cancel.cancel();
     assert!(matches!(run.step(), Step::Pending { .. }));
-    // The caller performed the operation before it learned of the cancel:
-    // its answer is the effect's one answer, discarded rather than applied.
     run.resume(id, EffectAnswer::Vfs(Ok(VfsOutcome::Unit)));
     assert!(
         matches!(
@@ -338,8 +336,6 @@ fn an_answer_for_an_unissued_effect_is_an_internal_error() {
     let mut run = run_of("return store.exists('x')", run_params());
     let (id, _) = only_effect(run.step());
     run.resume(EffectId(id.0 + 99), EffectAnswer::Timer);
-    // The unknown id ended the run; the real effect is now an orphan whose
-    // answer the caller still owes.
     let Step::Pending { events, .. } = run.step() else {
         panic!("the run waits for the orphan's answer");
     };
@@ -379,24 +375,17 @@ fn a_child_cancel_handles_cancel_is_observed_by_the_instruction_hook() {
     let parent = CancelHandle::new();
     let child = parent.child();
     let mut state = None;
-    let mut run = Run::new_for_test(
-        prompt_of(
-            "local n = 0\nwhile true do\n  n = n + 1\n  if n == 1 then log('looping') end\nend",
-        ),
-        "{}",
-        run_params().with_cancel(child),
-        |fresh| {
-            state = Some(fresh.clone());
-            fresh
-        },
+    let source = one_section(
+        "local n = 0\nwhile true do\n  n = n + 1\n  if n == 1 then log('looping') end\nend",
     );
+    let prompt = Arc::new(
+        Prompt::parse(&|_: &str| Ok(source.clone()), "prompt").expect("the run test prompt parses"),
+    );
+    let mut run = Run::new_for_test(prompt, "{}", run_params().with_cancel(child), |fresh| {
+        state = Some(fresh.clone());
+        fresh
+    });
     let state = state.expect("the run starts over the state it was handed");
-    // The loop never yields, so only the hook can end it. The step polls
-    // the flag once before the chain runs, so the canceller waits for the
-    // loop's first-pass log in the run's buffer before it cancels the
-    // parent: the cancel then reaches the child the run holds, from another
-    // thread, while the loop runs. Reading the buffer drains what it read,
-    // so the step reports only what follows.
     let canceller = std::thread::spawn(move || {
         let mut read = Vec::new();
         while !read
@@ -472,13 +461,4 @@ fn the_step_that_decides_the_run_withdraws_its_outstanding_effect_while_done_is_
     run.resume(id, EffectAnswer::Dropped);
     assert!(matches!(run.step(), Step::Done { .. }));
     assert!(run.decided_for_test(), "a finished run stays decided");
-}
-
-/// The id of the one effect in `effects`.
-#[track_caller]
-fn only_effect_id(effects: &[IssuedEffect]) -> EffectId {
-    let [issued] = effects else {
-        panic!("exactly one effect is issued: {effects:?}");
-    };
-    issued.id
 }

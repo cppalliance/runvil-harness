@@ -104,13 +104,10 @@ fn a_document_at_the_byte_cap_decodes_and_one_byte_more_raises() {
     let vm = json_vm();
     let length: i64 = vm.eval(r#"return #json.decode('"' .. string.rep('a', 8388606) .. '"')"#);
     assert_eq!(length, 8_388_606, "an 8388608-byte document decodes");
-    assert_eq!(
-        caught(
-            &vm,
-            r#"json.decode('"' .. string.rep('a', 8388607) .. '"')"#
-        ),
-        lua_error("json.decode: input exceeds the 8388608-byte limit")
-    );
+    vm.assert_raises(&[(
+        r#"json.decode('"' .. string.rep('a', 8388607) .. '"')"#,
+        "json.decode: input exceeds the 8388608-byte limit",
+    )]);
 }
 
 #[test]
@@ -123,19 +120,16 @@ fn nesting_127_deep_decodes_and_128_deep_raises_the_recursion_message() {
          return depth",
     );
     assert_eq!(depth, 127);
-    assert_eq!(
-        caught(
-            &vm,
-            "json.decode(string.rep('[', 128) .. string.rep(']', 128))"
-        ),
-        lua_error("json.decode: recursion limit exceeded at line 1 column 128")
-    );
+    vm.assert_raises(&[(
+        "json.decode(string.rep('[', 128) .. string.rep(']', 128))",
+        "json.decode: recursion limit exceeded at line 1 column 128",
+    )]);
 }
 
 #[test]
 fn parser_and_argument_failures_raise_kind_lua_naming_the_function() {
     let vm = json_vm();
-    for (call, message) in [
+    vm.assert_raises(&[
         (
             "json.decode('x')",
             "json.decode: expected value at line 1 column 1",
@@ -153,9 +147,7 @@ fn parser_and_argument_failures_raise_kind_lua_naming_the_function() {
             "json.decode expects a string, got number",
         ),
         ("json.decode()", "json.decode expects a string, got nil"),
-    ] {
-        assert_eq!(caught(&vm, call), lua_error(message), "{call}");
-    }
+    ]);
 }
 
 #[test]

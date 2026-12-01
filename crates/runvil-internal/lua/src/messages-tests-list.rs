@@ -4,8 +4,6 @@
 use runvil_model_client::client::{Message, Role};
 use serde_json::json;
 
-use runvil_types::error::{Error, ErrorCode};
-
 use crate::messages::{MessageList, make_late_system_error};
 use crate::project_messages;
 use crate::protocol::{MessageContent, MessageRecord, ToolCallRecord};
@@ -14,17 +12,6 @@ use crate::tests::{assistant, system, tool_result, user};
 
 #[path = "messages-tests-list-commit.rs"]
 mod commit;
-
-/// The message of the `LuaRuntime` refusal a list method raised, not its
-/// flattened traceback.
-#[track_caller]
-pub(super) fn refusal(vm: &BuiltVm, source: &str) -> String {
-    let error = vm.eval_err(source);
-    match error.downcast_ref::<Error>() {
-        Some(refused) if refused.code == ErrorCode::LuaRuntime => refused.message.clone(),
-        other => panic!("expected the list's LuaRuntime refusal, got {other:?} from {error:?}"),
-    }
-}
 
 /// The list's records by role and text, for compact assertions.
 fn texts(list: &MessageList) -> Vec<(Role, String)> {
@@ -123,14 +110,15 @@ fn replace_raises_outside_a_compactor_before_it_reads_its_arguments() {
     let before = list.to_records();
     let outside = "replace works only inside a compactor; rewrite history with \
                    models.compact(compactor, reason)";
-    for call in [
-        "messages:replace(2, 3)",
-        "messages:replace(1, 0, { role = 'user', content = 'u0' })",
-        "messages:replace(0, 9)",
-        "messages:replace(1.5, 'x', 'not a record')",
-    ] {
-        assert_eq!(refusal(&vm, call), outside, "{call}");
-    }
+    vm.assert_raises(&[
+        ("messages:replace(2, 3)", outside),
+        (
+            "messages:replace(1, 0, { role = 'user', content = 'u0' })",
+            outside,
+        ),
+        ("messages:replace(0, 9)", outside),
+        ("messages:replace(1.5, 'x', 'not a record')", outside),
+    ]);
     assert_eq!(
         list.to_records(),
         before,
@@ -139,13 +127,14 @@ fn replace_raises_outside_a_compactor_before_it_reads_its_arguments() {
     list.set_compacting(true);
     vm.exec("messages:replace(2, 3)");
     list.set_compacting(false);
-    assert_eq!(refusal(&vm, "messages:replace(1, 1)"), outside);
+    vm.assert_raises(&[("messages:replace(1, 1)", outside)]);
     assert_eq!(list.to_records(), vec![user("u1"), assistant("a2")]);
 }
 
 #[test]
-fn replace_with_no_records_deletes_the_range() {
-    use Role::{Assistant, User};
+fn replace_deletes_inserts_and_swaps_ranges() {
+    use Role::{Assistant, System, User};
+
     let vm = compacting();
     four(&vm);
     vm.exec("messages:replace(2, 3)");
@@ -153,16 +142,14 @@ fn replace_with_no_records_deletes_the_range() {
         texts(vm.messages()),
         expect(&[(User, "u1"), (Assistant, "a2")])
     );
-}
 
-#[test]
-fn replace_with_first_one_past_last_inserts_before_first() {
-    use Role::{Assistant, System, User};
     let vm = compacting();
     four(&vm);
-    vm.exec("messages:replace(3, 2, { role = 'user', content = 'mid' })");
-    vm.exec("messages:replace(1, 0, { role = 'system', content = 'front' })");
-    vm.exec("messages:replace(#messages + 1, #messages, { role = 'user', content = 'end' })");
+    vm.exec(
+        "messages:replace(3, 2, { role = 'user', content = 'mid' })\n\
+         messages:replace(1, 0, { role = 'system', content = 'front' })\n\
+         messages:replace(#messages + 1, #messages, { role = 'user', content = 'end' })",
+    );
     assert_eq!(
         texts(vm.messages()),
         expect(&[
@@ -175,11 +162,7 @@ fn replace_with_first_one_past_last_inserts_before_first() {
             (User, "end"),
         ])
     );
-}
 
-#[test]
-fn replace_over_the_whole_list_swaps_every_record() {
-    use Role::{System, User};
     let vm = compacting();
     four(&vm);
     vm.exec(
@@ -193,7 +176,7 @@ fn replace_over_the_whole_list_swaps_every_record() {
 }
 
 #[test]
-fn replace_out_of_bounds_is_refused_naming_the_bounds() {
+fn replace_takes_integral_floats_and_refuses_invalid_or_out_of_bounds_ranges() {
     let vm = compacting();
     let list = vm.messages();
     four(&vm);
@@ -207,40 +190,28 @@ fn replace_out_of_bounds_is_refused_naming_the_bounds() {
         // The bounds are checked before any record is read.
         ("messages:replace(2, 5, 'not a record')", "replace(2, 5)"),
     ] {
-        assert_eq!(
-            refusal(&vm, call),
-            format!(
+        vm.assert_raises(&[(
+            call,
+            &format!(
                 "{range} is out of bounds on a list of 4 records: it needs \
                  1 <= first <= last + 1 <= 5"
             ),
-            "{call}"
-        );
+        )]);
     }
-    assert_eq!(
-        list.to_records(),
-        before,
-        "a refused replace leaves the list unchanged"
-    );
-}
-
-#[test]
-fn replace_takes_integral_floats_and_refuses_other_bounds() {
-    let vm = compacting();
-    let list = vm.messages();
-    four(&vm);
-    let before = list.to_records();
-    assert_eq!(
-        refusal(&vm, "messages:replace(1.5, 2)"),
-        "replace first must be an integer, got 1.5"
-    );
-    assert_eq!(
-        refusal(&vm, "messages:replace(1, '2')"),
-        "replace last must be an integer, got string"
-    );
-    assert_eq!(
-        refusal(&vm, "messages:replace(1)"),
-        "replace last must be an integer, got nil"
-    );
+    vm.assert_raises(&[
+        (
+            "messages:replace(1.5, 2)",
+            "replace first must be an integer, got 1.5",
+        ),
+        (
+            "messages:replace(1, '2')",
+            "replace last must be an integer, got string",
+        ),
+        (
+            "messages:replace(1)",
+            "replace last must be an integer, got nil",
+        ),
+    ]);
     assert_eq!(
         list.to_records(),
         before,
@@ -262,30 +233,25 @@ fn a_system_record_after_a_non_system_record_is_refused_by_every_edit() {
              system messages lead the list, and only a compactor can change the leading block"
         )
     };
-    assert_eq!(refusal(&vm, "messages:system('late')"), late(4));
-    assert_eq!(
-        refusal(
-            &vm,
-            "messages:append({ role = 'system', content = 'late' })"
+    let late4 = late(4);
+    let late2 = late(2);
+    vm.assert_raises(&[
+        ("messages:system('late')", &late4),
+        (
+            "messages:append({ role = 'system', content = 'late' })",
+            &late4,
         ),
-        late(4)
-    );
-    assert_eq!(
-        refusal(
-            &vm,
-            "messages:replace(4, 3, { role = 'system', content = 'late' })"
+        (
+            "messages:replace(4, 3, { role = 'system', content = 'late' })",
+            &late4,
         ),
-        late(4)
-    );
-    // Replacing the first system record with a user record leaves the
-    // second one behind a non-system record.
-    assert_eq!(
-        refusal(
-            &vm,
-            "messages:replace(1, 1, { role = 'user', content = 'u0' })"
+        // Replacing the first system record with a user record leaves the
+        // second one behind a non-system record.
+        (
+            "messages:replace(1, 1, { role = 'user', content = 'u0' })",
+            &late2,
         ),
-        late(2)
-    );
+    ]);
     assert_eq!(
         list.to_records(),
         before,
@@ -306,35 +272,34 @@ fn a_system_record_after_a_non_system_record_is_refused_by_every_edit() {
 fn a_record_that_breaks_a_per_record_rule_is_refused_at_its_position() {
     let vm = compacting();
     let list = vm.messages();
-    assert_eq!(
-        refusal(&vm, "messages:user()"),
-        "messages[1] content must be a string or a non-empty array of content parts"
-    );
+    vm.assert_raises(&[(
+        "messages:user()",
+        "messages[1] content must be a string or a non-empty array of content parts",
+    )]);
     vm.exec("messages:user('u')");
     let before = list.to_records();
-    assert_eq!(
-        refusal(&vm, "messages:tool('result')"),
-        "messages[2] is a tool message and must set a string tool_call_id"
-    );
-    assert_eq!(
-        refusal(&vm, "messages:assistant('a', { { name = 'echo' } })"),
-        "messages[2] tool_calls[1] must set a string id"
-    );
-    assert_eq!(
-        refusal(&vm, "messages:append({ role = 'robot', content = 'beep' })"),
-        "messages[2] role \"robot\" is unknown; known roles: system, user, assistant, tool"
-    );
-    assert_eq!(
-        refusal(&vm, "messages:append('hello')"),
-        "messages[2] must be a message table"
-    );
-    assert_eq!(
-        refusal(
-            &vm,
-            "messages:replace(1, 1, { role = 'user', content = 'ok' }, { role = 'user' })"
+    vm.assert_raises(&[
+        (
+            "messages:tool('result')",
+            "messages[2] is a tool message and must set a string tool_call_id",
         ),
-        "messages[2] content must be a string or a non-empty array of content parts"
-    );
+        (
+            "messages:assistant('a', { { name = 'echo' } })",
+            "messages[2] tool_calls[1] must set a string id",
+        ),
+        (
+            "messages:append({ role = 'robot', content = 'beep' })",
+            "messages[2] role \"robot\" is unknown; known roles: system, user, assistant, tool",
+        ),
+        (
+            "messages:append('hello')",
+            "messages[2] must be a message table",
+        ),
+        (
+            "messages:replace(1, 1, { role = 'user', content = 'ok' }, { role = 'user' })",
+            "messages[2] content must be a string or a non-empty array of content parts",
+        ),
+    ]);
     assert_eq!(
         list.to_records(),
         before,
@@ -361,11 +326,10 @@ fn a_value_that_cannot_convert_to_json_is_refused_naming_where_it_was_given() {
             "messages[2] tool_call_id",
         ),
     ] {
-        assert_eq!(
-            refusal(&vm, call),
-            format!("{subject} must be JSON-representable: {unsupported}"),
-            "{call}"
-        );
+        vm.assert_raises(&[(
+            call,
+            &format!("{subject} must be JSON-representable: {unsupported}"),
+        )]);
     }
     for (call, index) in [
         ("messages:append(tostring)", 2),
@@ -375,11 +339,10 @@ fn a_value_that_cannot_convert_to_json_is_refused_naming_where_it_was_given() {
             2,
         ),
     ] {
-        assert_eq!(
-            refusal(&vm, call),
-            format!("messages[{index}] must be a JSON-representable message table: {unsupported}"),
-            "{call}"
-        );
+        vm.assert_raises(&[(
+            call,
+            &format!("messages[{index}] must be a JSON-representable message table: {unsupported}"),
+        )]);
     }
     assert_eq!(
         list.to_records(),
@@ -389,36 +352,28 @@ fn a_value_that_cannot_convert_to_json_is_refused_naming_where_it_was_given() {
 }
 
 #[test]
-fn append_stores_a_record_without_its_extra_fields() {
-    let vm = TestVm::new().build();
-    vm.exec("messages:append({ role = 'user', content = 'raw', extra = 1, secret = 'key' })");
-    assert_eq!(vm.messages().to_records(), vec![user("raw")]);
-}
-
-#[test]
-fn append_reads_a_view_as_the_record_it_stands_for() {
+fn append_strips_extra_fields_and_reads_through_views() {
     let saved = json!({ "saved": { "role": "user", "content": "kept" } });
     let vm = TestVm::new().var(&saved).build();
-    vm.exec("messages:append(var.saved)");
-    assert_eq!(vm.messages().to_records(), vec![user("kept")]);
+    vm.exec(
+        "messages:append({ role = 'user', content = 'raw', extra = 1, secret = 'key' })\n\
+         messages:append(var.saved)",
+    );
+    assert_eq!(vm.messages().to_records(), vec![user("raw"), user("kept")]);
 }
 
 #[test]
 fn index_assignment_is_refused_and_len_counts_the_records() {
     let vm = TestVm::new().build();
-    let empty: usize = vm.eval("return #messages");
-    assert_eq!(empty, 0);
+    assert_eq!(vm.eval::<usize>("return #messages"), 0);
     vm.exec("messages:user('u'):assistant('a')");
-    let len: usize = vm.eval("return #messages");
-    assert_eq!(len, 2);
+    assert_eq!(vm.eval::<usize>("return #messages"), 2);
     let refused = "messages cannot be assigned to by index; add records with append(record), \
                    or rewrite history with models.compact(compactor, reason)";
-    for assignment in [
-        "messages[1] = { role = 'user', content = 'x' }",
-        "messages[3] = { role = 'user', content = 'x' }",
-        "messages.extra = 1",
-    ] {
-        assert_eq!(refusal(&vm, assignment), refused, "{assignment}");
-    }
+    vm.assert_raises(&[
+        ("messages[1] = { role = 'user', content = 'x' }", refused),
+        ("messages[3] = { role = 'user', content = 'x' }", refused),
+        ("messages.extra = 1", refused),
+    ]);
     assert_eq!(vm.messages().to_records(), vec![user("u"), assistant("a")]);
 }

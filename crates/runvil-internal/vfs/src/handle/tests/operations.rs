@@ -22,41 +22,23 @@ fn every_acquire_vends_a_process_unique_identity() -> Result<(), VfsError> {
 }
 
 #[test]
-fn an_empty_anchor_on_an_empty_file_is_refused_and_leaves_the_file_empty() -> Result<(), VfsError> {
-    let access = access(&handle(TestFs::seeded(&[("/f.txt", "")])))?;
-    match access.str_replace("/f.txt", "", "x") {
-        Err(VfsError::Anchor {
-            path,
-            anchor,
-            count,
-        }) => {
-            assert_eq!(path, "/f.txt");
-            assert!(anchor.is_empty());
-            assert_eq!(count, 0);
+fn an_empty_anchor_is_refused_and_leaves_the_file_unchanged() -> Result<(), VfsError> {
+    for initial in ["", "hello"] {
+        let access = access(&handle(TestFs::seeded(&[("/f.txt", initial)])))?;
+        match access.str_replace("/f.txt", "", "x") {
+            Err(VfsError::Anchor {
+                path,
+                anchor,
+                count,
+            }) => {
+                assert_eq!(path, "/f.txt");
+                assert!(anchor.is_empty());
+                assert_eq!(count, 0);
+            }
+            other => panic!("expected the empty-anchor refusal, got {other:?}"),
         }
-        other => panic!("expected the empty-anchor refusal, got {other:?}"),
+        assert_eq!(access.read("/f.txt")?, initial.as_bytes());
     }
-    assert_eq!(access.read("/f.txt")?, b"");
-    Ok(())
-}
-
-#[test]
-fn an_empty_anchor_on_a_non_empty_file_is_refused_and_leaves_it_unchanged() -> Result<(), VfsError>
-{
-    let access = access(&handle(TestFs::seeded(&[("/f.txt", "hello")])))?;
-    match access.str_replace("/f.txt", "", "x") {
-        Err(VfsError::Anchor {
-            path,
-            anchor,
-            count,
-        }) => {
-            assert_eq!(path, "/f.txt");
-            assert!(anchor.is_empty());
-            assert_eq!(count, 0);
-        }
-        other => panic!("expected the empty-anchor refusal, got {other:?}"),
-    }
-    assert_eq!(access.read("/f.txt")?, b"hello");
     Ok(())
 }
 

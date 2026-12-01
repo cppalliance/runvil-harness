@@ -14,11 +14,20 @@ mod fixture;
 mod listing;
 mod support;
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use axum::Router;
+use axum::http::{HeaderValue, StatusCode};
+use axum::response::IntoResponse;
+use axum::routing::post;
 use fixture::Fixture;
 use serde_json::{Value, json};
-use support::{SECRET, call, factory, inserted, instance, list, pack_over, ready, remote, settled};
+use support::{
+    SECRET, call, factory, inserted, instance, list, pack_over, ready, ready_github, remote,
+    settled,
+};
 
 #[tokio::test]
 async fn install_adds_runvil_mcp_with_no_prelude() {
@@ -73,10 +82,7 @@ async fn two_instances_from_one_install_report_the_same_server_status() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_initialize_request_names_runvil_and_declares_no_capabilities() {
-    let fixture = Fixture::start().await;
-    let pack = pack_over(json!({ "remote": remote(&fixture, &json!({})) }));
-    ready(&pack, "remote").await;
-
+    let (fixture, _pack) = ready_github().await;
     let initializes = fixture
         .shared
         .recorded
@@ -117,7 +123,7 @@ async fn the_configured_headers_arrive_on_every_request() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_rejecting_server_is_an_error_namespace_whose_reason_holds_no_header_value() {
+async fn a_rejecting_server_is_an_error_without_leaking_headers_and_recovers_once_it_accepts() {
     let fixture = Fixture::rejecting().await;
     let headers = json!({ "Authorization": format!("Bearer {SECRET}") });
     let pack = pack_over(json!({ "remote": remote(&fixture, &headers) }));
@@ -132,14 +138,6 @@ async fn a_rejecting_server_is_an_error_namespace_whose_reason_holds_no_header_v
         .await
         .expect_err("no call goes out");
     assert!(!refused.to_string().contains(SECRET), "{refused}");
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_server_that_rejects_its_first_connection_lists_its_tools_once_it_accepts() {
-    let fixture = Fixture::rejecting().await;
-    let pack = pack_over(json!({ "remote": remote(&fixture, &json!({})) }));
-    let entry = settled(&pack, "remote").await;
-    assert_eq!(entry["status"], "error", "a 401 fails the start: {entry}");
 
     fixture.accept();
     let entry = ready(&pack, "remote").await;
@@ -175,83 +173,75 @@ async fn dropping_the_pack_ends_every_session_and_stops_the_connection_tasks() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn same_origin_307_redirects_are_refused_without_following() {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+async fn all_redirect_statuses_are_refused_without_following() {
+    for status in [
+        StatusCode::MOVED_PERMANENTLY,
+        StatusCode::FOUND,
+        StatusCode::TEMPORARY_REDIRECT,
+        StatusCode::PERMANENT_REDIRECT,
+    ] {
+        let mcp_hits = Arc::new(AtomicUsize::new(0));
+        let redirect_hits = Arc::clone(&mcp_hits);
+        let target_hits = Arc::new(AtomicUsize::new(0));
+        let hits = Arc::clone(&target_hits);
+        let app = Router::new()
+            .route(
+                "/mcp",
+                post(move || {
+                    let redirect_hits = Arc::clone(&redirect_hits);
+                    async move {
+                        redirect_hits.fetch_add(1, Ordering::SeqCst);
+                        (
+                            status,
+                            [(
+                                axum::http::header::LOCATION,
+                                HeaderValue::from_static("/v2/mcp"),
+                            )],
+                        )
+                            .into_response()
+                    }
+                }),
+            )
+            .route(
+                "/v2/mcp",
+                post(move || {
+                    let hits = Arc::clone(&hits);
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        StatusCode::OK
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("binds");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
 
-    use axum::Router;
-    use axum::http::{HeaderValue, StatusCode};
-    use axum::response::IntoResponse;
-    use axum::routing::post;
-
-    let mcp_hits = Arc::new(AtomicUsize::new(0));
-    let redirect_hits = Arc::clone(&mcp_hits);
-    let target_hits = Arc::new(AtomicUsize::new(0));
-    let hits = Arc::clone(&target_hits);
-    let app = Router::new()
-        .route(
-            "/mcp",
-            post(move || {
-                let redirect_hits = Arc::clone(&redirect_hits);
-                async move {
-                    redirect_hits.fetch_add(1, Ordering::SeqCst);
-                    (
-                        StatusCode::TEMPORARY_REDIRECT,
-                        [(
-                            axum::http::header::LOCATION,
-                            HeaderValue::from_static("/v2/mcp"),
-                        )],
-                    )
-                        .into_response()
-                }
-            }),
-        )
-        .route(
-            "/v2/mcp",
-            post(move || {
-                let hits = Arc::clone(&hits);
-                async move {
-                    hits.fetch_add(1, Ordering::SeqCst);
-                    StatusCode::OK
-                }
-            }),
+        let pack = pack_over(json!({
+            "remote": {
+                "url": format!("http://{addr}/mcp"),
+                "headers": { "Authorization": format!("Bearer {SECRET}") }
+            }
+        }));
+        let entry = settled(&pack, "remote").await;
+        assert_eq!(
+            entry["status"], "error",
+            "{status} redirect must fail: {entry}"
         );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("binds");
-    let addr = listener.local_addr().expect("addr");
-    let server = tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
-    });
-
-    let pack = pack_over(json!({
-        "remote": {
-            "url": format!("http://{addr}/mcp"),
-            "headers": { "Authorization": format!("Bearer {SECRET}") }
-        }
-    }));
-    let entry = settled(&pack, "remote").await;
-    assert_eq!(entry["status"], "error", "redirect must fail: {entry}");
-    assert!(
-        mcp_hits.load(Ordering::SeqCst) >= 1,
-        "client must reach /mcp and receive the 307 redirect"
-    );
-    assert_eq!(
-        target_hits.load(Ordering::SeqCst),
-        0,
-        "same-origin 307 redirect must never be followed"
-    );
-    drop(pack);
-    server.abort();
+        assert!(mcp_hits.load(Ordering::SeqCst) >= 1, "{status}");
+        assert_eq!(target_hits.load(Ordering::SeqCst), 0, "{status}");
+        drop(pack);
+        server.abort();
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn duplicate_install_rejects_without_spawning_servers_or_logging_warnings() {
-    use std::fmt;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
     use runvil_plugin::{ErrorCode, PackId, PackRegistry};
+    use std::fmt;
 
     struct CountWarnings(Arc<AtomicUsize>);
     impl tracing::Subscriber for CountWarnings {
@@ -311,16 +301,9 @@ async fn duplicate_install_rejects_without_spawning_servers_or_logging_warnings(
         .expect_err("duplicate or colliding mcp pack id must be refused");
 
         assert_eq!(err.code, ErrorCode::InvalidValue, "{existing_fqn}: {err}");
-        assert_eq!(
-            warnings.load(Ordering::SeqCst),
-            0,
-            "{existing_fqn}: refused install must not log entry warnings"
-        );
+        assert_eq!(warnings.load(Ordering::SeqCst), 0, "{existing_fqn}");
         tokio::time::sleep(Duration::from_millis(150)).await;
         let seen = fixture.shared.recorded.lock().expect("lock").seen.len();
-        assert_eq!(
-            seen, 0,
-            "{existing_fqn}: refused install must not spawn server connection tasks"
-        );
+        assert_eq!(seen, 0, "{existing_fqn}");
     }
 }

@@ -3,8 +3,8 @@
 
 use super::*;
 
-use crate::execute::run::EffectRecord;
 use crate::execute::tests::fixtures::echo_tool;
+use crate::test_support::scenario::EffectRecord;
 use runvil_types::error::ErrorCode;
 use runvil_types::event::Event;
 use runvil_vfs::VfsRef;

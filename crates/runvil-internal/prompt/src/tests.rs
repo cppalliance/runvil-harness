@@ -20,7 +20,7 @@ mod section_fences;
 
 /// `lua` fences whose opening line breaks the Opener rule, each closed by a
 /// line that matches its opener.
-const NON_EXACT_LUA_OPENERS: [&str; 9] = [
+const NON_EXACT_OPENERS: [&str; 9] = [
     "```lua \nreturn 1\n```",
     "```lua\t\nreturn 1\n```",
     "``` lua\nreturn 1\n```",
@@ -32,8 +32,73 @@ const NON_EXACT_LUA_OPENERS: [&str; 9] = [
     "- ```lua\n  return 1\n  ```",
 ];
 
+/// Indented or HTML-wrapped `lua` fence lookalikes outside every fence.
+const LOOKALIKES: [&str; 6] = [
+    "Intro.\n\n    ```lua\n    return 1\n    ```",
+    "Intro.\n\n    ~~~lua\n    return 1\n    ~~~",
+    "Intro.\n\n    ``` lua\n    return 1\n    ```",
+    "Intro.\n\n    ```\tlua\n    return 1\n    ```",
+    "Intro.\n\n    ```LUA\n    return 1\n    ```",
+    "<div>\n```lua\nreturn 1\n```\n</div>",
+];
+
+/// Fence labels that start with `lua` (case-insensitively) without being exact `lua`.
+const LABEL_NEAR_MISSES: [&str; 4] = ["lua extra", "Lua", "LUA", "luau"];
+
+/// Closing lines that close a Markdown fence without being exact ` ``` `.
+const BAD_CLOSERS: [&str; 3] = ["``` ", "  ```", "````"];
+
 const OPENER_MESSAGE: &str = "`lua` fence opening line must be exactly ```lua";
 const CLOSER_MESSAGE: &str = "`lua` fence closing line must be exactly ```";
+
+#[track_caller]
+fn assert_fence_error(src: &str, expected: &str) {
+    let error = parse_err(src);
+    assert_eq!(error.code, ErrorCode::FenceInvalid, "{error} in {src:?}");
+    assert_eq!(error.to_string(), expected, "{src:?}");
+}
+
+#[track_caller]
+fn assert_unrecognized_label(src: &str, label: &str) {
+    assert_fence_error(
+        src,
+        &format!("unrecognized fence label `{label}`; the only Lua fence label is `lua`"),
+    );
+}
+
+#[track_caller]
+fn assert_fence_refusals(wrap: impl Fn(&str) -> String) {
+    for fence in NON_EXACT_OPENERS {
+        for intro in ["", "Intro.\n\n"] {
+            assert_fence_error(&wrap(&format!("{intro}{fence}")), OPENER_MESSAGE);
+        }
+    }
+    for lookalike in LOOKALIKES {
+        assert_fence_error(&wrap(lookalike), OPENER_MESSAGE);
+    }
+    for label in LABEL_NEAR_MISSES {
+        for opener in [
+            format!("```{label}\nreturn 1\n```"),
+            format!("````{label}\nreturn 1\n````"),
+            format!(" ```{label}\nreturn 1\n ```"),
+        ] {
+            for intro in ["", "Intro.\n\n"] {
+                assert_unrecognized_label(&wrap(&format!("{intro}{opener}")), label);
+            }
+        }
+    }
+    for bad_close in BAD_CLOSERS {
+        for after in [
+            "```lua\nvar.b = 2\n```",
+            "Prose.\n\n```python\nprint(1)\n```",
+        ] {
+            assert_fence_error(
+                &wrap(&format!("```lua\nvar.a = 1\n{bad_close}\n\n{after}")),
+                CLOSER_MESSAGE,
+            );
+        }
+    }
+}
 
 /// The failure's location as its file, start line, start column, end
 /// line, and end column, when it has one.

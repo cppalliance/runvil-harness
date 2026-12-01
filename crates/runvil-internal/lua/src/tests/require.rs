@@ -86,8 +86,13 @@ fn test_loader(
 }
 
 /// A shim VM with `require` installed over `entries`, rendering library
-/// prose verbatim and reporting through `emitter`, and the log of its
-/// resolver calls.
+/// prose verbatim.
+#[track_caller]
+fn library_vm(entries: Vec<Entry>) -> BuiltVm {
+    TestVm::new().with_libraries(entries).build()
+}
+
+/// [`library_vm`] beside the log of its resolver calls.
 #[track_caller]
 fn require_vm(entries: Vec<Entry>, emitter: &Emitter) -> (BuiltVm, Calls) {
     require_vm_rendering(entries, |template, _, _| Ok(template.to_owned()), emitter)
@@ -129,92 +134,79 @@ fn failure(vm: &SectionVm, source: &str) -> String {
 }
 
 #[test]
-fn require_hands_back_the_first_returned_value_of_any_type() {
-    let (vm, _) = require_vm(
-        vec![
-            (
-                "/table",
-                library("t", "/table", &["return { name = 'tbl' }"]),
-            ),
-            (
-                "/function",
-                library("f", "/function", &["return function() return 'fn' end"]),
-            ),
-            ("/string", library("s", "/string", &["return 'text'"])),
-            ("/false", library("n", "/false", &["return false"])),
-        ],
-        &null_emitter(),
-    );
-    let value = returned(
-        &vm,
-        "local t = require '/table'\n\
-         local f = require '/function'\n\
-         return type(t) .. ':' .. t.name .. '|' .. f() .. '|' .. (require '/string') .. '|' \
-           .. tostring(require '/false')",
-    );
-    assert_eq!(value.as_deref(), Some("table:tbl|fn|text|false"));
-}
-
-#[test]
-fn a_block_that_runs_off_its_end_lets_the_next_block_run() {
-    let (vm, _) = require_vm(
-        vec![
-            (
-                "/later",
-                library(
-                    "later",
-                    "/later",
-                    &[
-                        "first = 'ran'",
-                        "second = first .. ' then second'",
-                        "return second .. ' then third'",
-                    ],
-                ),
-            ),
-            (
-                "/silent",
-                library("silent", "/silent", &["quiet = 1", "quiet = quiet + 1"]),
-            ),
-        ],
-        &null_emitter(),
-    );
-    let value = returned(
-        &vm,
-        "return (require '/later') .. '|' .. tostring(require '/silent') .. '|' .. quiet",
-    );
-    assert_eq!(
-        value.as_deref(),
-        Some("ran then second then third|true|2"),
-        "a library whose blocks all run off their ends gives true"
-    );
-}
-
-#[test]
-fn the_first_return_ends_the_load_and_later_blocks_do_not_run() {
-    let (vm, _) = require_vm(
-        vec![(
-            "/a",
+fn require_hands_back_the_first_returned_value_and_stops_later_blocks() {
+    let vm = library_vm(vec![
+        (
+            "/table",
+            library("t", "/table", &["return { name = 'tbl' }"]),
+        ),
+        (
+            "/function",
+            library("f", "/function", &["return function() return 'fn' end"]),
+        ),
+        ("/string", library("s", "/string", &["return 'text'"])),
+        ("/false", library("n", "/false", &["return false"])),
+        (
+            "/later",
             library(
-                "a",
-                "/a",
+                "later",
+                "/later",
+                &[
+                    "first = 'ran'",
+                    "second = first .. ' then second'",
+                    "return second .. ' then third'",
+                ],
+            ),
+        ),
+        (
+            "/silent",
+            library("silent", "/silent", &["quiet = 1", "quiet = quiet + 1"]),
+        ),
+        (
+            "/early_fn",
+            library(
+                "early_fn",
+                "/early_fn",
+                &[
+                    "local function early() return end\nearly()\nreached_fn = 'first'",
+                    "return reached_fn .. ' then second'",
+                ],
+            ),
+        ),
+        (
+            "/stop",
+            library(
+                "stop",
+                "/stop",
                 &[
                     "reached = 'first'",
                     "reached = 'second'\nreturn 'value of second'",
                     "reached = 'third'\nerror('the third block must not run')",
                 ],
             ),
-        )],
-        &null_emitter(),
+        ),
+    ]);
+    let value = returned(
+        &vm,
+        "local t = require '/table'\n\
+         local f = require '/function'\n\
+         return table.concat({\n\
+           type(t) .. ':' .. t.name, f(), require '/string', tostring(require '/false'),\n\
+           require '/later', tostring(require '/silent'), quiet, require '/early_fn',\n\
+           require '/stop', reached,\n\
+         }, '|')",
     );
-    let value = returned(&vm, "return (require '/a') .. '|' .. reached");
-    assert_eq!(value.as_deref(), Some("value of second|second"));
+    assert_eq!(
+        value.as_deref(),
+        Some(
+            "table:tbl|fn|text|false|ran then second then third|true|2|first then second|\
+             value of second|second"
+        )
+    );
 }
 
 #[test]
 fn a_return_with_no_value_ends_the_load_with_true() {
-    // Each second block executes a `return` that gives nil or no value.
-    // The load ends there, as it does for any `return`, and the library's
-    // value is `true`, as for a library with no `return` at all.
     for ending in [
         "return nil",
         "return",
@@ -223,21 +215,18 @@ fn a_return_with_no_value_ends_the_load_with_true() {
         "local function nothing() end\nreturn nothing()",
         "return nil, 'a second value is dropped'",
     ] {
-        let (vm, _) = require_vm(
-            vec![(
+        let vm = library_vm(vec![(
+            "/a",
+            library(
+                "a",
                 "/a",
-                library(
-                    "a",
-                    "/a",
-                    &[
-                        "reached = 'first'",
-                        ending,
-                        "reached = 'third'\nerror('the third block must not run')",
-                    ],
-                ),
-            )],
-            &null_emitter(),
-        );
+                &[
+                    "reached = 'first'",
+                    ending,
+                    "reached = 'third'\nerror('the third block must not run')",
+                ],
+            ),
+        )]);
         let value = returned(
             &vm,
             "local value = require '/a'\nreturn tostring(value) .. '|' .. reached",
@@ -247,51 +236,11 @@ fn a_return_with_no_value_ends_the_load_with_true() {
 }
 
 #[test]
-fn a_return_inside_a_library_function_does_not_end_the_load() {
-    let (vm, _) = require_vm(
-        vec![(
-            "/a",
-            library(
-                "a",
-                "/a",
-                &[
-                    "local function early() return end\nearly()\nreached = 'first'",
-                    "return reached .. ' then second'",
-                ],
-            ),
-        )],
-        &null_emitter(),
-    );
-    let value = returned(&vm, "return require '/a'");
-    assert_eq!(value.as_deref(), Some("first then second"));
-}
-
-#[test]
-fn a_saved_true_from_a_return_with_no_value_comes_back_without_a_rerun() {
-    let (vm, _) = require_vm(
-        vec![(
-            "/a",
-            library("a", "/a", &["loads = (loads or 0) + 1\nreturn nil"]),
-        )],
-        &null_emitter(),
-    );
-    let value = returned(
-        &vm,
-        "local first, second = require '/a', require '/a'\n\
-         return tostring(first) .. ':' .. tostring(second) .. ':' .. loads",
-    );
-    assert_eq!(value.as_deref(), Some("true:true:1"));
-}
-
-#[test]
 fn library_globals_reach_the_caller_and_its_locals_stay_inside() {
-    let (vm, _) = require_vm(
-        vec![(
-            "/a",
-            library("a", "/a", &["local hidden = 'local'\nexported = 'global'"]),
-        )],
-        &null_emitter(),
-    );
+    let vm = library_vm(vec![(
+        "/a",
+        library("a", "/a", &["local hidden = 'local'\nexported = 'global'"]),
+    )]);
     let value = returned(
         &vm,
         "require '/a'\nreturn exported .. ':' .. tostring(hidden)",
@@ -300,64 +249,76 @@ fn library_globals_reach_the_caller_and_its_locals_stay_inside() {
 }
 
 #[test]
-fn a_second_require_returns_the_saved_value_without_rerunning() {
-    let (vm, _) = require_vm(
-        vec![(
+fn cached_loads_return_saved_values_without_rerunning_across_paths_and_callers() {
+    let counted = || {
+        library(
+            "a",
             "/a",
+            &["loads = (loads or 0) + 1\nreturn { count = loads }"],
+        )
+    };
+    let vm = library_vm(vec![
+        ("/a", counted()),
+        (" / a ", counted()),
+        ("/b", library("b", "/b", &["return (require '/a').count"])),
+        (
+            "/nil_ret",
             library(
-                "a",
-                "/a",
-                &["loads = (loads or 0) + 1\nreturn { count = loads }"],
+                "nil_ret",
+                "/nil_ret",
+                &["n_loads = (n_loads or 0) + 1\nreturn nil"],
             ),
-        )],
-        &null_emitter(),
-    );
+        ),
+        (
+            "/false_ret",
+            library(
+                "false_ret",
+                "/false_ret",
+                &["f_loads = (f_loads or 0) + 1\nreturn false"],
+            ),
+        ),
+        (
+            "/a/helpers",
+            library("a/helpers", "/a/helpers", &["return 'helper of a'"]),
+        ),
+        (
+            "/b/helpers",
+            library("b/helpers", "/b/helpers", &["return 'helper of b'"]),
+        ),
+    ]);
     let value = returned(
         &vm,
-        "local first = require '/a'\n\
-         local second = require '/a'\n\
-         return tostring(first == second) .. ':' .. loads",
+        "local first, second = require '/a', require ' / a '\n\
+         local from_b = require '/b'\n\
+         local n1, n2 = require '/nil_ret', require '/nil_ret'\n\
+         local f1, f2 = require '/false_ret', require '/false_ret'\n\
+         return table.concat({\n\
+           tostring(first == second), loads, from_b,\n\
+           tostring(n1) .. ':' .. tostring(n2) .. ':' .. n_loads,\n\
+           tostring(f1) .. ':' .. tostring(f2) .. ':' .. f_loads,\n\
+           (require '/a/helpers') .. '+' .. (require '/b/helpers'),\n\
+         }, '|')",
     );
-    assert_eq!(value.as_deref(), Some("true:1"));
-}
-
-#[test]
-fn a_saved_false_comes_back_without_a_rerun() {
-    let (vm, _) = require_vm(
-        vec![(
-            "/a",
-            library("a", "/a", &["loads = (loads or 0) + 1\nreturn false"]),
-        )],
-        &null_emitter(),
+    assert_eq!(
+        value.as_deref(),
+        Some("true|1|1|true:true:1|false:false:1|helper of a+helper of b")
     );
-    let value = returned(
-        &vm,
-        "local first, second = require '/a', require '/a'\n\
-         return tostring(first) .. ':' .. tostring(second) .. ':' .. loads",
-    );
-    assert_eq!(value.as_deref(), Some("false:false:1"));
 }
 
 #[test]
 fn a_saved_table_with_an_eq_comes_back_and_its_eq_does_not_run() {
-    // `require` tells a saved value from the mark of a load under way with
-    // no metamethod, so a library whose table calls itself equal to every
-    // table is no cycle, and the second `require` runs none of its code.
-    let (vm, _) = require_vm(
-        vec![(
+    let vm = library_vm(vec![(
+        "/a",
+        library(
+            "a",
             "/a",
-            library(
-                "a",
-                "/a",
-                &["loads = (loads or 0) + 1\n\
-                   return setmetatable({ count = loads }, { __eq = function()\n\
-                     compared = (compared or 0) + 1\n\
-                     return true\n\
-                   end })"],
-            ),
-        )],
-        &null_emitter(),
-    );
+            &["loads = (loads or 0) + 1\n\
+               return setmetatable({ count = loads }, { __eq = function()\n\
+                 compared = (compared or 0) + 1\n\
+                 return true\n\
+               end })"],
+        ),
+    )]);
     let value = returned(
         &vm,
         "local first = require '/a'\n\
@@ -368,97 +329,28 @@ fn a_saved_table_with_an_eq_comes_back_and_its_eq_does_not_run() {
 }
 
 #[test]
-fn a_library_requiring_a_loaded_library_gets_its_saved_value() {
-    let (vm, _) = require_vm(
-        vec![
-            (
-                "/a",
-                library(
-                    "a",
-                    "/a",
-                    &["loads = (loads or 0) + 1\nreturn 'value of a'"],
-                ),
-            ),
-            (
-                "/b",
-                library("b", "/b", &["return 'b sees ' .. require '/a'"]),
-            ),
-        ],
-        &null_emitter(),
-    );
-    let value = returned(&vm, "require '/a'\nreturn (require '/b') .. ':' .. loads");
-    assert_eq!(value.as_deref(), Some("b sees value of a:1"));
-}
-
-#[test]
-fn two_helpers_with_one_title_are_two_libraries() {
-    let (vm, _) = require_vm(
-        vec![
-            ("/a", library("a", "/a", &["return require '/a/helpers'"])),
-            ("/b", library("b", "/b", &["return require '/b/helpers'"])),
-            (
-                "/a/helpers",
-                library("a/helpers", "/a/helpers", &["return 'helper of a'"]),
-            ),
-            (
-                "/b/helpers",
-                library("b/helpers", "/b/helpers", &["return 'helper of b'"]),
-            ),
-        ],
-        &null_emitter(),
-    );
-    let value = returned(&vm, "return (require '/a') .. '|' .. (require '/b')");
-    assert_eq!(value.as_deref(), Some("helper of a|helper of b"));
-}
-
-#[test]
-fn one_library_loads_once_however_its_path_is_written() {
-    let counted = || library("a", "/a", &["loads = (loads or 0) + 1\nreturn {}"]);
-    let (vm, _) = require_vm(
-        vec![("/a", counted()), (" / a ", counted())],
-        &null_emitter(),
-    );
-    let value = returned(
-        &vm,
-        "local first, second = require '/a', require ' / a '\n\
-         return tostring(first == second) .. ':' .. loads",
-    );
-    assert_eq!(value.as_deref(), Some("true:1"));
-}
-
-#[test]
-fn a_two_library_cycle_raises_naming_both_sections_in_order() {
-    let (vm, _) = require_vm(
-        vec![
-            ("/a", library("a", "/a", &["require '/b'"])),
-            ("/b", library("b", "/b", &["require '/a'"])),
-        ],
-        &null_emitter(),
-    );
-    let error = failure(&vm, "require '/a'");
+fn direct_and_mutual_require_cycles_raise_naming_sections_in_order() {
+    let vm = library_vm(vec![
+        ("/a", library("a", "/a", &["require '/b'"])),
+        ("/b", library("b", "/b", &["require '/a'"])),
+        ("/Main", library("main", "/Main", &["require '/Main'"])),
+    ]);
+    let two = failure(&vm, "require '/a'");
     assert!(
-        error.contains("require cycle: /a -> /b -> /a"),
-        "the cycle must name both sections in order, got {error}"
+        two.contains("require cycle: /a -> /b -> /a"),
+        "the cycle must name both sections in order, got {two}"
     );
-}
-
-#[test]
-fn a_library_that_requires_itself_meets_the_cycle_error() {
-    let (vm, _) = require_vm(
-        vec![("/Main", library("main", "/Main", &["require '/Main'"]))],
-        &null_emitter(),
-    );
-    let error = failure(&vm, "require '/Main'");
+    let self_cycle = failure(&vm, "require '/Main'");
     assert!(
-        error.contains("require cycle: /Main -> /Main"),
-        "a self-require must close a cycle of one, got {error}"
+        self_cycle.contains("require cycle: /Main -> /Main"),
+        "a self-require must close a cycle of one, got {self_cycle}"
     );
 }
 
 #[test]
-fn a_failed_load_stays_out_of_the_cache_and_runs_again() {
-    let (vm, _) = require_vm(
-        vec![(
+fn a_failed_load_stays_out_of_the_cache_and_keeps_the_library_position() {
+    let vm = library_vm(vec![
+        (
             "/a",
             library(
                 "a",
@@ -467,9 +359,12 @@ fn a_failed_load_stays_out_of_the_cache_and_runs_again() {
                     "runs = (runs or 0) + 1\npartial = 'kept'\nif broken then error('library fault') end\nreturn 'loaded'",
                 ],
             ),
-        )],
-        &null_emitter(),
-    );
+        ),
+        (
+            "/boom",
+            library("boom", "/boom", &["\nerror('library fault')"]),
+        ),
+    ]);
     let value = returned(
         &vm,
         "broken = true\n\
@@ -483,17 +378,13 @@ fn a_failed_load_stays_out_of_the_cache_and_runs_again() {
         value.as_deref(),
         Some("false|[string \"line 100\"]:3: library fault|kept|loaded|2")
     );
-}
-
-#[test]
-fn an_uncaught_library_failure_keeps_the_library_position() {
-    let (vm, _) = require_vm(
-        vec![("/a", library("a", "/a", &["\nerror('library fault')"]))],
-        &null_emitter(),
-    );
-    let error = failure(&vm, "require '/a'");
+    let vm = library_vm(vec![(
+        "/boom",
+        library("boom", "/boom", &["\nerror('library fault')"]),
+    )]);
+    let error = failure(&vm, "require '/boom'");
     assert!(
-        error.contains("library /a:101: library fault"),
+        error.contains("library /boom:101: library fault"),
         "the raise must still name the library block, got {error}"
     );
 }
@@ -553,13 +444,10 @@ fn a_path_that_is_not_a_string_raises_without_reaching_the_resolver() {
 
 #[test]
 fn a_suspending_library_call_yields_from_the_callers_coroutine() {
-    let (vm, _) = require_vm(
-        vec![(
-            "/a",
-            library("a", "/a", &["answer = call('../worker', 'job')"]),
-        )],
-        &null_emitter(),
-    );
+    let vm = library_vm(vec![(
+        "/a",
+        library("a", "/a", &["answer = call('../worker', 'job')"]),
+    )]);
     let block = program("require '/a'\nreturn answer");
     let CoroStep::Yielded(thread, values) = vm.start_block_coro(&block).expect("the block starts")
     else {

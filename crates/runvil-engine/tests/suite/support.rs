@@ -11,12 +11,13 @@ use runvil_engine::ErrorCode;
 use runvil_engine::model::{
     CompletionResult, ModelId, ModelInfo, ThinkingMode, ToolCall, make_completion_error, phrase,
 };
+use runvil_engine::vfs::VfsOp;
 use runvil_engine::{ToolId, ToolInfo, ToolOutput, make_tool_error};
 use serde_json::Value;
 
 mod scenario;
 
-pub(super) use scenario::{Built, Scenario, Trace};
+pub(super) use scenario::{Scenario, Trace};
 
 pub(super) type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
@@ -25,16 +26,29 @@ type Handler = Box<dyn Fn(&Value) -> Result<ToolOutput, runvil_engine::Error>>;
 /// A tool a scenario registers under its full id, not its wire name.
 pub(super) struct Tool {
     pub(super) id: &'static str,
+    pub(super) ops: Vec<VfsOp>,
     pub(super) handler: Handler,
 }
 
 impl Tool {
+    /// The tool `id`, which requests `ops` and answers every call with
+    /// `text` as trusted output.
+    pub(super) fn trusted_with_ops(id: &'static str, ops: Vec<VfsOp>, text: &str) -> Self {
+        let text = text.to_owned();
+        Self {
+            id,
+            ops,
+            handler: Box::new(move |_| Ok(ToolOutput::trusted(text.clone()))),
+        }
+    }
+
     /// The tool `id`, which answers every call with `text` as untrusted
     /// output.
     pub(super) fn untrusted(id: &'static str, text: &str) -> Self {
         let text = text.to_owned();
         Self {
             id,
+            ops: Vec::new(),
             handler: Box::new(move |_| Ok(ToolOutput::untrusted(text.clone()))),
         }
     }
@@ -118,6 +132,7 @@ pub(super) fn fail(code: ErrorCode) -> Reply {
 pub(super) fn shout() -> Tool {
     Tool {
         id: "example/text/shout",
+        ops: Vec::new(),
         handler: Box::new(|args| match args.get("text").and_then(Value::as_str) {
             Some(text) => Ok(ToolOutput::trusted(text.to_uppercase())),
             None => Err(make_tool_error(

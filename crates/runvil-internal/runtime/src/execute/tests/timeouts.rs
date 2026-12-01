@@ -1,33 +1,21 @@
 //! Timeouts on the wait shims: `opts.timeout` on `tasks.join_any` returns
-//! `nil` when the internal timer wins and the members keep running (no
-//! the `tasks_live` code at chain end); on `tasks.join` it returns `results,
-//! timed_out` with the unfinished members absent. When a member wins the
-//! shim cancels the timer and its leaf work is dropped. The timer is an
-//! effect-backed entry the author never sees: `tasks.pending` and a status
-//! table's `tasks` list omit it, it reports no task observations, and it
-//! has no inbox, so a send to it is refused.
-//!
-//! A slow member parks on a model round the rig holds while it answers the
-//! timer, then releases; a timer that must not win is held instead.
+//! `nil` when the internal timer wins and the members keep running; on
+//! `tasks.join` it returns `results, timed_out` with the unfinished members
+//! absent.
 
 use std::num::NonZeroUsize;
 
 use super::context::task;
-use super::scheduler::{asks, is_timer, scheduler_scenario};
-use super::tasks::TaskRecorder;
-use super::waits::tasks_prompt;
+use super::scheduler::{asks, is_timer};
+use super::waits::main_with_tasks;
 use super::*;
 use crate::execute::scheduler::test_hooks::TaskState;
 use crate::test_support::rig::Rig;
 
 #[test]
 fn join_any_returns_nil_when_the_timer_wins_and_the_member_keeps_running() {
-    // The child parks on a held model round; a 50ms wait times out and
-    // returns nil, the child is still running, and a second untimed wait
-    // delivers it once the round is released - so nothing leaks at chain
-    // end.
     let gateway = ScriptedChat::new(vec![text("slow answer")]);
-    let md = tasks_prompt(
+    let scenario = main_with_tasks(
         "local t = tasks.spawn('../Child')\n\
          local first, ok, result = tasks.join_any({ t }, { timeout = 0.05 })\n\
          log('timed out first=' .. tostring(first) .. ' ok=' .. tostring(ok) .. ' result=' .. tostring(result))\n\
@@ -39,44 +27,28 @@ fn join_any_returns_nil_when_the_timer_wins_and_the_member_keeps_running() {
          return 'done'",
         &[("Child", "return models.infer('slow please')")],
     );
-    let mut rig = Rig::start(
-        scheduler_scenario(md)
-            .chat(&gateway)
-            .hold(asks("slow please")),
-    );
+    let mut rig = Rig::start(scenario.chat(&gateway).hold(asks("slow please")));
     rig.settle();
     rig.release(asks("slow please"));
     let mut rig = rig.finish();
     assert_eq!(rig.trace().text(), "done", "a timed-out wait leaks nothing");
-    let recorder = TaskRecorder::replayed(rig.trace());
     assert_eq!(
-        recorder.logs("Main"),
-        vec![
-            "timed out first=nil ok=nil result=nil".to_owned(),
-            "after state=running blocked=chat".to_owned(),
-        ],
-        "the timed-out wait returns nil and the member keeps running"
+        rig.trace().lua_logs("Main"),
+        [
+            "timed out first=nil ok=nil result=nil",
+            "after state=running blocked=chat",
+        ]
     );
-    // The timer took the owner's next child index after the child, and
-    // its firing was delivered to the wait.
     assert_eq!(
         rig.task_state_for_test(&task("0.1")),
-        Some(TaskState::Delivered { ok: true }),
-        "the fired timer's entry was delivered to the wait"
+        Some(TaskState::Delivered { ok: true })
     );
-    assert!(
-        recorder.observations_of(&task("0.1")).is_empty(),
-        "the internal timer reports no task observations: {:?}",
-        recorder.records()
-    );
+    assert!(rig.trace().task_observations(&task("0.1")).is_empty());
 }
 
 #[test]
 fn join_any_cancels_the_timer_when_a_member_wins() {
-    // The child returns at once; the wait's 30s timer is held and never
-    // fires: the shim cancels it, its entry is `Canceled`, and the run
-    // ends without waiting on it or leaking it.
-    let md = tasks_prompt(
+    let scenario = main_with_tasks(
         "local t = tasks.spawn('../Child')\n\
          local first, ok, result = tasks.join_any({ t }, { timeout = 30 })\n\
          assert(first.task == t.task and ok and result == 'quick', tostring(result))\n\
@@ -84,31 +56,19 @@ fn join_any_cancels_the_timer_when_a_member_wins() {
          return 'done'",
         &[("Child", "return 'quick'")],
     );
-    let mut rig = Rig::run(scheduler_scenario(md).hold(is_timer));
-    assert_eq!(
-        rig.trace().text(),
-        "done",
-        "a canceled timer is not a leaked task"
-    );
+    let mut rig = Rig::run(scenario.hold(is_timer));
+    assert_eq!(rig.trace().text(), "done");
     assert_eq!(
         rig.task_state_for_test(&task("0.1")),
-        Some(TaskState::Canceled),
-        "the member's win canceled the timer"
+        Some(TaskState::Canceled)
     );
-    let recorder = TaskRecorder::replayed(rig.trace());
-    assert!(
-        recorder.observations_of(&task("0.1")).is_empty(),
-        "the internal timer reports no task observations: {:?}",
-        recorder.records()
-    );
+    assert!(rig.trace().task_observations(&task("0.1")).is_empty());
 }
 
 #[test]
 fn a_send_to_the_internal_timer_of_a_timed_join_any_raises_task_not_owned() {
-    // The timer has no inbox, whether the member won and the shim
-    // canceled it or it fired first and the wait returned nil.
     let send = "local ok, err = pcall(tasks.send, '0.1', 'x')\n";
-    let md = tasks_prompt(
+    let scenario = main_with_tasks(
         &format!(
             "local t = tasks.spawn('../Child')\n\
              tasks.join_any({{ t }}, {{ timeout = 30 }})\n\
@@ -117,19 +77,15 @@ fn a_send_to_the_internal_timer_of_a_timed_join_any_raises_task_not_owned() {
         ),
         &[("Child", "return 'quick'")],
     );
-    let mut rig = Rig::run(scheduler_scenario(md).hold(is_timer));
-    assert_eq!(
-        rig.trace().text(),
-        "false task_not_owned",
-        "the canceled timer refuses the send"
-    );
+    let mut rig = Rig::run(scenario.hold(is_timer));
+    assert_eq!(rig.trace().text(), "false task_not_owned");
     assert_eq!(
         rig.task_state_for_test(&task("0.1")),
         Some(TaskState::Canceled)
     );
 
     let gateway = ScriptedChat::new(vec![text("slow answer")]);
-    let md = tasks_prompt(
+    let scenario = main_with_tasks(
         &format!(
             "local t = tasks.spawn('../Child')\n\
              tasks.join_any({{ t }}, {{ timeout = 0.05 }})\n\
@@ -139,19 +95,11 @@ fn a_send_to_the_internal_timer_of_a_timed_join_any_raises_task_not_owned() {
         ),
         &[("Child", "return models.infer('slow please')")],
     );
-    let mut rig = Rig::start(
-        scheduler_scenario(md)
-            .chat(&gateway)
-            .hold(asks("slow please")),
-    );
+    let mut rig = Rig::start(scenario.chat(&gateway).hold(asks("slow please")));
     rig.settle();
     rig.release(asks("slow please"));
     let mut rig = rig.finish();
-    assert_eq!(
-        rig.trace().text(),
-        "false task_not_owned",
-        "the fired timer refuses the send"
-    );
+    assert_eq!(rig.trace().text(), "false task_not_owned");
     assert_eq!(
         rig.task_state_for_test(&task("0.1")),
         Some(TaskState::Delivered { ok: true })
@@ -160,13 +108,8 @@ fn a_send_to_the_internal_timer_of_a_timed_join_any_raises_task_not_owned() {
 
 #[test]
 fn join_returns_timed_out_with_the_unfinished_members_absent() {
-    // Quick returns at once; Slow parks on a held model round. A 50ms
-    // `join` returns Quick's entry, no entry for Slow, and
-    // `timed_out = true`; Slow keeps running and, once its round is
-    // released, a second untimed `join` delivers it with
-    // `timed_out = false`.
     let gateway = ScriptedChat::new(vec![text("slow answer")]);
-    let md = tasks_prompt(
+    let scenario = main_with_tasks(
         "local q = tasks.spawn('../Quick')\n\
          local s = tasks.spawn('../Slow')\n\
          local results, timed_out = tasks.join({ q, s }, { timeout = 0.05 })\n\
@@ -182,30 +125,23 @@ fn join_returns_timed_out_with_the_unfinished_members_absent() {
             ("Slow", "return models.infer('slow please')"),
         ],
     );
-    let mut rig = Rig::start(
-        scheduler_scenario(md)
-            .chat(&gateway)
-            .hold(asks("slow please")),
-    );
+    let mut rig = Rig::start(scenario.chat(&gateway).hold(asks("slow please")));
     rig.settle();
     rig.release(asks("slow please"));
     let rig = rig.finish();
-    assert_eq!(rig.trace().text(), "done", "a timed-out join leaks nothing");
+    assert_eq!(rig.trace().text(), "done");
     assert_eq!(
-        TaskRecorder::replayed(rig.trace()).logs("Main"),
-        vec![
-            "timed_out=true n=1 quick=quick slow=nil".to_owned(),
-            "rest timed_out=false slow=slow answer".to_owned(),
+        rig.trace().lua_logs("Main"),
+        [
+            "timed_out=true n=1 quick=quick slow=nil",
+            "rest timed_out=false slow=slow answer",
         ]
     );
 }
 
 #[test]
 fn join_cancels_the_timer_when_every_member_finishes() {
-    // Both members return at once under a held 30s timer: every entry is
-    // present, `timed_out` is false, and the timer (the owner's third
-    // child) is canceled rather than waited out or leaked.
-    let md = tasks_prompt(
+    let scenario = main_with_tasks(
         "local a = tasks.spawn('../Alpha')\n\
          local b = tasks.spawn('../Beta')\n\
          local results, timed_out = tasks.join({ a, b }, { timeout = 30 })\n\
@@ -215,12 +151,8 @@ fn join_cancels_the_timer_when_every_member_finishes() {
          return 'done'",
         &[("Alpha", "return 'alpha'"), ("Beta", "return 'beta'")],
     );
-    let mut rig = Rig::run(scheduler_scenario(md).hold(is_timer));
-    assert_eq!(
-        rig.trace().text(),
-        "done",
-        "a canceled timer is not a leaked task"
-    );
+    let mut rig = Rig::run(scenario.hold(is_timer));
+    assert_eq!(rig.trace().text(), "done");
     assert_eq!(
         rig.task_state_for_test(&task("0.2")),
         Some(TaskState::Canceled)
@@ -229,14 +161,8 @@ fn join_cancels_the_timer_when_every_member_finishes() {
 
 #[test]
 fn the_timer_is_invisible_to_pending_and_to_a_status_tasks_list() {
-    // The child waits on its grandchild under a held 30s timer while the
-    // grandchild's model round is held too: the parent reads the child's
-    // status mid-wait and sees one owned task (the grandchild), never the
-    // timer; the child's own `pending` mid-wait cannot be read, so the
-    // parent's view is the proof. Releasing the round lets the grandchild
-    // win.
     let gateway = ScriptedChat::new(vec![text("slow answer")]);
-    let md = tasks_prompt(
+    let scenario = main_with_tasks(
         "local c = tasks.spawn('../Child')\n\
          store.write('park', 'x')\n\
          local s = tasks.status(c)\n\
@@ -257,7 +183,7 @@ fn the_timer_is_invisible_to_pending_and_to_a_status_tasks_list() {
     );
     let slow = asks("slow please");
     let mut rig = Rig::start(
-        scheduler_scenario(md)
+        scenario
             .chat(&gateway)
             .hold(move |effect| is_timer(effect) || slow(effect)),
     );
@@ -266,15 +192,14 @@ fn the_timer_is_invisible_to_pending_and_to_a_status_tasks_list() {
     let rig = rig.finish();
     assert_eq!(rig.trace().text(), "child done");
     assert_eq!(
-        TaskRecorder::replayed(rig.trace()).logs("Main"),
-        vec!["child blocked=tasks tasks=1 first=0.0.0".to_owned()],
-        "the child's status lists the grandchild alone, not its timer"
+        rig.trace().lua_logs("Main"),
+        ["child blocked=tasks tasks=1 first=0.0.0"]
     );
 }
 
 #[test]
 fn the_timeout_option_is_validated_at_the_call_site() {
-    let md = tasks_prompt(
+    let scenario = main_with_tasks(
         "local t = tasks.spawn('../Child')\n\
          local ok1, e1 = pcall(tasks.join_any, { t }, { timeout = 'soon' })\n\
          assert(not ok1 and e1.kind == 'lua', tostring(e1))\n\
@@ -289,7 +214,7 @@ fn the_timeout_option_is_validated_at_the_call_site() {
          return tostring(e1) .. '|' .. tostring(e2) .. '|' .. tostring(e3) .. '|' .. tostring(e4)",
         &[("Child", "return 'quick'")],
     );
-    let mut rig = Rig::run(scheduler_scenario(md));
+    let mut rig = Rig::run(scenario);
     let out = rig.trace().text();
     let parts: Vec<&str> = out.split('|').collect();
     assert_eq!(parts.len(), 4, "{out}");
@@ -297,13 +222,12 @@ fn the_timeout_option_is_validated_at_the_call_site() {
     assert!(parts[1].contains("-1"), "{out}");
     assert!(parts[2].contains("opts must be a table"), "{out}");
     assert!(parts[3].contains("timeout"), "{out}");
-    // A rejected option starts no timer: the child is the run's only task.
     assert_eq!(rig.task_state_for_test(&task("0.1")), None);
 }
 
 #[test]
 fn a_wait_with_an_option_it_does_not_take_is_refused_and_starts_no_timer() {
-    let md = tasks_prompt(
+    let scenario = main_with_tasks(
         "local t = tasks.spawn('../Child')\n\
          local ok1, e1 = pcall(tasks.join_any, { t }, { timout = 5 })\n\
          assert(not ok1 and e1.kind == 'lua', tostring(e1))\n\
@@ -314,7 +238,7 @@ fn a_wait_with_an_option_it_does_not_take_is_refused_and_starts_no_timer() {
          return tostring(e1) .. '|' .. tostring(e2)",
         &[("Child", "return 'quick'")],
     );
-    let mut rig = Rig::run(scheduler_scenario(md));
+    let mut rig = Rig::run(scenario);
     let out = rig.trace().text();
     let parts: Vec<&str> = out.split('|').collect();
     assert_eq!(parts.len(), 2, "{out}");
@@ -326,19 +250,13 @@ fn a_wait_with_an_option_it_does_not_take_is_refused_and_starts_no_timer() {
         parts[1].contains("tasks.join: unknown key \"mode\"; the accepted key is timeout"),
         "{out}"
     );
-    // A refused option starts no timer: the child is the run's only task.
     assert_eq!(rig.task_state_for_test(&task("0.1")), None);
 }
 
 #[test]
 fn timed_wait_inside_a_task_under_concurrency_one_wakes_and_cancels_slow_child() {
-    // Under max_concurrency = 1, Outer (`0.0`) holds the single slot, spawns
-    // Slow (`0.0.0`), and waits with `{ timeout = 0.05 }`. Outer releases its
-    // slot while parked so Slow can take it and block on `models.infer`. When
-    // the timer fires, Outer must reclaim its slot bypassing `can_admit` so it
-    // wakes immediately and cancels Slow instead of deadlocking behind Slow.
     let gateway = ScriptedChat::new(vec![]);
-    let md = tasks_prompt(
+    let scenario = main_with_tasks(
         "local outer = tasks.spawn('../Outer')\n\
          local _, ok, result = tasks.join_any({ outer })\n\
          assert(ok, tostring(result))\n\
@@ -362,7 +280,7 @@ fn timed_wait_inside_a_task_under_concurrency_one_wakes_and_cancels_slow_child()
         ..RunLimits::default()
     };
     let mut rig = Rig::start(
-        scheduler_scenario(md)
+        scenario
             .limits(limits)
             .chat(&gateway)
             .hold(|effect| asks("slow child")(effect) || is_timer(effect)),
@@ -370,36 +288,21 @@ fn timed_wait_inside_a_task_under_concurrency_one_wakes_and_cancels_slow_child()
     rig.settle();
     assert_eq!(
         rig.scheduler_for_test().task_state_for_test(&task("0.0.0")),
-        Some(TaskState::Running),
-        "Slow holds the single admission slot while blocked on its model round"
+        Some(TaskState::Running)
     );
     rig.release(is_timer);
     rig.settle();
     assert_eq!(
         rig.scheduler_for_test().task_state_for_test(&task("0.0.0")),
-        Some(TaskState::Canceled),
-        "firing the timer must wake Outer past max_concurrency = 1 so Outer cancels Slow"
+        Some(TaskState::Canceled)
     );
     assert_eq!(rig.finish().trace().text(), "timed-out-and-canceled");
 }
 
 #[test]
 fn dropped_timer_while_owner_is_queued_between_join_rounds_raises_canceled() {
-    // Under max_concurrency = 1:
-    // 1. Main spawns Watcher (`0.0`) and Outer (`0.1`), then parks on `ready_to_send`.
-    // 2. Watcher parks on `tasks.receive()` (releasing the single slot).
-    // 3. Outer spawns Fast (`0.1.0`) and Slow (`0.1.1`) and enters `tasks.join`
-    //    with a 30s timer (`0.1.2`), releasing the single slot.
-    // 4. Fast takes the slot and blocks on `models.infer('fast')`.
-    // 5. Main wakes from `ready_to_send`, sends to Watcher (queuing Watcher in
-    //    `resuming` ahead of Outer), and waits on Outer + Watcher.
-    // 6. Fast completes -> Outer enters `resuming` behind Watcher -> Watcher takes
-    //    the single slot and blocks on `models.infer('watcher')`, leaving Outer
-    //    `Parked::Queued` between `tasks.join` rounds with its timer still live.
-    // 7. Dropping Outer's timer must wake Outer out of `Parked::Queued` and
-    //    cause Round 2 of `tasks.join` to raise `canceled`, never `timed_out = true`.
     let gateway = ScriptedChat::new(vec![text("go"), text("fast-done"), text("watcher-done")]);
-    let md = tasks_prompt(
+    let scenario = main_with_tasks(
         "local watcher = tasks.spawn('../Watcher')\n\
          local outer = tasks.spawn('../Outer')\n\
          models.infer('ready_to_send')\n\
@@ -427,39 +330,23 @@ fn dropped_timer_while_owner_is_queued_between_join_rounds_raises_canceled() {
         max_concurrency: NonZeroUsize::MIN,
         ..RunLimits::default()
     };
-    let mut rig = Rig::start(
-        scheduler_scenario(md)
-            .limits(limits)
-            .chat(&gateway)
-            .hold(|effect| {
-                asks("ready_to_send")(effect)
-                    || asks("fast")(effect)
-                    || asks("watcher")(effect)
-                    || is_timer(effect)
-            }),
-    );
-    // Watcher parks on receive, Outer parks on join, Fast blocks, Main parks.
+    let mut rig = Rig::start(scenario.limits(limits).chat(&gateway).hold(|effect| {
+        asks("ready_to_send")(effect)
+            || asks("fast")(effect)
+            || asks("watcher")(effect)
+            || is_timer(effect)
+    }));
     rig.settle();
-    // Step 1: Main sends to Watcher (Watcher enters resuming ahead of Outer).
     rig.release(asks("ready_to_send"));
     rig.settle();
-    // Step 2: Fast finishes -> Outer enters resuming behind Watcher -> Watcher takes the 1 slot.
     rig.release(asks("fast"));
     rig.settle();
-    // Step 3: Drop Outer's timer while Outer is Parked::Queued and Watcher holds the 1 slot.
     rig.drop_held(is_timer);
     rig.settle();
-    // Outer must already have woken past max_concurrency = 1 and ended with canceled (not waiting on Watcher).
     assert_eq!(
         rig.scheduler_for_test().task_state_for_test(&task("0.1")),
-        Some(TaskState::Delivered { ok: false }),
-        "dropping the timer must wake Outer out of Parked::Queued and fail Outer with canceled"
+        Some(TaskState::Delivered { ok: false })
     );
-    // Step 4: Release Watcher so Main finishes and reports Outer's outcome.
     rig.release(asks("watcher"));
-    assert_eq!(
-        rig.finish().trace().text(),
-        "false:canceled",
-        "dropping the timer while Outer is Parked::Queued must raise canceled, not return timed_out = true"
-    );
+    assert_eq!(rig.finish().trace().text(), "false:canceled");
 }

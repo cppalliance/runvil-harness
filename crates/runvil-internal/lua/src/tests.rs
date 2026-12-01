@@ -88,25 +88,6 @@ pub(crate) fn refused(message: &str) -> String {
     format!("{message}. {}", ErrorCode::LuaRuntime.prose())
 }
 
-/// Runs `call` under `pcall` on `vm` and returns the caught error's kind and
-/// message, failing the test when the call returns.
-#[track_caller]
-fn caught(vm: &BuiltVm, call: &str) -> (String, String) {
-    let (raised, kind, message): (bool, String, String) = vm.eval(&format!(
-        "local ok, err = pcall(function() return {call} end)\n\
-         if ok then return false, '', '' end\n\
-         return true, tostring(err.kind), tostring(err)"
-    ));
-    assert!(raised, "required {call} to raise, actual a return");
-    (kind, message)
-}
-
-/// The `(kind, message)` pair of a caught `lua` error whose own text is
-/// `message`: its kind and the author prose `tostring` gives for it.
-fn lua_error(message: &str) -> (String, String) {
-    ("lua".to_owned(), refused(message))
-}
-
 /// Evaluates the Lua expression `call` on `vm` and returns the string it
 /// gives.
 #[track_caller]
@@ -121,16 +102,6 @@ fn lua_error_message(error: &Error) -> &str {
         error.code,
         ErrorCode::LuaRuntime,
         "expected a Lua runtime failure, got {error:?}"
-    );
-    &error.message
-}
-
-/// Returns the message of a store failure whose code is `code`.
-#[track_caller]
-fn store_failure_message(error: &Error, code: ErrorCode) -> &str {
-    assert_eq!(
-        error.code, code,
-        "expected the store failure {code:?}, got {error:?}"
     );
     &error.message
 }

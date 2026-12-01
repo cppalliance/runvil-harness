@@ -6,7 +6,7 @@
 use runvil_types::tools::ToolId;
 
 use crate::ToolCallCounts;
-use crate::test_vm::{BuiltVm, catalog_set, echo_tool, lua_over, raised, tool_at};
+use crate::test_vm::{BuiltVm, catalog_set, echo_tool, lua_over, tool_at};
 
 /// A Lua helper that joins `pairs` over a table as `key=value`, in walk
 /// order.
@@ -115,7 +115,7 @@ fn tools_stats_and_both_its_tables_refuse_writes_and_protect_their_metatables() 
             "tools.stats.tools is read-only",
         ),
     ] {
-        let error = raised(&vm, write);
+        let error = vm.refusal(write);
         assert!(error.contains(refusal), "{write}: {error}");
     }
     let labels: (String, String, String) = vm.eval(
@@ -131,7 +131,7 @@ fn tools_stats_and_both_its_tables_refuse_writes_and_protect_their_metatables() 
         )
     );
     for table in ["tools.stats", "tools.stats.packs", "tools.stats.tools"] {
-        let error = raised(&vm, &format!("setmetatable({table}, nil)"));
+        let error = vm.refusal(&format!("setmetatable({table}, nil)"));
         assert!(
             error.contains("cannot change a protected metatable"),
             "{table}: {error}"
@@ -146,7 +146,7 @@ fn tools_stats_and_both_its_tables_refuse_writes_and_protect_their_metatables() 
 fn an_unknown_key_raises_naming_it_and_the_keys_held_never_a_discovery_or_model_only_id() {
     let (vm, counts) = seeded();
     call(&counts, "gh/shaped", 1);
-    let stats = raised(&vm, "return tools.stats.calls");
+    let stats = vm.refusal("return tools.stats.calls");
     assert!(
         stats.contains("tools.stats: unknown key \"calls\"; accepted keys are total, packs, tools"),
         "{stats}"
@@ -158,7 +158,7 @@ fn an_unknown_key_raises_naming_it_and_the_keys_held_never_a_discovery_or_model_
         "gh/shaped",
         "tools/ghost",
     ] {
-        let error = raised(&vm, &format!("return tools.stats.tools[{key:?}]"));
+        let error = vm.refusal(&format!("return tools.stats.tools[{key:?}]"));
         assert!(
             error.contains(&format!(
                 "tools.stats.tools: {key:?} has no seeded count; seeded names: \
@@ -167,7 +167,7 @@ fn an_unknown_key_raises_naming_it_and_the_keys_held_never_a_discovery_or_model_
             "{error}"
         );
     }
-    let error = raised(&vm, "return tools.stats.packs.mail");
+    let error = vm.refusal("return tools.stats.packs.mail");
     assert!(
         error.contains(&format!(
             "tools.stats.packs: \"mail\" has no seeded count; seeded names: \
@@ -186,7 +186,7 @@ fn tool_call_counts_seed_by_id_and_explain_an_unseeded_key() {
     vm.exec("tools.adhoc({ name = 'grab', description = 'Grab a value' }, function() end)");
     let seeded: i64 = vm.eval("return tools.stats.tools['tools/echo']");
     assert_eq!(seeded, 0, "counts key a catalog tool by its id");
-    let offered = raised(&vm, "return tools.stats.tools['tools/other']");
+    let offered = vm.refusal("return tools.stats.tools['tools/other']");
     assert!(
         offered.contains(
             "tools.stats.tools: \"tools/other\" has no seeded count; seeded names: \
@@ -195,7 +195,7 @@ fn tool_call_counts_seed_by_id_and_explain_an_unseeded_key() {
         ),
         "an offered id that was never seeded says so: {offered}"
     );
-    let adhoc = raised(&vm, "return tools.stats.tools['adhoc/grab']");
+    let adhoc = vm.refusal("return tools.stats.tools['adhoc/grab']");
     assert!(
         adhoc.contains(
             "tools.stats.tools: \"adhoc/grab\" has no seeded count; seeded names: \
@@ -206,7 +206,7 @@ fn tool_call_counts_seed_by_id_and_explain_an_unseeded_key() {
          after the counts install: {adhoc}"
     );
     for key in ["ghost", "tools_echo", "grab"] {
-        let error = raised(&vm, &format!("return tools.stats.tools[{key:?}]"));
+        let error = vm.refusal(&format!("return tools.stats.tools[{key:?}]"));
         assert!(
             error.contains(&format!("tools.stats.tools: {key:?} has no seeded count"))
                 && error.contains(TYPO),
@@ -226,7 +226,7 @@ fn with_nothing_seeded_an_unknown_key_lists_no_keys_and_takes_no_remedy() {
     vm.install_tool_call_counts(&[])
         .expect("the counts install");
     for table in ["tools.stats.packs", "tools.stats.tools"] {
-        let error = raised(&vm, &format!("return {table}['ghost']"));
+        let error = vm.refusal(&format!("return {table}['ghost']"));
         assert!(
             error.contains(&format!(
                 "{table}: \"ghost\" has no seeded count; seeded names: []"

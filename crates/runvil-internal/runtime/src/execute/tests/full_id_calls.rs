@@ -10,7 +10,6 @@ use runvil_types::event::Event;
 use super::fixtures::{echo_tool, scoped_tool};
 use super::models_loop::loop_scenario;
 use super::*;
-use crate::execute::run::{Effect, EffectAnswer, EffectRecord, Step, ToolCallOrigin, ToolCaller};
 use crate::test_support::rig::Rig;
 use crate::test_support::scenario::{only_effect, text_of};
 

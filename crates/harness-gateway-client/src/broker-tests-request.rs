@@ -11,12 +11,11 @@ use std::fmt::Write as _;
 use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex};
 
-use crate::{GatewayEndpoint, SecretString};
 use runvil::effect::Round as EffectRound;
 use runvil::event::ReplyOrigin;
 use runvil::harness::InferenceBroker;
 use runvil::ids::RoundId;
-use runvil::model::{CompletionOptions, Message, ModelBinding, ModelInvocation, ToolSchema};
+use runvil::model::{CompletionOptions, Message, ToolSchema};
 use runvil_engine::effect::{Effect, EffectAnswer, IssuedEffect};
 use runvil_engine::model::{
     Completion, CompletionResult, ModelId, ModelInfo, ModelRole, ThinkingMode, ToolCall,
@@ -25,8 +24,7 @@ use runvil_engine::{Prompt, Run, RunParams, RunSeed, Step, Timestamp};
 use runvil_engine::{ToolCatalog, ToolId, ToolInfo, ToolOutput};
 use serde_json::{Value, json};
 
-use super::GatewayBroker;
-use crate::test_support::{content_chunk, serve, sse_body};
+use crate::test_support::{binding, broker_for, content_chunk, sse_body};
 
 /// What a run's second `Chat` effect sent, after one tool round.
 struct Round {
@@ -169,18 +167,6 @@ fn recording_app(sent: Arc<Mutex<Option<Value>>>) -> axum::Router {
     )
 }
 
-/// A binding for the round; the broker runs the round under the effect's
-/// frozen options, so the binding's own fields are inert here.
-fn binding() -> ModelBinding {
-    ModelBinding::new(
-        "writer",
-        "the round's model",
-        ModelId::gateway("m").expect("a literal model name is valid"),
-        ModelInvocation::new(),
-        NonZeroU32::new(4096).expect("4096 is non-zero"),
-    )
-}
-
 /// Sends one round through the broker to a recording mock gateway and returns
 /// the JSON body the gateway received.
 async fn body_sent(
@@ -189,11 +175,7 @@ async fn body_sent(
     options: CompletionOptions,
 ) -> Value {
     let sent = Arc::new(Mutex::new(None));
-    let url = serve(recording_app(Arc::clone(&sent))).await;
-    let broker = GatewayBroker::new(
-        GatewayEndpoint::new(&url).expect("valid test endpoint"),
-        SecretString::new("tok").expect("non-empty test key"),
-    );
+    let broker = broker_for(recording_app(Arc::clone(&sent))).await;
     broker
         .chat(
             binding(),
@@ -205,8 +187,10 @@ async fn body_sent(
         )
         .await
         .expect("the mock round completes");
-    let body = sent.lock().unwrap().take();
-    body.expect("the gateway received the request")
+    sent.lock()
+        .unwrap()
+        .take()
+        .expect("the gateway received the request")
 }
 
 /// Checks every `messages[].tool_calls[]` entry against the OpenAI

@@ -16,7 +16,9 @@ use runvil_engine::Error;
 use runvil_engine::model::{Completion, CompletionResult, ToolCall};
 use serde_json::json;
 
-use super::{FIRST_RUN, answers_to, bare_host, launch, main_waits, run_beside, setup, until};
+use super::{
+    FIRST_RUN, answers_to, bare_host, launch, main_waits, run_beside, settle, setup, until,
+};
 use crate::scripted::{
     Held, HeldTimer, MODEL, ScriptedBroker, calls_hold_once, held_broker, hold_host, reply,
     surviving_hold_host,
@@ -269,9 +271,7 @@ async fn a_stop_while_the_main_chain_waits_on_its_inbox_leaves_the_wait_and_a_la
         })
         .await;
         control.stop_round();
-        for _ in 0..16 {
-            tokio::task::yield_now().await;
-        }
+        settle().await;
         assert_eq!(
             watched.result(FIRST_RUN),
             None,
@@ -313,9 +313,7 @@ async fn a_stop_leaves_any_tool_call_whose_info_survives_stops_in_flight() {
     let report = run_beside(harness, |control| async move {
         until("the held call is in flight", || watched.started() == 1).await;
         control.stop_round();
-        for _ in 0..16 {
-            tokio::task::yield_now().await;
-        }
+        settle().await;
         assert_eq!(
             watched.dropped(),
             0,

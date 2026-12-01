@@ -7,9 +7,10 @@ use runvil_plugin::{ErrorCode, OutputTrust};
 use serde_json::{Value, json};
 
 use crate::fixture::Fixture;
-use crate::support::{SECRET, Silent, invoke, invoke_as_script, list, pack_over, ready, remote};
+use crate::support::{
+    SECRET, Silent, invoke, invoke_as_script, list, pack_over, ready, ready_github, remote,
+};
 
-/// The fixture's tools as the listing with no arguments shows them.
 fn named_tools() -> Value {
     json!([
         { "tool": "Echo", "description": "Echoes its arguments." },
@@ -49,34 +50,23 @@ async fn the_pack_offers_two_tools_under_its_name_and_is_ready_while_a_server_lo
         list(&pack, json!({})).await,
         json!({ "namespaces": [{ "namespace": "slow", "status": "loading" }] })
     );
-}
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_null_config_gives_no_namespaces() {
     for config in [Value::Null, json!({})] {
-        let pack = pack_over(config);
-        assert_eq!(list(&pack, json!({})).await, json!({ "namespaces": [] }));
-        assert_eq!(pack.tools().len(), 2, "the two tools stay with no servers");
+        let empty = pack_over(config);
+        assert_eq!(list(&empty, json!({})).await, json!({ "namespaces": [] }));
+        assert_eq!(empty.tools().len(), 2);
     }
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn the_listing_shows_each_server_by_its_own_name_with_the_tools_it_lists() {
-    let fixture = Fixture::start().await;
-    let pack = pack_over(json!({ "GitHub": remote(&fixture, &json!({})) }));
-    ready(&pack, "GitHub").await;
+async fn listing_shapes_for_all_namespaces_one_namespace_one_tool_and_script_caller_match() {
+    let (_fixture, pack) = ready_github().await;
+    let schema = json!({ "type": "object" });
 
     assert_eq!(
         list(&pack, json!({})).await,
         json!({ "namespaces": [{ "namespace": "GitHub", "status": "ready", "tools": named_tools() }] })
     );
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_script_listing_is_untrusted_json_equal_to_the_models() {
-    let fixture = Fixture::start().await;
-    let pack = pack_over(json!({ "GitHub": remote(&fixture, &json!({})) }));
-    ready(&pack, "GitHub").await;
 
     let output = invoke_as_script(&pack, "get_dynamic_tools", Value::Null)
         .await
@@ -84,14 +74,6 @@ async fn a_script_listing_is_untrusted_json_equal_to_the_models() {
     assert_eq!(output.trust(), OutputTrust::Untrusted);
     let listing: Value = serde_json::from_str(output.text()).expect("the listing is JSON");
     assert_eq!(listing, list(&pack, json!({})).await);
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_namespace_lists_its_tools_with_their_schemas_and_a_tool_name_lists_one() {
-    let fixture = Fixture::start().await;
-    let pack = pack_over(json!({ "GitHub": remote(&fixture, &json!({})) }));
-    ready(&pack, "GitHub").await;
-    let schema = json!({ "type": "object" });
 
     assert_eq!(
         list(&pack, json!({ "namespace": "GitHub" })).await,
@@ -147,11 +129,7 @@ async fn bad_entries_beside_a_remote_one_are_error_namespaces_and_the_remote_sti
         ] })
     );
     assert!(!listing.to_string().contains(SECRET), "{listing}");
-    assert_eq!(
-        list(&pack, json!({ "namespace": "local" })).await,
-        local,
-        "a server that is not ready answers with its status and no tools"
-    );
+    assert_eq!(list(&pack, json!({ "namespace": "local" })).await, local);
     assert_eq!(
         list(
             &pack,
@@ -164,40 +142,35 @@ async fn bad_entries_beside_a_remote_one_are_error_namespaces_and_the_remote_sti
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_tool_name_without_a_namespace_an_unknown_namespace_and_an_unknown_tool_are_refused() {
-    let fixture = Fixture::start().await;
-    let pack = pack_over(json!({ "GitHub": remote(&fixture, &json!({})) }));
-    ready(&pack, "GitHub").await;
-    let refused = |args: Value| {
-        let pack = &pack;
-        async move {
-            invoke(pack, "get_dynamic_tools", args)
-                .await
-                .expect_err("the listing refuses these arguments")
+    let (_fixture, pack) = ready_github().await;
+    for (args, expected_msg) in [
+        (
+            json!({ "toolName": "Echo" }),
+            Some("`toolName` names a tool of one server, so it needs `namespace` too"),
+        ),
+        (
+            json!({ "namespace": "github" }),
+            Some(
+                "no configured MCP server has the namespace `github`; call mcp/get_dynamic_tools \
+                 with no arguments to list the namespaces",
+            ),
+        ),
+        (
+            json!({ "namespace": "GitHub", "toolName": "echo" }),
+            Some(
+                "the MCP server `GitHub` has no tool `echo`; call mcp/get_dynamic_tools with \
+                 namespace `GitHub` to list its tools",
+            ),
+        ),
+        (json!({ "namespace": 1 }), None),
+        (json!(["GitHub"]), None),
+    ] {
+        let error = invoke(&pack, "get_dynamic_tools", args.clone())
+            .await
+            .expect_err("the listing refuses these arguments");
+        assert_eq!(error.code, ErrorCode::ToolInvalidArguments, "{args}");
+        if let Some(msg) = expected_msg {
+            assert_eq!(error.to_string(), msg, "{args}");
         }
-    };
-
-    let error = refused(json!({ "toolName": "Echo" })).await;
-    assert_eq!(error.code, ErrorCode::ToolInvalidArguments);
-    assert_eq!(
-        error.to_string(),
-        "`toolName` names a tool of one server, so it needs `namespace` too"
-    );
-    let error = refused(json!({ "namespace": "github" })).await;
-    assert_eq!(error.code, ErrorCode::ToolInvalidArguments);
-    assert_eq!(
-        error.to_string(),
-        "no configured MCP server has the namespace `github`; call mcp/get_dynamic_tools with \
-         no arguments to list the namespaces"
-    );
-    let error = refused(json!({ "namespace": "GitHub", "toolName": "echo" })).await;
-    assert_eq!(error.code, ErrorCode::ToolInvalidArguments);
-    assert_eq!(
-        error.to_string(),
-        "the MCP server `GitHub` has no tool `echo`; call mcp/get_dynamic_tools with namespace \
-         `GitHub` to list its tools"
-    );
-    let error = refused(json!({ "namespace": 1 })).await;
-    assert_eq!(error.code, ErrorCode::ToolInvalidArguments);
-    let error = refused(json!(["GitHub"])).await;
-    assert_eq!(error.code, ErrorCode::ToolInvalidArguments);
+    }
 }

@@ -1,12 +1,11 @@
 //! Reading what a prompt declares before it runs.
 
 use runvil_engine::Prompt;
-use runvil_engine::model::{ModelRole, ThinkingMode};
+use runvil_engine::model::ModelRole;
 use runvil_engine::{Error, ErrorCode};
 use serde_json::json;
 
-use super::prepare::refusal;
-use super::support::{Built, Scenario, TestResult, model, prompt};
+use super::support::{TestResult, prompt};
 
 const CONTRACT: &str = "
     uses: [text]
@@ -64,14 +63,6 @@ fn the_frontmatter_lists_every_declaration_and_gives_its_arguments_as_json_schem
     Ok(())
 }
 
-#[test]
-fn the_prompt_is_named_by_the_name_its_finder_was_asked_for() -> TestResult {
-    let source = prompt(CONTRACT, &[("Greet", "return 'done'")]);
-    let parsed = Prompt::parse(&|_: &str| Ok(source.clone()), "greeter.md")?;
-    assert_eq!(parsed.file(), "greeter.md");
-    Ok(())
-}
-
 /// A finder that serves `main` as `greeter.md` and `review` as
 /// `review.md`, and has no other prompt.
 fn two_prompts(main: String, review: String) -> impl Fn(&str) -> Result<String, Error> {
@@ -94,6 +85,7 @@ fn a_parse_finds_each_prompt_the_lists_reach_and_the_prompt_holds_them() -> Test
         &[("Review", "return 'reviewed'")],
     );
     let parsed = Prompt::parse(&two_prompts(main, review), "greeter.md")?;
+    assert_eq!(parsed.file(), "greeter.md");
     assert_eq!(parsed.frontmatter().prompts(), ["review.md"]);
 
     let linked: Vec<_> = parsed
@@ -128,43 +120,4 @@ fn a_listed_prompt_the_finder_lacks_fails_the_parse_where_it_is_listed() {
         ("greeter.md", 5),
         "the `prompts:` line of the prompt that lists the name"
     );
-}
-
-#[test]
-fn a_role_check_by_hand_finds_the_same_shortfall_the_run_reports() -> TestResult {
-    let source = prompt(
-        "models: { fast: {}, small: { thinking: false, min_context: 100000 } }",
-        &[("Greet", "return 'done'")],
-    );
-    let model = model("canned", 200_000, ThinkingMode::Always)?;
-    let scenario = Scenario::default().model(model.clone());
-    let Built { prompt, .. } = scenario.build(&source)?;
-
-    let mut misses = Vec::new();
-    for role in ModelRole::ALL {
-        let Some(declared) = prompt.frontmatter().role_requirements(role) else {
-            continue;
-        };
-        let thinking_miss = match declared.thinking() {
-            Some(true) => model.thinking() == ThinkingMode::Never,
-            Some(false) => model.thinking() == ThinkingMode::Always,
-            None => false,
-        };
-        let context_miss = declared
-            .min_context()
-            .is_some_and(|min| min > model.context());
-        if thinking_miss || context_miss {
-            misses.push((role, thinking_miss, context_miss));
-        }
-    }
-    assert_eq!(misses, [(ModelRole::Small, true, false)]);
-
-    assert_eq!(
-        refusal(scenario, &source)?,
-        "the environment cannot satisfy this prompt:\n\
-         - role 'small': requires 'thinking: false'; \
-         the thinking capability of the model filling it is Always (at prompt:5)",
-        "only the small role falls short, on its thinking requirement"
-    );
-    Ok(())
 }

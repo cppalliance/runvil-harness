@@ -16,7 +16,7 @@ use crate::test_support::scripted_chat::{ScriptedChat, text};
 use runvil_model_client::client::{Completion, CompletionResult};
 use runvil_model_client::model::ModelBinding;
 use runvil_prompt::Prompt;
-use runvil_prompt::test_support::{PromptSource, parse_ok};
+use runvil_prompt::test_support::parse_ok;
 use runvil_types::error::ErrorCode;
 use runvil_types::event::Event;
 use runvil_types::models::{ModelId, ModelInfo, ModelRole, ThinkingMode};
@@ -40,12 +40,14 @@ fn two_runs_over_one_handle_have_separate_stores() {
     // handle, so both are live while both write the one path: each run's
     // store is its own files under its own claims, so neither write
     // conflicts, and neither run lists the file the other wrote.
-    let source = declaring(
+    let source = runvil_prompt::test_support::prompt(
         "",
-        "
-        store.write('paper.md', 'from ' .. args.text)
-        store.write(args.text .. '.md', 'x')
-        return table.concat(store.glob('**'), ',') .. '|' .. store.read('paper.md')",
+        &[(
+            "Only",
+            "store.write('paper.md', 'from ' .. args.text)\n\
+             store.write(args.text .. '.md', 'x')\n\
+             return table.concat(store.glob('**'), ',') .. '|' .. store.read('paper.md')",
+        )],
     );
     let vfs = VfsRef::default();
     let start = |text: &str| {
@@ -98,12 +100,9 @@ fn aliases(bindings: &[ModelBinding]) -> Vec<&str> {
     bindings.iter().map(ModelBinding::alias).collect()
 }
 
-/// A prompt declaring `front` and one section that returns `lua`.
-fn declaring(front: &str, lua: &str) -> String {
-    PromptSource::new()
-        .front(front)
-        .section("Only", lua)
-        .build()
+/// A scenario declaring `front` and one section that returns `lua`.
+fn declaring(front: &str, lua: &str) -> Scenario {
+    Scenario::declaring(front, lua)
 }
 
 /// The state a run of `prompt` builds over `params`, as `Run::new` builds
@@ -179,9 +178,9 @@ fn a_map_with_a_strong_entry_gives_strong_that_model_and_the_other_roles_the_def
 
 #[test]
 fn a_context_minimum_above_the_filling_models_refuses_the_run_naming_that_role() {
-    let source = declaring("models: { strong: { min_context: 200000 } }", "return 'x'");
     let notice = refusal(
-        Scenario::new(source).current_model(current_model(32_000, ThinkingMode::Switchable)),
+        declaring("models: { strong: { min_context: 200000 } }", "return 'x'")
+            .current_model(current_model(32_000, ThinkingMode::Switchable)),
     );
     assert_eq!(
         notice,
@@ -193,16 +192,15 @@ fn a_context_minimum_above_the_filling_models_refuses_the_run_naming_that_role()
 
 #[test]
 fn a_thinking_requirement_the_filling_model_fails_refuses_the_run_in_role_order() {
-    let source = declaring(
-        "models: { strong: { thinking: true }, small: { thinking: false } }",
-        "return 'x'",
-    );
     let never = model_named("never", 32_000, ThinkingMode::Never);
     let always = model_named("always", 32_000, ThinkingMode::Always);
     let notice = refusal(
-        Scenario::new(source)
-            .current_model(never)
-            .role_model(ModelRole::Small, always),
+        declaring(
+            "models: { strong: { thinking: true }, small: { thinking: false } }",
+            "return 'x'",
+        )
+        .current_model(never)
+        .role_model(ModelRole::Small, always),
     );
     assert_eq!(
         notice,
@@ -216,7 +214,10 @@ fn a_thinking_requirement_the_filling_model_fails_refuses_the_run_in_role_order(
 
 #[test]
 fn a_role_binding_carries_the_description_of_the_model_that_fills_it() {
-    let prompt = parse_ok(&declaring("models: { strong: {} }", "return 'x'"));
+    let prompt = parse_ok(&runvil_prompt::test_support::prompt(
+        "models: { strong: {} }",
+        &[("Only", "return 'x'")],
+    ));
     let state = state_of(
         &prompt,
         test_params().with_models(role_map([(
@@ -233,20 +234,20 @@ fn a_role_binding_carries_the_description_of_the_model_that_fills_it() {
 
 #[test]
 fn thinking_true_on_strong_turns_thinking_on_for_strong_rounds_only() {
-    let source = declaring(
+    let gateway = ScriptedChat::new(vec![text("a"), text("b")]);
+    let trace = declaring(
         "models: { strong: { thinking: true } }",
         "
         models.use('strong')
         local first = models.infer('one')
         models.use('fast')
         return first .. '|' .. models.infer('two')",
-    );
-    let gateway = ScriptedChat::new(vec![text("a"), text("b")]);
-    let trace = Scenario::new(source)
-        .current_model(model_named("model-a", 32_000, ThinkingMode::Switchable))
-        .chat(&gateway)
-        .run();
+    )
+    .current_model(model_named("model-a", 32_000, ThinkingMode::Switchable))
+    .chat(&gateway)
+    .run();
     assert_eq!(trace.text(), "a|b");
+    assert_eq!(trace.reply_turns(), [1, 2]);
     let thinking: Vec<Option<bool>> = gateway
         .requests()
         .iter()
@@ -287,8 +288,7 @@ fn an_empty_map_leaves_the_model_set_empty_and_a_model_call_raises_model_require
     assert_eq!(state.refusal(), None);
     assert!(state.model_set().bindings().is_empty());
 
-    let asking = declaring("", "return models.infer('ping')");
-    let trace = Scenario::new(asking).run();
+    let trace = declaring("", "return models.infer('ping')").run();
     let error = trace.error();
     assert_eq!(error.code, ErrorCode::ModelRequired, "{error}");
     assert!(
@@ -296,102 +296,85 @@ fn an_empty_map_leaves_the_model_set_empty_and_a_model_call_raises_model_require
         "{error}"
     );
 
-    let silent = declaring("", "return 'no model needed'");
-    assert_eq!(Scenario::new(silent).run().text(), "no model needed");
+    assert_eq!(
+        declaring("", "return 'no model needed'").run().text(),
+        "no model needed"
+    );
 }
 
 #[test]
 fn a_prompt_with_no_models_block_runs_on_the_default_role_and_can_pick_another() {
-    let source = declaring(
+    let gateway = ScriptedChat::new(vec![text("a"), text("b")]);
+    let trace = declaring(
         "",
         "
         local first = models.infer('one')
         models.use('strong')
         return first .. '|' .. models.infer('two')",
-    );
-    let gateway = ScriptedChat::new(vec![text("a"), text("b")]);
-    let trace = Scenario::new(source)
-        .current_model(model_named("only", 32_000, ThinkingMode::Switchable))
-        .chat(&gateway)
-        .run();
+    )
+    .current_model(model_named("only", 32_000, ThinkingMode::Switchable))
+    .chat(&gateway)
+    .run();
     assert_eq!(trace.text(), "a|b");
-    let served: Vec<String> = gateway
-        .requests()
-        .iter()
-        .map(|body| body.options.model().to_owned())
-        .collect();
-    assert_eq!(served, ["only", "only"], "one model fills every role");
+    assert_eq!(gateway.requested_models(), ["only", "only"]);
 }
 
 #[test]
 fn a_use_of_each_role_runs_its_round_on_the_model_that_fills_the_role() {
-    let source = declaring(
+    let gateway = ScriptedChat::new(vec![text("a"), text("b")]);
+    let trace = declaring(
         "",
         "
         models.use('strong')
         local strong = models.infer('one')
         models.use('fast')
         return strong .. '|' .. models.infer('two')",
-    );
-    let gateway = ScriptedChat::new(vec![text("a"), text("b")]);
-    let trace = Scenario::new(source)
-        .current_model(model_named("model-a", 32_000, ThinkingMode::Switchable))
-        .role_model(
-            ModelRole::Strong,
-            model_named("model-b", 32_000, ThinkingMode::Switchable),
-        )
-        .chat(&gateway)
-        .run();
+    )
+    .current_model(model_named("model-a", 32_000, ThinkingMode::Switchable))
+    .role_model(
+        ModelRole::Strong,
+        model_named("model-b", 32_000, ThinkingMode::Switchable),
+    )
+    .chat(&gateway)
+    .run();
     assert_eq!(trace.text(), "a|b");
-    let served: Vec<String> = gateway
-        .requests()
-        .iter()
-        .map(|body| body.options.model().to_owned())
-        .collect();
-    assert_eq!(
-        served,
-        ["model-b", "model-a"],
-        "strong runs on B, and fast falls back to the default model A"
-    );
+    assert_eq!(gateway.requested_models(), ["model-b", "model-a"]);
 }
 
 #[test]
 fn a_strong_round_attributes_its_request_and_its_events_to_the_strong_model() {
-    let source = declaring(
+    let requested = Arc::new(Mutex::new(Vec::<String>::new()));
+    let recorder = Arc::clone(&requested);
+    let trace = declaring(
         "",
         "
         models.use('strong')
         return models.infer('ping')",
-    );
-    let requested = Arc::new(Mutex::new(Vec::<String>::new()));
-    let recorder = Arc::clone(&requested);
-    let trace = Scenario::new(source)
-        .current_model(model_named("model-a", 32_000, ThinkingMode::Switchable))
-        .role_model(
-            ModelRole::Strong,
-            model_named("model-b", 32_000, ThinkingMode::Switchable),
-        )
-        .chat_with(move |effect| {
-            let Effect::Chat { binding, .. } = effect else {
-                panic!("a model round, got {effect:?}");
-            };
-            let requested_name = binding.completion_options().model().to_owned();
-            recorder
-                .lock()
-                .expect("the recorder is not poisoned")
-                .push(requested_name.clone());
-            // A caller labels the completion with the model the request named.
-            let completion =
-                Completion::from_result(CompletionResult::Text("pong".to_owned()), requested_name)
-                    .expect("a text completion builds");
-            EffectAnswer::Chat(Ok(Box::new(completion)))
-        })
-        .run();
+    )
+    .current_model(model_named("model-a", 32_000, ThinkingMode::Switchable))
+    .role_model(
+        ModelRole::Strong,
+        model_named("model-b", 32_000, ThinkingMode::Switchable),
+    )
+    .chat_with(move |effect| {
+        let Effect::Chat { binding, .. } = effect else {
+            panic!("a model round, got {effect:?}");
+        };
+        let requested_name = binding.completion_options().model().to_owned();
+        recorder
+            .lock()
+            .expect("the recorder is not poisoned")
+            .push(requested_name.clone());
+        let completion =
+            Completion::from_result(CompletionResult::Text("pong".to_owned()), requested_name)
+                .expect("a text completion builds");
+        EffectAnswer::Chat(Ok(Box::new(completion)))
+    })
+    .run();
     assert_eq!(trace.text(), "pong");
     assert_eq!(
         *requested.lock().expect("the recorder is not poisoned"),
-        ["model-b"],
-        "the request names the strong model"
+        ["model-b"]
     );
     let reply_models: Vec<&str> = trace
         .events()
@@ -401,16 +384,12 @@ fn a_strong_round_attributes_its_request_and_its_events_to_the_strong_model() {
             _ => None,
         })
         .collect();
-    assert_eq!(
-        reply_models,
-        ["model-b"],
-        "the round's reply event carries the strong model's name"
-    );
+    assert_eq!(reply_models, ["model-b"]);
 }
 
 /// A scenario over `lua`, with `default` on model A and `strong` on model B.
 fn two_role_scenario(lua: &str) -> Scenario {
-    Scenario::new(declaring("", lua))
+    declaring("", lua)
         .current_model(model_named("model-a", 32_000, ThinkingMode::Switchable))
         .role_model(
             ModelRole::Strong,

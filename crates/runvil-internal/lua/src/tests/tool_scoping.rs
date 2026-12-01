@@ -6,137 +6,86 @@ use super::*;
 use crate::test_vm::scoped;
 
 #[test]
-fn tool_objects_are_frozen() {
+fn tool_objects_read_their_fields_without_globals_and_refuse_mutation() {
     let vm = TestVm::new()
         .tools(fixture_set(&[("search", "search the web")]))
         .build();
-    let error = run_scalar(
-        &vm,
-        &program("tools.get('fixtures/search').description = 'x'"),
-        &null_emitter(),
-        "Section",
-    )
-    .expect_err("assigning .description on a tool object must fail");
-    assert!(
-        error.to_string().contains("description"),
-        "the error must name the frozen field: {error}"
-    );
-    vm.teardown();
-}
-
-#[test]
-fn a_tool_reads_through_its_object_and_never_through_a_global() {
-    let vm = TestVm::new()
-        .tools(fixture_set(&[("search", "search the web")]))
-        .build();
-    run_scalar(
-        &vm,
-        &program(
-            "local search = tools.get('fixtures/search')\n\
-             assert(search.id == 'fixtures/search')\n\
-             assert(search.description == 'search the web')\n\
-             assert(fixtures_search == nil)\n\
-             assert(_G.search == nil)",
+    vm.assert_values(&[
+        ("tools.get('fixtures/search').id", r#""fixtures/search""#),
+        (
+            "tools.get('fixtures/search').description",
+            r#""search the web""#,
         ),
-        &null_emitter(),
-        "Section",
-    )
-    .expect("the catalog tool reads through its object");
+        ("fixtures_search", "nil"),
+        ("_G.search", "nil"),
+    ]);
+    vm.assert_raises(&[(
+        "tools.get('fixtures/search').description = 'x'",
+        "Tool objects are frozen: cannot assign field \"description\"",
+    )]);
     vm.teardown();
 }
 
 #[test]
-fn section_scope_keeps_each_tool_at_its_first_offer() {
+fn section_scope_accepts_ids_objects_and_arrays_and_keeps_first_offer_order() {
     let bindings = fixture_set(&[("fetch", "fetch a page"), ("search", "search the web")]);
-    let prologue = program(
+    let vm = TestVm::new().tools(bindings.clone()).build();
+    vm.exec(
         "tools.offer('fixtures/search')\n\
          tools.offer({'fixtures/fetch', 'fixtures/search'})",
     );
-    let vm = TestVm::new().tools(bindings).build();
-    run_scalar(&vm, &prologue, &null_emitter(), "Section").expect("section offers must record");
     assert_eq!(scoped(&vm), ["fixtures_search", "fixtures_fetch"]);
-}
 
-#[test]
-fn tools_offer_accepts_tool_objects_and_arrays() {
-    let bindings = fixture_set(&[("fetch", "fetch a page"), ("search", "search the web")]);
-    let prologue = program(
+    let vm = TestVm::new().tools(bindings).build();
+    vm.exec(
         "local search, fetch = tools.get('fixtures/search'), tools.get('fixtures/fetch')\n\
          tools.offer(search)\n\
          tools.offer({fetch})\n\
          tools.offer({'fixtures/fetch', search})",
     );
-    let vm = TestVm::new().tools(bindings).build();
-    run_scalar(&vm, &prologue, &null_emitter(), "Section")
-        .expect("tools.offer must accept tool objects, ids, and arrays");
     assert_eq!(scoped(&vm), ["fixtures_search", "fixtures_fetch"]);
     vm.teardown();
 }
 
 #[test]
-fn empty_offer_is_a_no_op_and_failed_bulk_offer_is_atomic() {
+fn empty_offer_is_a_no_op_and_refused_offers_record_nothing() {
     let bindings = fixture_set(&[("fetch", "fetch a page"), ("search", "search the web")]);
-    let prologue = program(
-        "tools.offer(); \
-             local ok = pcall(tools.offer, {'fixtures/search', 'fixtures/missing'}); \
-             if ok then error('invalid offer unexpectedly succeeded') end; \
-             tools.offer('fixtures/fetch')",
-    );
     let vm = TestVm::new().tools(bindings).build();
-    run_scalar(&vm, &prologue, &null_emitter(), "Section")
-        .expect("caught failed offer must not poison recording");
-    assert_eq!(
-        scoped(&vm),
-        ["fixtures_fetch"],
-        "empty offer changes nothing and a failed offer records no partial entries"
-    );
-}
-
-#[test]
-fn offer_rejects_a_second_argument_and_records_nothing() {
-    let bindings = fixture_set(&[("search", "search the web")]);
-    let prologue = program(
-        "local extra = 'tools.offer takes one tool or Pack, or an array of them, got extra string'; \
-         local ok, err = pcall(tools.offer, 'fixtures/search', 'a description'); \
-         if ok or not string.find(tostring(err), extra, 1, true) then \
-             error('a second argument to a single offer must fail loudly: ' .. tostring(err)) \
-         end; \
-         local ok, err = pcall(tools.offer, {'fixtures/search'}, 'a description'); \
-         if ok or not string.find(tostring(err), extra, 1, true) then \
-             error('a second argument to an array offer must fail loudly: ' .. tostring(err)) \
-         end; \
-         tools.offer('fixtures/search')",
-    );
-    let vm = TestVm::new().tools(bindings).build();
-    run_scalar(&vm, &prologue, &null_emitter(), "Section")
-        .expect("refused offers must not poison recording");
-    assert_eq!(
-        scoped(&vm),
-        ["fixtures_search"],
-        "refused calls record nothing and the later valid offer still lands"
-    );
-    vm.teardown();
-}
-
-#[test]
-fn an_unknown_id_fails_before_scope_closure() {
-    let vm = TestVm::new()
-        .tools(fixture_set(&[("search", "search the web")]))
-        .build();
-    let error = run_scalar(
-        &vm,
-        &program("tools.offer('fixtures/missing')"),
-        &null_emitter(),
-        "Section",
-    )
-    .expect_err("only catalog tools may enter the section scope");
+    vm.exec("tools.offer()");
+    assert!(scoped(&vm).is_empty());
+    let extra = "tools.offer takes one tool or Pack, or an array of them, got extra string";
+    vm.assert_raises(&[
+        (
+            "tools.offer({'fixtures/search', 'fixtures/missing'})",
+            "tools.offer: \"fixtures/missing\" is not a tool in this run",
+        ),
+        (
+            "tools.offer('fixtures/missing')",
+            "tools.offer: \"fixtures/missing\" is not a tool in this run",
+        ),
+        ("tools.offer('fixtures/search', 'a description')", extra),
+        ("tools.offer({'fixtures/search'}, 'a description')", extra),
+    ]);
     assert!(
-        error
-            .to_string()
-            .contains("tools.offer: \"fixtures/missing\" is not a tool in this run"),
-        "the error names the id: {error}"
+        scoped(&vm).is_empty(),
+        "refused offers record no partial entries"
     );
+    vm.exec("tools.offer('fixtures/fetch')");
+    assert_eq!(scoped(&vm), ["fixtures_fetch"]);
     vm.teardown();
+
+    let empty = TestVm::new().shims().build();
+    assert!(scoped(&empty).is_empty());
+    empty.assert_raises(&[(
+        "tools.offer('web/search')",
+        "tools.offer: \"web/search\" is not a tool in this run",
+    )]);
+    empty.assert_block_raises(&[(
+        "tools.offer('web/search')",
+        ErrorCode::LuaRuntime,
+        "tools.offer: \"web/search\" is not a tool in this run",
+    )]);
+    empty.teardown();
 }
 
 #[test]
@@ -155,40 +104,4 @@ fn tool_objects_install_without_payload_reports() {
         ]
     );
     assert_identity_only(&recorder);
-}
-
-#[test]
-fn offer_over_an_empty_catalog_fails_in_a_chunk() {
-    let error =
-        run("tools.offer('web/search')", &json!({})).expect_err("an unknown id must fail loudly");
-    assert!(
-        error
-            .to_string()
-            .contains("tools.offer: \"web/search\" is not a tool in this run"),
-        "the error must name the id: {error}"
-    );
-}
-
-#[test]
-fn offer_over_an_empty_catalog_fails_in_a_prologue() {
-    let vm = TestVm::new().build();
-    let error = run_scalar(
-        &vm,
-        &program("tools.offer('web/search')"),
-        &null_emitter(),
-        "Test",
-    )
-    .expect_err("an unknown id must fail loudly");
-    assert!(
-        error.to_string().contains("is not a tool in this run"),
-        "the error must report the missing tool: {error}"
-    );
-    vm.teardown();
-}
-
-#[test]
-fn a_section_vm_over_an_empty_catalog_snapshots_to_an_empty_scope() {
-    let vm = TestVm::new().build();
-    assert!(scoped(&vm).is_empty());
-    vm.teardown();
 }

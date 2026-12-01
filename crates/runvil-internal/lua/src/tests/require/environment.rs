@@ -9,31 +9,6 @@
 
 use super::*;
 
-/// A shim VM built from `vm` with `require` installed over `entries`,
-/// rendering library prose verbatim.
-#[track_caller]
-fn env_vm(vm: TestVm<'_>, entries: Vec<Entry>) -> BuiltVm {
-    let vm = vm.shims().build();
-    install(&vm, entries);
-    vm
-}
-
-/// Installs `require` over `entries` on a built VM.
-#[track_caller]
-fn install(vm: &BuiltVm, entries: Vec<Entry>) {
-    let entries = Arc::new(entries);
-    let resolve = test_resolver(Arc::clone(&entries), &Calls::default());
-    let load = test_loader(entries, &Calls::default());
-    vm.install_require(
-        resolve,
-        load,
-        |template, _, _| Ok(template.to_owned()),
-        &null_emitter(),
-        TEST_SECTION,
-    )
-    .expect("require must install");
-}
-
 /// The one library most cases load: `/kit`, under the identity `kit`.
 fn kit(sources: &[&str]) -> Vec<Entry> {
     vec![("/kit", library("kit", "/kit", sources))]
@@ -75,34 +50,19 @@ fn from(target: &str, identity: &str) -> (String, Option<String>) {
 // ---------------------------------------------------------------- globals
 
 #[test]
-fn library_code_reads_the_callers_globals_as_they_are_now() {
-    let vm = env_vm(
-        TestVm::new(),
-        kit(&["at_load = seen\nfunction now() return seen end"]),
-    );
-    let value = returned(
-        &vm,
-        "seen = 'first'\nrequire '/kit'\nseen = 'second'\nreturn at_load .. '|' .. now()",
-    );
-    assert_eq!(value.as_deref(), Some("first|second"));
-}
-
-#[test]
-fn a_library_global_lands_in_the_callers_globals_for_every_later_block() {
-    let vm = env_vm(
-        TestVm::new(),
-        kit(&[
-            "function greet(name) return 'hello ' .. name end\ncount = 1\n\
-             function bump() count = count + 1 end",
-        ]),
-    );
+fn library_code_reads_and_writes_the_callers_globals_for_every_later_block() {
+    let vm = library_vm(kit(&["at_load = seen\nfunction now() return seen end\n\
+         function greet(name) return 'hello ' .. name end\ncount = 1\n\
+         function bump() count = count + 1 end"]));
     assert_eq!(
         returned(
             &vm,
-            "require '/kit'\nbump()\ncount = count + 10\nbump()\nreturn greet('a') .. count"
+            "seen = 'first'\nrequire '/kit'\nseen = 'second'\n\
+             bump()\ncount = count + 10\nbump()\n\
+             return at_load .. '|' .. now() .. '|' .. greet('a') .. count"
         )
         .as_deref(),
-        Some("hello a13")
+        Some("first|second|hello a13")
     );
     assert_eq!(
         returned(&vm, "bump()\nreturn greet('b') .. count").as_deref(),
@@ -113,9 +73,7 @@ fn a_library_global_lands_in_the_callers_globals_for_every_later_block() {
 
 #[test]
 fn library_code_reaches_every_engine_global_it_does_not_bind() {
-    let vm = env_vm(
-        TestVm::new(),
-        kit(&["function kinds()\n\
+    let vm = library_vm(kit(&["function kinds()\n\
                local names = { 'args', 'json', 'log', 'models', 'store', 'sys', 'tools', 'var',\n\
                  'untrusted', 'jump', 'require', 'pcall', 'string', 'table', 'math' }\n\
                local missing = {}\n\
@@ -124,8 +82,7 @@ fn library_code_reaches_every_engine_global_it_does_not_bind() {
                  if _ENV[name] ~= _G[name] then missing[#missing + 1] = name .. ' differs' end\n\
                end\n\
                return table.concat(missing, ',')\n\
-             end"]),
-    );
+             end"]));
     let value = returned(&vm, "require '/kit'\nreturn kinds()");
     assert_eq!(
         value.as_deref(),
@@ -135,134 +92,82 @@ fn library_code_reaches_every_engine_global_it_does_not_bind() {
 }
 
 #[test]
-fn library_code_reads_args_and_cannot_assign_it() {
+fn library_code_reads_args_and_messages_and_cannot_assign_args_messages_or_prose() {
     let args = json!({ "topic": "x" });
-    let vm = env_vm(
-        TestVm::new().args(&args),
-        kit(&[
-            "topic_at_load = args.topic\nfunction assign() args = { topic = 'y' } end\n\
-             function topic() return args.topic end",
-        ]),
-    );
-    let value = returned(
-        &vm,
-        "require '/kit'\nlocal ok, err = pcall(assign)\n\
-         return topic_at_load .. '|' .. tostring(ok) .. '|' .. tostring(err) .. '|' .. topic()",
-    )
-    .expect("the block returns its text");
-    assert!(
-        value.starts_with("x|false|") && value.ends_with("|x"),
-        "the read serves the installed value and the write is refused, got {value}"
-    );
-    assert!(
-        value.contains(crate::globals::ARGS_ASSIGNMENT_REFUSAL),
-        "the refusal is the guard's own, got {value}"
-    );
+    let vm = TestVm::new()
+        .args(&args)
+        .with_libraries(kit(&["topic_at_load = args.topic\n\
+             function assign_args() args = { topic = 'y' } end\n\
+             function assign_messages() messages = {} end\n\
+             function assign_prose() prose = 'mine' end\n\
+             function same_messages() return messages == _G.messages end\n\
+             function add_message() messages:user('from the library') return #messages end"]))
+        .build();
+    vm.exec("require '/kit'");
+    vm.assert_values(&[
+        ("topic_at_load", r#""x""#),
+        ("args.topic", r#""x""#),
+        ("same_messages()", "true"),
+        ("add_message()", "1"),
+        ("#messages", "1"),
+    ]);
+    vm.assert_raises(&[
+        (
+            "assign_args()",
+            &format!("prompt:101: {}", crate::globals::ARGS_ASSIGNMENT_REFUSAL),
+        ),
+        (
+            "assign_messages()",
+            &format!("prompt:102: {}", crate::messages::ASSIGNMENT_REFUSAL),
+        ),
+        (
+            "assign_prose()",
+            &format!("prompt:103: {}", crate::prose::ASSIGNMENT_REFUSAL),
+        ),
+    ]);
 }
 
 #[test]
-fn library_code_reads_the_sections_messages_and_cannot_assign_them() {
-    let vm = env_vm(
-        TestVm::new(),
-        kit(&["function same() return messages == _G.messages end\n\
-               function assign() messages = {} end\n\
-               function add() messages:user('from the library') return #messages end"]),
-    );
-    let value = returned(
-        &vm,
-        "require '/kit'\nlocal ok, err = pcall(assign)\n\
-         return tostring(same()) .. '|' .. tostring(ok) .. '|' .. add() .. '|' .. #messages \
-           .. '|' .. tostring(err)",
-    )
-    .expect("the block returns its text");
-    assert!(
-        value.starts_with("true|false|1|1|"),
-        "the library reads and appends to the section's one list, got {value}"
-    );
-    assert!(
-        value.contains(crate::messages::ASSIGNMENT_REFUSAL),
-        "the refusal is the guard's own, got {value}"
-    );
-}
-
-#[test]
-fn library_code_cannot_assign_prose() {
-    let vm = env_vm(
-        TestVm::new(),
-        kit(&["function assign() prose = 'mine' end"]),
-    );
-    let value = returned(
-        &vm,
-        "require '/kit'\nlocal ok, err = pcall(assign)\nreturn tostring(ok) .. '|' .. tostring(err)",
-    )
-    .expect("the block returns its text");
-    assert!(
-        value.starts_with("false|") && value.contains(crate::prose::ASSIGNMENT_REFUSAL),
-        "the refusal is the guard's own, got {value}"
-    );
-}
-
-#[test]
-fn the_authors_strict_globals_handler_catches_an_undefined_global_in_library_code() {
-    let vm = env_vm(
-        TestVm::new(),
-        kit(&["function touch()\n  return undefined_here\nend"]),
-    );
+fn the_authors_globals_metatable_and_library_metatable_apply_in_library_code() {
+    let vm = library_vm(kit(&["function touch()\n  return undefined_here\nend\n\
+         function define() fresh = 1 end"]));
     let value = returned(
         &vm,
         "require '/kit'\n\
          setmetatable(_G, { __index = function(_, key) error('undefined global ' .. key, 2) end })\n\
          local ok, err = pcall(touch)\n\
-         return tostring(ok) .. '|' .. tostring(err)",
-    );
-    assert_eq!(
-        value.as_deref(),
-        Some("false|[string \"line 100\"]:2: undefined global undefined_here"),
-        "the handler runs for library code and its level-2 position is the library's line"
-    );
-}
-
-#[test]
-fn the_authors_newindex_handler_receives_a_new_global_from_library_code() {
-    let vm = env_vm(TestVm::new(), kit(&["function define() fresh = 1 end"]));
-    let value = returned(
-        &vm,
-        "require '/kit'\n\
          local seen\n\
          setmetatable(_G, { __newindex = function(t, key, value)\n\
            seen = key .. '=' .. tostring(value) .. ' on _G: ' .. tostring(t == _G)\n\
          end })\n\
          define()\n\
-         return seen .. '|' .. tostring(fresh)",
+         return tostring(ok) .. '|' .. tostring(err) .. '|' .. seen .. '|' .. tostring(fresh)",
     );
     assert_eq!(
         value.as_deref(),
-        Some("fresh=1 on _G: true|nil"),
-        "the handler sees the VM's globals table, and decides the write as it does for a section"
+        Some(
+            "false|[string \"line 100\"]:2: undefined global undefined_here|fresh=1 on _G: true|nil"
+        )
     );
-}
 
-#[test]
-fn a_library_can_set_the_metatable_of_the_vms_globals() {
-    let vm = env_vm(
-        TestVm::new(),
-        kit(&["setmetatable(_G, { __index = function(_, key) return 'default:' .. key end })"]),
+    let vm = library_vm(kit(&[
+        "setmetatable(_G, { __index = function(_, key) return 'default:' .. key end })",
+    ]));
+    assert_eq!(
+        returned(
+            &vm,
+            "require '/kit'\nreturn tostring(anything_unset) .. '|' .. type(getmetatable(_G))"
+        )
+        .as_deref(),
+        Some("default:anything_unset|table")
     );
-    let value = returned(
-        &vm,
-        "require '/kit'\nreturn tostring(anything_unset) .. '|' .. type(getmetatable(_G))",
-    );
-    assert_eq!(value.as_deref(), Some("default:anything_unset|table"));
 }
 
 #[test]
 fn a_librarys_environment_is_not_the_globals_table_and_its_metatable_is_closed() {
-    let vm = env_vm(
-        TestVm::new(),
-        kit(&["env_is_g = (_ENV == _G)\n\
-               meta = getmetatable(_ENV)\n\
-               set_ok, set_err = pcall(setmetatable, _ENV, {})"]),
-    );
+    let vm = library_vm(kit(&["env_is_g = (_ENV == _G)\n\
+         meta = getmetatable(_ENV)\n\
+         set_ok, set_err = pcall(setmetatable, _ENV, {})"]));
     let value = returned(
         &vm,
         "require '/kit'\n\
@@ -271,28 +176,24 @@ fn a_librarys_environment_is_not_the_globals_table_and_its_metatable_is_closed()
     )
     .expect("the block returns its text");
     assert!(
-        value.starts_with("true|false|a library's environment is guarded|false|"),
-        "a section's own environment is _G, a library's is not, got {value}"
-    );
-    assert!(
-        value.contains("cannot change a protected metatable"),
-        "library code cannot replace the environment's metatable, got {value}"
+        value.starts_with("true|false|a library's environment is guarded|false|")
+            && value.contains("cannot change a protected metatable"),
+        "{value}"
     );
 }
 
 #[test]
-fn the_three_bound_names_are_the_librarys_own() {
-    let vm = env_vm(
-        TestVm::new(),
-        kit(&[
-            "lib_call, lib_tasks, lib_prompt = call, tasks, prompt\nfunction drop() call = nil end",
-        ]),
-    );
+fn the_three_bound_names_are_the_librarys_own_and_unaffected_by_caller_rebinding() {
+    let vm = library_vm(kit(&[
+        "lib_call, lib_tasks, lib_prompt = call, tasks, prompt\n\
+         function drop() call = nil end\n\
+         function which() return lib_call == wrapper end",
+    ]));
     let value = returned(
         &vm,
-        "require '/kit'\nlocal mine = call\ndrop()\n\
+        "require '/kit'\nlocal mine = call\ndrop()\nwrapper = function() end\ncall = wrapper\n\
          return table.concat({\n\
-           tostring(lib_call ~= mine), tostring(call == mine),\n\
+           tostring(lib_call ~= mine), tostring(call == wrapper), tostring(which()),\n\
            tostring(lib_tasks ~= tasks), tostring(lib_tasks.spawn ~= tasks.spawn),\n\
            tostring(lib_tasks.fanout ~= tasks.fanout), tostring(lib_tasks.join == tasks.join),\n\
            tostring(lib_prompt ~= prompt), tostring(lib_prompt.section ~= prompt.section),\n\
@@ -300,96 +201,68 @@ fn the_three_bound_names_are_the_librarys_own() {
     );
     assert_eq!(
         value.as_deref(),
-        Some("true,true,true,true,true,true,true,true"),
-        "a library's call, tasks.spawn, tasks.fanout, and prompt are bound copies; dropping one \
-         inside the library leaves the caller's"
+        Some("true,true,false,true,true,true,true,true,true")
     );
-}
-
-#[test]
-fn a_callers_rebound_call_is_not_what_library_code_calls() {
-    // A library's `call` is its own, so a section's replacement of the
-    // global is not what the library's code calls.
-    let vm = env_vm(
-        TestVm::new(),
-        kit(&["function which() return call == wrapper end"]),
-    );
-    let value = returned(
-        &vm,
-        "require '/kit'\nwrapper = function() end\ncall = wrapper\nreturn tostring(which())",
-    );
-    assert_eq!(value.as_deref(), Some("false"));
 }
 
 // ------------------------------------------------------- what a yield says
 
 #[test]
-fn a_sections_own_call_names_no_library() {
-    let vm = env_vm(TestVm::new(), kit(&["return true"]));
-    let request = first_request(&vm, "require '/kit'\nreturn call('x')");
-    assert_eq!(origin(&request), ("x".to_owned(), None));
-}
-
-#[test]
-fn a_function_the_caller_passes_to_a_library_keeps_the_callers_place() {
-    // A function keeps the place it was written in: a callback written in
-    // the section names the section's neighbors, even when a library's
-    // code is what calls it.
-    let vm = env_vm(
-        TestVm::new(),
-        kit(&["function each(f) local value = f() return value end"]),
-    );
-    let request = first_request(
-        &vm,
-        "require '/kit'\nreturn each(function() return call('mine') end)",
-    );
-    assert_eq!(origin(&request), ("mine".to_owned(), None));
-}
-
-#[test]
-fn a_call_made_while_a_library_loads_names_the_library() {
-    let vm = env_vm(TestVm::new(), kit(&["answer = call('x')"]));
-    let request = first_request(&vm, "require '/kit'");
-    assert_eq!(origin(&request), from("x", "kit"));
-}
-
-#[test]
-fn a_library_function_called_after_the_load_names_the_library_in_a_tail_call_too() {
-    for body in [
-        "function later() local value = call('x') return value end",
-        "function later() return call('x') end",
-        "local go = call\nfunction later() return go('x') end",
-        "function later() local ok, value = pcall(call, 'x') return value end",
+fn calls_from_sections_and_libraries_report_their_lexical_origin() {
+    for (lib_source, caller_source, expected) in [
+        (
+            "return true",
+            "require '/kit'\nreturn call('x')",
+            ("x".to_owned(), None),
+        ),
+        (
+            "function each(f) local value = f() return value end",
+            "require '/kit'\nreturn each(function() return call('mine') end)",
+            ("mine".to_owned(), None),
+        ),
+        ("answer = call('x')", "require '/kit'", from("x", "kit")),
+        (
+            "function later() local value = call('x') return value end",
+            "require '/kit'\nreturn later()",
+            from("x", "kit"),
+        ),
+        (
+            "function later() return call('x') end",
+            "require '/kit'\nreturn later()",
+            from("x", "kit"),
+        ),
+        (
+            "local go = call\nfunction later() return go('x') end",
+            "require '/kit'\nreturn later()",
+            from("x", "kit"),
+        ),
+        (
+            "function later() local ok, value = pcall(call, 'x') return value end",
+            "require '/kit'\nreturn later()",
+            from("x", "kit"),
+        ),
+        (
+            "return { call = call }",
+            "local kit = require '/kit'\nreturn kit.call('x')",
+            from("x", "kit"),
+        ),
+        (
+            "function run(name) return call(name) end",
+            "require '/kit'\nreturn run('mine')",
+            from("mine", "kit"),
+        ),
     ] {
-        let vm = env_vm(TestVm::new(), kit(&[body]));
-        let request = first_request(&vm, "require '/kit'\nreturn later()");
-        assert_eq!(origin(&request), from("x", "kit"), "{body}");
+        let vm = library_vm(kit(&[lib_source]));
+        let request = first_request(&vm, caller_source);
+        assert_eq!(origin(&request), expected, "{lib_source} | {caller_source}");
     }
 }
 
 #[test]
-fn a_bound_call_handed_to_the_caller_still_names_the_library() {
-    let vm = env_vm(TestVm::new(), kit(&["return { call = call }"]));
-    let request = first_request(&vm, "local kit = require '/kit'\nreturn kit.call('x')");
-    assert_eq!(origin(&request), from("x", "kit"));
-}
-
-#[test]
-fn a_name_the_caller_passes_in_is_resolved_where_it_is_used() {
-    let vm = env_vm(
-        TestVm::new(),
-        kit(&["function run(name) return call(name) end"]),
-    );
-    let request = first_request(&vm, "require '/kit'\nreturn run('mine')");
-    assert_eq!(origin(&request), from("mine", "kit"));
-}
-
-#[test]
 fn a_library_fanout_and_spawn_name_the_library_in_every_spawn() {
-    let vm = env_vm(
-        TestVm::new(),
-        kit(&["function run(items) return tasks.fanout('Worker', items) end"]),
-    );
+    let vm = library_vm(kit(&[
+        "function run(items) return tasks.fanout('Worker', items) end",
+    ]));
     let request = first_request(&vm, "require '/kit'\nreturn run({ 'a', 'b' })");
     assert_eq!(origin(&request), from("Worker", "kit"));
     assert!(
@@ -397,14 +270,13 @@ fn a_library_fanout_and_spawn_name_the_library_in_every_spawn() {
         "the first arm's spawn carries its item and index as before, got {request:?}"
     );
 
-    let vm = env_vm(
-        TestVm::new(),
-        kit(&["function start() return tasks.spawn('Worker', { item = 'x' }) end"]),
-    );
+    let vm = library_vm(kit(&[
+        "function start() return tasks.spawn('Worker', { item = 'x' }) end",
+    ]));
     let request = first_request(&vm, "require '/kit'\nreturn start()");
     assert_eq!(origin(&request), from("Worker", "kit"));
 
-    let vm = env_vm(TestVm::new(), kit(&["return true"]));
+    let vm = library_vm(kit(&["return true"]));
     let request = first_request(
         &vm,
         "require '/kit'\nreturn tasks.fanout('Worker', { 'a' })",
@@ -440,12 +312,12 @@ fn each_library_names_itself_when_one_library_requires_another() {
             ),
         ]
     };
-    let vm = env_vm(TestVm::new(), entries());
+    let vm = library_vm(entries());
     assert_eq!(
         origin(&first_request(&vm, "require '/a'\nreturn via_a()")),
         from("x", "a")
     );
-    let vm = env_vm(TestVm::new(), entries());
+    let vm = library_vm(entries());
     assert_eq!(
         origin(&first_request(&vm, "require '/a'\nreturn via_b()")),
         from("x", "b"),
@@ -455,10 +327,9 @@ fn each_library_names_itself_when_one_library_requires_another() {
 
 #[test]
 fn a_library_call_still_suspends_and_resumes_the_callers_block() {
-    let vm = env_vm(
-        TestVm::new(),
-        kit(&["function ask() return 'kit got ' .. call('worker', 'job') end"]),
-    );
+    let vm = library_vm(kit(&[
+        "function ask() return 'kit got ' .. call('worker', 'job') end",
+    ]));
     let block = program("require '/kit'\nreturn ask()");
     let CoroStep::Yielded(thread, values) = vm.start_block_coro(&block).expect("the block starts")
     else {
@@ -508,15 +379,14 @@ fn a_prompt_read_says_which_library_made_it() {
                 .push((path, from));
             found
         })
+        .with_libraries(kit(&[
+            "at_load = prompt.section('T')\n\
+             function later() return prompt.section_or('T') .. '+' .. prompt.section('L', 'prose').text end\n\
+             function users() return _G.prompt.section('T') end\n\
+             function miss() return select(2, pcall(prompt.section, 'Missing')) end\n\
+             function users_miss() return select(2, pcall(_G.prompt.section, 'Missing')) end",
+        ]))
         .build();
-    install(
-        &vm,
-        kit(&["at_load = prompt.section('T')\n\
-               function later() return prompt.section_or('T') .. '+' .. prompt.section('L', 'prose').text end\n\
-               function users() return _G.prompt.section('T') end\n\
-               function miss() return select(2, pcall(prompt.section, 'Missing')) end\n\
-               function users_miss() return select(2, pcall(_G.prompt.section, 'Missing')) end"]),
-    );
     let value = returned(
         &vm,
         "local own = prompt.section('T')\nrequire '/kit'\n\

@@ -6,26 +6,18 @@ use super::*;
 
 #[test]
 fn a_run_whose_only_section_returns_a_literal_is_done_at_its_first_step() {
-    let mut run = run_of("return 'hello'", run_params());
-    let Step::Done {
-        result: Ok(final_text),
-        ..
-    } = run.step()
-    else {
-        panic!("the literal run is done at once");
-    };
-    assert_eq!(final_text, "hello");
+    let mut run = rig_of("return 'hello'");
+    assert_eq!(
+        run.finished().expect("the literal run is done at once"),
+        "hello"
+    );
 }
 
 #[test]
 fn a_run_that_cannot_start_reports_its_failure_on_the_first_step() {
-    let source = "---\nname: t\ndescription: d\nrunvil: 7\n---\n\n## Only\n\ndone\n";
-    let prompt = Prompt::parse(&|_: &str| Ok(source.to_owned()), "prompt")
-        .expect("the prompt parses whatever version it declares");
-    let mut run = Run::new(Arc::new(prompt), "{}", run_params());
-    let Step::Done { result, events, .. } = run.step() else {
-        panic!("a run that cannot start is done at once");
-    };
+    let source = one_section("return 'done'").replacen("runvil: 0", "runvil: 7", 1);
+    let mut run = Scenario::new(source).into_rig();
+    let (result, events) = run.finish();
     assert!(events.is_empty(), "nothing ran, nothing reported");
     let error = result.expect_err("an unsupported version fails the run");
     assert_eq!(
@@ -39,23 +31,14 @@ fn a_run_that_cannot_start_reports_its_failure_on_the_first_step() {
         run.decided_for_test(),
         "a run that never started is decided"
     );
-    let Step::Done {
-        result: Err(again), ..
-    } = run.step()
-    else {
-        panic!("a finished run stays done");
-    };
+    let again = run.finished().expect_err("a finished run stays done");
     assert_eq!(again.code, ErrorCode::Internal, "{again:?}");
 }
 
 #[test]
 fn a_run_whose_arguments_are_refused_reports_its_failure_on_the_first_step() {
-    // The empty string is no JSON object: a caller with nothing to pass
-    // sends `{}`.
-    let mut run = Run::new(prompt_of("return 'never runs'"), "", run_params());
-    let Step::Done { result, events, .. } = run.step() else {
-        panic!("a run whose arguments are refused is done at once");
-    };
+    let mut run = Scenario::one("return 'never runs'").args("").into_rig();
+    let (result, events) = run.finish();
     assert!(events.is_empty(), "nothing ran, nothing reported");
     let error = result.expect_err("text that is no JSON object fails the run");
     assert_eq!(
@@ -74,12 +57,10 @@ fn a_run_whose_arguments_are_refused_reports_its_failure_on_the_first_step() {
 
 #[test]
 fn an_answer_before_the_first_step_fails_the_run_with_no_run_events() {
-    let mut run = run_of("return 'never runs'", run_params());
+    let mut run = rig_of("return 'never runs'");
     run.resume(EffectId(7), EffectAnswer::Timer);
     assert!(run.decided_for_test(), "the stray answer decides the run");
-    let Step::Done { result, events, .. } = run.step() else {
-        panic!("a run decided before it started is done at its first step");
-    };
+    let (result, events) = run.finish();
     assert!(
         events.is_empty(),
         "a run that never started reports no run events: {events:?}"

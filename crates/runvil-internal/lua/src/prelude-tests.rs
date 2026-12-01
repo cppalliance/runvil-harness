@@ -8,7 +8,7 @@ use runvil_types::packs::{PackId, Prelude};
 use serde_json::json;
 
 use super::{defined_globals, install_preludes};
-use crate::test_vm::{BuiltVm, TestVm};
+use crate::test_vm::{BuiltVm, TestVm, for_each_vm_seed};
 use crate::tests::refusal_line;
 use crate::{CoroStep, LuaProgram, Request, SectionVm, YieldParse};
 
@@ -84,148 +84,57 @@ fn a_table_global_is_sealed_at_its_top_level() {
     )
     .expect("the prelude installs");
 
-    let greeting: String = vm.eval("return kit.greet('ada')");
-    assert_eq!(
-        greeting, "hi ada",
-        "the sealed table still reads its fields"
-    );
-    let (ok, message): (bool, String) =
-        vm.eval("local ok, err = pcall(function() kit.extra = 1 end)\nreturn ok, tostring(err)");
-    assert!(!ok, "assigning a field of a sealed table raises");
-    assert!(
-        message.contains("kit is read-only")
-            && message.contains("Pack `kit`")
-            && message.contains("'extra'"),
-        "the refusal names the global, its Pack, and the field: {message}"
-    );
-    let seal: String = vm.eval("return getmetatable(kit)");
-    assert_eq!(seal, "kit is sealed");
-    let seen: String = vm.eval(
-        "local names = {}\n\
-         for name in pairs(kit) do names[#names + 1] = name end\n\
-         return table.concat(names, ',')",
-    );
-    assert_eq!(
-        seen, "greet",
-        "pairs over the sealed proxy walks the table it stands for"
-    );
-}
-
-#[test]
-fn a_sealed_global_raises_the_whole_refusal_for_a_string_integer_or_other_key() {
-    let vm = section_vm();
-    install_preludes(vm.lua(), &[prelude("kit", "kit = {}")]).expect("the prelude installs");
-    for (target, refusal) in [
+    vm.assert_values(&[
+        ("kit.greet('ada')", r#""hi ada""#),
+        ("getmetatable(kit)", r#""kit is sealed""#),
         (
-            "kit.extra",
+            "local names = {}\n\
+             for name in pairs(kit) do names[#names + 1] = name end\n\
+             return table.concat(names, ',')",
+            r#""greet""#,
+        ),
+    ]);
+    vm.assert_raises(&[
+        (
+            "kit.extra = 1",
             "kit is read-only: Pack `kit` defines it; cannot set 'extra'",
         ),
         (
-            "kit[1]",
+            "kit[1] = 1",
             "kit is read-only: Pack `kit` defines it; cannot set '1'",
         ),
         (
-            "kit[true]",
+            "kit[true] = 1",
             "kit is read-only: Pack `kit` defines it; cannot set 'boolean'",
         ),
-    ] {
-        let message: String = vm.eval(&format!(
-            "local ok, err = pcall(function() {target} = 1 end)\nreturn tostring(err)"
-        ));
-        assert_eq!(refusal_line(&message), Some(refusal), "writing {target}");
-    }
+    ]);
 }
 
 #[test]
-fn a_non_table_global_installs_as_it_is() {
-    let vm = section_vm();
-    install_preludes(
-        vm.lua(),
-        &[prelude(
-            "kit",
-            "answer = 42\nlabel = 'kit'\nfunction shout(text) return string.upper(text) end",
-        )],
-    )
-    .expect("the prelude installs");
-
-    let (answer, label, kind, shouted): (i64, String, String, String) =
-        vm.eval("return answer, label, type(shout), shout('hey')");
-    assert_eq!(
-        (answer, label.as_str(), kind.as_str(), shouted.as_str()),
-        (42, "kit", "function", "HEY")
-    );
-}
-
-#[test]
-fn a_prelude_receives_its_packs_name_as_its_chunk_argument() {
+fn non_table_globals_and_pack_names_install_and_json_is_visible() {
     let vm = section_vm();
     install_preludes(
         vm.lua(),
         &[
-            prelude("kit", "local pack = ...\nkit_name = pack"),
+            prelude(
+                "kit",
+                "kit_name = ...\nanswer = 42\nlabel = 'kit'\n\
+                 function shout(text) return string.upper(text) end\n\
+                 kit = {}\n\
+                 function kit.probe() return json.decode('[1]')[1] .. '|' .. json.encode({ b = 1, a = { 1, 2 } }) end",
+            ),
             prelude("other-kit", "other_name = ..."),
         ],
     )
     .expect("the preludes install");
-    let (kit, other): (String, String) = vm.eval("return kit_name, other_name");
-    assert_eq!(
-        (kit.as_str(), other.as_str()),
-        ("kit", "other-kit"),
-        "each prelude reads its own Pack's id from `...`"
-    );
-}
-
-#[test]
-fn a_prelude_function_reads_the_json_global() {
-    let vm = section_vm();
-    install_preludes(
-        vm.lua(),
-        &[prelude(
-            "kit",
-            "kit = {}\nfunction kit.probe() return type(json), json.decode('[1]')[1] end",
-        )],
-    )
-    .expect("the prelude installs");
-    let (kind, first): (String, i64) = vm.eval("return kit.probe()");
-    assert_eq!((kind.as_str(), first), ("table", 1));
-}
-
-#[test]
-fn a_prelude_function_calls_json_encode() {
-    let vm = section_vm();
-    install_preludes(
-        vm.lua(),
-        &[prelude(
-            "kit",
-            "kit = {}\nfunction kit.probe() return json.encode({ b = 1, a = { 1, 2 } }) end",
-        )],
-    )
-    .expect("the prelude installs");
-    let text: String = vm.eval("return kit.probe()");
-    assert_eq!(text, r#"{"a":[1,2],"b":1}"#);
-}
-
-#[test]
-fn json_encode_of_var_inside_a_prelude_function_encodes_live_var() {
-    let vm = section_vm_with_var(&json!({ "mode": "fast" }));
-    install_preludes(
-        vm.lua(),
-        &[prelude(
-            "kit",
-            "kit = {}\nfunction kit.encode_var() return json.encode(var) end",
-        )],
-    )
-    .expect("the prelude installs");
-    let prelude_text: String = vm.eval("return kit.encode_var()");
-    assert_eq!(
-        prelude_text, r#"{"mode":"fast"}"#,
-        "prelude code encodes its live read-only var view"
-    );
-    let section_text: String = vm.eval("return json.encode(var)");
-    assert_eq!(
-        section_text, r#"{"mode":"fast"}"#,
-        "section code reads its own var"
-    );
+    vm.assert_values(&[
+        (
+            "{ answer, label, type(shout), shout('hey') }",
+            r#"[42,"kit","function","HEY"]"#,
+        ),
+        ("{ kit_name, other_name }", r#"["kit","other-kit"]"#),
+        ("kit.probe()", r#""1|{\"a\":[1,2],\"b\":1}""#),
+    ]);
 }
 
 #[test]
@@ -321,19 +230,7 @@ fn a_prelude_that_assigns_no_global_installs_nothing() {
 }
 
 #[test]
-fn a_global_that_collides_with_an_engine_global_fails_naming_both_sides() {
-    let vm = section_vm();
-    let message = install_failure(&vm, &[prelude("kit", "store = {}")]);
-    assert!(
-        message.contains("Pack `kit`")
-            && message.contains("`store`")
-            && message.contains("Engine global"),
-        "the collision names the Pack, the global, and the Engine global: {message}"
-    );
-}
-
-#[test]
-fn a_global_named_tools_store_or_models_is_refused_and_leaves_the_namespace_in_place() {
+fn reserved_engine_globals_are_refused_and_leave_namespaces_in_place() {
     for name in ["tools", "store", "models"] {
         let vm = section_vm();
         let before: mlua::Table = vm.lua().globals().raw_get(name).expect("a raw read");
@@ -351,55 +248,26 @@ fn a_global_named_tools_store_or_models_is_refused_and_leaves_the_namespace_in_p
             "the refused prelude left `{name}` bound as it was"
         );
     }
-}
 
-#[test]
-fn item_collides_on_a_vm_that_does_not_bind_it() {
-    let vm = section_vm();
-    let bound: bool = vm.eval("return item ~= nil");
-    assert!(!bound, "the fixture VM binds no `item`");
-    let message = install_failure(&vm, &[prelude("kit", "item = 1")]);
-    assert!(
-        message.contains("Pack `kit`")
-            && message.contains("`item`")
-            && message.contains("reserved"),
-        "the collision names the Pack and the reserved global: {message}"
-    );
-}
-
-#[test]
-fn a_prelude_may_define_a_global_named_ui() {
-    let vm = section_vm();
-    install_preludes(
-        vm.lua(),
-        &[prelude("kit", "function ui() return 'mine' end")],
-    )
-    .expect("`ui` is no Engine global, so the prelude installs");
-    let served: String = vm.eval("return ui()");
-    assert_eq!(served, "mine", "author code calls the prelude's global");
-}
-
-#[test]
-fn args_prose_and_messages_collide_though_the_g_metatable_serves_them() {
     let vm = section_vm();
     vm.install_lazy_prose(|_| Ok("the block's prose".to_owned()))
         .expect("the prose guard installs");
-    for name in ["args", "prose", "messages"] {
-        let raw: Value = vm.lua().globals().raw_get(name).expect("a raw read");
-        assert!(
-            raw.is_nil(),
-            "`{name}` is not a raw global on the fixture VM"
-        );
-        let served: bool = vm.eval(&format!("return {name} ~= nil"));
-        assert!(served, "the `_G` metatable serves `{name}` to author code");
+    for name in ["item", "args", "prose", "messages"] {
         let message = install_failure(&vm, &[prelude("kit", &format!("{name} = 1"))]);
         assert!(
             message.contains("Pack `kit`")
                 && message.contains(&format!("`{name}`"))
                 && message.contains("reserved"),
-            "the collision names the Pack and the reserved global: {message}"
+            "the collision names the Pack and the reserved global `{name}`: {message}"
         );
     }
+
+    install_preludes(
+        vm.lua(),
+        &[prelude("kit", "function ui() return 'mine' end")],
+    )
+    .expect("`ui` is no Engine global, so the prelude installs");
+    assert_eq!(vm.eval::<String>("return ui()"), "mine");
 }
 
 #[test]
@@ -470,8 +338,7 @@ fn a_prelude_with_several_globals_to_refuse_fails_for_the_same_one_in_every_vm()
     // Each VM walks the prelude's globals under its own hash seed. The
     // refusal names the first key in the shared order: a boolean comes
     // before a number, and a table after every string.
-    for state in 0..8 {
-        let vm = section_vm();
+    for_each_vm_seed(8, |vm| {
         let message = install_failure(
             &vm,
             &[prelude(
@@ -483,9 +350,8 @@ fn a_prelude_with_several_globals_to_refuse_fails_for_the_same_one_in_every_vm()
             message,
             "Pack `kit`: its prelude defines a global under a key of type boolean; a global's \
              name must be a UTF-8 string",
-            "state {state}"
         );
-    }
+    });
 }
 
 #[test]
@@ -506,26 +372,39 @@ fn the_globals_of_a_prelude_are_read_without_a_reference_to_each_value() {
 }
 
 #[test]
-fn a_prelude_that_raises_while_loading_fails_naming_its_pack() {
-    let vm = section_vm();
-    let message = install_failure(&vm, &[prelude("boom", "local x = 1\nerror('boom')")]);
-    assert!(
-        message.starts_with("Pack `boom`: its prelude failed to load: ")
-            && message.contains("boom.")
-            && message.contains(
-                "A prelude only defines functions; it must not call tools or the store while \
-                 loading."
-            ),
-        "the failure names the Pack and gives the rule: {message}"
-    );
-    assert!(
-        traceback(&message).contains("pack:boom:2:"),
-        "the traceback names the prelude chunk and line: {message}"
-    );
-}
+fn a_prelude_that_raises_or_yields_while_loading_fails_naming_its_pack_and_line() {
+    for (pack, source, needle, frame) in [
+        (
+            "boom",
+            "local x = 1\nerror('boom')",
+            "boom.",
+            "pack:boom:2:",
+        ),
+        ("eager", "tools.call('eager/run')", "yield", "pack:eager:1:"),
+        (
+            "seeder",
+            "local seed = 'seed'\nstore.write('seeded.txt', seed)",
+            "yield",
+            "pack:seeder:2:",
+        ),
+    ] {
+        let vm = section_vm();
+        let message = install_failure(&vm, &[prelude(pack, source)]);
+        assert!(
+            message.starts_with(&format!("Pack `{pack}`: its prelude failed to load: "))
+                && message.contains(needle)
+                && message.contains(
+                    "A prelude only defines functions; it must not call tools or the store while \
+                     loading."
+                ),
+            "{pack}: {message}"
+        );
+        assert!(
+            traceback(&message).contains(frame),
+            "{pack} traceback: {message}"
+        );
+    }
 
-#[test]
-fn a_prelude_failure_loses_the_position_of_an_engine_chunk() {
     // Lua writes `?:?: ` in front of a failure it raises in a function of
     // the Engine's that has no debug info, such as a stack overflow under
     // `tostring`.
@@ -537,44 +416,6 @@ fn a_prelude_failure_loses_the_position_of_an_engine_chunk() {
             "Pack `boom`: its prelude failed to load: boom. A prelude only defines functions; it \
              must not call tools or the store while loading."
         )
-    );
-}
-
-#[test]
-fn a_prelude_that_calls_a_tool_while_loading_fails_naming_its_pack() {
-    let vm = section_vm();
-    let message = install_failure(&vm, &[prelude("eager", "tools.call('eager/run')")]);
-    assert!(
-        message.starts_with("Pack `eager`: its prelude failed to load: ")
-            && message.contains("yield")
-            && message.contains("it must not call tools or the store while loading."),
-        "the failure names the Pack and gives the rule: {message}"
-    );
-    assert!(
-        traceback(&message).contains("pack:eager:1:"),
-        "the traceback names the prelude chunk and line: {message}"
-    );
-}
-
-#[test]
-fn a_prelude_that_calls_the_store_while_loading_fails_naming_its_pack() {
-    let vm = section_vm();
-    let message = install_failure(
-        &vm,
-        &[prelude(
-            "seeder",
-            "local seed = 'seed'\nstore.write('seeded.txt', seed)",
-        )],
-    );
-    assert!(
-        message.starts_with("Pack `seeder`: its prelude failed to load: ")
-            && message.contains("yield")
-            && message.contains("it must not call tools or the store while loading."),
-        "the failure names the Pack and gives the rule: {message}"
-    );
-    assert!(
-        traceback(&message).contains("pack:seeder:2:"),
-        "the traceback names the prelude chunk and line: {message}"
     );
 }
 

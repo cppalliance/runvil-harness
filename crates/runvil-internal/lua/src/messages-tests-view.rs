@@ -4,7 +4,6 @@
 use mlua::{LuaSerdeExt, Value};
 use serde_json::{Value as Json, json};
 
-use super::list::refusal;
 use crate::protocol::{
     ContentPart, JsonSize, MessageContent, MessageRecord, NonEmpty, ToolCallRecord, parse_record,
 };
@@ -129,7 +128,7 @@ fn a_view_inside_a_value_nests_as_the_record_it_stands_for() {
         vm.exec(nest);
     }
     assert_eq!(
-        refusal(&vm, nest),
+        vm.refusal(nest),
         "messages[33] tool_calls must be JSON-representable: \
          value[1].arguments.prev is nested more than 127 levels deep"
     );
@@ -176,7 +175,7 @@ fn a_view_inside_a_value_nests_as_the_record_it_stands_for() {
     // around it is not.
     for too_deep in [with_arguments(125), with_meta(127)] {
         assert_eq!(
-            refusal(&vm, &too_deep),
+            vm.refusal(&too_deep),
             "messages[37] is nested 128 levels deep as JSON; the limit is 127 levels"
         );
     }
@@ -187,20 +186,14 @@ fn a_view_inside_a_value_nests_as_the_record_it_stands_for() {
     vm.exec("messages:user('ok', { 'a', x = { messages[36] } })");
     assert_eq!(read(&vm, "messages[37].meta"), Some(json!(["a"])));
     assert_eq!(
-        refusal(
-            &vm,
-            "messages:user('ok', { function() end, [true] = { messages[36] } })"
-        ),
+        vm.refusal("messages:user('ok', { function() end, [true] = { messages[36] } })"),
         "messages[38] meta must be JSON-representable: unsupported value type `function`"
     );
     // A view at its deepest place is no fault beside one whose key comes
     // after it: the record is 126 deep, and one table holds its view.
     vm.exec(&with_meta(125));
     assert_eq!(
-        refusal(
-            &vm,
-            "messages:user('ok', { a = messages[38], b = function() end })"
-        ),
+        vm.refusal("messages:user('ok', { a = messages[38], b = function() end })"),
         "messages[39] meta must be JSON-representable: unsupported value type `function`"
     );
     // A view that is the whole value is held to the limit too. No builder
@@ -217,7 +210,7 @@ fn a_view_inside_a_value_nests_as_the_record_it_stands_for() {
         })
         .expect("the list takes the record");
     assert_eq!(
-        refusal(&vm, "messages:user('ok', messages[#messages])"),
+        vm.refusal("messages:user('ok', messages[#messages])"),
         "messages[40] meta must be JSON-representable: \
          value is nested more than 127 levels deep"
     );
@@ -236,11 +229,11 @@ fn a_view_inside_a_value_spends_the_budget_of_the_record_it_stands_for() {
         )
     };
     assert_eq!(
-        refusal(&vm, &with_views(10)),
+        vm.refusal(&with_views(10)),
         "messages[2] meta must be JSON-representable: unsupported value type `function`"
     );
     assert_eq!(
-        refusal(&vm, &with_views(65)),
+        vm.refusal(&with_views(65)),
         "messages[2] meta must be JSON-representable: the value is too large to convert",
         "65 views of 4,096 bytes hold more text than the budget"
     );
@@ -248,13 +241,10 @@ fn a_view_inside_a_value_spends_the_budget_of_the_record_it_stands_for() {
     // without a fault beside it and with one.
     for item in ["'a'", "function() end"] {
         assert_eq!(
-            refusal(
-                &vm,
-                &format!(
-                    "local held = {{}} for i = 1, 70 do held[i] = messages[1] end \
-                     messages:user('ok', {{ {item}, x = held }})"
-                )
-            ),
+            vm.refusal(&format!(
+                "local held = {{}} for i = 1, 70 do held[i] = messages[1] end \
+                 messages:user('ok', {{ {item}, x = held }})"
+            )),
             "messages[2] meta must be JSON-representable: the value is too large to convert",
             "{item}"
         );
@@ -270,14 +260,11 @@ fn a_view_inside_a_value_spends_the_budget_of_the_record_it_stands_for() {
         (70, "the value is too large to convert"),
     ] {
         assert_eq!(
-            refusal(
-                &vm,
-                &format!(
-                    "local held = {{}} for i = 1, {views} do held[i] = messages[1] end \
-                     for _ = 1, 126 do held = {{ held }} end \
-                     messages:user('ok', held)"
-                )
-            ),
+            vm.refusal(&format!(
+                "local held = {{}} for i = 1, {views} do held[i] = messages[1] end \
+                 for _ = 1, 126 do held = {{ held }} end \
+                 messages:user('ok', held)"
+            )),
             format!("messages[2] meta must be JSON-representable: {reason}"),
             "{views} views"
         );
@@ -288,8 +275,7 @@ fn a_view_inside_a_value_spends_the_budget_of_the_record_it_stands_for() {
          messages:assistant('', { { id = 'c', name = 'f', arguments = { list = list } } })",
     );
     assert_eq!(
-        refusal(
-            &vm,
+        vm.refusal(
             "local value = {} \
              for i = 1, 40 do value[i] = messages[2] end \
              messages:user('ok', value)"
@@ -303,12 +289,12 @@ fn a_view_inside_a_value_spends_the_budget_of_the_record_it_stands_for() {
     let pair = "messages:user('ok', { messages[1], messages[1] })";
     vm.lua().set_app_data(HeapCeiling(8222));
     assert_eq!(
-        refusal(&vm, pair),
+        vm.refusal(pair),
         "messages[3] meta is 8251 bytes as JSON; the limit is 8192 bytes"
     );
     vm.lua().set_app_data(HeapCeiling(8221));
     assert_eq!(
-        refusal(&vm, pair),
+        vm.refusal(pair),
         "messages[3] meta must be JSON-representable: the value is too large to convert"
     );
 }
@@ -322,15 +308,12 @@ fn a_view_inside_a_value_spends_the_values_of_the_table_it_reads_as() {
     let vm = TestVm::new().limits(262_144).build();
     vm.exec("messages:user('seed')");
     let refused = |item: &str, rows: usize, each: usize, more: &str| {
-        refusal(
-            &vm,
-            &format!(
-                "local item, row, value = {item}, {{}}, {{ {more} }} \
+        vm.refusal(&format!(
+            "local item, row, value = {item}, {{}}, {{ {more} }} \
                  for i = 1, {each} do row[i] = item end \
                  for i = 1, {rows} do value['r' .. i] = row end \
                  messages:user('ok', value)"
-            ),
-        )
+        ))
     };
     let too_large =
         "messages[2] meta must be JSON-representable: the value is too large to convert";
@@ -378,7 +361,7 @@ fn a_record_holds_at_most_the_values_one_conversion_spends() {
     // 65,537 values. The content is 65,533 of them and the `meta` two, so
     // each field converts by itself.
     assert_eq!(
-        refusal(&vm, &user("{ 1 }")),
+        vm.refusal(&user("{ 1 }")),
         "messages[3] holds 65537 values as JSON; the limit is 65536 values"
     );
     assert_eq!(read(&vm, "#messages"), Some(json!(2)));
@@ -405,7 +388,7 @@ fn a_record_holds_at_most_the_bytes_of_text_one_conversion_spends() {
     // 1,048,577 bytes. The content is half of them and the call half, so
     // each field converts by itself.
     assert_eq!(
-        refusal(&vm, &assistant("ccc")),
+        vm.refusal(&assistant("ccc")),
         "messages[3] holds 1048577 bytes of text as JSON; the limit is 1048576 bytes"
     );
     // A record that `replace` puts in is held to the same limit. Its
@@ -414,8 +397,7 @@ fn a_record_holds_at_most_the_bytes_of_text_one_conversion_spends() {
     vm.lua().set_app_data(HeapCeiling(800));
     vm.messages().set_compacting(true);
     assert_eq!(
-        refusal(
-            &vm,
+        vm.refusal(
             "messages:replace(1, 0, { role = 'assistant', content = '', \
              tool_calls = { { id = string.rep('x', 755), name = 'f' } } })"
         ),
@@ -479,7 +461,7 @@ fn assigning_any_view_field_raises_the_read_only_error() {
         "extra",
     ] {
         assert_eq!(
-            refusal(&vm, &format!("messages[3].{field} = 'x'")),
+            vm.refusal(&format!("messages[3].{field} = 'x'")),
             "records read from messages are read-only; rewrite history with \
              models.compact(compactor, reason)",
             "{field}"
@@ -546,7 +528,7 @@ fn each_builders_last_argument_and_an_appended_meta_field_set_the_records_meta()
         );
     }
     assert_eq!(
-        refusal(&vm, "messages:assistant('x', { n = 8 })"),
+        vm.refusal("messages:assistant('x', { n = 8 })"),
         "messages[8] tool_calls must be an array",
         "a table in assistant's second place is its tool calls"
     );

@@ -16,8 +16,6 @@ use runvil_types::error::Error;
 use runvil_types::event::{Event, ReplyOrigin};
 use runvil_types::ids::{ChainId, Provenance, RoundId};
 use runvil_types::packs::PackId;
-#[cfg(test)]
-use runvil_types::tools::OutputTrust;
 pub use runvil_types::tools::{ToolCallOrigin, ToolCaller};
 use runvil_types::tools::{ToolId, ToolInfo, ToolOutput};
 use runvil_vfs::{Access, FileType, Stat, VfsError, VfsOp, VfsOutcome};
@@ -919,40 +917,10 @@ impl EffectAnswer {
     }
 }
 
-/// An [`Effect`] with its live handles removed, for test assertions.
 #[cfg(test)]
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) enum EffectRecord {
-    /// One model round.
-    Chat {
-        round: RoundId,
-        alias: String,
-        after: Option<RoundId>,
-        keep: u64,
-        messages: Vec<Value>,
-        tools: Vec<String>,
-        temperature: Option<f64>,
-        max_tokens: Option<u32>,
-        thinking: Option<bool>,
-    },
-    /// One render of a section entry's offered catalog Packs.
-    Render {
-        alias: String,
-        entry: String,
-        offered: Vec<PackToolSets<ToolId>>,
-    },
-    /// One call to a Pack's tool.
-    ToolCall {
-        tool: ToolId,
-        alias: String,
-        args: Value,
-        origin: ToolCallOrigin,
-    },
-    /// One file operation.
-    Vfs { asker: VfsAsker, op: VfsOp },
-    /// One sleep.
-    Timer { seconds: f64 },
-}
+use crate::test_support::scenario_serial::{
+    AnswerRecord, ChatAnswerRecord, EffectRecord, FailureRecord, ToolAnswerRecord,
+};
 
 #[cfg(test)]
 impl EffectRecord {
@@ -1028,26 +996,6 @@ impl EffectRecord {
     }
 }
 
-/// An [`EffectAnswer`] as test assertions inspect it.
-#[cfg(test)]
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) enum AnswerRecord {
-    /// The model round's outcome.
-    Chat(std::result::Result<ChatAnswerRecord, FailureRecord>),
-    /// Each Pack's rendered tools per set, in the order asked.
-    Render(Vec<PackToolSets<ToolInfo>>),
-    /// The tool call's outcome.
-    ToolCall(std::result::Result<ToolAnswerRecord, FailureRecord>),
-    /// The outcome of the operation on the effect's store view.
-    Vfs(std::result::Result<VfsOutcome, FailureRecord>),
-    /// The outcome of an operation that a tool call asked for, as its receipt.
-    VfsReceipt(std::result::Result<VfsReceipt, FailureRecord>),
-    /// The timer fired.
-    Timer,
-    /// The caller gave up on the effect and dropped it.
-    Dropped,
-}
-
 #[cfg(test)]
 impl AnswerRecord {
     pub(crate) fn record(&self) -> Value {
@@ -1089,105 +1037,6 @@ impl AnswerRecord {
             AnswerRecord::VfsReceipt(Err(err)) => json!({ "VfsReceipt": { "Err": err_val(err) } }),
             AnswerRecord::Timer => Value::from("Timer"),
             AnswerRecord::Dropped => Value::from("Dropped"),
-        }
-    }
-}
-
-/// A failed answer as the log records it.
-#[cfg(test)]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct FailureRecord {
-    pub(crate) kind: String,
-    pub(crate) message: String,
-}
-
-#[cfg(test)]
-impl FailureRecord {
-    #[must_use]
-    pub(crate) fn new(kind: impl Into<String>, message: impl Into<String>) -> FailureRecord {
-        FailureRecord {
-            kind: kind.into(),
-            message: message.into(),
-        }
-    }
-}
-
-/// A completed model round as the log records it.
-#[cfg(test)]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ChatAnswerRecord {
-    pub(crate) model: String,
-    pub(crate) finish_reason: Option<String>,
-    pub(crate) reply: Option<String>,
-    pub(crate) tool_calls: Vec<String>,
-}
-
-#[cfg(test)]
-impl ChatAnswerRecord {
-    #[must_use]
-    pub(crate) fn new(model: impl Into<String>) -> ChatAnswerRecord {
-        ChatAnswerRecord {
-            model: model.into(),
-            finish_reason: None,
-            reply: None,
-            tool_calls: Vec::new(),
-        }
-    }
-
-    #[must_use]
-    pub(crate) fn with_finish_reason(mut self, finish_reason: Option<String>) -> ChatAnswerRecord {
-        self.finish_reason = finish_reason;
-        self
-    }
-
-    #[must_use]
-    pub(crate) fn with_reply(mut self, reply: Option<String>) -> ChatAnswerRecord {
-        self.reply = reply;
-        self
-    }
-
-    #[must_use]
-    pub(crate) fn with_tool_calls(mut self, tool_calls: Vec<String>) -> ChatAnswerRecord {
-        self.tool_calls = tool_calls;
-        self
-    }
-}
-
-#[cfg(test)]
-impl From<&Completion> for ChatAnswerRecord {
-    fn from(completion: &Completion) -> Self {
-        let (reply, tool_calls) = match completion.result() {
-            CompletionResult::Text(text) => (Some(text.clone()), Vec::new()),
-            CompletionResult::ToolCalls(calls) => (
-                None,
-                calls.iter().map(|call| call.name().to_owned()).collect(),
-            ),
-            _ => (None, Vec::new()),
-        };
-        ChatAnswerRecord {
-            model: completion.model().to_owned(),
-            finish_reason: completion.finish_reason().map(str::to_owned),
-            reply,
-            tool_calls,
-        }
-    }
-}
-
-/// A tool's own output as the log records it.
-#[cfg(test)]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ToolAnswerRecord {
-    pub(crate) text: String,
-    pub(crate) trust: OutputTrust,
-}
-
-#[cfg(test)]
-impl ToolAnswerRecord {
-    #[must_use]
-    pub(crate) fn new(text: impl Into<String>, trust: OutputTrust) -> ToolAnswerRecord {
-        ToolAnswerRecord {
-            text: text.into(),
-            trust,
         }
     }
 }

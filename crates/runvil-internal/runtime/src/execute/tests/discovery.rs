@@ -11,7 +11,6 @@ use runvil_types::event::Event;
 use super::fixtures::{echo_tool, scoped_tool};
 use super::models_loop::{LOOP_TO_TEXT, loop_model_name, loop_scenario};
 use super::*;
-use crate::execute::run::{EffectRecord, ToolCallOrigin, ToolCaller};
 use crate::test_support::rig::{Rig, RigTrace};
 use crate::test_support::scenario::TEST_SEED;
 
@@ -82,16 +81,7 @@ fn discovering(requested: &[&[(&str, &str, &str)]]) -> (RigTrace, ScriptedChat) 
 
 /// The content of every `tool` turn the closing round sent, in order.
 fn tool_turns(gateway: &ScriptedChat) -> Vec<String> {
-    gateway
-        .last_request()
-        .expect("the loop sends a closing round")
-        .messages_json()
-        .as_array()
-        .expect("a round's messages serialize to an array")
-        .iter()
-        .filter(|message| message["role"] == Role::Tool.as_str())
-        .filter_map(|message| message["content"].as_str().map(str::to_owned))
-        .collect()
+    gateway.last_tool_contents()
 }
 
 /// Every `ToolResult` as `<call id> <alias>=<tool> <vendor> <trust>`, `-`

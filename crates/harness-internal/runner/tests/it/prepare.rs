@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use harness_runner::performers::Timer;
-use harness_runner::recorder::{MemoryRecorder, Record, RecordKind, RunId, RunMeta, RunRecorder};
+use harness_runner::recorder::{MemoryRecorder, RecordKind, RunId};
 use harness_runner::{Harness, Host, RunReport, RunSetup};
 use runvil_engine::make_tool_error;
 use runvil_engine::model::{Completion, CompletionResult, ToolCall};
@@ -36,7 +36,7 @@ use serde_json::{Value, json};
 
 use crate::harness::launch;
 use crate::scripted::{MODEL, ScriptedBroker};
-use crate::support::{Make, Unused, bare_host, host_over, parsed, registry};
+use crate::support::{FailingRecorder, Make, Unused, bare_host, host_over, parsed, registry};
 
 #[path = "prepare-args.rs"]
 mod args;
@@ -198,32 +198,9 @@ async fn an_unmet_requirement_ends_the_prepared_run_as_failed_with_the_engines_n
     assert_no_records(&recorder, run_id);
 }
 
-/// A recorder that begins runs in memory and refuses every append with a
-/// store error of its own.
-pub(crate) struct RefusingAppends(pub(crate) MemoryRecorder);
-
-impl RunRecorder for RefusingAppends {
-    fn begin_run(&self, meta: RunMeta) -> BoxFuture<'_, Result<RunId, Error>> {
-        self.0.begin_run(meta)
-    }
-
-    fn append(&self, _run: RunId, _record: Record) -> BoxFuture<'_, Result<(), Error>> {
-        let code = ErrorCode::Io;
-        Box::pin(async move { Err(Error::new(code, "the disk is full", code.prose())) })
-    }
-
-    fn end_run(
-        &self,
-        run: RunId,
-        result: Result<String, Error>,
-    ) -> BoxFuture<'_, Result<(), Error>> {
-        self.0.end_run(run, result)
-    }
-}
-
 #[tokio::test]
 async fn a_refused_first_record_fails_the_run_as_a_recorder_failure_naming_the_run() {
-    let refusing = Arc::new(RefusingAppends(MemoryRecorder::new()));
+    let refusing = Arc::new(FailingRecorder::refusing_appends());
     let setup = RunSetup::new(refusing.clone(), ScriptedBroker::replying(), Unused);
     let error = launch(bare_host(), PLAIN, setup)
         .run()
@@ -236,7 +213,7 @@ async fn a_refused_first_record_fails_the_run_as_a_recorder_failure_naming_the_r
     );
     assert_eq!(run_of(&error), RunId::from_raw(1));
     assert_eq!(
-        refusing.0.result(RunId::from_raw(1)),
+        refusing.inner().result(RunId::from_raw(1)),
         None,
         "a refused run is not recorded to its end"
     );

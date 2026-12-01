@@ -19,8 +19,8 @@ use serde_json::json;
 
 use crate::support::{
     ClosingTool, PanickingTool, PendingTimer, PendingTool, TIMED_MAIN, TextTool, Unused, WAITS,
-    assert_canceled, drive_canceling, drive_prompt, loop_setup, prompt_of, prompt_with_child,
-    timed_loop_setup,
+    assert_canceled, assert_one_answer_per_effect, drive_canceling, drive_prompt, loop_setup,
+    prompt_of, prompt_with_child, timed_loop_setup,
 };
 
 #[path = "effect_loop-broker.rs"]
@@ -38,34 +38,6 @@ const FIRST_RUN: RunId = RunId::from_raw(1);
 /// The kinds of `records`, in order.
 fn kinds(records: &[Record]) -> Vec<RecordKind> {
     records.iter().map(|record| record.kind).collect()
-}
-
-/// Asserts every effect record has exactly one answer record, that the
-/// answer comes after its effect, and that the two share one provenance.
-fn assert_one_answer_per_effect(records: &[Record]) {
-    let effects: Vec<(usize, &Record)> = records
-        .iter()
-        .enumerate()
-        .filter(|(_, record)| record.kind == RecordKind::Effect)
-        .collect();
-    let answers: Vec<(usize, &Record)> = records
-        .iter()
-        .enumerate()
-        .filter(|(_, record)| record.kind == RecordKind::Answer)
-        .collect();
-    assert_eq!(effects.len(), answers.len(), "one answer per effect");
-    for (position, effect) in effects {
-        let id = effect.effect_id.expect("an effect record names its id");
-        let matching: Vec<&(usize, &Record)> = answers
-            .iter()
-            .filter(|(_, answer)| answer.effect_id == Some(id))
-            .collect();
-        assert_eq!(matching.len(), 1, "effect {id} has exactly one answer");
-        let (answer_position, answer) = *matching[0];
-        assert!(answer_position > position, "the answer follows its effect");
-        assert_eq!(answer.task_id, effect.task_id);
-        assert_eq!(answer.task_seq, effect.task_seq);
-    }
 }
 
 #[tokio::test]

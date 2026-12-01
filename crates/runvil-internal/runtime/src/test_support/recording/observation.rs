@@ -14,7 +14,6 @@ use serde_json::Value;
 
 /// The payload-free observations as named constants, the spelling the
 /// suites' expected sequences use.
-#[cfg(test)]
 pub(crate) mod detail {
     use super::Observation;
 

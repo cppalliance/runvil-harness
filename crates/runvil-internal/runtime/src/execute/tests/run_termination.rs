@@ -13,7 +13,6 @@ use runvil_types::ids::{AbandonReason, TaskId};
 
 use super::fixtures::{task_lifecycle, terminals_per_started_task};
 use super::scheduler::scheduler_scenario;
-use super::tasks::TaskRecorder;
 use super::*;
 
 /// The spawner starts `Child` and waits on it; the child parks on a model
@@ -55,9 +54,7 @@ fn canceling_a_run_settles_every_live_task_with_one_terminal_before_the_run_ends
         "the cancel lands while the child's round is outstanding: {:?}",
         trace.effects()
     );
-    let recorder = TaskRecorder::default();
-    trace.replay(&recorder);
-    let records = recorder.records();
+    let records = trace.observations();
     let child: TaskId = "0.0".parse().expect("a task id parses");
     assert_eq!(
         terminals_per_started_task(&records),

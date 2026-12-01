@@ -16,7 +16,6 @@ use runvil_types::ids::RoundId;
 use super::fixtures::echo_tool;
 use super::models_loop::loop_scenario;
 use super::*;
-use crate::execute::run::{Effect, EffectAnswer, EffectRecord};
 use crate::test_support::scenario::chat_answer;
 use runvil_model_client::model::make_completion_error;
 

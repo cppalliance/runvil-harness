@@ -10,155 +10,84 @@ use crate::execute::tests::context::sequence;
 use crate::test_support::rig::Rig;
 
 #[test]
-fn jump_to_a_child_starts_the_child_level_walk() {
-    // A jump to an H3 child starts a child-level walk at the target, which
-    // falls through to the target's following siblings; when the level
-    // exhausts, the parent walk resumes after the jumper.
-    let md = "---\nname: t\ndescription: d\nrunvil: 0\n---\n\n\
-        ## A\n\n\
-        ```lua\n\
-        store.append('order.txt', 'A\\n')\n\
-        jump('X')\n\
-        ```\n\n\
-        ### X\n\n\
-        ```lua\nstore.append('order.txt', 'X\\n')\n```\n\n\
-        ### Y\n\n\
-        ```lua\nstore.append('order.txt', 'Y\\n')\n```\n\n\
-        ## B\n\n\
-        ```lua\n\
-        store.append('order.txt', 'B\\n')\n\
-        return store.read('order.txt')\n\
-        ```\n";
-    let trace = scheduler_scenario(md).run();
+fn jump_to_a_child_starts_the_child_level_walk_and_recurses_to_h4() {
+    let h3 = sections(&[
+        ("A", "store.append('order.txt', 'A\\n')\njump('X')"),
+        ("### X", "store.append('order.txt', 'X\\n')"),
+        ("### Y", "store.append('order.txt', 'Y\\n')"),
+        (
+            "B",
+            "store.append('order.txt', 'B\\n')\n\
+             return store.read('order.txt')",
+        ),
+    ]);
+    assert_eq!(scheduler_scenario(h3).run().text(), "A\nX\nY\nB\n");
 
-    assert_eq!(trace.text(), "A\nX\nY\nB\n");
+    let h4 = sections(&[
+        ("A", "store.append('order.txt', 'A\\n')\njump('X')"),
+        ("### X", "store.append('order.txt', 'X\\n')\njump('P')"),
+        ("#### P", "store.append('order.txt', 'P\\n')"),
+        ("#### Q", "store.append('order.txt', 'Q\\n')"),
+        ("### Y", "store.append('order.txt', 'Y\\n')"),
+        (
+            "B",
+            "store.append('order.txt', 'B\\n')\n\
+             return store.read('order.txt')",
+        ),
+    ]);
+    assert_eq!(scheduler_scenario(h4).run().text(), "A\nX\nP\nQ\nY\nB\n");
 }
 
 #[test]
-fn child_walk_recurses_to_h4() {
-    // The child-level rule recurses - a jump from an H3 child to an H4
-    // grandchild starts an H4-level walk, and each level's exhaustion
-    // resumes its parent after the jumper.
-    let md = "---\nname: t\ndescription: d\nrunvil: 0\n---\n\n\
-        ## A\n\n\
-        ```lua\n\
-        store.append('order.txt', 'A\\n')\n\
-        jump('X')\n\
-        ```\n\n\
-        ### X\n\n\
-        ```lua\n\
-        store.append('order.txt', 'X\\n')\n\
-        jump('P')\n\
-        ```\n\n\
-        #### P\n\n\
-        ```lua\nstore.append('order.txt', 'P\\n')\n```\n\n\
-        #### Q\n\n\
-        ```lua\nstore.append('order.txt', 'Q\\n')\n```\n\n\
-        ### Y\n\n\
-        ```lua\nstore.append('order.txt', 'Y\\n')\n```\n\n\
-        ## B\n\n\
-        ```lua\n\
-        store.append('order.txt', 'B\\n')\n\
-        return store.read('order.txt')\n\
-        ```\n";
-    let trace = scheduler_scenario(md).run();
+fn a_child_level_that_runs_out_inside_a_call_or_task_chain_resumes_after_the_jumper() {
+    let call_md = sections(&[
+        ("Main", "return 'main:' .. call('../Sub')"),
+        ("Sub", "var.order = 'Sub'\njump('S1')"),
+        ("### S1", "var.order = var.order .. ',S1'"),
+        ("### S2", "var.order = var.order .. ',S2'"),
+        ("After", "return var.order .. ',After'"),
+    ]);
+    assert_eq!(
+        scheduler_scenario(call_md).run().text(),
+        "main:Sub,S1,S2,After"
+    );
 
-    assert_eq!(trace.text(), "A\nX\nP\nQ\nY\nB\n");
-}
-
-#[test]
-fn a_child_level_that_runs_out_inside_a_call_chain_resumes_after_the_jumper() {
-    // The call chain's own walk descends and unwinds: when `### S2` runs
-    // out, the chain resumes at `## After`, the jumper's next sibling, and
-    // that section's return is the call's answer.
-    let md = "---\nname: t\ndescription: d\nrunvil: 0\n---\n\n\
-        ## Main\n\n\
-        ```lua\nreturn 'main:' .. call('../Sub')\n```\n\n\
-        ## Sub\n\n\
-        ```lua\n\
-        var.order = 'Sub'\n\
-        jump('S1')\n\
-        ```\n\n\
-        ### S1\n\n\
-        ```lua\nvar.order = var.order .. ',S1'\n```\n\n\
-        ### S2\n\n\
-        ```lua\nvar.order = var.order .. ',S2'\n```\n\n\
-        ## After\n\n\
-        ```lua\nreturn var.order .. ',After'\n```\n";
-    let trace = scheduler_scenario(md).run();
-
-    assert_eq!(trace.text(), "main:Sub,S1,S2,After");
-}
-
-#[test]
-fn a_child_level_that_runs_out_inside_a_task_chain_resumes_after_the_jumper() {
-    // A task chain walks the same way: when `### W1` runs out, the task
-    // resumes at `## After`, and that section's return is the task's
-    // result.
-    let md = "---\nname: t\ndescription: d\nrunvil: 0\n---\n\n\
-        ## Main\n\n\
-        ```lua\n\
-        local results = tasks.join({ tasks.spawn('../Worker') })\n\
-        return 'main:' .. results[1].result\n\
-        ```\n\n\
-        ## Worker\n\n\
-        ```lua\n\
-        var.order = 'Worker'\n\
-        jump('W1')\n\
-        ```\n\n\
-        ### W1\n\n\
-        ```lua\nvar.order = var.order .. ',W1'\n```\n\n\
-        ## After\n\n\
-        ```lua\nreturn var.order .. ',After'\n```\n";
-    let trace = scheduler_scenario(md).run();
-
-    assert_eq!(trace.text(), "main:Worker,W1,After");
+    let task_md = sections(&[
+        (
+            "Main",
+            "local results = tasks.join({ tasks.spawn('../Worker') })\n\
+             return 'main:' .. results[1].result",
+        ),
+        ("Worker", "var.order = 'Worker'\njump('W1')"),
+        ("### W1", "var.order = var.order .. ',W1'"),
+        ("After", "return var.order .. ',After'"),
+    ]);
+    assert_eq!(
+        scheduler_scenario(task_md).run().text(),
+        "main:Worker,W1,After"
+    );
 }
 
 #[test]
 fn a_child_level_whose_jumper_was_last_in_its_slice_unwinds_through_a_second_pop() {
-    // `### Y` is the last of `## A`'s children, so when `#### P` runs out
-    // the restored level has nothing after the jumper: it runs out in
-    // turn, and the root level resumes at `## B`.
-    let md = "---\nname: t\ndescription: d\nrunvil: 0\n---\n\n\
-        ## A\n\n\
-        ```lua\n\
-        var.order = 'A'\n\
-        jump('X')\n\
-        ```\n\n\
-        ### X\n\n\
-        ```lua\nvar.order = var.order .. ',X'\n```\n\n\
-        ### Y\n\n\
-        ```lua\n\
-        var.order = var.order .. ',Y'\n\
-        jump('P')\n\
-        ```\n\n\
-        #### P\n\n\
-        ```lua\nvar.order = var.order .. ',P'\n```\n\n\
-        ## B\n\n\
-        ```lua\nreturn var.order .. ',B'\n```\n";
-    let trace = scheduler_scenario(md).run();
-
-    assert_eq!(trace.text(), "A,X,Y,P,B");
+    let md = sections(&[
+        ("A", "var.order = 'A'\njump('X')"),
+        ("### X", "var.order = var.order .. ',X'"),
+        ("### Y", "var.order = var.order .. ',Y'\njump('P')"),
+        ("#### P", "var.order = var.order .. ',P'"),
+        ("B", "return var.order .. ',B'"),
+    ]);
+    assert_eq!(scheduler_scenario(md).run().text(), "A,X,Y,P,B");
 }
 
 #[test]
 fn a_child_level_whose_jumper_was_last_at_the_root_ends_the_chain() {
-    // `## Last` is the last top-level section, so when its child runs out
-    // the root level has nothing after the jumper and the walk ends with
-    // the generic completion.
-    let md = "---\nname: t\ndescription: d\nrunvil: 0\n---\n\n\
-        ## First\n\n\
-        ```lua\nstore.append('order.txt', 'First\\n')\n```\n\n\
-        ## Last\n\n\
-        ```lua\n\
-        store.append('order.txt', 'Last\\n')\n\
-        jump('C')\n\
-        ```\n\n\
-        ### C\n\n\
-        ```lua\nstore.append('order.txt', 'C\\n')\n```\n";
+    let md = sections(&[
+        ("First", "store.append('order.txt', 'First\\n')"),
+        ("Last", "store.append('order.txt', 'Last\\n')\njump('C')"),
+        ("### C", "store.append('order.txt', 'C\\n')"),
+    ]);
     let rig = Rig::run(scheduler_scenario(md));
-
     assert_eq!(rig.trace().text(), "done");
     assert_eq!(
         rig.trace().read("order.txt").expect("order log"),
@@ -168,17 +97,12 @@ fn a_child_level_whose_jumper_was_last_at_the_root_ends_the_chain() {
 
 #[test]
 fn the_chain_reports_the_section_it_resumes_in_after_a_pop() {
-    // After `### X` runs out, the walk resumes at `## B`, and B's chunk
-    // reports under B rather than the child the chain just left.
-    let md = "---\nname: t\ndescription: d\nrunvil: 0\n---\n\n\
-        ## A\n\n\
-        ```lua\njump('X')\n```\n\n\
-        ### X\n\n\
-        ```lua\nvar.x = 1\n```\n\n\
-        ## B\n\n\
-        ```lua\nreturn 'b-ran'\n```\n";
+    let md = sections(&[
+        ("A", "jump('X')"),
+        ("### X", "var.x = 1"),
+        ("B", "return 'b-ran'"),
+    ]);
     let trace = scheduler_scenario(md).run();
-
     assert_eq!(trace.text(), "b-ran");
     let chunk_started = detail::LUA_CHUNK_STARTED.to_string();
     let reported: Vec<String> = sequence(&trace)
@@ -190,205 +114,142 @@ fn the_chain_reports_the_section_it_resumes_in_after_a_pop() {
 }
 
 #[test]
-fn jump_to_an_off_walk_child_runs_it() {
-    // An off-walk child stays addressable - a jump to it runs it, and the
-    // fall-through that follows skips nothing addressed.
-    let md = "---\nname: t\ndescription: d\nrunvil: 0\n---\n\n\
-        ## A\n\n\
-        ```lua\njump('Off')\n```\n\n\
-        ### X\n\n\
-        ```lua\nstore.append('order.txt', 'X\\n')\n```\n\n\
-        ### Off\n\n\
-        ---\n\n\
-        ```lua\nstore.append('order.txt', 'Off\\n')\n```\n\n\
-        ### Y\n\n\
-        ```lua\nstore.append('order.txt', 'Y\\n')\n```\n\n\
-        ## B\n\n\
-        ```lua\nreturn store.read('order.txt')\n```\n";
-    let trace = scheduler_scenario(md).run();
+fn jump_to_an_off_walk_child_runs_it_and_addresses_its_own_siblings_and_children() {
+    let off = sections(&[
+        ("A", "jump('Off')"),
+        ("### X", "store.append('order.txt', 'X\\n')"),
+        ("### Off", "store.append('order.txt', 'Off\\n')"),
+        ("### Y", "store.append('order.txt', 'Y\\n')"),
+        ("B", "return store.read('order.txt')"),
+    ]);
+    assert_eq!(scheduler_scenario(off).run().text(), "Off\nY\n");
 
-    assert_eq!(trace.text(), "Off\nY\n");
-}
-
-#[test]
-fn running_child_addresses_its_own_siblings_and_children() {
-    // A running child's visible set is its own siblings plus its own
-    // children - it can execute a child and jump to a sibling.
-    let md = "---\nname: t\ndescription: d\nrunvil: 0\n---\n\n\
-        ## A\n\n\
-        ```lua\njump('X')\n```\n\n\
-        ### X\n\n\
-        ```lua\n\
-        local r = call('Grand')\n\
-        store.append('order.txt', 'X:' .. r .. '\\n')\n\
-        jump('../Y')\n\
-        ```\n\n\
-        #### Grand\n\n\
-        ```lua\nreturn 'grand-ran'\n```\n\n\
-        ### Y\n\n\
-        ```lua\nstore.append('order.txt', 'Y\\n')\n```\n\n\
-        ## B\n\n\
-        ```lua\nreturn store.read('order.txt')\n```\n";
-    let trace = scheduler_scenario(md).run();
-
-    assert_eq!(trace.text(), "X:grand-ran\nY\n");
-}
-
-#[test]
-fn a_running_child_cannot_jump_to_its_parents_sibling() {
-    // A running child cannot jump to a top-level section - its parent's
-    // sibling is not its own sibling, so the jump resolves as not-found.
-    let md = "---\nname: t\ndescription: d\nrunvil: 0\n---\n\n\
-        ## A\n\n\
-        ```lua\njump('X')\n```\n\n\
-        ### X\n\n\
-        ```lua\njump('../B')\n```\n\n\
-        ## B\n\n\
-        ```lua\nreturn 'b-ran'\n```\n";
-    let trace = scheduler_scenario(md).run();
-
-    let rendered = trace.error().to_string();
-    assert!(
-        rendered.contains("section `../B` not found: `/A/X` has no sibling `B`"),
-        "a top-level section is not in a child's visible set: {rendered}"
+    let grandchildren = sections(&[
+        ("A", "jump('X')"),
+        (
+            "### X",
+            "local r = call('Grand')\n\
+             store.append('order.txt', 'X:' .. r .. '\\n')\n\
+             jump('../Y')",
+        ),
+        ("#### Grand", "return 'grand-ran'"),
+        ("### Y", "store.append('order.txt', 'Y\\n')"),
+        ("B", "return store.read('order.txt')"),
+    ]);
+    assert_eq!(
+        scheduler_scenario(grandchildren).run().text(),
+        "X:grand-ran\nY\n"
     );
 }
 
 #[test]
-fn jump_to_a_niece_errors() {
-    // A sibling's child (a niece or nephew) is not in the visible set, so
-    // the jump resolves as not-found.
-    let md = "---\nname: t\ndescription: d\nrunvil: 0\n---\n\n\
-        ## A\n\n\
-        ```lua\njump('Niece')\n```\n\n\
-        ## B\n\n\
-        ### Niece\n\n\
-        ```lua\nreturn 'niece-ran'\n```\n";
-    let trace = scheduler_scenario(md).run();
+fn a_running_child_cannot_jump_to_its_parents_sibling_or_a_niece() {
+    let parent_sibling = sections(&[
+        ("A", "jump('X')"),
+        ("### X", "jump('../B')"),
+        ("B", "return 'b-ran'"),
+    ]);
+    let rendered = scheduler_scenario(parent_sibling).run().error().to_string();
+    assert!(rendered.contains("section `../B` not found: `/A/X` has no sibling `B`"));
 
-    let rendered = trace.error().to_string();
+    let niece = sections(&[
+        ("A", "jump('Niece')"),
+        ("B", "return 'b'"),
+        ("### Niece", "return 'niece-ran'"),
+    ]);
     assert!(
-        rendered.contains("not found"),
-        "a niece is not in the visible set: {rendered}"
+        scheduler_scenario(niece)
+            .run()
+            .error()
+            .to_string()
+            .contains("not found")
     );
 }
 
 #[test]
 fn sys_id_counts_the_sections_one_chain_enters_across_a_jump_into_a_child_level() {
-    // `sys.id` counts the sections the walk chain has entered - the detour
-    // into a child level is the same chain, so it continues the count
-    // rather than restarting it.
-    let md = "---\nname: t\ndescription: d\nrunvil: 0\n---\n\n\
-        ## A\n\n\
-        ```lua\n\
-        store.append('ids.txt', tostring(sys.id) .. '\\n')\n\
-        jump('X')\n\
-        ```\n\n\
-        ### X\n\n\
-        ```lua\nstore.append('ids.txt', tostring(sys.id) .. '\\n')\n```\n\n\
-        ### Y\n\n\
-        ```lua\nstore.append('ids.txt', tostring(sys.id) .. '\\n')\n```\n\n\
-        ## B\n\n\
-        ```lua\n\
-        store.append('ids.txt', tostring(sys.id) .. '\\n')\n\
-        return store.read('ids.txt')\n\
-        ```\n";
-    let trace = scheduler_scenario(md).run();
-
-    assert_eq!(trace.text(), "0.0\n0.1\n0.2\n0.3\n");
+    let md = sections(&[
+        (
+            "A",
+            "store.append('ids.txt', tostring(sys.id) .. '\\n')\n\
+             jump('X')",
+        ),
+        (
+            "### X",
+            "store.append('ids.txt', tostring(sys.id) .. '\\n')",
+        ),
+        (
+            "### Y",
+            "store.append('ids.txt', tostring(sys.id) .. '\\n')",
+        ),
+        (
+            "B",
+            "store.append('ids.txt', tostring(sys.id) .. '\\n')\n\
+             return store.read('ids.txt')",
+        ),
+    ]);
+    assert_eq!(scheduler_scenario(md).run().text(), "0.0\n0.1\n0.2\n0.3\n");
 }
 
 #[test]
 fn a_call_child_takes_ids_nested_under_its_own_chain_distinct_from_the_parent() {
-    // Hierarchical identity: the parent walk is the root chain `0`, so its
-    // entries are `0.N`; a `call` child is the root's first child chain
-    // `0.0`, so its entries are `0.0.N`. The two never collide because
-    // they are different chains, and a fanout inside the child nests its
-    // arms under the child's chain id, not the root's.
-    let md = "---\nname: t\ndescription: d\nrunvil: 0\n---\n\n\
-        ## Main\n\n\
-        ```lua\n\
-        store.append('ids.txt', 'main:' .. sys.id .. '\\n')\n\
-        call('../Sub')\n\
-        store.append('ids.txt', 'after:' .. sys.id .. '\\n')\n\
-        return store.read('ids.txt')\n\
-        ```\n\n\
-        ## Sub\n\n\
-        ```lua\n\
-        store.append('ids.txt', 'sub:' .. sys.id .. '\\n')\n\
-        local r = tasks.fanout('../Worker', {'a', 'b'})\n\
-        store.append('ids.txt', r[1].text .. '\\n' .. r[2].text .. '\\n')\n\
-        return 'sub-done'\n\
-        ```\n\n\
-        ## Worker\n\n\
-        ```lua\n\
-        return 'arm' .. sys.index .. ':' .. sys.id\n\
-        ```\n";
-    let trace = scheduler_scenario(md).run();
-
+    let md = sections(&[
+        (
+            "Main",
+            "store.append('ids.txt', 'main:' .. sys.id .. '\\n')\n\
+             call('../Sub')\n\
+             store.append('ids.txt', 'after:' .. sys.id .. '\\n')\n\
+             return store.read('ids.txt')",
+        ),
+        (
+            "Sub",
+            "store.append('ids.txt', 'sub:' .. sys.id .. '\\n')\n\
+             local r = tasks.fanout('../Worker', {'a', 'b'})\n\
+             store.append('ids.txt', r[1].text .. '\\n' .. r[2].text .. '\\n')\n\
+             return 'sub-done'",
+        ),
+        ("Worker", "return 'arm' .. sys.index .. ':' .. sys.id"),
+    ]);
     assert_eq!(
-        trace.text(),
-        "main:0.0\nsub:0.0.0\narm1:0.0.0.0\narm2:0.0.1.0\nafter:0.0\n",
-        "parent entries are `0.N`, the call child's are `0.0.N`, and the \
-         child's fanout arms nest under `0.0`"
+        scheduler_scenario(md).run().text(),
+        "main:0.0\nsub:0.0.0\narm1:0.0.0.0\narm2:0.0.1.0\nafter:0.0\n"
     );
 }
 
 #[test]
 fn two_runs_of_the_same_prompt_produce_identical_ids() {
-    // No run-global counter: every id is a path of chain-local counters,
-    // so two runs of one prompt allocate the same ids for the walk, a call
-    // child, a fanout's arms, and a section entered after both.
-    let md = "---\nname: t\ndescription: d\nrunvil: 0\n---\n\n\
-        ## Main\n\n\
-        ```lua\n\
-        local ids = { sys.id }\n\
-        ids[#ids + 1] = call('../Sub')\n\
-        local r = tasks.fanout('../Worker', {'x', 'y', 'z'})\n\
-        for i = 1, #r do ids[#ids + 1] = r[i].text end\n\
-        ids[#ids + 1] = call('../Sub')\n\
-        var.ids = table.concat(ids, ',')\n\
-        ```\n\n\
-        ## Last\n\n\
-        ```lua\n\
-        return var.ids .. ',' .. sys.id\n\
-        ```\n\n\
-        ## Sub\n\n\
-        ```lua\n\
-        return sys.id\n\
-        ```\n\n\
-        ## Worker\n\n\
-        ```lua\n\
-        return sys.id\n\
-        ```\n";
+    let md = sections(&[
+        (
+            "Main",
+            "local ids = { sys.id }\n\
+             ids[#ids + 1] = call('../Sub')\n\
+             local r = tasks.fanout('../Worker', {'x', 'y', 'z'})\n\
+             for i = 1, #r do ids[#ids + 1] = r[i].text end\n\
+             ids[#ids + 1] = call('../Sub')\n\
+             var.ids = table.concat(ids, ',')",
+        ),
+        ("Last", "return var.ids .. ',' .. sys.id"),
+        ("Sub", "return sys.id"),
+        ("Worker", "return sys.id"),
+    ]);
     let outputs: Vec<String> = (0..2)
-        .map(|_| scheduler_scenario(md).run().text().to_owned())
+        .map(|_| scheduler_scenario(&md).run().text().to_owned())
         .collect();
 
-    assert_eq!(outputs[0], outputs[1], "two runs allocate the same ids");
-    assert_eq!(
-        outputs[0], "0.0,0.0.0,0.1.0,0.2.0,0.3.0,0.4.0,0.1",
-        "the walk's entries are `0.N`, and call children and fanout arms \
-         share the root's child counter in dispatch order"
-    );
+    assert_eq!(outputs[0], outputs[1]);
+    assert_eq!(outputs[0], "0.0,0.0.0,0.1.0,0.2.0,0.3.0,0.4.0,0.1");
 }
 
 #[test]
 fn walk_never_descends_into_children() {
-    // The walk never descends - a section's children do not run unless
-    // addressed. This is the negative half of the child-descent rule: a
-    // fall-through that descended would run the child and trip its error.
-    let md = "---\nname: t\ndescription: d\nrunvil: 0\n---\n\n\
-        ## A\n\n\
-        ```lua\nstore.append('order.txt', 'A\\n')\n```\n\n\
-        ### Child\n\n\
-        ```lua\nerror('a child must not run by fall-through')\n```\n\n\
-        ## B\n\n\
-        ```lua\n\
-        store.append('order.txt', 'B\\n')\n\
-        return store.read('order.txt')\n\
-        ```\n";
-    let trace = scheduler_scenario(md).run();
-
-    assert_eq!(trace.text(), "A\nB\n");
+    let md = sections(&[
+        ("A", "store.append('order.txt', 'A\\n')"),
+        ("### Child", "error('a child must not run by fall-through')"),
+        (
+            "B",
+            "store.append('order.txt', 'B\\n')\n\
+             return store.read('order.txt')",
+        ),
+    ]);
+    assert_eq!(scheduler_scenario(md).run().text(), "A\nB\n");
 }

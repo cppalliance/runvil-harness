@@ -46,8 +46,8 @@ fn published_field(node: &str) -> Json {
 }
 
 /// Asserts that the declaration in the YAML block `front` fails the parse
-/// with the message `invalid frontmatter: ` then `refusal`, located at the
-/// file line and column `at`.
+/// with the message `invalid frontmatter: {refusal} at line {line} column {column}`,
+/// located at the file line and column `at`.
 #[track_caller]
 fn assert_refused(front: &str, refusal: &str, at: (u32, u32)) {
     let error = parse_err(&block_prompt(front));
@@ -55,7 +55,7 @@ fn assert_refused(front: &str, refusal: &str, at: (u32, u32)) {
     assert_eq!(error.code, ErrorCode::FrontmatterInvalid, "{error:?}");
     assert_eq!(
         error.message,
-        format!("invalid frontmatter: {refusal}"),
+        format!("invalid frontmatter: {refusal} at line {line} column {column}"),
         "{front}"
     );
     assert_eq!(
@@ -71,10 +71,374 @@ fn assert_refused(front: &str, refusal: &str, at: (u32, u32)) {
 fn assert_field_refused(node: &str, refusal: &str) {
     assert_refused(
         &one_field(node),
-        &format!("args.properties.field: {refusal} at line 8 column 12"),
+        &format!("args.properties.field: {refusal}"),
         (8, 12),
     );
 }
+
+/// Multi-line YAML declarations whose refusals pin exact file line and column
+/// spans across root, property, list-item, and keyword-value positions.
+const SPAN_REFUSALS: &[(&str, &str, (u32, u32))] = &[
+    (
+        "args:\n  type: object\n  properties:\n    query:\n      type: string\n      minLength: 1",
+        "args.properties.query: unknown keyword \"minLength\"; the keywords are `type`, \
+         `properties`, `required`, `additionalProperties`, `items`, `enum`, `description`, and \
+         `default`",
+        (10, 7),
+    ),
+    (
+        "args:\n  type: object\n  properties:\n    focus:\n      type: array\n      items:\n        type: string\n        pattern: ^a",
+        "args.properties.focus.items: unknown keyword \"pattern\"; the keywords are `type`, \
+         `properties`, `required`, `additionalProperties`, `items`, `enum`, `description`, and \
+         `default`",
+        (12, 9),
+    ),
+    (
+        "args:\n  type: object\n  properties:\n    flag:\n      type: text",
+        "args.properties.flag.type: unknown variant `text`, expected one of `string`, `boolean`, \
+         `integer`, `number`, `array`, `object`",
+        (9, 13),
+    ),
+    (
+        "args:\n  type: object\n  properties:\n    query:\n      description: What to search for",
+        "args.properties.query: a node needs a `type`: `string`, `boolean`, `integer`, `number`, \
+         `array`, or `object`",
+        (9, 7),
+    ),
+    (
+        "args:\n  properties:\n    query: { type: string }",
+        "args: a node needs a `type`: `string`, `boolean`, `integer`, `number`, `array`, or \
+         `object`",
+        (6, 3),
+    ),
+    (
+        "args:\n  type: object\n  properties:\n    focus:\n      type: array\n      items:\n        description: One area",
+        "args.properties.focus.items: a node needs a `type`: `string`, `boolean`, `integer`, \
+         `number`, `array`, or `object`",
+        (11, 9),
+    ),
+    (
+        "args:",
+        "args: a node needs a `type`: `string`, `boolean`, `integer`, `number`, `array`, or \
+         `object`",
+        (5, 6),
+    ),
+    (
+        "args:\n  type: object\n  default: {}",
+        "args: the root of `args` takes no `default`",
+        (6, 3),
+    ),
+    (
+        "args:\n  type: object\n  enum: [a]",
+        "args: `enum` applies to a `string` or an `integer` node, and this node is `object`",
+        (6, 3),
+    ),
+    (
+        "args:\n  type: object\n  properties:\n    focus:\n      type: array\n      items:\n        type: string\n        default: all",
+        "args.properties.focus.items: a list item takes no `default`",
+        (11, 9),
+    ),
+    (
+        "args:\n  type: object\n  properties:\n    query:\n      type: string\n      items:\n        type: string",
+        "args.properties.query: `items` applies to an `array` node, and this node is `string`",
+        (9, 7),
+    ),
+    (
+        "args:\n  type: object\n  properties:\n    query:\n      type: string\n      properties:\n        words: { type: integer }",
+        "args.properties.query: `properties` applies to an `object` node, and this node is `string`",
+        (9, 7),
+    ),
+    (
+        "args:\n  type: object\n  properties:\n    focus:\n      type: array\n      items: { type: string }\n      required: [first]",
+        "args.properties.focus: `required` applies to an `object` node, and this node is `array`",
+        (9, 7),
+    ),
+    (
+        "args:\n  type: object\n  properties:\n    limit:\n      type: integer\n      additionalProperties: false",
+        "args.properties.limit: `additionalProperties` applies to an `object` node, and this node is `integer`",
+        (9, 7),
+    ),
+    (
+        "args:\n  type: object\n  properties:\n    ratio:\n      type: number\n      enum: [0.5, 1]",
+        "args.properties.ratio: `enum` applies to a `string` or an `integer` node, and this node is `number`",
+        (9, 7),
+    ),
+    (
+        "args:\n  type: object\n  properties:\n    focus:\n      type: array\n      description: The areas to cover",
+        "args.properties.focus: an `array` node needs `items`",
+        (9, 7),
+    ),
+    (
+        "args:\n  type: object\n  properties:\n    query:\n      type: string\n      description: What to search for\n      type: integer",
+        "args.properties.query: keyword `type` is written twice",
+        (9, 7),
+    ),
+    (
+        "args:\n  type: object\n  properties:\n    query: { type: string }\n  required: [query, limit]",
+        "args: `required` names `limit`, which `properties` does not declare",
+        (6, 3),
+    ),
+    (
+        "args:\n  type: object\n  properties:\n    query: { type: string }\n  required: [query, query]",
+        "args: `required` names `query` twice",
+        (6, 3),
+    ),
+    (
+        "args:\n  type: object\n  required: [query]",
+        "args: `required` names `query`, which `properties` does not declare",
+        (6, 3),
+    ),
+    (
+        "args:\n  type: object\n  properties:\n    depth:\n      type: string\n      enum: [quick, full, quick]",
+        "args.properties.depth: `enum` lists \"quick\" twice",
+        (9, 7),
+    ),
+    (
+        "args:\n  type: object\n  properties:\n    depth:\n      type: string\n      enum: [quick, 5]",
+        "args.properties.depth: the `enum` of a `string` node lists strings, and it lists an integer",
+        (9, 7),
+    ),
+    (
+        "args:\n  type: object\n  properties:\n    limit:\n      type: integer\n      default: three",
+        "args.properties.limit: the default must be an integer, got string",
+        (9, 7),
+    ),
+    (
+        "args:\n  type: object\n  properties:\n    depth:\n      type: string\n      enum: [quick, full]\n      default: slow",
+        "args.properties.depth: the default must be one of \"quick\", \"full\", got \"slow\"",
+        (9, 7),
+    ),
+    (
+        "args:\n  type: object\n  properties:\n    page:\n      type: object\n      properties:\n        limit: { type: integer }\n      default: { limit: many }",
+        "args.properties.page: the default's `limit` must be an integer, got string",
+        (9, 7),
+    ),
+    (
+        "args:\n  type: object\n  properties:\n    ratio:\n      type: number\n      default: .inf",
+        "args.properties.ratio: the default holds a number that is not finite",
+        (9, 7),
+    ),
+    (
+        "args:\n  type: object\n  properties:\n    token:\n      type: string\n      default: !secret hidden",
+        "args.properties.token: the default holds a tagged value",
+        (9, 7),
+    ),
+    (
+        "args:\n  type: object\n  properties:\n    query: { type: string }\n    1bad: { type: string }",
+        "args.properties: invalid argument name `1bad`: expected [A-Za-z][A-Za-z0-9_-]{0,63}",
+        (8, 5),
+    ),
+    (
+        "args:\n  type: object\n  properties:\n    query: { type: string }\n    limit: { type: integer }\n    query: { type: integer }",
+        "args.properties: duplicate argument name `query`: contract map keys must be unique",
+        (8, 5),
+    ),
+    (
+        "args:\n  - query\n  - limit",
+        "args: invalid type: sequence, expected a map of schema keywords",
+        (6, 3),
+    ),
+    (
+        "args:\n  type: object\n  additionalProperties: 5",
+        "args.additionalProperties: invalid type: integer `5`, expected a boolean",
+        (7, 25),
+    ),
+    (
+        "args:\n  type: object\n  properties:\n    query: { type: string }\n  required: query",
+        "args.required: invalid type: string \"query\", expected a sequence",
+        (9, 13),
+    ),
+    (
+        "args:\n  type: object\n  properties:\n    query: { type: string }\n  required:\n    - query\n    - [limit]",
+        "args.required[1]: invalid type: sequence, expected a string",
+        (11, 7),
+    ),
+    (
+        "args:\n  type: object\n  properties:\n    query: { type: string }\n  required: { query: true }",
+        "args.required: invalid type: map, expected a sequence",
+        (9, 13),
+    ),
+    (
+        "args:\n  type: object\n  properties:\n    query:\n      type: string\n      description: [What, to, search, for]",
+        "args.properties.query.description: invalid type: sequence, expected a string",
+        (10, 20),
+    ),
+    (
+        "args:\n  type: object\n  description:\n    en: What a search takes",
+        "args.description: invalid type: map, expected a string",
+        (8, 5),
+    ),
+    (
+        "args:\n  type: object\n  properties: [query]",
+        "args.properties: invalid type: sequence, expected a map of argument name keys to declarations",
+        (7, 15),
+    ),
+    (
+        "args:\n  type: object\n  properties:\n    query: string",
+        "args.properties.query: invalid type: string \"string\", expected a map of schema keywords",
+        (8, 12),
+    ),
+    (
+        "args:\n  type: object\n  properties:\n    focus:\n      type: array\n      items: string",
+        "args.properties.focus.items: invalid type: string \"string\", expected a map of schema keywords",
+        (10, 14),
+    ),
+    (
+        "args:\n  type: object\n  properties:\n    depth:\n      type: string\n      enum: quick",
+        "args.properties.depth.enum: invalid type: string \"quick\", expected a sequence",
+        (10, 13),
+    ),
+];
+
+/// Flow-mapping refusals for missing required keywords, duplicate keywords,
+/// and `required` list invariants.
+const KEYWORD_RULE_REFUSALS: &[(&str, &str)] = &[
+    ("{}", NEEDS_TYPE),
+    (
+        "{ type: array, description: The areas to cover }",
+        "an `array` node needs `items`",
+    ),
+    (
+        "{ type: string, type: string }",
+        "keyword `type` is written twice",
+    ),
+    (
+        "{ type: string, description: a, description: b }",
+        "keyword `description` is written twice",
+    ),
+    (
+        "{ type: string, default: a, default: b }",
+        "keyword `default` is written twice",
+    ),
+    (
+        "{ type: string, enum: [a], enum: [b] }",
+        "keyword `enum` is written twice",
+    ),
+    (
+        "{ type: object, properties: {}, properties: {} }",
+        "keyword `properties` is written twice",
+    ),
+    (
+        "{ type: object, required: [], required: [] }",
+        "keyword `required` is written twice",
+    ),
+    (
+        "{ type: object, additionalProperties: true, additionalProperties: true }",
+        "keyword `additionalProperties` is written twice",
+    ),
+    (
+        "{ type: array, items: { type: string }, items: { type: string } }",
+        "keyword `items` is written twice",
+    ),
+    (
+        "{ type: object, properties: { size: { type: integer } }, required: [sort] }",
+        "`required` names `sort`, which `properties` does not declare",
+    ),
+    (
+        "{ type: object, properties: { size: { type: integer } }, required: [size, size] }",
+        "`required` names `size` twice",
+    ),
+];
+
+/// Flow-mapping refusals for `enum` cardinality, uniqueness, and 64-bit bounds.
+const ENUM_RULE_REFUSALS: &[(&str, &str)] = &[
+    ("{ type: integer, enum: [1, 2, 1] }", "`enum` lists 1 twice"),
+    ("{ type: string, enum: [] }", "`enum` lists no value"),
+    ("{ type: integer, enum: [] }", "`enum` lists no value"),
+    (
+        "{ type: integer, enum: [1, 18446744073709551615] }",
+        "the `enum` of an `integer` node lists integers that fit in 64 bits, and it lists \
+         18446744073709551615",
+    ),
+];
+
+/// Flow-mapping refusals for `default` values: wrong types, out-of-enum values,
+/// nested schema mismatches, non-finite numbers, tagged values, and non-string keys.
+const DEFAULT_RULE_REFUSALS: &[(&str, &str)] = &[
+    (
+        "{ type: string, default: 42 }",
+        "the default must be a string, got integer",
+    ),
+    (
+        "{ type: boolean, default: 'true' }",
+        "the default must be a boolean, got string",
+    ),
+    (
+        "{ type: integer, default: 1.5 }",
+        "the default must be an integer, got number",
+    ),
+    (
+        "{ type: number, default: [1] }",
+        "the default must be a number, got array",
+    ),
+    (
+        "{ type: array, items: { type: string }, default: a }",
+        "the default must be an array, got string",
+    ),
+    (
+        "{ type: object, default: [] }",
+        "the default must be an object, got array",
+    ),
+    (
+        "{ type: integer, default: 18446744073709551615 }",
+        "the default must be an integer that fits in 64 bits, got 18446744073709551615",
+    ),
+    (
+        "{ type: integer, enum: [1, 2], default: 3 }",
+        "the default must be one of 1, 2, got 3",
+    ),
+    (
+        "{ type: object, properties: { size: { type: integer } }, default: { n: 1 } }",
+        "the default's `n` is not declared; the declared fields of this node are `size`",
+    ),
+    (
+        "{ type: object, default: { n: 1 } }",
+        "the default's `n` is not declared; this node declares no fields",
+    ),
+    (
+        "{ type: object, properties: { size: { type: integer } }, required: [size], default: {} }",
+        "the default's `size` is required",
+    ),
+    (
+        "{ type: object, properties: { size: { type: integer } }, required: [size], \
+         default: { size: ~ } }",
+        "the default's `size` is required, got null",
+    ),
+    (
+        "{ type: array, items: { type: string }, default: [a, 5] }",
+        "the default's `[1]` must be a string, got integer",
+    ),
+    (
+        "{ type: object, properties: { tags: { type: array, items: { type: string } } }, \
+         default: { tags: [a, ~] } }",
+        "the default's `tags[1]` must be a string, got null",
+    ),
+    (
+        "{ type: object, properties: { sort: { type: object, properties: { by: { type: \
+         string } } } }, default: { sort: { desc: true } } }",
+        "the default's `sort.desc` is not declared; the declared fields of `sort` are `by`",
+    ),
+    (
+        "{ type: number, default: -.inf }",
+        "the default holds a number that is not finite",
+    ),
+    (
+        "{ type: number, default: .nan }",
+        "the default holds a number that is not finite",
+    ),
+    (
+        "{ type: object, additionalProperties: true, default: { ratio: [.inf] } }",
+        "the default holds a number that is not finite",
+    ),
+    (
+        "{ type: array, items: { type: number }, default: [1, !x 2] }",
+        "the default holds a tagged value",
+    ),
+    (
+        "{ type: object, additionalProperties: true, default: { 1: a } }",
+        "the default holds a key that is not a string",
+    ),
+];
 
 #[test]
 fn each_of_the_six_types_parses_and_is_published_under_type() {
@@ -514,85 +878,43 @@ fn an_unknown_keyword_is_refused_at_its_own_line_and_column() {
 }
 
 #[test]
-fn a_json_schema_keyword_outside_the_subset_is_refused_at_every_depth() {
+fn multi_line_declarations_place_each_refusal_at_its_exact_line_and_column() {
+    for &(front, refusal, at) in SPAN_REFUSALS {
+        assert_refused(front, refusal, at);
+    }
+}
+
+#[test]
+fn a_json_schema_keyword_outside_the_subset_is_refused() {
     for keyword in [
         "title", "minimum", "pattern", "format", "oneOf", "$ref", "const", "nullable", "Type",
     ] {
         assert_refused(
             &format!("args:\n  type: object\n  {keyword}: 1\n"),
-            &format!("args: unknown keyword \"{keyword}\"; {KEYWORDS} at line 7 column 3"),
+            &format!("args: unknown keyword \"{keyword}\"; {KEYWORDS}"),
             (7, 3),
         );
     }
-    assert_refused(
-        "
-        args:
-          type: object
-          properties:
-            query:
-              type: string
-              minLength: 1
-        ",
-        &format!(
-            "args.properties.query: unknown keyword \"minLength\"; {KEYWORDS} at line 10 column 7"
-        ),
-        (10, 7),
-    );
-    assert_refused(
-        "
-        args:
-          type: object
-          properties:
-            focus:
-              type: array
-              items:
-                type: string
-                pattern: ^a
-        ",
-        &format!(
-            "args.properties.focus.items: unknown keyword \"pattern\"; {KEYWORDS} at line 12 \
-             column 9"
-        ),
-        (12, 9),
-    );
 }
 
 #[test]
-fn an_unknown_type_word_is_refused_listing_the_six_types() {
-    assert_refused(
-        "
-        args:
-          type: object
-          properties:
-            flag:
-              type: text
-        ",
-        &format!("args.properties.flag.type: unknown variant `text`, {TYPES} at line 9 column 13"),
-        (9, 13),
-    );
+fn an_unknown_type_word_or_non_word_type_is_refused() {
     // A type is one of the six words as written: another case, a short
     // form, and `null` are not among them.
     for word in ["String", "int", "float", "bool", "list", "any", "null"] {
         assert_refused(
             &one_field(&format!("{{ type: {word} }}")),
-            &format!(
-                "args.properties.field.type: unknown variant `{word}`, {TYPES} at line 8 column 20"
-            ),
+            &format!("args.properties.field.type: unknown variant `{word}`, {TYPES}"),
             (8, 20),
         );
     }
-}
-
-#[test]
-fn a_type_that_is_not_one_word_is_refused_naming_what_a_type_is() {
     // A type is one word, so a list of words and a map are each refused.
     for (written, kind) in [("[string, integer]", "sequence"), ("{ a: 1 }", "map")] {
         assert_refused(
             &one_field(&format!("{{ type: {written} }}")),
             &format!(
                 "args.properties.field.type: invalid type: {kind}, expected one type word: \
-                 `string`, `boolean`, `integer`, `number`, `array`, or `object` at line 8 \
-                 column 20"
+                 `string`, `boolean`, `integer`, `number`, `array`, or `object`"
             ),
             (8, 20),
         );
@@ -600,45 +922,7 @@ fn a_type_that_is_not_one_word_is_refused_naming_what_a_type_is() {
 }
 
 #[test]
-fn a_node_with_no_type_is_refused_where_the_node_opens() {
-    assert_refused(
-        "
-        args:
-          type: object
-          properties:
-            query:
-              description: What to search for
-        ",
-        &format!("args.properties.query: {NEEDS_TYPE} at line 9 column 7"),
-        (9, 7),
-    );
-    assert_refused(
-        "
-        args:
-          properties:
-            query: { type: string }
-        ",
-        &format!("args: {NEEDS_TYPE} at line 6 column 3"),
-        (6, 3),
-    );
-    assert_refused(
-        "
-        args:
-          type: object
-          properties:
-            focus:
-              type: array
-              items:
-                description: One area
-        ",
-        &format!("args.properties.focus.items: {NEEDS_TYPE} at line 11 column 9"),
-        (11, 9),
-    );
-    assert_field_refused("{}", NEEDS_TYPE);
-}
-
-#[test]
-fn a_root_that_is_not_an_object_is_refused() {
+fn a_root_or_keyword_on_the_wrong_node_type_is_refused() {
     for (kind, rest) in [
         ("string", ""),
         ("boolean", ""),
@@ -648,123 +932,16 @@ fn a_root_that_is_not_an_object_is_refused() {
     ] {
         assert_refused(
             &format!("args:\n  type: {kind}\n{rest}"),
-            &format!(
-                "args: the root of `args` must be `type: object`, and it is `{kind}` at line 6 \
-                 column 3"
-            ),
+            &format!("args: the root of `args` must be `type: object`, and it is `{kind}`"),
             (6, 3),
         );
     }
-}
-
-#[test]
-fn the_root_takes_no_default_and_no_enum() {
-    assert_refused(
-        "
-        args:
-          type: object
-          default: {}
-        ",
-        "args: the root of `args` takes no `default` at line 6 column 3",
-        (6, 3),
-    );
-    assert_refused(
-        "
-        args:
-          type: object
-          enum: [a]
-        ",
-        "args: `enum` applies to a `string` or an `integer` node, and this node is `object` at \
-         line 6 column 3",
-        (6, 3),
-    );
-}
-
-#[test]
-fn a_list_item_takes_no_default() {
-    assert_refused(
-        "
-        args:
-          type: object
-          properties:
-            focus:
-              type: array
-              items:
-                type: string
-                default: all
-        ",
-        "args.properties.focus.items: a list item takes no `default` at line 11 column 9",
-        (11, 9),
-    );
-}
-
-#[test]
-fn items_is_refused_on_a_node_that_is_not_an_array() {
-    assert_refused(
-        "
-        args:
-          type: object
-          properties:
-            query:
-              type: string
-              items:
-                type: string
-        ",
-        "args.properties.query: `items` applies to an `array` node, and this node is `string` at \
-         line 9 column 7",
-        (9, 7),
-    );
     for kind in ["string", "boolean", "integer", "number", "object"] {
         assert_field_refused(
             &format!("{{ type: {kind}, items: {{ type: string }} }}"),
             &format!("`items` applies to an `array` node, and this node is `{kind}`"),
         );
     }
-}
-
-#[test]
-fn properties_required_and_additional_properties_are_refused_on_a_node_that_is_not_an_object() {
-    assert_refused(
-        "
-        args:
-          type: object
-          properties:
-            query:
-              type: string
-              properties:
-                words: { type: integer }
-        ",
-        "args.properties.query: `properties` applies to an `object` node, and this node is \
-         `string` at line 9 column 7",
-        (9, 7),
-    );
-    assert_refused(
-        "
-        args:
-          type: object
-          properties:
-            focus:
-              type: array
-              items: { type: string }
-              required: [first]
-        ",
-        "args.properties.focus: `required` applies to an `object` node, and this node is `array` \
-         at line 9 column 7",
-        (9, 7),
-    );
-    assert_refused(
-        "
-        args:
-          type: object
-          properties:
-            limit:
-              type: integer
-              additionalProperties: false
-        ",
-        "args.properties.limit: `additionalProperties` applies to an `object` node, and this \
-         node is `integer` at line 9 column 7",
-        (9, 7),
-    );
     for (kind, word) in [
         ("string", "string"),
         ("boolean", "boolean"),
@@ -783,23 +960,6 @@ fn properties_required_and_additional_properties_are_refused_on_a_node_that_is_n
             );
         }
     }
-}
-
-#[test]
-fn an_enum_is_refused_on_a_number_a_boolean_an_array_and_an_object() {
-    assert_refused(
-        "
-        args:
-          type: object
-          properties:
-            ratio:
-              type: number
-              enum: [0.5, 1]
-        ",
-        "args.properties.ratio: `enum` applies to a `string` or an `integer` node, and this node \
-         is `number` at line 9 column 7",
-        (9, 7),
-    );
     for (kind, word) in [
         ("number", "number"),
         ("boolean", "boolean"),
@@ -816,135 +976,14 @@ fn an_enum_is_refused_on_a_number_a_boolean_an_array_and_an_object() {
 }
 
 #[test]
-fn an_array_with_no_items_is_refused() {
-    assert_refused(
-        "
-        args:
-          type: object
-          properties:
-            focus:
-              type: array
-              description: The areas to cover
-        ",
-        "args.properties.focus: an `array` node needs `items` at line 9 column 7",
-        (9, 7),
-    );
-}
-
-#[test]
-fn a_keyword_written_twice_is_refused_where_its_node_opens() {
-    assert_refused(
-        "
-        args:
-          type: object
-          properties:
-            query:
-              type: string
-              description: What to search for
-              type: integer
-        ",
-        "args.properties.query: keyword `type` is written twice at line 9 column 7",
-        (9, 7),
-    );
-    for (keyword, node) in [
-        ("type", "{ type: string, type: string }"),
-        (
-            "description",
-            "{ type: string, description: a, description: b }",
-        ),
-        ("default", "{ type: string, default: a, default: b }"),
-        ("enum", "{ type: string, enum: [a], enum: [b] }"),
-        (
-            "properties",
-            "{ type: object, properties: {}, properties: {} }",
-        ),
-        ("required", "{ type: object, required: [], required: [] }"),
-        (
-            "additionalProperties",
-            "{ type: object, additionalProperties: true, additionalProperties: true }",
-        ),
-        (
-            "items",
-            "{ type: array, items: { type: string }, items: { type: string } }",
-        ),
-    ] {
-        assert_field_refused(node, &format!("keyword `{keyword}` is written twice"));
+fn keyword_enum_and_default_rules_are_enforced_on_flow_nodes() {
+    for &(node, refusal) in KEYWORD_RULE_REFUSALS
+        .iter()
+        .chain(ENUM_RULE_REFUSALS)
+        .chain(DEFAULT_RULE_REFUSALS)
+    {
+        assert_field_refused(node, refusal);
     }
-}
-
-#[test]
-fn required_names_only_declared_fields_and_each_one_once() {
-    assert_refused(
-        "
-        args:
-          type: object
-          properties:
-            query: { type: string }
-          required: [query, limit]
-        ",
-        "args: `required` names `limit`, which `properties` does not declare at line 6 column 3",
-        (6, 3),
-    );
-    assert_refused(
-        "
-        args:
-          type: object
-          properties:
-            query: { type: string }
-          required: [query, query]
-        ",
-        "args: `required` names `query` twice at line 6 column 3",
-        (6, 3),
-    );
-    assert_refused(
-        "
-        args:
-          type: object
-          required: [query]
-        ",
-        "args: `required` names `query`, which `properties` does not declare at line 6 column 3",
-        (6, 3),
-    );
-    assert_field_refused(
-        "{ type: object, properties: { size: { type: integer } }, required: [sort] }",
-        "`required` names `sort`, which `properties` does not declare",
-    );
-}
-
-#[test]
-fn an_enum_lists_at_least_one_value_and_each_value_once() {
-    assert_refused(
-        "
-        args:
-          type: object
-          properties:
-            depth:
-              type: string
-              enum: [quick, full, quick]
-        ",
-        "args.properties.depth: `enum` lists \"quick\" twice at line 9 column 7",
-        (9, 7),
-    );
-    assert_field_refused("{ type: integer, enum: [1, 2, 1] }", "`enum` lists 1 twice");
-    assert_field_refused("{ type: string, enum: [] }", "`enum` lists no value");
-    assert_field_refused("{ type: integer, enum: [] }", "`enum` lists no value");
-}
-
-#[test]
-fn an_enum_value_of_another_kind_than_its_node_is_refused() {
-    assert_refused(
-        "
-        args:
-          type: object
-          properties:
-            depth:
-              type: string
-              enum: [quick, 5]
-        ",
-        "args.properties.depth: the `enum` of a `string` node lists strings, and it lists an \
-         integer at line 9 column 7",
-        (9, 7),
-    );
     for (value, kind) in [
         ("5", "an integer"),
         ("1.5", "a number"),
@@ -971,208 +1010,10 @@ fn an_enum_value_of_another_kind_than_its_node_is_refused() {
             &format!("the `enum` of an `integer` node lists integers, and it lists {kind}"),
         );
     }
-    // An integer past 64 bits is named by its value.
-    assert_field_refused(
-        "{ type: integer, enum: [1, 18446744073709551615] }",
-        "the `enum` of an `integer` node lists integers that fit in 64 bits, and it lists \
-         18446744073709551615",
-    );
-}
-
-#[test]
-fn a_default_of_another_type_than_its_node_is_refused() {
-    assert_refused(
-        "
-        args:
-          type: object
-          properties:
-            limit:
-              type: integer
-              default: three
-        ",
-        "args.properties.limit: the default must be an integer, got string at line 9 column 7",
-        (9, 7),
-    );
-    for (node, refusal) in [
-        (
-            "{ type: string, default: 42 }",
-            "the default must be a string, got integer",
-        ),
-        (
-            "{ type: boolean, default: 'true' }",
-            "the default must be a boolean, got string",
-        ),
-        (
-            "{ type: integer, default: 1.5 }",
-            "the default must be an integer, got number",
-        ),
-        (
-            "{ type: number, default: [1] }",
-            "the default must be a number, got array",
-        ),
-        (
-            "{ type: array, items: { type: string }, default: a }",
-            "the default must be an array, got string",
-        ),
-        (
-            "{ type: object, default: [] }",
-            "the default must be an object, got array",
-        ),
-        (
-            "{ type: integer, default: 18446744073709551615 }",
-            "the default must be an integer that fits in 64 bits, got 18446744073709551615",
-        ),
-    ] {
-        assert_field_refused(node, refusal);
-    }
-}
-
-#[test]
-fn a_default_outside_its_enum_is_refused() {
-    assert_refused(
-        "
-        args:
-          type: object
-          properties:
-            depth:
-              type: string
-              enum: [quick, full]
-              default: slow
-        ",
-        "args.properties.depth: the default must be one of \"quick\", \"full\", got \"slow\" at \
-         line 9 column 7",
-        (9, 7),
-    );
-    assert_field_refused(
-        "{ type: integer, enum: [1, 2], default: 3 }",
-        "the default must be one of 1, 2, got 3",
-    );
-}
-
-#[test]
-fn an_object_or_list_default_is_checked_against_what_its_node_declares() {
-    // A value inside the default is named by its path from the default.
-    assert_refused(
-        "
-        args:
-          type: object
-          properties:
-            page:
-              type: object
-              properties:
-                limit: { type: integer }
-              default: { limit: many }
-        ",
-        "args.properties.page: the default's `limit` must be an integer, got string at line 9 \
-         column 7",
-        (9, 7),
-    );
-    for (node, refusal) in [
-        (
-            "{ type: object, properties: { size: { type: integer } }, default: { n: 1 } }",
-            "the default's `n` is not declared; the declared fields of this node are `size`",
-        ),
-        (
-            "{ type: object, default: { n: 1 } }",
-            "the default's `n` is not declared; this node declares no fields",
-        ),
-        (
-            "{ type: object, properties: { size: { type: integer } }, required: [size], \
-             default: {} }",
-            "the default's `size` is required",
-        ),
-        (
-            "{ type: object, properties: { size: { type: integer } }, required: [size], \
-             default: { size: ~ } }",
-            "the default's `size` is required, got null",
-        ),
-        (
-            "{ type: array, items: { type: string }, default: [a, 5] }",
-            "the default's `[1]` must be a string, got integer",
-        ),
-        (
-            "{ type: object, properties: { tags: { type: array, items: { type: string } } }, \
-             default: { tags: [a, ~] } }",
-            "the default's `tags[1]` must be a string, got null",
-        ),
-        (
-            "{ type: object, properties: { sort: { type: object, properties: { by: { type: \
-             string } } } }, default: { sort: { desc: true } } }",
-            "the default's `sort.desc` is not declared; the declared fields of `sort` are `by`",
-        ),
-    ] {
-        assert_field_refused(node, refusal);
-    }
-}
-
-#[test]
-fn a_default_holding_a_number_that_is_not_finite_or_a_tagged_value_is_refused() {
-    assert_refused(
-        "
-        args:
-          type: object
-          properties:
-            ratio:
-              type: number
-              default: .inf
-        ",
-        "args.properties.ratio: the default holds a number that is not finite at line 9 column 7",
-        (9, 7),
-    );
-    assert_refused(
-        "
-        args:
-          type: object
-          properties:
-            token:
-              type: string
-              default: !secret hidden
-        ",
-        "args.properties.token: the default holds a tagged value at line 9 column 7",
-        (9, 7),
-    );
-    for (node, refusal) in [
-        (
-            "{ type: number, default: -.inf }",
-            "the default holds a number that is not finite",
-        ),
-        (
-            "{ type: number, default: .nan }",
-            "the default holds a number that is not finite",
-        ),
-        (
-            "{ type: object, additionalProperties: true, default: { ratio: [.inf] } }",
-            "the default holds a number that is not finite",
-        ),
-        (
-            "{ type: array, items: { type: number }, default: [1, !x 2] }",
-            "the default holds a tagged value",
-        ),
-        (
-            "{ type: object, additionalProperties: true, default: { 1: a } }",
-            "the default holds a key that is not a string",
-        ),
-    ] {
-        assert_field_refused(node, refusal);
-    }
 }
 
 #[test]
 fn an_argument_name_outside_the_name_grammar_is_refused_where_properties_opens() {
-    // The refusal is placed where the `properties` map opens, at its first
-    // name, whichever name it is about.
-    assert_refused(
-        "
-        args:
-          type: object
-          properties:
-            query: { type: string }
-            1bad: { type: string }
-        ",
-        "args.properties: invalid argument name `1bad`: expected [A-Za-z][A-Za-z0-9_-]{0,63} at \
-         line 8 column 5",
-        (8, 5),
-    );
     let too_long = "x".repeat(65);
     for (written, name) in [
         ("'has space'", "has space"),
@@ -1186,7 +1027,7 @@ fn an_argument_name_outside_the_name_grammar_is_refused_where_properties_opens()
             &format!("args:\n  type: object\n  properties:\n    {written}: {{ type: string }}\n"),
             &format!(
                 "args.properties: invalid argument name `{name}`: expected \
-                 [A-Za-z][A-Za-z0-9_-]{{0,63}} at line 8 column 5"
+                 [A-Za-z][A-Za-z0-9_-]{{0,63}}"
             ),
             (8, 5),
         );
@@ -1213,24 +1054,7 @@ fn an_argument_name_may_be_a_lua_keyword_or_the_name_of_a_global() {
 }
 
 #[test]
-fn an_argument_declared_twice_is_refused() {
-    assert_refused(
-        "
-        args:
-          type: object
-          properties:
-            query: { type: string }
-            limit: { type: integer }
-            query: { type: integer }
-        ",
-        "args.properties: duplicate argument name `query`: contract map keys must be unique at \
-         line 8 column 5",
-        (8, 5),
-    );
-}
-
-#[test]
-fn an_args_value_that_is_a_scalar_or_a_sequence_is_refused() {
+fn an_args_or_additional_properties_value_of_the_wrong_yaml_kind_is_refused() {
     for (written, found) in [
         ("5", "integer `5`"),
         ("text", "string \"text\""),
@@ -1240,45 +1064,10 @@ fn an_args_value_that_is_a_scalar_or_a_sequence_is_refused() {
     ] {
         assert_refused(
             &format!("args: {written}"),
-            &format!(
-                "args: invalid type: {found}, expected a map of schema keywords at line 5 column 7"
-            ),
+            &format!("args: invalid type: {found}, expected a map of schema keywords"),
             (5, 7),
         );
     }
-    assert_refused(
-        "
-        args:
-          - query
-          - limit
-        ",
-        "args: invalid type: sequence, expected a map of schema keywords at line 6 column 3",
-        (6, 3),
-    );
-}
-
-#[test]
-fn an_args_key_with_no_value_is_a_node_with_no_type() {
-    // Only a prompt with no `args:` key gets the default declaration.
-    assert_refused(
-        "args:",
-        &format!("args: {NEEDS_TYPE} at line 5 column 6"),
-        (5, 6),
-    );
-}
-
-#[test]
-fn additional_properties_that_is_not_a_boolean_is_refused() {
-    assert_refused(
-        "
-        args:
-          type: object
-          additionalProperties: 5
-        ",
-        "args.additionalProperties: invalid type: integer `5`, expected a boolean at line 7 \
-         column 25",
-        (7, 25),
-    );
     // JSON Schema also takes a schema here, and the subset takes `true` or
     // `false` alone.
     for (written, found) in [
@@ -1288,128 +1077,8 @@ fn additional_properties_that_is_not_a_boolean_is_refused() {
     ] {
         assert_refused(
             &format!("args:\n  type: object\n  additionalProperties: {written}\n"),
-            &format!(
-                "args.additionalProperties: invalid type: {found}, expected a boolean at line 7 \
-                 column 25"
-            ),
+            &format!("args.additionalProperties: invalid type: {found}, expected a boolean"),
             (7, 25),
         );
     }
-}
-
-#[test]
-fn required_that_is_not_a_list_of_strings_is_refused() {
-    assert_refused(
-        "
-        args:
-          type: object
-          properties:
-            query: { type: string }
-          required: query
-        ",
-        "args.required: invalid type: string \"query\", expected a sequence at line 9 column 13",
-        (9, 13),
-    );
-    assert_refused(
-        "
-        args:
-          type: object
-          properties:
-            query: { type: string }
-          required:
-            - query
-            - [limit]
-        ",
-        "args.required[1]: invalid type: sequence, expected a string at line 11 column 7",
-        (11, 7),
-    );
-    assert_refused(
-        "
-        args:
-          type: object
-          properties:
-            query: { type: string }
-          required: { query: true }
-        ",
-        "args.required: invalid type: map, expected a sequence at line 9 column 13",
-        (9, 13),
-    );
-}
-
-#[test]
-fn a_description_that_is_not_a_string_is_refused() {
-    assert_refused(
-        "
-        args:
-          type: object
-          properties:
-            query:
-              type: string
-              description: [What, to, search, for]
-        ",
-        "args.properties.query.description: invalid type: sequence, expected a string at line 10 \
-         column 20",
-        (10, 20),
-    );
-    assert_refused(
-        "
-        args:
-          type: object
-          description:
-            en: What a search takes
-        ",
-        "args.description: invalid type: map, expected a string at line 8 column 5",
-        (8, 5),
-    );
-}
-
-#[test]
-fn a_node_or_a_keyword_value_of_the_wrong_yaml_kind_is_refused_at_the_value() {
-    assert_refused(
-        "
-        args:
-          type: object
-          properties: [query]
-        ",
-        "args.properties: invalid type: sequence, expected a map of argument name keys to \
-         declarations at line 7 column 15",
-        (7, 15),
-    );
-    assert_refused(
-        "
-        args:
-          type: object
-          properties:
-            query: string
-        ",
-        "args.properties.query: invalid type: string \"string\", expected a map of schema \
-         keywords at line 8 column 12",
-        (8, 12),
-    );
-    assert_refused(
-        "
-        args:
-          type: object
-          properties:
-            focus:
-              type: array
-              items: string
-        ",
-        "args.properties.focus.items: invalid type: string \"string\", expected a map of schema \
-         keywords at line 10 column 14",
-        (10, 14),
-    );
-    assert_refused(
-        "
-        args:
-          type: object
-          properties:
-            depth:
-              type: string
-              enum: quick
-        ",
-        "args.properties.depth.enum: invalid type: string \"quick\", expected a sequence at line \
-         10 column 13",
-        (10, 13),
-    );
 }

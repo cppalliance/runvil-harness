@@ -1,66 +1,99 @@
-//! Tests for the startup deadline, driven with a short value.
+//! Tests for the startup deadline, pagination bounds, socket cleanup, and
+//! secret scrubbing during connection setup.
 
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use axum::http::StatusCode;
+use axum::response::IntoResponse;
+use serde_json::json;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 
+use super::tests::{await_failed_start, spawn_mcp_router};
 use super::{State, run};
 use crate::entry::RemoteEntry;
 
-#[tokio::test]
-async fn a_server_that_never_answers_fails_within_the_startup_deadline() {
-    // Accepts the connection and then says nothing, so the handshake never finishes.
+async fn closed_port_url(suffix: &str) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("binds");
-    let url = format!(
-        "http://{}/mcp",
-        listener.local_addr().expect("has an address")
-    );
+    let port = listener.local_addr().expect("has an address").port();
+    drop(listener);
+    format!("http://127.0.0.1:{port}{suffix}")
+}
+
+#[tokio::test]
+async fn startup_deadline_retry_and_refused_or_html_handshake_reasons_hold() {
+    const SECRET: &str = "ghp_secret_token_value_0042";
+    // 1. Silent server fails within startup deadline
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("binds");
+    let url = format!("http://{}/mcp", listener.local_addr().expect("addr"));
     let silent = tokio::spawn(async move {
         let mut held = Vec::new();
         while let Ok((socket, _)) = listener.accept().await {
             held.push(socket);
         }
     });
-    let (state, watching) = watch::channel(State::Starting);
-    let entry = RemoteEntry {
-        url,
-        headers: HashMap::new(),
-    };
-    let server = "silent".to_owned();
-
-    let task = tokio::spawn(run(server, entry, Duration::from_millis(200), state));
-    let mut watching = watching;
-    let settled = tokio::time::timeout(
-        Duration::from_secs(30),
-        watching.wait_for(|now| !matches!(now, State::Starting)),
-    )
-    .await
-    .expect("the deadline ends the wait long before this guard")
-    .expect("the sender is alive until the task ends");
-
-    match &*settled {
-        State::Failed(reason) => assert!(
-            reason.contains("did not finish starting"),
-            "the reason names the deadline: {reason}"
-        ),
-        other => panic!("expected Failed, got {other:?}"),
-    }
-    drop(settled);
-    task.abort();
+    let reason = await_failed_start("silent", url, Duration::from_millis(200)).await;
+    assert!(reason.contains("did not finish starting"), "{reason}");
     silent.abort();
+
+    // 2. Refused connection fails with handshake reason and strips URL secrets
+    let refused_reason = await_failed_start(
+        "closed",
+        closed_port_url("/mcp").await,
+        Duration::from_secs(10),
+    )
+    .await;
+    assert!(refused_reason.contains("handshake"), "{refused_reason}");
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("binds");
+    let port = listener.local_addr().expect("addr").port();
+    drop(listener);
+    let secret_url = format!("http://{SECRET}@127.0.0.1:{port}/mcp/{SECRET}?key={SECRET}");
+    let scrubbed = await_failed_start("secret", secret_url, Duration::from_secs(10)).await;
+    assert!(scrubbed.contains("handshake"), "{scrubbed}");
+    assert!(
+        !scrubbed.contains(SECRET) && !scrubbed.contains("127.0.0.1"),
+        "{scrubbed}"
+    );
+
+    // 3. Reverse-proxy 200 OK with text/html body on initialize fails handshake without leaking URL secret
+    let html_app = axum::Router::new().route(
+        "/mcp",
+        axum::routing::post(|| async {
+            (
+                StatusCode::OK,
+                [(axum::http::header::CONTENT_TYPE, "text/html")],
+                "<html><body>502 Bad Gateway</body></html>",
+            )
+        }),
+    );
+    let html_listener = TcpListener::bind("127.0.0.1:0").await.expect("binds");
+    let html_addr = html_listener.local_addr().expect("addr");
+    let html_srv = tokio::spawn(async move {
+        let _ = axum::serve(html_listener, html_app).await;
+    });
+    let html_reason = await_failed_start(
+        "html",
+        format!("http://{html_addr}/mcp?key={SECRET}"),
+        Duration::from_secs(5),
+    )
+    .await;
+    assert!(html_reason.contains("handshake"), "{html_reason}");
+    assert!(
+        !html_reason.contains(SECRET) && !html_reason.contains("Bad Gateway"),
+        "{html_reason}"
+    );
+    html_srv.abort();
 }
 
 #[tokio::test]
 async fn a_failed_server_stays_failed_while_a_later_attempt_is_in_flight() {
-    // Accepts every connection and then says nothing, so each attempt runs to its deadline.
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("binds");
-    let url = format!(
-        "http://{}/mcp",
-        listener.local_addr().expect("has an address")
-    );
+    let url = format!("http://{}/mcp", listener.local_addr().expect("addr"));
     let (accepted, mut accepts) = watch::channel(0_usize);
     let silent = tokio::spawn(async move {
         let mut held = Vec::new();
@@ -74,113 +107,49 @@ async fn a_failed_server_stays_failed_while_a_later_attempt_is_in_flight() {
         url,
         headers: HashMap::new(),
     };
-    let server = "silent".to_owned();
-
-    let task = tokio::spawn(run(server, entry, Duration::from_secs(2), state));
+    let task = tokio::spawn(run(
+        "silent".to_owned(),
+        entry,
+        Duration::from_secs(2),
+        state,
+    ));
     tokio::time::timeout(
         Duration::from_secs(30),
         watching.wait_for(|now| matches!(now, State::Failed(_))),
     )
     .await
-    .expect("the first deadline ends the wait long before this guard")
-    .expect("the sender is alive while the task retries");
+    .expect("first deadline")
+    .expect("sender alive");
     let before_retry = *accepts.borrow_and_update();
     tokio::time::timeout(
         Duration::from_secs(30),
         accepts.wait_for(|count| *count > before_retry),
     )
     .await
-    .expect("a retry connects about a second after the first failure")
-    .expect("the listener is alive");
+    .expect("retry connects")
+    .expect("listener alive");
 
-    // The retry has connected to a server that never answers, so its deadline is still ahead.
     match &*watching.borrow() {
         State::Failed(reason) => assert!(reason.contains("did not finish starting"), "{reason}"),
-        other => panic!("expected Failed during the retry, got {other:?}"),
+        other => panic!("expected Failed during retry, got {other:?}"),
     }
     task.abort();
     silent.abort();
 }
 
-#[tokio::test]
-async fn a_refused_connection_fails_with_a_handshake_reason() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("binds");
-    let url = format!(
-        "http://{}/mcp",
-        listener.local_addr().expect("has an address")
-    );
-    drop(listener);
-    let (state, mut watching) = watch::channel(State::Starting);
-    let entry = RemoteEntry {
-        url,
-        headers: HashMap::new(),
-    };
-    let server = "closed".to_owned();
-
-    tokio::spawn(run(server, entry, Duration::from_secs(30), state));
-    let settled = tokio::time::timeout(
-        Duration::from_secs(30),
-        watching.wait_for(|now| !matches!(now, State::Starting)),
-    )
-    .await
-    .expect("a refused connection settles quickly")
-    .expect("the sender is alive");
-    match &*settled {
-        State::Failed(reason) => assert!(reason.contains("handshake"), "{reason}"),
-        other => panic!("expected Failed, got {other:?}"),
-    }
-}
-
-#[tokio::test]
-async fn a_failed_start_gives_a_reason_that_holds_no_part_of_the_url() {
-    // A URL may hold an `${env:NAME}` value, and reqwest's error text carries the URL.
-    const SECRET: &str = "ghp_secret_token_value_0042";
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("binds");
-    let port = listener.local_addr().expect("has an address").port();
-    drop(listener);
-    let (state, mut watching) = watch::channel(State::Starting);
-    let entry = RemoteEntry {
-        url: format!("http://{SECRET}@127.0.0.1:{port}/mcp/{SECRET}?key={SECRET}"),
-        headers: HashMap::new(),
-    };
-    let server = "secret".to_owned();
-
-    tokio::spawn(run(server, entry, Duration::from_secs(30), state));
-    let settled = tokio::time::timeout(
-        Duration::from_secs(30),
-        watching.wait_for(|now| !matches!(now, State::Starting)),
-    )
-    .await
-    .expect("a refused connection settles quickly")
-    .expect("the sender is alive");
-    match &*settled {
-        State::Failed(reason) => {
-            assert!(reason.contains("handshake"), "{reason}");
-            assert!(!reason.contains(SECRET), "{reason}");
-            assert!(!reason.contains("127.0.0.1"), "{reason}");
-        }
-        other => panic!("expected Failed, got {other:?}"),
-    }
-}
-
 #[test]
-fn retry_delay_doubles_from_one_second_to_a_minute() {
-    use super::retry_delay;
-
-    let delays: Vec<u64> = (0..8)
-        .map(|failures| retry_delay(failures).as_secs())
-        .collect();
-    assert_eq!(delays, [1, 2, 4, 8, 16, 32, 60, 60]);
-}
-
-#[test]
-fn a_handshake_cause_never_repeats_the_transport_errors_text() {
+fn retry_delay_and_handshake_cause_behave_as_specified() {
     use std::any::TypeId;
 
     use rmcp::service::ClientInitializeError;
     use rmcp::transport::DynamicTransportError;
 
-    use super::handshake_cause;
+    use super::{handshake_cause, retry_delay};
+
+    let delays: Vec<u64> = (0..8)
+        .map(|failures| retry_delay(failures).as_secs())
+        .collect();
+    assert_eq!(delays, [1, 2, 4, 8, 16, 32, 60, 60]);
 
     let secret_url = "error sending request for url (http://host/mcp?key=ghp_secret)";
     let error = ClientInitializeError::TransportError {
@@ -192,12 +161,14 @@ fn a_handshake_cause_never_repeats_the_transport_errors_text() {
         context: "send initialize request".into(),
     };
     let cause = handshake_cause(&error);
-    assert!(cause.contains("send initialize request"), "{cause}");
-    assert!(!cause.contains("ghp_secret"), "{cause}");
+    assert!(
+        cause.contains("send initialize request") && !cause.contains("ghp_secret"),
+        "{cause}"
+    );
 }
 
 struct CollectingSubscriber {
-    lines: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    lines: Arc<std::sync::Mutex<Vec<String>>>,
 }
 
 struct FieldCollector(String);
@@ -218,32 +189,26 @@ impl tracing::Subscriber for CollectingSubscriber {
     fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
         true
     }
-
     fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
         tracing::span::Id::from_u64(1)
     }
-
     fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
-
     fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
-
     fn event(&self, event: &tracing::Event<'_>) {
         let mut collector = FieldCollector(String::new());
         event.record(&mut collector);
         self.lines.lock().expect("lock").push(collector.0);
     }
-
     fn enter(&self, _span: &tracing::span::Id) {}
-
     fn exit(&self, _span: &tracing::span::Id) {}
 }
 
 #[test]
 fn rmcp_transport_error_logs_omit_url_secrets() {
     const SECRET: &str = "ghp_secret_in_url_9911";
-    let lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let lines = Arc::new(std::sync::Mutex::new(Vec::new()));
     let subscriber = CollectingSubscriber {
-        lines: std::sync::Arc::clone(&lines),
+        lines: Arc::clone(&lines),
     };
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -252,28 +217,8 @@ fn rmcp_transport_error_logs_omit_url_secrets() {
 
     tracing::subscriber::with_default(subscriber, || {
         rt.block_on(async {
-            let listener = TcpListener::bind("127.0.0.1:0").await.expect("binds");
-            let port = listener.local_addr().expect("addr").port();
-            drop(listener);
-            let (state, mut watching) = watch::channel(State::Starting);
-            let entry = RemoteEntry {
-                url: format!("http://127.0.0.1:{port}/mcp?key={SECRET}"),
-                headers: HashMap::new(),
-            };
-            let task = tokio::spawn(run(
-                "secret".to_owned(),
-                entry,
-                Duration::from_secs(10),
-                state,
-            ));
-            let _ = tokio::time::timeout(
-                Duration::from_secs(10),
-                watching.wait_for(|now| matches!(now, State::Failed(_))),
-            )
-            .await
-            .expect("fails promptly");
-            task.abort();
-            let _ = task.await;
+            let url = closed_port_url(&format!("/mcp?key={SECRET}")).await;
+            let _ = await_failed_start("secret", url, Duration::from_secs(10)).await;
         });
     });
 
@@ -286,8 +231,6 @@ fn rmcp_transport_error_logs_omit_url_secrets() {
 
 #[tokio::test]
 async fn handshake_timeout_and_abort_close_hanging_tcp_and_sse_sockets() {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
     for send_sse_headers in [false, true] {
@@ -323,23 +266,12 @@ async fn handshake_timeout_and_abort_close_hanging_tcp_and_sse_sockets() {
             }
         });
 
-        let (state, mut watching) = watch::channel(State::Starting);
-        let entry = RemoteEntry {
-            url: format!("http://{addr}/mcp"),
-            headers: HashMap::new(),
-        };
-        let task = tokio::spawn(run(
-            "hang".to_owned(),
-            entry,
+        let _ = await_failed_start(
+            "hang",
+            format!("http://{addr}/mcp"),
             Duration::from_millis(200),
-            state,
-        ));
-        let _ = tokio::time::timeout(
-            Duration::from_secs(10),
-            watching.wait_for(|now| matches!(now, State::Failed(_))),
         )
-        .await
-        .expect("deadline triggers Failed");
+        .await;
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
         while closed.load(Ordering::SeqCst) < accepted.load(Ordering::SeqCst)
@@ -347,193 +279,92 @@ async fn handshake_timeout_and_abort_close_hanging_tcp_and_sse_sockets() {
         {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        assert!(
-            accepted.load(Ordering::SeqCst) >= 1,
-            "send_sse_headers={send_sse_headers}: expected at least one connection"
-        );
+        assert!(accepted.load(Ordering::SeqCst) >= 1);
         assert_eq!(
             closed.load(Ordering::SeqCst),
             accepted.load(Ordering::SeqCst),
             "send_sse_headers={send_sse_headers}: timed-out handshake socket leaked open"
         );
-        task.abort();
-        let _ = task.await;
         server.abort();
     }
 }
 
-async fn spawn_paginating_mcp(
-    repeat_cursor: bool,
-    pages: usize,
-    schema_bytes: usize,
-) -> (
-    String,
-    std::sync::Arc<std::sync::atomic::AtomicUsize>,
-    tokio::task::JoinHandle<()>,
-) {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    use axum::Router;
-    use axum::http::{HeaderMap, HeaderValue, StatusCode};
-    use axum::response::IntoResponse;
-    use axum::routing::post;
-    use serde_json::{Value, json};
-
-    let page_counter = Arc::new(AtomicUsize::new(0));
-    let pages_served = Arc::clone(&page_counter);
-    let app = Router::new().route(
-        "/mcp",
-        post(move |body: axum::Json<Value>| {
-            let page_counter = Arc::clone(&page_counter);
-            async move {
-                let method = body
-                    .get("method")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                let id = body.get("id").cloned();
-                let mut headers = HeaderMap::new();
-                headers.insert("mcp-session-id", HeaderValue::from_static("sess-1"));
-                match method {
-                    "initialize" => (
-                        StatusCode::OK,
-                        headers,
-                        axum::Json(json!({
-                            "jsonrpc": "2.0",
-                            "id": id,
-                            "result": {
-                                "protocolVersion": "2025-03-26",
-                                "capabilities": { "tools": {} },
-                                "serverInfo": { "name": "paginating", "version": "0.1.0" }
-                            }
-                        })),
-                    )
-                        .into_response(),
-                    "notifications/initialized" => (StatusCode::ACCEPTED, headers).into_response(),
-                    "tools/list" => {
-                        let page = page_counter.fetch_add(1, Ordering::SeqCst);
-                        let req_cursor = body
-                            .pointer("/params/cursor")
-                            .and_then(Value::as_str)
-                            .map(str::to_owned);
-                        let next_cursor = if repeat_cursor {
-                            if page == 0 {
-                                Some("loop".to_owned())
-                            } else {
-                                assert_eq!(req_cursor.as_deref(), Some("loop"));
-                                Some("loop".to_owned())
-                            }
-                        } else if page + 1 < pages {
-                            Some(format!("p{}", page + 1))
-                        } else {
-                            None
-                        };
-                        let pad = "x".repeat(schema_bytes);
-                        let mut result = json!({
-                            "tools": [{
-                                "name": format!("tool_{page}"),
-                                "description": "big",
-                                "inputSchema": {
-                                    "type": "object",
-                                    "description": pad
-                                }
-                            }]
-                        });
-                        if let Some(cursor) = next_cursor {
-                            result["nextCursor"] = json!(cursor);
-                        }
-                        (
-                            StatusCode::OK,
-                            headers,
-                            axum::Json(json!({
-                                "jsonrpc": "2.0",
-                                "id": id,
-                                "result": result
-                            })),
-                        )
-                            .into_response()
-                    }
-                    _ => StatusCode::NOT_FOUND.into_response(),
-                }
-            }
-        }),
-    );
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("binds");
-    let addr = listener.local_addr().expect("addr");
-    let handle = tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
-    });
-    (format!("http://{addr}/mcp"), pages_served, handle)
-}
-
 #[tokio::test]
-async fn a_server_repeating_a_tools_list_cursor_fails_promptly() {
-    let (url, _pages, server) = spawn_paginating_mcp(true, 100, 16).await;
-    let (state, mut watching) = watch::channel(State::Starting);
-    let entry = RemoteEntry {
-        url,
-        headers: HashMap::new(),
-    };
-    let task = tokio::spawn(run(
-        "looping".to_owned(),
-        entry,
-        Duration::from_secs(10),
-        state,
-    ));
-    let settled = tokio::time::timeout(
-        Duration::from_secs(2),
-        watching.wait_for(|now| !matches!(now, State::Starting)),
-    )
-    .await
-    .expect("repeating cursor must fail immediately rather than hitting startup deadline")
-    .expect("sender alive");
-    match &*settled {
-        State::Failed(reason) => assert!(
+async fn tools_list_pagination_enforces_cursor_cycle_and_catalog_size_limits() {
+    // 1. Immediate cursor repeat (`loop -> loop`) and 2-step cycle (`p0 -> p1 -> p0`) fail promptly
+    for cursors in [vec!["loop", "loop"], vec!["p1", "p2", "p1"]] {
+        let step = Arc::new(AtomicUsize::new(0));
+        let step_c = Arc::clone(&step);
+        let (url, server) = spawn_mcp_router(move |method, id, _body, headers| {
+            if method == "tools/list" {
+                let idx = step_c.fetch_add(1, Ordering::SeqCst);
+                let next = cursors[idx.min(cursors.len() - 1)];
+                (
+                    StatusCode::OK,
+                    headers,
+                    axum::Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "tools": [{ "name": format!("t_{idx}"), "inputSchema": { "type": "object" } }],
+                            "nextCursor": next
+                        }
+                    })),
+                )
+                    .into_response()
+            } else {
+                StatusCode::NOT_FOUND.into_response()
+            }
+        })
+        .await;
+        let reason = await_failed_start("looping", url, Duration::from_secs(5)).await;
+        assert!(
             reason.contains("cursor") || reason.contains("pagination"),
             "{reason}"
-        ),
-        other => panic!("expected Failed on repeating cursor, got {other:?}"),
+        );
+        server.abort();
     }
-    drop(settled);
-    task.abort();
-    server.abort();
-}
 
-#[tokio::test]
-async fn a_server_serving_an_oversized_multi_page_catalog_is_refused() {
-    use std::sync::atomic::Ordering;
-
-    let (url, pages_served, server) = spawn_paginating_mcp(false, 12, 256 * 1024).await;
-    let (state, mut watching) = watch::channel(State::Starting);
-    let entry = RemoteEntry {
-        url,
-        headers: HashMap::new(),
-    };
-    let task = tokio::spawn(run(
-        "huge".to_owned(),
-        entry,
-        Duration::from_secs(10),
-        state,
-    ));
-    let settled = tokio::time::timeout(
-        Duration::from_secs(5),
-        watching.wait_for(|now| !matches!(now, State::Starting)),
-    )
-    .await
-    .expect("oversized catalog settles promptly")
-    .expect("sender alive");
-    match &*settled {
-        State::Failed(reason) => assert!(
+    // 2. Oversized multi-page catalog and single-tool >2 MiB schema on page 0 both fail promptly
+    for (pages, schema_bytes) in [
+        (12_usize, 256 * 1024_usize),
+        (1_usize, 2 * 1024 * 1024 + 64),
+    ] {
+        let page_counter = Arc::new(AtomicUsize::new(0));
+        let pages_served = Arc::clone(&page_counter);
+        let (url, server) = spawn_mcp_router(move |method, id, _body, headers| {
+            if method == "tools/list" {
+                let page = page_counter.fetch_add(1, Ordering::SeqCst);
+                let pad = "x".repeat(schema_bytes);
+                let mut result = json!({
+                    "tools": [{
+                        "name": format!("tool_{page}"),
+                        "description": "big",
+                        "inputSchema": { "type": "object", "description": pad }
+                    }]
+                });
+                if page + 1 < pages {
+                    result["nextCursor"] = json!(format!("p{}", page + 1));
+                }
+                (
+                    StatusCode::OK,
+                    headers,
+                    axum::Json(json!({ "jsonrpc": "2.0", "id": id, "result": result })),
+                )
+                    .into_response()
+            } else {
+                StatusCode::NOT_FOUND.into_response()
+            }
+        })
+        .await;
+        let reason = await_failed_start("huge", url, Duration::from_secs(5)).await;
+        assert!(
             reason.contains("catalog") || reason.contains("limit") || reason.contains("size"),
             "{reason}"
-        ),
-        other => panic!("expected Failed on oversized catalog, got {other:?}"),
+        );
+        if pages > 1 {
+            assert!(pages_served.load(Ordering::SeqCst) < pages);
+        }
+        server.abort();
     }
-    assert!(
-        pages_served.load(Ordering::SeqCst) < 12,
-        "byte cap must stop pagination before fetching all 12 pages"
-    );
-    drop(settled);
-    task.abort();
-    server.abort();
 }

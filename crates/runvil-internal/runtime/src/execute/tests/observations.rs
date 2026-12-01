@@ -4,9 +4,9 @@
 use runvil_prompt::test_support::{one_section, prompt};
 use runvil_types::event::Event;
 
-use super::context::{Recorder, sequence};
+use super::context::sequence;
 use super::fixtures::{echo_tool, scoped_tool};
-use super::models_loop::{LOOP_TO_TEXT, loop_events, loop_scenario};
+use super::models_loop::{LOOP_TO_TEXT, loop_scenario};
 use super::*;
 
 /// The prompt whose one section, `Only`, raises.
@@ -342,10 +342,8 @@ fn the_tool_loop_reports_each_turn_and_each_tool_call() {
         .run();
     assert_eq!(trace.text(), "final answer");
 
-    let recorder = Recorder::default();
-    trace.replay(&recorder);
     assert_eq!(
-        loop_events(&recorder),
+        trace.loop_details(),
         vec![
             detail::MODEL_TURN_COMPLETED.to_string(),
             detail::TOOL_CALL_SUCCEEDED.to_string(),
@@ -353,11 +351,11 @@ fn the_tool_loop_reports_each_turn_and_each_tool_call() {
         ]
     );
     assert!(
-        recorder
-            .events()
+        trace
+            .records()
             .iter()
-            .filter(|(_, event)| loop_events(&recorder).contains(event))
-            .all(|(section, _)| section == "Only"),
+            .filter(|record| trace.loop_details().contains(&record.detail))
+            .all(|record| record.section == "Only"),
         "every loop event is reported under the section that ran the loop"
     );
 }

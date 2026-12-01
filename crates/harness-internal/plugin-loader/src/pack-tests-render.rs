@@ -4,18 +4,20 @@
 //! reads. A Plugin that answers RV_ERR_UNSUPPORTED shows the model the
 //! offered tools as they are.
 
+use std::ffi::c_void;
 use std::num::NonZeroU32;
+use std::ptr;
+use std::sync::{Arc, Mutex};
 
-use runvil_plugin::{Error, ModelId, ModelInfo, Pack, RenderContext, ThinkingMode, ToolInfo};
+use runvil_plugin::{
+    Error, ErrorCode, ModelId, ModelInfo, Pack, RenderContext, ThinkingMode, ToolInfo,
+};
 use serde_json::json;
 
 use super::*;
 
-/// What a render was lent: the entry, the model text, the tools, whether
-/// `offered` was NULL, and whether the call carried the contract's fields.
 type Lent = (String, String, Vec<OfferedTool>, bool, bool);
 
-/// The model a render here is asked for, with the provider `acme`.
 fn model() -> ModelInfo {
     ModelInfo::new(
         ModelId::gateway("m").expect("a valid model id"),
@@ -26,13 +28,10 @@ fn model() -> ModelInfo {
     .with_provider("acme")
 }
 
-/// The Pack's catalog tools as its `RV_PACK_NEW` lists them, which are
-/// the tools a section offers.
 fn offered(pack: &Arc<dyn Pack>) -> Vec<ToolInfo> {
     pack.tools()
 }
 
-/// Renders `offered` on `pack` for the entry `0.1` and `model`.
 fn render(
     pack: &Arc<dyn Pack>,
     model: &ModelInfo,
@@ -41,32 +40,27 @@ fn render(
     block_on(pack.render(RenderContext::new("0.1", model), offered))
 }
 
-/// The tools of a Pack whose `RV_PACK_NEW` adds `echo`, which changes
-/// files, has the wire name `Echo`, and takes a `text`, and then `plain`.
-macro_rules! two_tools {
-    ($call:ident) => {{
-        set_pack_run($call, instance(PACK_TAG));
-        add_tool_info(
-            $call,
-            &RvToolInfo {
-                flags: RV_TOOL_CHANGES_FILES,
-                wire_name: rv_str("Echo"),
-                description: rv_str("Echoes a text."),
-                parameters: rv_str(r#"{"type":"object","properties":{"text":{"type":"string"}}}"#),
-                ..tool_info("echo")
-            },
-        );
-        add_tool($call, "plain")
-    }};
+fn add_two_tools(call: *mut RvCall) -> RvStatus {
+    set_pack_run(call, instance(PACK_TAG));
+    add_tool_info(
+        call,
+        &RvToolInfo {
+            flags: RV_TOOL_CHANGES_FILES,
+            wire_name: rv_str("Echo"),
+            description: rv_str("Echoes a text."),
+            parameters: rv_str(r#"{"type":"object","properties":{"text":{"type":"string"}}}"#),
+            ..tool_info("echo")
+        },
+    );
+    add_tool(call, "plain")
 }
 
 pack_fake!(
     keeping,
     {
-        /// What the last render was lent.
         pub(super) static SEEN: Mutex<Option<super::Lent>> = Mutex::new(None);
     },
-    new: |call| two_tools!(call),
+    new: |call| super::render::add_two_tools(call),
     step: |_call| RV_ERR_UNSUPPORTED,
     render: |call| {
         let args = render_args(call);
@@ -91,12 +85,11 @@ pack_fake!(
 fn a_render_is_lent_the_entry_the_model_as_sorted_json_and_the_tools_as_the_catalog_has_them() {
     let pack = made(keeping::entry);
     let shown = render(&pack, &model(), offered(&pack)).expect("the render succeeds");
-    let seen = keeping::SEEN
+    let (entry, model_text, tools, null, well_formed) = keeping::SEEN
         .lock()
         .expect("the lock holds")
         .take()
         .expect("the Plugin was asked to render");
-    let (entry, model_text, tools, null, well_formed) = seen;
     assert_eq!(entry, "0.1");
     assert_eq!(
         model_text,
@@ -121,28 +114,16 @@ fn a_render_is_lent_the_entry_the_model_as_sorted_json_and_the_tools_as_the_cata
                 parameters: json!({ "type": "object", "properties": {} }).to_string(),
                 flags: 0,
             },
-        ],
-        "each name is without the Pack id, an absent wire name is empty, and the flag is the \
-         catalog's"
+        ]
     );
-    assert!(!null, "two tools are offered through a pointer");
-    assert!(well_formed, "the call carried the contract's fields");
-    assert_eq!(
-        shown,
-        offered(&pack),
-        "a Plugin that lists each offered tool as lent shows the model the offered tools"
-    );
+    assert!(!null);
+    assert!(well_formed);
+    assert_eq!(shown, offered(&pack));
     assert_eq!(keeping::DELETES.load(Ordering::SeqCst), 0);
     drop(pack);
-    assert_eq!(
-        keeping::DELETES.load(Ordering::SeqCst),
-        1,
-        "a render leaves the instance in place, and it is deleted once"
-    );
-}
+    assert_eq!(keeping::DELETES.load(Ordering::SeqCst), 1);
 
-#[test]
-fn a_model_with_no_provider_reads_each_thinking_mode_as_such_in_the_json() {
+    // Thinking modes without provider, and empty offered list (NULL pointer, 0 len).
     let pack = made(keeping::entry);
     for (mode, word) in [
         (ThinkingMode::Never, "never"),
@@ -155,12 +136,14 @@ fn a_model_with_no_provider_reads_each_thinking_mode_as_such_in_the_json() {
             NonZeroU32::new(8).expect("a non-zero context window"),
             mode,
         );
-        render(&pack, &model, Vec::new()).expect("the render succeeds");
-        let (_entry, model_text, ..) = keeping::SEEN
+        let empty = render(&pack, &model, Vec::new()).expect("the render succeeds");
+        assert!(empty.is_empty());
+        let (_entry, model_text, tools, null, _) = keeping::SEEN
             .lock()
             .expect("the lock holds")
             .take()
             .expect("the Plugin was asked to render");
+        assert!(null && tools.is_empty());
         assert_eq!(
             model_text,
             format!(
@@ -171,15 +154,12 @@ fn a_model_with_no_provider_reads_each_thinking_mode_as_such_in_the_json() {
     }
 }
 
-pack_fake!(
-    shaping,
-    {},
-    new: |call| two_tools!(call),
-    step: |_call| RV_ERR_UNSUPPORTED,
-    render: |call| {
+#[test]
+fn a_render_may_rename_leave_out_list_model_only_tools_and_fallback_on_unsupported() {
+    let pack = made(script_render(add_two_tools, |call| {
         let offered = offered_tools(call);
         for tool in offered.iter().filter(|tool| tool.name == "echo") {
-            render_add_tool_info(
+            add_tool_info(
                 call,
                 &RvToolInfo {
                     flags: tool.flags,
@@ -190,7 +170,7 @@ pack_fake!(
                 },
             );
         }
-        render_add_tool_info(
+        add_tool_info(
             call,
             &RvToolInfo {
                 flags: RV_TOOL_CHANGES_FILES,
@@ -199,12 +179,7 @@ pack_fake!(
                 ..tool_info("lite")
             },
         )
-    }
-);
-
-#[test]
-fn a_render_may_rename_leave_out_and_list_a_tool_only_the_model_sees_in_order() {
-    let pack = made(shaping::entry);
+    }));
     let shown = render(&pack, &model(), offered(&pack)).expect("the render succeeds");
     let listed: Vec<(String, Option<&str>, &str, bool)> = shown
         .iter()
@@ -227,238 +202,175 @@ fn a_render_may_rename_leave_out_and_list_a_tool_only_the_model_sees_in_order() 
                 true
             ),
             ("fake/lite".to_owned(), None, "Edits with a patch.", true),
-        ],
-        "echo is renamed and re-described, plain is left out, and lite is only the model's"
+        ]
     );
     assert_eq!(
         shown[0].parameters_schema,
-        offered(&pack)[0].parameters_schema,
-        "the renamed tool keeps the parameters it was offered with"
+        offered(&pack)[0].parameters_schema
     );
     assert_eq!(
         shown[1].parameters_schema,
         json!({ "type": "object", "properties": { "patch": { "type": "string" } } })
     );
-}
 
-pack_fake!(
-    nothing_offered,
-    {
-        /// The pointer and the length of the last render's `offered`.
-        pub(super) static LENT: Mutex<Option<(bool, usize)>> = Mutex::new(None);
-    },
-    new: |call| two_tools!(call),
-    step: |_call| RV_ERR_UNSUPPORTED,
-    render: |call| {
-        let args = render_args(call);
-        if let Ok(mut lent) = LENT.lock() {
-            *lent = Some((args.offered.is_null(), args.offered_len));
-        }
-        RV_OK
-    }
-);
-
-#[test]
-fn a_render_with_no_offered_tool_is_lent_a_null_pointer_and_a_zero_length() {
-    let pack = made(nothing_offered::entry);
-    let shown = render(&pack, &model(), Vec::new()).expect("the render succeeds");
-    assert_eq!(shown, Vec::<ToolInfo>::new());
+    // Unsupported returns offered tools unchanged.
+    let pack = made(good::entry);
+    let tools = offered(&pack);
     assert_eq!(
-        *nothing_offered::LENT.lock().expect("the lock holds"),
-        Some((true, 0))
+        render(&pack, &model(), tools.clone()).expect("unsupported passes"),
+        tools
+    );
+
+    // Near-limit scientific notation schema round-trips through render.
+    let pack = made(script_render(
+        |call| {
+            set_pack_run(call, instance(PACK_TAG));
+            let schema = format!(
+                r#"{{"a":1e15,"p":"{}"}}"#,
+                "x".repeat(runvil_plugin_sys::RV_MAX_TOOL_TEXT - 17)
+            );
+            assert_eq!(schema.len(), runvil_plugin_sys::RV_MAX_TOOL_TEXT);
+            add_tool_info(
+                call,
+                &RvToolInfo {
+                    parameters: rv_str(&schema),
+                    ..tool_info("big")
+                },
+            )
+        },
+        |call| {
+            for tool in &offered_tools(call) {
+                list_as_offered(call, tool);
+            }
+            RV_OK
+        },
+    ));
+    let tools = offered(&pack);
+    assert_eq!(
+        render(&pack, &model(), tools.clone()).expect("round-trips"),
+        tools
     );
 }
 
 #[test]
-fn a_plugin_that_answers_unsupported_shows_the_model_the_offered_tools_as_they_are() {
-    let pack = made(good::entry);
-    let tools = offered(&pack);
-    let shown = render(&pack, &model(), tools.clone()).expect("an unsupported render passes");
-    assert_eq!(shown, tools);
-}
-
-pack_fake!(
-    refusing,
-    {},
-    new: |call| two_tools!(call),
-    step: |_call| RV_ERR_UNSUPPORTED,
-    render: |call| render_refuse(call, "no tools for this model")
-);
-
-#[test]
-fn a_refusal_fails_the_render_and_names_the_plugin_the_pack_and_the_reason() {
-    let pack = made(refusing::entry);
+fn render_refusals_odd_status_and_all_render_function_misuses_fail_with_expected_messages() {
+    type ExtraRenderCase = (&'static str, &'static str, fn(*mut RvCall) -> RvStatus);
+    // 1. Single refusal
+    let pack = made(script_render(add_two_tools, |call| {
+        refuse(call, "no tools for this model")
+    }));
     let error = render(&pack, &model(), offered(&pack)).expect_err("the render is refused");
     assert_eq!(error.code, ErrorCode::ToolOther);
     assert_eq!(
         error.message,
         "the Plugin fake declined to render the Pack fake: no tools for this model"
     );
-}
 
-pack_fake!(
-    odd,
-    {},
-    new: |call| two_tools!(call),
-    step: |_call| RV_ERR_UNSUPPORTED,
-    render: |_call| ODD_STATUS
-);
+    // 2. Second refusal keeps first reason
+    let pack = made(script_render(add_two_tools, |call| {
+        refuse(call, "first");
+        refuse(call, "second")
+    }));
+    let error = render(&pack, &model(), offered(&pack)).expect_err("the render is refused");
+    assert_eq!(
+        error.message,
+        "the Plugin fake declined to render the Pack fake: first"
+    );
 
-#[test]
-fn a_status_other_than_ok_or_unsupported_fails_the_render_and_names_it() {
-    let pack = made(odd::entry);
+    // 3. Odd status
+    let pack = made(script_render(add_two_tools, |_call| ODD_STATUS));
     let error = render(&pack, &model(), offered(&pack)).expect_err("the render fails");
     assert_eq!(
         error.message,
         "the Plugin fake answered RV_PACK_RENDER for the Pack fake with status 77"
     );
-}
 
-pack_fake!(
-    twice,
-    {},
-    new: |call| two_tools!(call),
-    step: |_call| RV_ERR_UNSUPPORTED,
-    render: |call| {
-        render_add_tool(call, "same");
-        render_add_tool(call, "same")
+    // 4. Shared `bad_tool_info_cases()` parity with RV_PACK_NEW
+    let assert_render_misuse =
+        |label: &str, detail: &str, f: Box<dyn FnMut(*mut RvCall) -> RvStatus>| {
+            let pack = made(script_render(add_two_tools, f));
+            let error = render(&pack, &model(), offered(&pack)).expect_err(label);
+            assert_eq!(
+                error.message,
+                format!("the Plugin fake misused the render functions for the Pack fake: {detail}"),
+                "{label}"
+            );
+            assert!(scripted_counts().3, "{label}");
+        };
+
+    for (label, bad_info, detail) in bad_tool_info_cases() {
+        assert_render_misuse(
+            label,
+            detail,
+            Box::new(move |call| add_tool_info(call, &bad_info)),
+        );
     }
-);
 
-pack_fake!(
-    badly_named,
-    {},
-    new: |call| two_tools!(call),
-    step: |_call| RV_ERR_UNSUPPORTED,
-    render: |call| render_add_tool(call, "Not A Segment")
-);
-
-pack_fake!(
-    wrong_ctx,
-    {},
-    new: |call| two_tools!(call),
-    step: |_call| RV_ERR_UNSUPPORTED,
-    render: |call| render_add_tool_as(call, instance(1), &tool_info("lite"))
-);
-
-pack_fake!(
-    refusing_twice,
-    {},
-    new: |call| two_tools!(call),
-    step: |_call| RV_ERR_UNSUPPORTED,
-    render: |call| {
-        render_refuse(call, "first");
-        render_refuse(call, "second")
-    }
-);
-
-/// The message of a render that breaks a rule of the render functions.
-macro_rules! render_misuse {
-    ($detail:expr) => {
-        concat!(
-            "the Plugin fake misused the render functions for the Pack fake: ",
-            $detail
-        )
-    };
-}
-
-#[test]
-fn each_breach_of_a_render_function_fails_the_render_with_the_first_misuse() {
-    let cases: [(&str, PluginEntry, &str); 3] = [
+    // 5. Render-specific pointer, ctx, duplicate, and refuse misuses
+    let extra: &[ExtraRenderCase] = &[
         (
-            "a repeated name",
-            twice::entry,
-            render_misuse!("two tools of one render share a name"),
+            "repeated tool name in render",
+            "two tools of one render share a name",
+            |call| {
+                add_tool(call, "same");
+                add_tool(call, "same")
+            },
         ),
         (
-            "a name that is not a segment",
-            badly_named::entry,
-            render_misuse!("the tool's name is not one name segment, such as `fetch`"),
+            "wrong ctx",
+            "a render function was handed a ctx other than the open RV_PACK_RENDER call's",
+            |call| add_tool_as(call, instance(1), &tool_info("lite")),
         ),
         (
-            "a ctx that is not the call's",
-            wrong_ctx::entry,
-            render_misuse!(
-                "a render function was handed a ctx other than the open RV_PACK_RENDER call's"
-            ),
+            "null tool info",
+            "add_tool was handed a NULL info",
+            |call| add_tool_as(call, ctx(call), ptr::null()),
+        ),
+        (
+            "misaligned tool info",
+            "add_tool was handed a misaligned info",
+            |call| add_tool_as(call, ctx(call), ptr::without_provenance(1)),
+        ),
+        (
+            "refusal reason over 1024 bytes",
+            "the refusal reason is longer than 1024 bytes",
+            |call| refuse(call, &"r".repeat(1025)),
+        ),
+        (
+            "refusal reason not utf8",
+            "the refusal reason is not UTF-8",
+            |call| refuse_as(call, ctx(call), rv_str_bytes(&[0xff, 0xfe])),
+        ),
+        (
+            "refusal reason null with nonzero len",
+            "the refusal reason has a NULL pointer and a nonzero length",
+            |call| {
+                refuse_as(
+                    call,
+                    ctx(call),
+                    RvStr {
+                        ptr: ptr::null(),
+                        len: 3,
+                    },
+                )
+            },
         ),
     ];
-    for (case, entry, message) in cases {
-        let pack = made(entry);
-        let error = render(&pack, &model(), offered(&pack)).expect_err(case);
-        assert_eq!(error.message, message, "{case}");
+    for &(label, detail, func) in extra {
+        assert_render_misuse(label, detail, Box::new(func));
     }
-}
 
-#[test]
-fn a_second_refusal_of_a_render_is_a_misuse_and_the_first_stays_the_reason() {
-    let pack = made(refusing_twice::entry);
-    let error = render(&pack, &model(), offered(&pack)).expect_err("the render is refused");
-    assert_eq!(
-        error.message, "the Plugin fake declined to render the Pack fake: first",
-        "the refusal is checked before the misuse, as RV_PACK_NEW checks them"
-    );
-}
-
-pack_fake!(
-    render_leading_digit_wire,
-    {},
-    new: |call| two_tools!(call),
-    step: |_call| RV_ERR_UNSUPPORTED,
-    render: |call| render_add_tool_info(
-        call,
-        &RvToolInfo {
-            wire_name: rv_str("0_fetch"),
-            ..tool_info("plain")
-        }
-    )
-);
-
-pack_fake!(
-    near_limit_scientific_schema,
-    {},
-    new: |call| {
-        set_pack_run(call, instance(PACK_TAG));
-        let schema = format!(
-            r#"{{"a":1e15,"p":"{}"}}"#,
-            "x".repeat(runvil_plugin_sys::RV_MAX_TOOL_TEXT - 17)
-        );
-        assert_eq!(schema.len(), runvil_plugin_sys::RV_MAX_TOOL_TEXT);
-        add_tool_info(
-            call,
-            &RvToolInfo {
-                parameters: rv_str(&schema),
-                ..tool_info("big")
-            },
-        )
-    },
-    step: |_call| RV_ERR_UNSUPPORTED,
-    render: |call| {
-        for tool in &offered_tools(call) {
-            list_as_offered(call, tool);
-        }
+    // 6. Stashed `render_ctx` called after `RV_PACK_RENDER` returns answers `RV_ERR_MISUSE`.
+    let stashed_addr = Arc::new(Mutex::new(0_usize));
+    let seen = Arc::clone(&stashed_addr);
+    let pack = made(script_render(add_two_tools, move |call| {
+        *seen.lock().expect("lock") = ctx(call).addr();
         RV_OK
-    }
-);
-
-#[test]
-fn a_render_wire_name_starting_with_a_digit_is_misuse() {
-    let pack = made(render_leading_digit_wire::entry);
-    let error = render(&pack, &model(), offered(&pack))
-        .expect_err("a render wire name starting with a digit is misuse");
-    assert_eq!(
-        error.message,
-        render_misuse!(
-            "the tool's wire name must start with an ASCII letter and hold only ASCII letters, digits, `_`, and `-`"
-        )
-    );
-}
-
-#[test]
-fn a_near_limit_scientific_notation_schema_round_trips_through_render() {
-    let pack = made(near_limit_scientific_schema::entry);
-    let tools = offered(&pack);
-    let shown = render(&pack, &model(), tools.clone())
-        .expect("a valid RV_PACK_NEW schema must fit when echoed back in RV_PACK_RENDER");
-    assert_eq!(shown, tools);
+    }));
+    render(&pack, &model(), offered(&pack)).expect("render succeeds");
+    let stashed = ptr::without_provenance_mut::<c_void>(*stashed_addr.lock().expect("lock"));
+    let tool = tool_info("late");
+    // SAFETY: `add_tool` checks the open session before reading `stashed`.
+    let status = unsafe { crate::pack::add_tool::<RV_PACK_RENDER>(stashed, &raw const tool) };
+    assert_eq!(status, RV_ERR_MISUSE);
 }

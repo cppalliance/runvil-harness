@@ -97,118 +97,106 @@ const CONTROL: &str = "invalid global name: segments must not contain a control 
 const CHARSET: &str =
     "invalid global name: segments may contain only lowercase ASCII letters, digits, '-', '_', '.'";
 
-fn message_of(input: &str) -> String {
-    GlobalName::parse(input)
-        .expect_err("the input must be rejected")
-        .to_string()
-}
+const VALID_GLOBAL_NAMES: &[(&str, &[&str])] = &[
+    ("web", &["web"]),
+    ("web/fetch", &["web", "fetch"]),
+    ("web/fetch/deep", &["web", "fetch", "deep"]),
+    (
+        "github/issues/create/v2",
+        &["github", "issues", "create", "v2"],
+    ),
+    (
+        "org.rustalliance/my-pack/v1_2.tool",
+        &["org.rustalliance", "my-pack", "v1_2.tool"],
+    ),
+    ("1leading-digit/0_tool", &["1leading-digit", "0_tool"]),
+];
+
+const INVALID_GLOBAL_NAMES: &[(&str, &str)] = &[
+    ("", EMPTY),
+    ("runvil//web", EMPTY),
+    ("/web", EMPTY),
+    ("web/", EMPTY),
+    ("Web", CHARSET),
+    ("web/Fetch", CHARSET),
+    ("web@2", CHARSET),
+    ("we b", CHARSET),
+    ("w\u{e9}b", CHARSET),
+    ("we\tb", CONTROL),
+    ("web\u{7f}", CONTROL),
+];
+
+const VALID_PACK_IDS: &[&str] = &["web", "user-input", "subagents", "1pack", "my-pack_v1.2"];
+
+const INVALID_PACK_IDS: &[(&str, &str)] = &[
+    (
+        "a/b",
+        "invalid Pack id: a Pack id is one segment, such as `web`, with no '/'",
+    ),
+    (
+        "runvil/web",
+        "invalid Pack id: a Pack id is one segment, such as `web`, with no '/'",
+    ),
+    ("", "invalid Pack id: segments must not be empty"),
+    (
+        "Web",
+        "invalid Pack id: segments may contain only lowercase ASCII letters, digits, '-', '_', '.'",
+    ),
+    (
+        "web@2",
+        "invalid Pack id: segments may contain only lowercase ASCII letters, digits, '-', '_', '.'",
+    ),
+    (
+        "we\tb",
+        "invalid Pack id: segments must not contain a control character",
+    ),
+];
 
 #[test]
-fn a_one_segment_name_parses() {
-    let name = GlobalName::parse("web").expect("a valid one-segment name");
-    assert_eq!(name.segments(), ["web"]);
-}
-
-#[test]
-fn any_number_of_segments_parses() {
-    let name = GlobalName::parse("github/issues/create/v2").expect("a valid four-segment name");
-    assert_eq!(name.segments(), ["github", "issues", "create", "v2"]);
-}
-
-#[test]
-fn display_round_trips_a_one_segment_name() {
-    let name = GlobalName::parse("web").expect("a valid name");
-    assert_eq!(name.to_string(), "web");
-    assert_eq!(
-        GlobalName::parse(&name.to_string()).expect("the display form re-parses"),
-        name
-    );
-}
-
-#[test]
-fn display_round_trips_a_multi_segment_name() {
-    let name = GlobalName::parse("web/fetch").expect("a valid name");
-    assert_eq!(name.to_string(), "web/fetch");
-    assert_eq!(
-        GlobalName::parse(&name.to_string()).expect("the display form re-parses"),
-        name
-    );
-}
-
-#[test]
-fn the_first_segment_is_borrowed_from_the_name() {
-    let name = GlobalName::parse("web/fetch/deep").expect("a valid name");
-    assert_eq!(name.segments()[0], "web");
-}
-
-#[test]
-fn dashes_underscores_and_dots_are_legal_segment_characters() {
-    GlobalName::parse("org.rustalliance/my-pack/v1_2.tool").expect("the charset allows - _ .");
-}
-
-#[test]
-fn an_empty_string_is_rejected_as_an_empty_error() {
-    assert_eq!(message_of(""), EMPTY);
-}
-
-#[test]
-fn an_empty_middle_segment_is_rejected_as_an_empty_error() {
-    assert_eq!(message_of("runvil//web"), EMPTY);
-}
-
-#[test]
-fn a_leading_separator_is_rejected_as_an_empty_error() {
-    assert_eq!(message_of("/web"), EMPTY);
-}
-
-#[test]
-fn a_trailing_separator_is_rejected_as_an_empty_error() {
-    assert_eq!(message_of("web/"), EMPTY);
-}
-
-#[test]
-fn uppercase_is_rejected_as_a_charset_error_because_comparison_is_case_sensitive() {
-    assert_eq!(message_of("Web"), CHARSET);
-    assert_eq!(message_of("web/Fetch"), CHARSET);
-}
-
-#[test]
-fn an_at_sign_is_rejected_as_a_charset_error_because_v1_is_unversioned() {
-    assert_eq!(message_of("web@2"), CHARSET);
-}
-
-#[test]
-fn a_control_character_is_rejected_as_a_control_error() {
-    assert_eq!(message_of("we\tb"), CONTROL);
-    assert_eq!(message_of("web\u{7f}"), CONTROL);
-    // A space is the first byte past the control range.
-    assert_eq!(message_of("we b"), CHARSET);
-}
-
-#[test]
-fn non_ascii_is_rejected_as_a_charset_error() {
-    assert_eq!(message_of("w\u{e9}b"), CHARSET);
-}
-
-#[test]
-fn from_str_parses_like_parse() {
-    let parsed: GlobalName = "web/fetch".parse().expect("a valid name parses");
-    assert_eq!(
-        parsed,
-        GlobalName::parse("web/fetch").expect("a valid name")
-    );
-    let error = "Web"
-        .parse::<GlobalName>()
-        .expect_err("uppercase is rejected");
-    assert_eq!(
-        error,
-        GlobalName::parse("Web").expect_err("uppercase is rejected")
-    );
-    assert_eq!(error.to_string(), CHARSET);
+fn global_names_and_pack_ids_parse_round_trip_and_reject_invalid_inputs() {
+    for &(raw, expected_segments) in VALID_GLOBAL_NAMES {
+        let name = GlobalName::parse(raw).expect("a valid global name");
+        assert_eq!(name.segments(), expected_segments, "{raw}");
+        assert_eq!(name.to_string(), raw);
+        assert_eq!(
+            raw.parse::<GlobalName>()
+                .expect("FromStr agrees with parse"),
+            name
+        );
+    }
+    for &(raw, expected_message) in INVALID_GLOBAL_NAMES {
+        let error = GlobalName::parse(raw).expect_err("the global name must be rejected");
+        assert_invalid_id(&error, raw, expected_message);
+        assert_eq!(
+            raw.parse::<GlobalName>()
+                .expect_err("FromStr agrees with parse"),
+            error
+        );
+    }
+    for &raw in VALID_PACK_IDS {
+        let id = PackId::parse(raw).expect("a valid Pack id");
+        assert_eq!(id.to_string(), raw);
+        assert_eq!(
+            raw.parse::<PackId>().expect("FromStr agrees with parse"),
+            id
+        );
+    }
+    for &(raw, expected_message) in INVALID_PACK_IDS {
+        let error = PackId::parse(raw).expect_err("the Pack id must be rejected");
+        assert_invalid_id(&error, raw, expected_message);
+        assert_eq!(
+            raw.parse::<PackId>()
+                .expect_err("FromStr agrees with parse"),
+            error
+        );
+    }
 }
 
 #[test]
 fn is_alias_follows_the_alias_grammar() {
+    let len_63 = "z".repeat(63);
+    let len_64 = "z".repeat(64);
+    let len_65 = "a".repeat(65);
     for name in [
         "a",
         "A",
@@ -216,7 +204,8 @@ fn is_alias_follows_the_alias_grammar() {
         "web_fetch",
         "web-fetch2",
         "a_b-1",
-        &"z".repeat(64),
+        &len_63,
+        &len_64,
     ] {
         assert!(is_alias(name), "{name:?} must be an alias");
     }
@@ -229,7 +218,7 @@ fn is_alias_follows_the_alias_grammar() {
         "web.fetch",
         "web/fetch",
         "\u{e9}",
-        &"a".repeat(65),
+        &len_65,
     ] {
         assert!(!is_alias(name), "{name:?} must not be an alias");
     }

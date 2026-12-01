@@ -21,16 +21,21 @@ fn load(kind: &str, library: &str) -> (String, String) {
 }
 
 #[test]
-fn a_first_load_reports_its_start_and_success_and_a_cached_call_nothing() {
+fn library_loads_report_start_and_outcome_on_first_load_and_retries_only() {
     let recorder = Recorder::default();
-    let (vm, _) = require_vm(
-        vec![
+    let vm = TestVm::new()
+        .emitter(recorder.emitter())
+        .with_libraries(vec![
             ("/a", library("a", "/a", &["require '/b'"])),
             ("/b", library("b", "/b", &["return 'b'"])),
-        ],
-        recorder.emitter(),
+            ("/bad", library("bad", "/bad", &["error('fault')"])),
+        ])
+        .build();
+    returned(
+        &vm,
+        "require '/a'\nrequire '/a'\nrequire '/b'\n\
+         pcall(require, '/bad')\npcall(require, '/bad')",
     );
-    returned(&vm, "require '/a'\nrequire '/a'\nrequire '/b'");
     assert_eq!(
         library_loads(&recorder),
         [
@@ -38,25 +43,10 @@ fn a_first_load_reports_its_start_and_success_and_a_cached_call_nothing() {
             load("started", "/b"),
             load("succeeded", "/b"),
             load("succeeded", "/a"),
-        ]
-    );
-}
-
-#[test]
-fn a_failing_load_reports_its_start_and_failure_on_every_try() {
-    let recorder = Recorder::default();
-    let (vm, _) = require_vm(
-        vec![("/a", library("a", "/a", &["error('fault')"]))],
-        recorder.emitter(),
-    );
-    returned(&vm, "pcall(require, '/a')\npcall(require, '/a')");
-    assert_eq!(
-        library_loads(&recorder),
-        [
-            load("started", "/a"),
-            load("failed", "/a"),
-            load("started", "/a"),
-            load("failed", "/a"),
+            load("started", "/bad"),
+            load("failed", "/bad"),
+            load("started", "/bad"),
+            load("failed", "/bad"),
         ]
     );
 }

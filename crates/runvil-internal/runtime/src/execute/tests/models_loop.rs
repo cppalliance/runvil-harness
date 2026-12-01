@@ -14,7 +14,6 @@
 
 use runvil_prompt::test_support::one_section;
 
-use super::context::Recorder;
 use super::fixtures::echo_tool;
 use super::*;
 use crate::test_support::scenario::test_binding;
@@ -63,26 +62,6 @@ pub(super) fn loop_scenario(source: impl Into<String>) -> Scenario {
 pub(super) const LOOP_TO_TEXT: &str = "messages:user('ask the model')\n\
      models.loop()\n\
      return messages[#messages].content";
-
-/// The model-turn and tool-call observations `recorder` saw, in order,
-/// with every other boundary event (chunk, section, run) dropped, so a
-/// prompt-level test reads exactly the sequence the loop's rounds report.
-pub(super) fn loop_events(recorder: &Recorder) -> Vec<String> {
-    let loop_details = [
-        detail::MODEL_TURN_COMPLETED,
-        detail::MODEL_TURN_FAILED,
-        detail::MODEL_TURN_TRUNCATED,
-        detail::TOOL_CALL_SUCCEEDED,
-        detail::TOOL_CALL_FAILED,
-    ]
-    .map(|observation| observation.to_string());
-    recorder
-        .events()
-        .into_iter()
-        .map(|(_, detail)| detail)
-        .filter(|detail| loop_details.contains(detail))
-        .collect()
-}
 
 #[test]
 fn models_loop_appends_the_terminal_assistant_record_and_returns_nil() {

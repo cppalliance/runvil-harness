@@ -13,13 +13,13 @@
 
 use super::*;
 
-use std::sync::OnceLock;
 use std::time::Duration;
 
 use futures_util::FutureExt as _;
-use harness_runner::RunControl;
 use runvil_plugin::PackFactory;
 use tokio::sync::{Notify, watch};
+
+use crate::support::hooked_end_recorder;
 
 /// How long a test waits for a run before it fails.
 const PATIENCE: Duration = Duration::from_secs(10);
@@ -169,35 +169,6 @@ fn slow_host_of(
     let (host, mut handles) = starting_host(&[fqn], phase);
     let (moves, startup) = handles.pop().unwrap();
     (host, moves, startup)
-}
-
-/// A recorder over `inner` that raises the run's cancel as a run is
-/// ended, before the end reaches `inner`: a cancel that lands after the
-/// result is chosen and before it is recorded.
-struct CancelsAtEnd {
-    inner: Arc<MemoryRecorder>,
-    control: OnceLock<RunControl>,
-}
-
-impl RunRecorder for CancelsAtEnd {
-    fn begin_run(&self, meta: RunMeta) -> BoxFuture<'_, Result<RunId, Error>> {
-        self.inner.begin_run(meta)
-    }
-
-    fn append(&self, run: RunId, record: Record) -> BoxFuture<'_, Result<(), Error>> {
-        self.inner.append(run, record)
-    }
-
-    fn end_run(
-        &self,
-        run: RunId,
-        result: Result<String, Error>,
-    ) -> BoxFuture<'_, Result<(), Error>> {
-        if let Some(control) = self.control.get() {
-            control.cancel();
-        }
-        self.inner.end_run(run, result)
-    }
 }
 
 #[tokio::test]
@@ -417,13 +388,12 @@ async fn a_refusal_after_a_cancel_cut_the_wait_short_ends_the_run_canceled_with_
 async fn a_cancel_that_lands_while_a_refusal_is_recorded_leaves_the_report_holding_the_recorded_failure()
  {
     let inner = recorder();
-    let recorder = Arc::new(CancelsAtEnd {
-        inner: inner.clone(),
-        control: OnceLock::new(),
+    let (recorder, slot) = hooked_end_recorder(&inner, |control| {
+        control.cancel();
     });
-    let setup = RunSetup::new(recorder.clone(), ScriptedBroker::replying(), Unused);
+    let setup = RunSetup::new(recorder, ScriptedBroker::replying(), Unused);
     let harness = launch(bare_host(), NEEDS_WEB, setup);
-    recorder.control.set(harness.control()).unwrap();
+    slot.set(harness.control()).unwrap();
 
     let report = tokio::time::timeout(PATIENCE, harness.run())
         .await

@@ -11,7 +11,7 @@ use runvil_types::metrics::{CallMetrics, Usage};
 use serde_json::{Value, json};
 
 use super::*;
-use crate::execute::ChatAnswerRecord;
+use crate::test_support::scenario::ChatAnswerRecord;
 
 /// A text completion `hi` as a wire client hands it over: served by
 /// `model` and finished by `stop`, holding one diagnostic line per

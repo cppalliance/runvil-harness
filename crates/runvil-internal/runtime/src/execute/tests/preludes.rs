@@ -16,7 +16,6 @@ use runvil_vfs::VfsOp;
 
 use super::fixtures::echo_tool;
 use super::*;
-use crate::execute::run::{EffectRecord, ToolCallOrigin, ToolCaller, VfsAsker};
 /// A prelude contributed by the Pack `id`.
 pub(super) fn prelude(id: &str, source: &str) -> Prelude {
     Prelude::new(PackId::parse(id).expect("a valid Pack id"), source)

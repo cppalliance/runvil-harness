@@ -344,11 +344,7 @@ fn metadata_beyond_the_contract_is_stripped_from_the_wire() {
 }
 
 #[test]
-fn malformed_records_fail_at_projection_naming_the_index() {
-    assert_eq!(
-        projection_error(&[user("hi"), system("late")]),
-        "messages[2] is a system message outside the leading system block"
-    );
+fn malformed_records_and_broken_tool_call_pairing_fail_at_projection_naming_the_index() {
     let parts_system = MessageRecord {
         content: MessageContent::Parts(NonEmpty::new(
             ContentPart::Text("look".to_owned()),
@@ -356,80 +352,71 @@ fn malformed_records_fail_at_projection_naming_the_index() {
         )),
         ..system("")
     };
-    assert_eq!(
-        projection_error(&[parts_system, system("be terse"), user("hi")]),
-        "messages[1] is a system message with content parts; only plain text \
-         system messages can be composed"
-    );
-}
-
-#[test]
-fn an_orphan_tool_record_is_rejected() {
-    assert_eq!(
-        projection_error(&[user("hi"), tool("call_9", "loose")]),
-        "messages[2] is an orphan tool record: no pending assistant tool call \
-         with id \"call_9\""
-    );
-    // An id outside the open batch is just as orphaned.
-    assert_eq!(
-        projection_error(&[
-            assistant_calls("", vec![call("call_1", "echo")]),
-            tool("call_2", "wrong"),
-        ]),
-        "messages[2] is an orphan tool record: no pending assistant tool call \
-         with id \"call_2\""
-    );
-    // A second answer to an answered call is an orphan too.
-    assert_eq!(
-        projection_error(&[
-            assistant_calls("", vec![call("call_1", "echo")]),
-            tool("call_1", "echoed"),
-            tool("call_1", "again"),
-        ]),
-        "messages[3] is an orphan tool record: no pending assistant tool call \
-         with id \"call_1\""
-    );
-}
-
-#[test]
-fn a_duplicate_tool_call_id_is_rejected() {
-    assert_eq!(
-        projection_error(&[assistant_calls(
-            "",
-            vec![call("call_1", "echo"), call("call_1", "search")],
-        )]),
-        "messages[1] tool call id \"call_1\" duplicates an earlier tool call"
-    );
-    assert_eq!(
-        projection_error(&[
-            assistant_calls("", vec![call("call_1", "echo")]),
-            tool("call_1", "echoed"),
-            assistant_calls("", vec![call("call_1", "search")]),
-        ]),
-        "messages[3] tool call id \"call_1\" duplicates an earlier tool call",
-        "ids stay unique across the whole list, not only within one batch"
-    );
-}
-
-#[test]
-fn an_unanswered_tool_call_is_rejected() {
-    assert_eq!(
-        projection_error(&[
-            user("hi"),
-            assistant_calls("", vec![call("call_1", "echo")])
-        ]),
-        "messages[2] tool call \"call_1\" has no tool result",
-        "a list may not end on an open batch"
-    );
-    assert_eq!(
-        projection_error(&[
-            assistant_calls("", vec![call("call_1", "echo"), call("call_2", "search")]),
-            tool("call_1", "echoed"),
-            user("moving on"),
-        ]),
-        "messages[1] tool call \"call_2\" has no tool result",
-        "any other role before the batch completes breaks atomic pairing"
-    );
+    for (records, expected) in [
+        (
+            vec![user("hi"), system("late")],
+            "messages[2] is a system message outside the leading system block",
+        ),
+        (
+            vec![parts_system, system("be terse"), user("hi")],
+            "messages[1] is a system message with content parts; only plain text \
+             system messages can be composed",
+        ),
+        (
+            vec![user("hi"), tool("call_9", "loose")],
+            "messages[2] is an orphan tool record: no pending assistant tool call \
+             with id \"call_9\"",
+        ),
+        (
+            vec![
+                assistant_calls("", vec![call("call_1", "echo")]),
+                tool("call_2", "wrong"),
+            ],
+            "messages[2] is an orphan tool record: no pending assistant tool call \
+             with id \"call_2\"",
+        ),
+        (
+            vec![
+                assistant_calls("", vec![call("call_1", "echo")]),
+                tool("call_1", "echoed"),
+                tool("call_1", "again"),
+            ],
+            "messages[3] is an orphan tool record: no pending assistant tool call \
+             with id \"call_1\"",
+        ),
+        (
+            vec![assistant_calls(
+                "",
+                vec![call("call_1", "echo"), call("call_1", "search")],
+            )],
+            "messages[1] tool call id \"call_1\" duplicates an earlier tool call",
+        ),
+        (
+            vec![
+                assistant_calls("", vec![call("call_1", "echo")]),
+                tool("call_1", "echoed"),
+                assistant_calls("", vec![call("call_1", "search")]),
+            ],
+            "messages[3] tool call id \"call_1\" duplicates an earlier tool call",
+        ),
+        (
+            vec![
+                user("hi"),
+                assistant_calls("", vec![call("call_1", "echo")]),
+            ],
+            "messages[2] tool call \"call_1\" has no tool result",
+        ),
+        (
+            vec![
+                assistant_calls("", vec![call("call_1", "echo"), call("call_2", "search")]),
+                tool("call_1", "echoed"),
+                user("moving on"),
+            ],
+            "messages[1] tool call \"call_2\" has no tool result",
+        ),
+    ] {
+        assert_eq!(projection_error(&records), expected);
+    }
 }
 
 #[test]

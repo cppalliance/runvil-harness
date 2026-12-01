@@ -8,7 +8,6 @@ use runvil_prompt::test_support::{PromptSource, one_section, prompt};
 use super::fixtures::{echo_tool, make_model_only_tool_error};
 use super::models_loop::{loop_model_name, loop_scenario};
 use super::*;
-use crate::execute::run::{EffectRecord, ToolCallOrigin, ToolCaller};
 use crate::test_support::rig::Rig;
 use runvil_types::packs::PackId;
 

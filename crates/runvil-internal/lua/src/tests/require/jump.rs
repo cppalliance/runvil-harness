@@ -5,11 +5,14 @@
 use super::*;
 
 #[test]
-fn jump_during_a_load_raises_and_the_refusal_ends_with_the_load() {
-    let (vm, _) = require_vm(
-        vec![("/a", library("a", "/a", &["jump '../elsewhere'"]))],
-        &null_emitter(),
-    );
+fn jump_during_a_load_raises_and_a_library_function_after_the_load_jumps_for_the_caller() {
+    let vm = library_vm(vec![
+        ("/a", library("a", "/a", &["jump '../elsewhere'"])),
+        (
+            "/b",
+            library("b", "/b", &["function go() jump '../next' end"]),
+        ),
+    ]);
     let error = failure(&vm, "require '/a'");
     assert!(
         error.contains("jump is unavailable while a library loads"),
@@ -26,19 +29,8 @@ fn jump_during_a_load_raises_and_the_refusal_ends_with_the_load() {
         ),
         "a jump after the load must transfer from its own line, got {step:?}"
     );
-}
-
-#[test]
-fn a_library_function_that_jumps_after_the_load_jumps_for_the_caller() {
-    let (vm, _) = require_vm(
-        vec![(
-            "/a",
-            library("a", "/a", &["function go() jump '../next' end"]),
-        )],
-        &null_emitter(),
-    );
     let step = vm
-        .start_block_coro(&program("require '/a'\ngo()"))
+        .start_block_coro(&program("require '/b'\ngo()"))
         .expect("the jump must transfer");
     assert!(
         matches!(

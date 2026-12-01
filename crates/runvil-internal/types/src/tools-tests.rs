@@ -101,18 +101,26 @@ fn a_tool_info_has_the_tools_surface_and_round_trips_through_serde() {
 }
 
 #[test]
-fn survives_stop_sets_the_flag_and_round_trips_through_serde() {
-    assert!(
-        !inspect_info().survives_stop,
-        "a new tool info does not survive a stop"
-    );
-    let info = inspect_info().survives_stop(true);
-    assert!(info.survives_stop);
-    assert_eq!(round_trip(&info), info);
-}
+fn tool_info_flags_and_wire_name_round_trip_through_serde() {
+    let base = inspect_info();
+    assert!(!base.survives_stop);
+    assert!(!base.changes_files);
+    assert!(!base.model_only_call);
+    assert!(!base.structured_output);
+    assert!(!base.describes_tools);
 
-#[test]
-fn a_wire_name_its_builder_sets_round_trips_exactly_in_canonical_key_order() {
+    for (info, key) in [
+        (inspect_info().survives_stop(true), "survives_stop"),
+        (inspect_info().changes_files(true), "changes_files"),
+        (inspect_info().model_only_call(true), "model_only_call"),
+        (inspect_info().structured(true), "structured_output"),
+        (inspect_info().describes_tools(true), "describes_tools"),
+    ] {
+        assert_eq!(round_trip(&info), info, "{key}");
+        let canonical = serde_json::to_value(&info).expect("a tool info converts to a JSON value");
+        assert_eq!(canonical[key], json!(true), "{key}");
+    }
+
     let info = inspect_info().wire_name("inspect");
     assert_eq!(info.wire_name.as_deref(), Some("inspect"));
     let canonical = serde_json::to_value(&info).expect("a tool info converts to a JSON value");
@@ -126,72 +134,34 @@ fn a_wire_name_its_builder_sets_round_trips_exactly_in_canonical_key_order() {
 }
 
 #[test]
-fn changes_files_sets_the_flag_and_round_trips_through_serde() {
-    assert!(
-        !inspect_info().changes_files,
-        "a new tool info changes no file"
-    );
-    let info = inspect_info().changes_files(true);
-    assert!(info.changes_files);
-    assert_eq!(round_trip(&info), info);
-    let canonical = serde_json::to_value(&info).expect("a tool info converts to a JSON value");
-    assert_eq!(canonical["changes_files"], json!(true));
-}
-
-#[test]
-fn model_only_call_sets_the_flag_and_round_trips_through_serde() {
-    assert!(
-        !inspect_info().model_only_call,
-        "a new tool info is callable by a script"
-    );
-    let info = inspect_info().model_only_call(true);
-    assert!(info.model_only_call);
-    assert_eq!(round_trip(&info), info);
-    let canonical = serde_json::to_value(&info).expect("a tool info converts to a JSON value");
-    assert_eq!(canonical["model_only_call"], json!(true));
-}
-
-#[test]
-fn a_tool_call_origin_keeps_its_logged_shape() {
+fn tool_call_origin_serializes_and_deserializes_in_canonical_shape() {
     use super::{ToolCallOrigin, ToolCaller};
-    let origin = ToolCallOrigin::new("Chat", ToolCaller::Model);
-    let line = r#"{"section":"Chat","caller":"model"}"#;
-    assert_wire(&origin, line);
-}
+    let bare_model = ToolCallOrigin::new("Chat", ToolCaller::Model);
+    assert_wire(&bare_model, r#"{"section":"Chat","caller":"model"}"#);
 
-#[test]
-fn a_serialized_tool_call_origin_has_no_execution_key() {
-    use super::{ToolCallOrigin, ToolCaller};
-    let origin = ToolCallOrigin::new("Chat", ToolCaller::Script).with_entry("0.1");
-    let value = serde_json::to_value(&origin).expect("an origin converts to a JSON value");
+    let line = r#"{"section":"Chat","caller":"script"}"#;
+    let bare_script: ToolCallOrigin =
+        serde_json::from_str(line).expect("an origin without entry or model deserializes");
+    assert_eq!(
+        (bare_script.entry.as_deref(), bare_script.model.as_deref()),
+        (None, None)
+    );
+    assert_wire(&bare_script, line);
+
+    let with_entry = ToolCallOrigin::new("Chat", ToolCaller::Script).with_entry("0.1");
+    let value = serde_json::to_value(&with_entry).expect("an origin converts to a JSON value");
     assert!(
         value.get("execution").is_none(),
         "an origin names no run label: {value}"
     );
-}
 
-#[test]
-fn a_tool_call_origin_without_entry_or_model_reads_both_as_absent() {
-    use super::ToolCallOrigin;
-    let line = r#"{"section":"Chat","caller":"script"}"#;
-    let origin: ToolCallOrigin =
-        serde_json::from_str(line).expect("an origin without entry or model deserializes");
-    assert_eq!(
-        (origin.entry.as_deref(), origin.model.as_deref()),
-        (None, None),
-        "absent fields read as none"
-    );
-    assert_wire(&origin, line);
-}
-
-#[test]
-fn a_tool_call_origin_naming_its_entry_and_model_logs_both_after_its_caller() {
-    use super::{ToolCallOrigin, ToolCaller};
-    let origin = ToolCallOrigin::new("Chat", ToolCaller::Model)
+    let full = ToolCallOrigin::new("Chat", ToolCaller::Model)
         .with_entry("0.1")
         .with_model("test-model");
-    let line = r#"{"section":"Chat","caller":"model","entry":"0.1","model":"test-model"}"#;
-    assert_wire(&origin, line);
+    assert_wire(
+        &full,
+        r#"{"section":"Chat","caller":"model","entry":"0.1","model":"test-model"}"#,
+    );
 }
 
 #[test]
@@ -250,103 +220,60 @@ const CONTROL: &str = "invalid tool id: segments must not contain a control char
 const CHARSET: &str =
     "invalid tool id: segments may contain only lowercase ASCII letters, digits, '-', '_', '.'";
 
-fn tool_id_error(input: &str) -> String {
-    ToolId::parse(input)
-        .expect_err("the input must be rejected")
-        .to_string()
+const VALID_TOOL_IDS: &[(&str, &str, &str)] = &[
+    ("web/fetch", "web", "fetch"),
+    ("web/search", "web", "search"),
+    ("user-input/ask", "user-input", "ask"),
+    ("github/issues/create", "github", "create"),
+    ("github/issues/comments/create", "github", "create"),
+    ("1pack/v1_2.tool", "1pack", "v1_2.tool"),
+];
+
+const INVALID_TOOL_IDS: &[(&str, &str)] = &[
+    ("web", SEGMENT_COUNT),
+    ("web_fetch", SEGMENT_COUNT),
+    ("", EMPTY),
+    ("web//fetch", EMPTY),
+    ("/web/fetch", EMPTY),
+    ("web/fetch/", EMPTY),
+    ("we\tb/fetch", CONTROL),
+    ("web/fe\u{7f}tch", CONTROL),
+    ("Web/fetch", CHARSET),
+    ("web/Fetch", CHARSET),
+    ("web@2/fetch", CHARSET),
+    ("web/f\u{e9}tch", CHARSET),
+];
+
+#[test]
+fn valid_tool_ids_parse_expose_pack_and_name_and_round_trip_on_the_wire() {
+    for &(raw, pack, name) in VALID_TOOL_IDS {
+        let id = ToolId::parse(raw).expect("a valid tool id");
+        assert_eq!(id.pack(), PackId::parse(pack).expect("a valid Pack id"));
+        assert_eq!(id.name(), name);
+        assert_eq!(id.to_string(), raw);
+        assert_eq!(
+            raw.parse::<ToolId>().expect("FromStr agrees with parse"),
+            id
+        );
+        assert_wire(&id, &format!("\"{raw}\""));
+    }
 }
 
 #[test]
-fn a_two_segment_tool_id_parses_and_exposes_its_name() {
-    let id = ToolId::parse("web/fetch").expect("a valid tool id");
-    assert_eq!(id.name(), "fetch");
-}
-
-#[test]
-fn a_tool_ids_pack_is_its_first_segment() {
-    let id = ToolId::parse("web/fetch").expect("a valid tool id");
-    assert_eq!(
-        id.pack(),
-        PackId::parse("web").expect("a valid Pack id"),
-        "the first segment must yield the contributing Pack's local name"
-    );
-}
-
-#[test]
-fn a_deeper_tool_id_names_its_pack_first_and_its_tool_last() {
-    let id = ToolId::parse("github/issues/create").expect("a valid tool id");
-    assert_eq!(id.name(), "create");
-    assert_eq!(id.pack(), PackId::parse("github").expect("a valid Pack id"));
-}
-
-#[test]
-fn four_segments_parse_as_a_tool_id() {
-    let id = ToolId::parse("github/issues/comments/create").expect("a valid tool id");
-    assert_eq!(id.name(), "create");
-    assert_eq!(id.to_string(), "github/issues/comments/create");
-}
-
-#[test]
-fn a_single_segment_is_rejected_as_a_tool_id() {
-    assert_eq!(tool_id_error("web"), SEGMENT_COUNT);
-}
-
-#[test]
-fn an_empty_tool_id_is_rejected_as_an_empty_error() {
-    assert_eq!(tool_id_error(""), EMPTY);
-}
-
-#[test]
-fn an_empty_segment_is_rejected_as_an_empty_error() {
-    assert_eq!(tool_id_error("web//fetch"), EMPTY);
-}
-
-#[test]
-fn a_control_character_is_rejected_as_a_control_error() {
-    assert_eq!(tool_id_error("we\tb/fetch"), CONTROL);
-    assert_eq!(tool_id_error("web/fe\u{7f}tch"), CONTROL);
-}
-
-#[test]
-fn an_uppercase_segment_is_rejected_as_a_charset_error_because_comparison_is_case_sensitive() {
-    assert_eq!(tool_id_error("Web/fetch"), CHARSET);
-}
-
-#[test]
-fn an_at_sign_or_non_ascii_segment_is_rejected_as_a_charset_error() {
-    assert_eq!(tool_id_error("web@2/fetch"), CHARSET);
-    assert_eq!(tool_id_error("web/f\u{e9}tch"), CHARSET);
-}
-
-#[test]
-fn a_tool_id_from_str_parses_like_parse() {
-    let parsed: ToolId = "web/fetch".parse().expect("a valid tool id parses");
-    assert_eq!(parsed, ToolId::parse("web/fetch").expect("a valid tool id"));
-    let error = "web"
-        .parse::<ToolId>()
-        .expect_err("one segment is rejected");
-    assert_eq!(
-        error,
-        ToolId::parse("web").expect_err("one segment is rejected")
-    );
-    assert_eq!(error.to_string(), SEGMENT_COUNT);
-}
-
-#[test]
-fn the_built_in_tool_ids_parse() {
-    assert!(ToolId::parse("web/fetch").is_ok());
-    assert!(ToolId::parse("web/search").is_ok());
-    assert!(ToolId::parse("user-input/ask").is_ok());
-}
-
-#[test]
-fn a_tool_id_serializes_as_its_global_name_string() {
-    let id = ToolId::parse("web/fetch").expect("a valid tool id");
-    assert_wire(&id, "\"web/fetch\"");
-}
-
-#[test]
-fn deserializing_an_invalid_tool_id_is_a_data_error() {
-    assert!(serde_json::from_str::<ToolId>("\"web_fetch\"").is_err());
-    assert!(serde_json::from_str::<ToolId>("\"web//fetch\"").is_err());
+fn invalid_tool_ids_are_rejected_by_parse_from_str_and_serde() {
+    for &(raw, expected_message) in INVALID_TOOL_IDS {
+        let error = ToolId::parse(raw).expect_err("the input must be rejected");
+        assert_eq!(error.to_string(), expected_message, "{raw:?}");
+        assert_eq!(
+            raw.parse::<ToolId>()
+                .expect_err("FromStr agrees with parse"),
+            error,
+            "{raw:?}"
+        );
+        let quoted = serde_json::to_string(raw).expect("a string serializes");
+        assert!(
+            serde_json::from_str::<ToolId>(&quoted).is_err(),
+            "{raw:?} must fail serde deserialization"
+        );
+    }
 }

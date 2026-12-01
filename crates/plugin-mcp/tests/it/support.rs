@@ -20,12 +20,8 @@ use crate::fixture::Fixture;
 /// A header value no reason, listing, or error may repeat.
 pub(crate) const SECRET: &str = "ghp_secret_token_value_0042";
 
-/// A factory or the reason its Pack was inserted unavailable.
 pub(crate) type Inserted = Result<Arc<dyn PackFactory>, Error>;
 
-/// Each Pack `install` inserts into a fresh registry for the server map
-/// `servers`, on the test's runtime, beside its Pack id and its factory
-/// or the reason it was inserted unavailable.
 pub(crate) fn inserted(servers: Value) -> Vec<(PackInfo, PackId, Inserted)> {
     let mut packs = PackRegistry::new();
     plugin_mcp::install(&mut packs, servers, Handle::current())
@@ -33,37 +29,39 @@ pub(crate) fn inserted(servers: Value) -> Vec<(PackInfo, PackId, Inserted)> {
     packs.into_entries().collect()
 }
 
-/// The factory `install` inserts for the server map `servers`, on the
-/// test's runtime, or the reason it inserted the Pack unavailable.
 pub(crate) fn factory(servers: Value) -> Inserted {
     let mut inserted = inserted(servers);
     let (_info, _id, factory) = inserted.pop().expect("install inserts one Pack");
     factory
 }
 
-/// One Pack instance `factory` makes under the Pack id `mcp`.
 pub(crate) fn instance(factory: &Arc<dyn PackFactory>) -> Arc<dyn Pack> {
     let id = PackId::parse("mcp").expect("a one-segment Pack id parses");
     factory.new_pack(&id).expect("the factory makes the Pack")
 }
 
-/// The Pack over the server map `servers`, on the test's runtime.
 pub(crate) fn pack_over(servers: Value) -> Arc<dyn Pack> {
     let factory = factory(servers).expect("a server map inserts the Pack");
     instance(&factory)
 }
 
-/// A remote entry for `fixture` with these extra headers.
 pub(crate) fn remote(fixture: &Fixture, headers: &Value) -> Value {
     json!({ "url": fixture.url, "headers": headers })
+}
+
+/// Starts a [`Fixture`], installs a Pack with `"GitHub"` pointing at it,
+/// waits for `"GitHub"` to become ready, and returns both.
+pub(crate) async fn ready_github() -> (Fixture, Arc<dyn Pack>) {
+    let fixture = Fixture::start().await;
+    let pack = pack_over(json!({ "GitHub": remote(&fixture, &json!({})) }));
+    ready(&pack, "GitHub").await;
+    (fixture, pack)
 }
 
 fn tool_call(tool: &str) -> TestCall {
     TestCall::new(ToolId::parse(&format!("mcp/{tool}")).expect("a tool id parses"))
 }
 
-/// Calls the Pack's tool `mcp/<tool>` with `args` from a model round and
-/// returns its text, checking that the output is untrusted.
 pub(crate) async fn invoke(pack: &Arc<dyn Pack>, tool: &str, args: Value) -> Result<String, Error> {
     let test = tool_call(tool).with_caller(ToolCaller::Model);
     let output = pack.call(test.context(), args).await?;
@@ -75,8 +73,6 @@ pub(crate) async fn invoke(pack: &Arc<dyn Pack>, tool: &str, args: Value) -> Res
     Ok(output.text().to_owned())
 }
 
-/// Calls the Pack's tool `mcp/<tool>` with `args` from the section's own
-/// script and returns the whole output.
 pub(crate) async fn invoke_as_script(
     pack: &Arc<dyn Pack>,
     tool: &str,
@@ -85,7 +81,6 @@ pub(crate) async fn invoke_as_script(
     pack.call(tool_call(tool).context(), args).await
 }
 
-/// The JSON `get_dynamic_tools` answers for `args`.
 pub(crate) async fn list(pack: &Arc<dyn Pack>, args: Value) -> Value {
     let text = invoke(pack, "get_dynamic_tools", args)
         .await
@@ -93,8 +88,6 @@ pub(crate) async fn list(pack: &Arc<dyn Pack>, args: Value) -> Value {
     serde_json::from_str(&text).expect("the listing is JSON")
 }
 
-/// Calls the tool `tool` of the server under `namespace` through
-/// `call_dynamic_tool`.
 pub(crate) async fn call(
     pack: &Arc<dyn Pack>,
     namespace: &str,
@@ -109,8 +102,6 @@ pub(crate) async fn call(
     .await
 }
 
-/// Waits until the listing entry of `namespace` satisfies `done`, and
-/// returns that entry.
 async fn wait_for(pack: &Arc<dyn Pack>, namespace: &str, done: impl Fn(&Value) -> bool) -> Value {
     tokio::time::timeout(Duration::from_secs(30), async {
         loop {
@@ -125,20 +116,14 @@ async fn wait_for(pack: &Arc<dyn Pack>, namespace: &str, done: impl Fn(&Value) -
     .expect("the server reaches the status long before this guard")
 }
 
-/// Waits until the server under `namespace` leaves `loading`, and
-/// returns its entry.
 pub(crate) async fn settled(pack: &Arc<dyn Pack>, namespace: &str) -> Value {
     wait_for(pack, namespace, |entry| entry["status"] != "loading").await
 }
 
-/// Waits until the server under `namespace` is ready, and returns its
-/// entry.
 pub(crate) async fn ready(pack: &Arc<dyn Pack>, namespace: &str) -> Value {
     wait_for(pack, namespace, |entry| entry["status"] == "ready").await
 }
 
-/// A loopback server that accepts connections and never answers, so a
-/// server at its URL stays `loading` for the whole startup deadline.
 pub(crate) struct Silent {
     pub(crate) url: String,
     task: JoinHandle<()>,

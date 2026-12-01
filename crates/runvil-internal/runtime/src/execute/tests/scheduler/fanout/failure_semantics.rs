@@ -28,12 +28,11 @@ fn fanout_empty_collection_errors_before_any_scheduling() {
         trace.read("ran.txt").is_err(),
         "the worker never ran: the rejection precedes scheduling"
     );
-    let recorder = recorded(&trace);
     assert_eq!(
         terminal_count(&trace, task_started),
         0,
         "no arm was ever started: {:?}",
-        recorder.events()
+        trace.records()
     );
 }
 
@@ -149,30 +148,29 @@ fn an_exhausted_arm_becomes_the_incomplete_stub_and_its_sibling_still_lands() {
         cap,
         "the looping arm made exactly `cap` round trips before exhausting"
     );
-    let recorder = recorded(&trace);
     assert_eq!(
         terminal_count(&trace, task_started),
         2,
         "both arms started: {:?}",
-        recorder.events()
+        trace.records()
     );
     assert_eq!(
         terminal_count(&trace, task_failed),
         1,
         "the exhausted arm reports its failure: {:?}",
-        recorder.events()
+        trace.records()
     );
     assert_eq!(
         terminal_count(&trace, task_succeeded),
         1,
         "the sibling reports its success: {:?}",
-        recorder.events()
+        trace.records()
     );
     assert_eq!(
         terminal_count(&trace, make_task_canceled_error),
         0,
         "an exhausted arm cancels nothing: {:?}",
-        recorder.events()
+        trace.records()
     );
 }
 
@@ -231,23 +229,22 @@ fn two_arms_writing_one_path_terminate_the_run_with_a_determinism_violation() {
         "the violation, which never reaches Lua, is placed on the losing arm's \
          `store.write` line: {error:?}"
     );
-    let recorder = recorded(&trace);
     assert_eq!(
         terminal_count(&trace, task_started),
         2,
         "both arms started before the conflict: {:?}",
-        recorder.events()
+        trace.records()
     );
     assert_eq!(
         terminal_count(&trace, task_failed),
         0,
         "no arm fails on its own; the run ends at the answer boundary: {:?}",
-        recorder.events()
+        trace.records()
     );
     assert!(
         terminal_count(&trace, task_succeeded) <= 1,
         "at most the winner (whose answer landed first) reports a terminal: {:?}",
-        recorder.events()
+        trace.records()
     );
 }
 

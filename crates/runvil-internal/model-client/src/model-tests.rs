@@ -4,20 +4,72 @@ use std::num::NonZeroU32;
 
 use super::*;
 
-const ALL_CODES: [ErrorCode; 13] = [
-    ErrorCode::ContextOverflow,
-    ErrorCode::RateLimited,
-    ErrorCode::QuotaExhausted,
-    ErrorCode::Overloaded,
-    ErrorCode::Refused,
-    ErrorCode::Timeout,
-    ErrorCode::Transport,
-    ErrorCode::ServerError,
-    ErrorCode::Rejected,
-    ErrorCode::MalformedResponse,
-    ErrorCode::EmptyReply,
-    ErrorCode::Unavailable,
-    ErrorCode::InvalidParts,
+const MODEL_CODES: &[(ErrorCode, &str, &str)] = &[
+    (
+        ErrorCode::ContextOverflow,
+        "context_overflow",
+        "the request is larger than the model's context window",
+    ),
+    (
+        ErrorCode::RateLimited,
+        "rate_limited",
+        "the model backend is limiting the request rate",
+    ),
+    (
+        ErrorCode::QuotaExhausted,
+        "quota_exhausted",
+        "the model backend says the usage quota is spent",
+    ),
+    (
+        ErrorCode::Overloaded,
+        "overloaded",
+        "the model backend is overloaded",
+    ),
+    (
+        ErrorCode::Refused,
+        "refused",
+        "the model backend refused the request on content policy grounds",
+    ),
+    (
+        ErrorCode::Timeout,
+        "timeout",
+        "the model backend did not answer in time",
+    ),
+    (
+        ErrorCode::Transport,
+        "transport",
+        "the connection to the model backend failed",
+    ),
+    (
+        ErrorCode::ServerError,
+        "server_error",
+        "the model backend reported a fault of its own",
+    ),
+    (
+        ErrorCode::Rejected,
+        "rejected",
+        "the model backend rejected the request",
+    ),
+    (
+        ErrorCode::MalformedResponse,
+        "malformed_response",
+        "the model backend sent a reply that could not be understood",
+    ),
+    (
+        ErrorCode::EmptyReply,
+        "empty_reply",
+        "the model replied with no text and no tool calls",
+    ),
+    (
+        ErrorCode::Unavailable,
+        "unavailable",
+        "model access is turned off or not configured",
+    ),
+    (
+        ErrorCode::InvalidParts,
+        "invalid_parts",
+        "the completion was built from invalid parts",
+    ),
 ];
 
 fn ctx(window: u32) -> NonZeroU32 {
@@ -44,89 +96,18 @@ fn window(tokens: u32) -> NonZeroU32 {
 }
 
 #[test]
-fn each_code_tags_as_its_snake_case_name() {
-    let tags: Vec<&str> = ALL_CODES.iter().map(|code| code.tag()).collect();
-    assert_eq!(
-        tags,
-        [
-            "context_overflow",
-            "rate_limited",
-            "quota_exhausted",
-            "overloaded",
-            "refused",
-            "timeout",
-            "transport",
-            "server_error",
-            "rejected",
-            "malformed_response",
-            "empty_reply",
-            "unavailable",
-            "invalid_parts",
-        ]
-    );
-}
-
-#[test]
-fn each_code_has_its_fixed_phrase() {
-    let phrases = [
-        (
-            ErrorCode::ContextOverflow,
-            "the request is larger than the model's context window",
-        ),
-        (
-            ErrorCode::RateLimited,
-            "the model backend is limiting the request rate",
-        ),
-        (
-            ErrorCode::QuotaExhausted,
-            "the model backend says the usage quota is spent",
-        ),
-        (ErrorCode::Overloaded, "the model backend is overloaded"),
-        (
-            ErrorCode::Refused,
-            "the model backend refused the request on content policy grounds",
-        ),
-        (
-            ErrorCode::Timeout,
-            "the model backend did not answer in time",
-        ),
-        (
-            ErrorCode::Transport,
-            "the connection to the model backend failed",
-        ),
-        (
-            ErrorCode::ServerError,
-            "the model backend reported a fault of its own",
-        ),
-        (
-            ErrorCode::Rejected,
-            "the model backend rejected the request",
-        ),
-        (
-            ErrorCode::MalformedResponse,
-            "the model backend sent a reply that could not be understood",
-        ),
-        (
-            ErrorCode::EmptyReply,
-            "the model replied with no text and no tool calls",
-        ),
-        (
-            ErrorCode::Unavailable,
-            "model access is turned off or not configured",
-        ),
-        (
-            ErrorCode::InvalidParts,
-            "the completion was built from invalid parts",
-        ),
-    ];
-    assert_eq!(phrases.len(), ALL_CODES.len());
-    for (code, text) in phrases {
+fn each_model_code_has_its_tag_fixed_phrase_and_phrased_failure() {
+    for &(code, tag, text) in MODEL_CODES {
+        assert_eq!(code.tag(), tag, "tag of {code:?}");
         assert_eq!(phrase(code), text, "phrase of {code:?}");
+        let error = make_completion_error(code, phrase(code));
+        assert_eq!(error.code, code);
+        assert_eq!(error.message, text);
+        assert_eq!(error.prose, text);
+        assert_eq!(error.to_string(), text);
+        assert_eq!(error.at, None);
+        assert!(error.facts.is_empty());
     }
-}
-
-#[test]
-fn a_code_outside_the_model_family_phrases_as_its_default_prose() {
     for code in [
         ErrorCode::NotFound,
         ErrorCode::ContextExhausted,
@@ -137,97 +118,52 @@ fn a_code_outside_the_model_family_phrases_as_its_default_prose() {
 }
 
 #[test]
-fn completion_error_uses_the_message_as_both_texts_and_adds_nothing_else() {
-    let error = make_completion_error(ErrorCode::Rejected, "the message");
-    assert_eq!(error.code, ErrorCode::Rejected);
-    assert_eq!(error.message, "the message");
-    assert_eq!(error.prose, "the message");
-    assert_eq!(error.to_string(), "the message");
-    assert_eq!(error.at, None);
-    assert!(error.facts.is_empty());
-}
-
-#[test]
-fn context_overflow_holds_the_counts_it_was_given_as_facts() {
-    let both = make_context_overflow_error(Some(10), Some(8), "too big");
-    assert_eq!(both.code, ErrorCode::ContextOverflow);
-    assert_eq!(
-        (both.message.as_str(), both.prose.as_str()),
-        ("too big", "too big")
-    );
-    assert_eq!(both.facts.get(&ErrorFact::Count), Some(&Value::from(10)));
-    assert_eq!(both.facts.get(&ErrorFact::Limit), Some(&Value::from(8)));
-
-    let prompt_only = make_context_overflow_error(Some(10), None, "too big");
-    assert_eq!(
-        prompt_only.facts.get(&ErrorFact::Count),
-        Some(&Value::from(10))
-    );
-    assert_eq!(prompt_only.facts.get(&ErrorFact::Limit), None);
-
-    let neither = make_context_overflow_error(None, None, "too big");
-    assert_eq!(neither.code, ErrorCode::ContextOverflow);
-    assert!(neither.facts.is_empty());
-}
-
-#[test]
-fn a_timeout_and_a_transport_failure_keep_their_cause_out_of_the_prose() {
-    let timed_out = make_completion_error(
-        ErrorCode::Timeout,
-        "the model backend did not answer in time",
-    )
-    .with_cause(&std::io::Error::new(
-        std::io::ErrorKind::TimedOut,
-        "deadline",
-    ));
-    assert_eq!(timed_out.code, ErrorCode::Timeout);
-    assert_eq!(
-        timed_out.message,
-        "the model backend did not answer in time: deadline"
-    );
-    assert_eq!(timed_out.prose, "the model backend did not answer in time");
-
-    let refused = make_completion_error(
-        ErrorCode::Transport,
-        "the connection to the model backend failed",
-    )
-    .with_cause(&std::io::Error::other("connection refused"));
-    assert_eq!(refused.code, ErrorCode::Transport);
-    assert!(refused.message.contains("connection refused"));
-    assert!(!refused.prose.contains("connection refused"));
-}
-
-#[test]
-fn a_phrased_failure_shows_only_the_fixed_phrase() {
-    for code in ALL_CODES {
-        let error = make_completion_error(code, phrase(code));
-        assert_eq!(error.code, code);
-        assert_eq!(error.to_string(), phrase(code));
-        assert_eq!(error.prose, phrase(code));
-        assert!(error.facts.is_empty());
+fn completion_error_builders_set_phrases_specifics_causes_and_facts() {
+    for (tokens, limit) in [
+        (Some(10), Some(8)),
+        (Some(10), None),
+        (None, Some(8)),
+        (None, None),
+    ] {
+        let err = make_context_overflow_error(tokens, limit, "too big");
+        assert_eq!(err.code, ErrorCode::ContextOverflow);
+        assert_eq!(
+            (err.message.as_str(), err.prose.as_str()),
+            ("too big", "too big")
+        );
+        assert_eq!(
+            err.facts.get(&ErrorFact::Count),
+            tokens.map(Value::from).as_ref()
+        );
+        assert_eq!(
+            err.facts.get(&ErrorFact::Limit),
+            limit.map(Value::from).as_ref()
+        );
     }
-}
 
-#[test]
-fn a_specific_extends_the_phrase_after_a_colon_in_both_texts() {
-    let refused = make_invalid_parts_error("tool call id was blank");
-    assert_eq!(refused.code, ErrorCode::InvalidParts);
+    for (code, cause_text) in [
+        (ErrorCode::Timeout, "deadline"),
+        (ErrorCode::Transport, "connection refused"),
+    ] {
+        let base = phrase(code);
+        let err = make_completion_error(code, base).with_cause(&std::io::Error::other(cause_text));
+        assert_eq!(err.code, code);
+        assert_eq!(err.message, format!("{base}: {cause_text}"));
+        assert_eq!(err.prose, base);
+    }
+
+    let invalid = make_invalid_parts_error("tool call id was blank");
+    assert_eq!(invalid.code, ErrorCode::InvalidParts);
     assert_eq!(
-        refused.prose,
+        invalid.prose,
         "the completion was built from invalid parts: tool call id was blank"
     );
-}
 
-#[test]
-fn the_shared_empty_reply_owner_builds_the_phrase_and_the_reasoning_specific() {
-    // One owner for the empty-reply text: the bare phrase when the turn
-    // carried no reasoning, and the phrase plus the reasoning-ignored
-    // specific when one was dropped. The finish reason is the caller's fact.
     let plain = make_empty_reply_error(false);
     assert_eq!(plain.code, ErrorCode::EmptyReply);
     assert_eq!(plain.to_string(), phrase(ErrorCode::EmptyReply));
     assert_eq!(plain.prose, phrase(ErrorCode::EmptyReply));
-    assert_eq!(plain.facts.get(&ErrorFact::FinishReason), None);
+    assert!(plain.facts.is_empty());
 
     let reasoned = make_empty_reply_error(true);
     let expected = format!(
@@ -235,8 +171,10 @@ fn the_shared_empty_reply_owner_builds_the_phrase_and_the_reasoning_specific() {
         phrase(ErrorCode::EmptyReply)
     );
     assert_eq!(reasoned.code, ErrorCode::EmptyReply);
-    assert_eq!(reasoned.message, expected);
-    assert_eq!(reasoned.prose, expected);
+    assert_eq!(
+        (reasoned.message.as_str(), reasoned.prose.as_str()),
+        (expected.as_str(), expected.as_str())
+    );
     assert!(reasoned.facts.is_empty());
 }
 
@@ -346,53 +284,63 @@ fn provider_prefers_the_catalog_and_falls_back_to_the_field() {
 }
 
 #[test]
-fn completion_options_reports_the_invocation_it_holds() {
+fn completion_options_and_invocation_builders_read_back_every_field() {
+    let bare = ModelInvocation::new();
+    assert_eq!(bare, ModelInvocation::default());
+    assert_eq!(
+        (bare.temperature, bare.max_tokens, bare.thinking),
+        (None, None, None)
+    );
+    let bare_opts = CompletionOptions::new("analyst");
+    assert_eq!(bare_opts.model(), "analyst");
+    assert_eq!(bare_opts.invocation(), &bare);
+
+    let cap = NonZeroU32::new(256).expect("256 is non-zero");
     let set = CompletionOptions::new("analyst")
         .with_temperature(0.2)
         .expect("0.2 is valid")
+        .with_max_tokens(cap)
         .with_thinking(true);
-    let invocation = set.invocation();
-    assert_eq!(
-        invocation.temperature,
-        Some(Temperature::new(0.2).expect("0.2 is valid")),
-        "the held invocation carries the temperature the setter validated"
-    );
-    assert_eq!(
-        invocation.thinking,
-        Some(true),
-        "the held invocation carries the thinking switch the setter stored"
-    );
-    assert_eq!(
-        set.temperature(),
-        invocation.temperature,
-        "the getter and the held invocation cannot disagree on temperature"
-    );
-    assert_eq!(
-        set.thinking(),
-        invocation.thinking,
-        "the getter and the held invocation cannot disagree on thinking"
-    );
+    let expected_inv = ModelInvocation::new()
+        .with_temperature(Some(Temperature::new(0.2).expect("0.2 is valid")))
+        .with_max_tokens(Some(cap))
+        .with_thinking(Some(true));
+    assert_eq!(set.invocation(), &expected_inv);
+    assert_eq!(set.temperature(), expected_inv.temperature);
+    assert_eq!(set.max_tokens(), expected_inv.max_tokens);
+    assert_eq!(set.thinking(), expected_inv.thinking);
+
+    let picked = set.with_thinking(false).with_model("picked");
+    assert_eq!(picked.model(), "picked");
+    assert_eq!(picked.temperature().map(Temperature::get), Some(0.2));
+    assert_eq!(picked.max_tokens(), Some(cap));
+    assert_eq!(picked.thinking(), Some(false));
 }
 
 #[test]
 fn with_temperature_rejects_non_finite_and_out_of_range() {
     let base = || CompletionOptions::new("m");
-    let reason = |temperature: f64| {
+    for (bad, reason) in [
+        (f64::NAN, "not_finite"),
+        (f64::INFINITY, "not_finite"),
+        (f64::NEG_INFINITY, "not_finite"),
+        (-0.1, "out_of_range"),
+        (2.5, "out_of_range"),
+    ] {
         let error = base()
-            .with_temperature(temperature)
+            .with_temperature(bad)
             .expect_err("the temperature must be rejected");
         assert_eq!(error.code, ErrorCode::InvalidValue);
         assert_eq!(
             error.facts.get(&ErrorFact::Name),
             Some(&Value::from("temperature"))
         );
+        assert_eq!(
+            error.facts.get(&ErrorFact::Reason),
+            Some(&Value::from(reason))
+        );
         assert!(!error.prose.contains(&error.message), "{error:?}");
-        error.facts.get(&ErrorFact::Reason).cloned()
-    };
-    assert_eq!(reason(f64::NAN), Some(Value::from("not_finite")));
-    assert_eq!(reason(f64::INFINITY), Some(Value::from("not_finite")));
-    assert_eq!(reason(-0.1), Some(Value::from("out_of_range")));
-    assert_eq!(reason(2.5), Some(Value::from("out_of_range")));
+    }
     assert_eq!(
         base()
             .with_temperature(2.5)
@@ -400,35 +348,20 @@ fn with_temperature_rejects_non_finite_and_out_of_range() {
             .message,
         "temperature 2.5 is outside the supported range [0.0, 2.0]"
     );
-    // The range endpoints and an interior value are accepted.
-    assert_eq!(
-        base()
-            .with_temperature(0.0)
-            .expect("0.0 is valid")
-            .temperature()
-            .map(Temperature::get),
-        Some(0.0)
-    );
-    assert_eq!(
-        base()
-            .with_temperature(TEMPERATURE_MAX)
-            .expect("2.0 is valid")
-            .temperature()
-            .map(Temperature::get),
-        Some(TEMPERATURE_MAX)
-    );
-    assert_eq!(
-        base()
-            .with_temperature(0.7)
-            .expect("0.7 is valid")
-            .temperature()
-            .map(Temperature::get),
-        Some(0.7)
-    );
+    for valid in [0.0, 0.7, TEMPERATURE_MAX] {
+        assert_eq!(
+            base()
+                .with_temperature(valid)
+                .expect("valid temperature")
+                .temperature()
+                .map(Temperature::get),
+            Some(valid)
+        );
+    }
 }
 
 #[test]
-fn same_weights_different_invocation_compare_unequal() {
+fn same_weights_different_invocation_compare_unequal_and_binding_keeps_context() {
     let id = gateway_id("analyst");
     let a = ModelBinding::new(
         "cool",
@@ -450,38 +383,16 @@ fn same_weights_different_invocation_compare_unequal() {
     );
     assert_eq!(a.id(), b.id());
     assert_ne!(a.invocation(), b.invocation());
-}
 
-#[test]
-fn a_new_invocation_sets_nothing_and_each_setter_sets_its_field() {
-    let bare = ModelInvocation::new();
-    assert_eq!(bare, ModelInvocation::default());
-    assert_eq!(
-        (bare.temperature, bare.max_tokens, bare.thinking),
-        (None, None, None)
-    );
-    let cap = NonZeroU32::new(256).expect("256 is non-zero");
-    let set = ModelInvocation::new()
-        .with_temperature(Some(Temperature::new(0.2).expect("0.2 is valid")))
-        .with_max_tokens(Some(cap))
-        .with_thinking(Some(true));
-    assert_eq!(set.temperature.map(Temperature::get), Some(0.2));
-    assert_eq!(set.max_tokens, Some(cap));
-    assert_eq!(set.thinking, Some(true));
-}
-
-#[test]
-fn binding_construction_is_atomic_with_context() {
-    let binding = ModelBinding::new(
+    let remote = ModelBinding::new(
         "remote",
         "a remote model",
         gateway_id("remote"),
         ModelInvocation::new(),
         ctx(64_000),
     );
-    let opts = binding.completion_options();
-    assert_eq!(opts.model(), "remote");
-    assert_eq!(binding.context().get(), 64_000);
+    assert_eq!(remote.completion_options().model(), "remote");
+    assert_eq!(remote.context().get(), 64_000);
 }
 
 #[test]
@@ -508,37 +419,4 @@ fn a_model_set_grows_by_push_and_finds_a_binding_by_alias() {
     expected.push(binding("default"));
     expected.push(binding("strong"));
     assert_eq!(set, expected);
-}
-
-#[test]
-fn completion_options_read_back_every_field_they_were_built_with() {
-    let bare = CompletionOptions::new("analyst");
-    assert_eq!(bare.model(), "analyst");
-    assert_eq!(bare.temperature(), None);
-    assert_eq!(bare.max_tokens(), None);
-    assert_eq!(bare.thinking(), None);
-
-    let set = CompletionOptions::new("analyst")
-        .with_temperature(0.2)
-        .expect("0.2 is valid")
-        .with_max_tokens(NonZeroU32::new(256).expect("256 is non-zero"))
-        .with_thinking(false);
-    assert_eq!(set.model(), "analyst");
-    assert_eq!(set.temperature().map(Temperature::get), Some(0.2));
-    assert_eq!(set.max_tokens(), NonZeroU32::new(256));
-    assert_eq!(set.thinking(), Some(false));
-}
-
-#[test]
-fn with_model_replaces_the_model_name_and_keeps_every_other_field() {
-    let picked = CompletionOptions::new("bound")
-        .with_temperature(0.2)
-        .expect("0.2 is valid")
-        .with_max_tokens(NonZeroU32::new(256).expect("256 is non-zero"))
-        .with_thinking(true)
-        .with_model("picked");
-    assert_eq!(picked.model(), "picked");
-    assert_eq!(picked.temperature().map(Temperature::get), Some(0.2));
-    assert_eq!(picked.max_tokens(), NonZeroU32::new(256));
-    assert_eq!(picked.thinking(), Some(true));
 }

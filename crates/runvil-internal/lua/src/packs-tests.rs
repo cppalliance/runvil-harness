@@ -9,7 +9,7 @@ use runvil_types::packs::PackId;
 use runvil_types::tools::ToolCatalog;
 
 use crate::bindings::ToolSet;
-use crate::test_vm::{lua_over, offer_set, offers, raised, scoped, tool_at};
+use crate::test_vm::{lua_over, offer_set, offers, scoped, tool_at};
 
 /// A Lua helper joining the `name` of each Pack object in a list.
 const NAMES: &str = "local function names(list)\n\
@@ -75,48 +75,49 @@ fn get_returns_a_shared_object_or_nil_and_refuses_anything_but_one_pack_id() {
         "one object per Pack across get, integer keys, and tool.pack; nil for an \
          unknown name and a tool id"
     );
-    for (call, kind) in [
-        ("tools.packs.get(42)", "integer"),
-        ("tools.packs.get({ 'web', 'subagents' })", "table"),
-        ("tools.packs.get()", "nil"),
-    ] {
-        let error = raised(&vm, call);
-        assert!(
-            error.contains(&format!("tools.packs.get takes one Pack id, got {kind}")),
-            "{call}: {error}"
-        );
-    }
+    vm.assert_raises(&[
+        (
+            "tools.packs.get(42)",
+            "tools.packs.get takes one Pack id, got integer",
+        ),
+        (
+            "tools.packs.get({ 'web', 'subagents' })",
+            "tools.packs.get takes one Pack id, got table",
+        ),
+        (
+            "tools.packs.get()",
+            "tools.packs.get takes one Pack id, got nil",
+        ),
+    ]);
 }
 
 #[test]
-fn tools_packs_is_a_frozen_proxy_whose_other_keys_read_nil() {
+fn tools_packs_and_pack_objects_are_frozen_and_other_keys_read_nil() {
     let vm = lua_over(offer_set());
-    let reads: (bool, bool, bool, String) = vm.eval(
-        "return tools.packs['web'] == nil, tools.packs['name'] == nil, tools.packs[99] == nil, \
-           tostring(getmetatable(tools.packs))",
-    );
-    assert_eq!(
-        reads,
-        (true, true, true, "tools.packs is read-only".to_owned())
-    );
-    for write in [
-        "tools.packs.get = nil",
-        "tools.packs[1] = 'web'",
-        "tools.packs['web'] = 1",
-    ] {
-        let error = raised(&vm, write);
-        assert!(
-            error.contains("tools.packs is read-only"),
-            "{write}: {error}"
-        );
-    }
-    let error = raised(&vm, "setmetatable(tools.packs, nil)");
-    assert!(
-        error.contains("cannot change a protected metatable"),
-        "the metatable is protected: {error}"
-    );
-    let still: String = vm.eval("return tools.packs.get('web').name");
-    assert_eq!(still, "web");
+    vm.assert_values(&[
+        ("tools.packs['web']", "nil"),
+        ("tools.packs['name']", "nil"),
+        ("tools.packs[99]", "nil"),
+        ("getmetatable(tools.packs)", r#""tools.packs is read-only""#),
+    ]);
+    vm.assert_raises(&[
+        ("tools.packs.get = nil", "tools.packs is read-only"),
+        ("tools.packs[1] = 'web'", "tools.packs is read-only"),
+        ("tools.packs['web'] = 1", "tools.packs is read-only"),
+        (
+            "setmetatable(tools.packs, nil)",
+            "cannot change a protected metatable",
+        ),
+        (
+            "tools.packs.get('web').name = 'x'",
+            "Pack objects are frozen: cannot assign field \"name\"",
+        ),
+        (
+            "tools.packs.get('web').extra = 1",
+            "Pack objects are frozen: cannot assign field \"extra\"",
+        ),
+    ]);
+    vm.assert_values(&[("tools.packs.get('web').name", r#""web""#)]);
 }
 
 #[test]
@@ -192,26 +193,6 @@ fn pack_and_tool_objects_hold_no_field_beyond_their_own() {
          return nil",
     );
     assert_eq!(extra, None);
-}
-
-#[test]
-fn assigning_a_field_on_a_pack_object_is_refused() {
-    let vm = lua_over(offer_set());
-    let (name, extra, read): (String, String, String) = vm.eval(
-        "local web = tools.packs.get('web')\n\
-         local _, name = pcall(function() web.name = 'x' end)\n\
-         local _, extra = pcall(function() web.extra = 1 end)\n\
-         return tostring(name), tostring(extra), web.name",
-    );
-    assert!(
-        name.contains("Pack objects are frozen: cannot assign field \"name\""),
-        "the refusal names the field: {name}"
-    );
-    assert!(
-        extra.contains("Pack objects are frozen: cannot assign field \"extra\""),
-        "a new field is refused too: {extra}"
-    );
-    assert_eq!(read, "web", "the object keeps its name");
 }
 
 #[test]
@@ -304,9 +285,9 @@ fn an_unavailable_roster_pack_has_no_object_and_offering_it_raises_its_reason() 
     assert!(missing, "an unavailable Pack has no object");
     let unavailable = "tools.offer: the mcp Pack is unavailable in this run: \
                        the mcp server is down";
-    for call in ["tools.offer('mcp')", "tools.offer({ 'web', 'mcp' })"] {
-        let error = raised(&vm, call);
-        assert!(error.contains(unavailable), "{call}: {error}");
-    }
+    vm.assert_raises(&[
+        ("tools.offer('mcp')", unavailable),
+        ("tools.offer({ 'web', 'mcp' })", unavailable),
+    ]);
     assert!(offers(&vm).is_empty(), "a refused call records no Pack");
 }

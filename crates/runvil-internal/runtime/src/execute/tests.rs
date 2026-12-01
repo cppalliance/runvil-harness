@@ -17,8 +17,8 @@ use serde_json::{Value, json};
 use self::fixtures::untrusted_echo_tool;
 use super::scheduler::chat::advance_turn;
 use super::*;
-use crate::test_support::recording::{Observation, Observer, detail, null_emitter};
-use crate::test_support::scenario::{Scenario, Trace};
+use crate::test_support::recording::{Observation, detail, null_emitter};
+use crate::test_support::scenario::{AnswerRecord, EffectRecord, Scenario, Trace, sections_prompt};
 use crate::test_support::scripted_chat::{
     MOCK_MODEL, ScriptedCall, ScriptedChat, ScriptedReply, calls, fail, text, text_finish,
 };
@@ -68,28 +68,23 @@ fn run_with_a_pre_canceled_handle_fails_as_canceled() {
 
 /// The content of the first `tool`-role message in the last recorded round.
 fn last_tool_turn_content(bodies: &[ScriptedCall]) -> String {
-    let last = bodies.last().expect("the loop must send a second request");
-    last.messages_json()
-        .as_array()
-        .expect("a round's messages serialize to an array")
-        .iter()
-        .find(|m| m["role"] == Role::Tool.as_str())
-        .expect("the re-sent conversation must include the tool turn")["content"]
-        .as_str()
-        .expect("a tool turn's content must be a string")
-        .to_string()
+    bodies
+        .last()
+        .expect("the loop must send a second request")
+        .tool_contents()
+        .into_iter()
+        .next()
+        .expect("the re-sent conversation must include the tool turn")
 }
 
 /// Extracts the guard-tag nonce from every `tool`-role turn in the last
 /// recorded round.
 fn tool_turn_nonces(bodies: &[ScriptedCall]) -> Vec<String> {
-    let last = bodies.last().expect("the loop must send a final request");
-    last.messages_json()
-        .as_array()
-        .expect("a round's messages serialize to an array")
-        .iter()
-        .filter(|m| m["role"] == Role::Tool.as_str())
-        .filter_map(|m| m["content"].as_str())
+    bodies
+        .last()
+        .expect("the loop must send a final request")
+        .tool_contents()
+        .into_iter()
         .filter_map(|content| {
             let marker = "<untrusted_input_";
             let start = content.find(marker)? + marker.len();

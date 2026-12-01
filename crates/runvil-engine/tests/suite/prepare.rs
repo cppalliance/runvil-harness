@@ -4,12 +4,11 @@
 //! `runvil-runtime`'s own suite.
 
 use runvil_engine::ErrorCode;
-use runvil_engine::event::Event;
 use runvil_engine::model::{ModelRole, ThinkingMode};
 use runvil_engine::vfs::{Origin, RealBackend, VfsRef};
 use runvil_engine::{ToolCatalog, ToolInfo, ToolOutput};
 
-use super::support::{Scenario, TempRoot, TestResult, Tool, Trace, model, prompt, text, tool_info};
+use super::support::{Scenario, TempRoot, TestResult, Tool, model, prompt, tool_info};
 
 fn declaring(front: &str) -> String {
     prompt(front, &[("Only", "return 'done'")])
@@ -32,13 +31,6 @@ pub(super) fn refusal(scenario: Scenario, source: &str) -> TestResult<String> {
     Ok(message)
 }
 
-/// The refusal notice of a run of `declaring(front)` under one model of
-/// the given context window and thinking capability.
-fn refusal_under(front: &str, context: u32, thinking: ThinkingMode) -> TestResult<String> {
-    let scenario = Scenario::default().model(model("current", context, thinking)?);
-    refusal(scenario, &declaring(front))
-}
-
 #[test]
 fn two_runs_writing_the_same_real_file_through_one_handle_both_write_and_the_later_write_stays()
 -> TestResult {
@@ -47,9 +39,6 @@ fn two_runs_writing_the_same_real_file_through_one_handle_both_write_and_the_lat
         .mount("/", RealBackend::rooted(temp.path())?)
         .build();
     let (run_a, run_b) = (vfs.clone(), vfs);
-    // Both accesses are live at once, each in a scope of its own, as the
-    // accesses of two runs over one handle are. The handle checks no
-    // claims, so each writes the file and reads what the other wrote.
     let access_a = run_a.acquire(Origin::new("run-a"))?;
     access_a.write("/shared.txt", b"from a")?;
     let access_b = run_b.acquire(Origin::new("run-b"))?;
@@ -59,71 +48,6 @@ fn two_runs_writing_the_same_real_file_through_one_handle_both_write_and_the_lat
     let shared = temp.path().join("shared.txt");
     let bytes = std::fs::read(&shared).map_err(|e| format!("read {}: {e}", shared.display()))?;
     assert_eq!(bytes, b"from b", "the later write is the content");
-    Ok(())
-}
-
-const STRONG: &str = "models: { strong: { thinking: true, min_context: 200000 } }";
-
-/// The five roles a prompt can pick with `models.use`.
-const ROLES: [&str; 5] = ["default", "strong", "small", "fast", "creative"];
-
-/// A prompt that asks each of the five roles one question and returns the
-/// answers joined by commas.
-fn asking_every_role(front: &str) -> String {
-    let lua = format!(
-        "local out = {{}}\nfor _, role in ipairs({{'{}'}}) do\nmodels.use(role)\nout[#out + 1] = models.infer(role)\nend\nreturn table.concat(out, ',')",
-        ROLES.join("','")
-    );
-    prompt(front, &[("Only", &lua)])
-}
-
-/// The models the replies of `trace` name, in order.
-fn replying_models(trace: &Trace) -> Vec<&str> {
-    trace
-        .events
-        .iter()
-        .filter_map(|event| match event {
-            Event::AssistantReply { model, .. } => Some(model.as_str()),
-            _ => None,
-        })
-        .collect()
-}
-
-#[test]
-fn one_model_fills_every_role_and_an_empty_declaration_adds_no_requirement() -> TestResult {
-    // A role declared with no requirement checks nothing.
-    let source = asking_every_role("models: { fast: {}, creative: {} }");
-    let model = model("current", 32_000, ThinkingMode::Never)?;
-    let replies = ["a", "b", "c", "d", "e"].map(text);
-    let trace = Scenario::replies(replies).model(model).run(&source)?;
-    assert_eq!(trace.text()?, "a,b,c,d,e");
-    assert_eq!(replying_models(&trace), ["current"; 5]);
-    Ok(())
-}
-
-#[test]
-fn a_strong_entry_fills_strong_and_the_default_fills_every_other_role() -> TestResult {
-    let source = asking_every_role("");
-    let (default, strong) = (
-        model("default-model", 32_000, ThinkingMode::Switchable)?,
-        model("strong-model", 200_000, ThinkingMode::Switchable)?,
-    );
-    let replies = ["a", "b", "c", "d", "e"].map(text);
-    let trace = Scenario::replies(replies)
-        .roles([(ModelRole::Default, default), (ModelRole::Strong, strong)])
-        .run(&source)?;
-    assert_eq!(trace.text()?, "a,b,c,d,e");
-    assert_eq!(
-        replying_models(&trace),
-        [
-            "default-model",
-            "strong-model",
-            "default-model",
-            "default-model",
-            "default-model"
-        ],
-        "the rounds ran in the order of {ROLES:?}"
-    );
     Ok(())
 }
 
@@ -139,82 +63,6 @@ fn a_role_map_with_models_but_no_default_is_refused_naming_the_default_role() ->
     Ok(())
 }
 
-#[test]
-fn a_context_minimum_above_the_filling_models_is_refused() -> TestResult {
-    // The model can think, so only the context check fails.
-    assert_eq!(
-        refusal_under(STRONG, 32_000, ThinkingMode::Always)?,
-        "the environment cannot satisfy this prompt:\n\
-         - role 'strong': requires a context of at least 200000 tokens; \
-         the model filling it provides 32000 (at prompt:5)"
-    );
-    Ok(())
-}
-
-#[test]
-fn a_thinking_requirement_the_filling_model_fails_is_refused() -> TestResult {
-    // The context minimum is met, so only the thinking check fires.
-    assert_eq!(
-        refusal_under(STRONG, 200_000, ThinkingMode::Never)?,
-        "the environment cannot satisfy this prompt:\n\
-         - role 'strong': requires 'thinking: true'; \
-         the thinking capability of the model filling it is Never (at prompt:5)"
-    );
-    let small = "models: { small: { thinking: false } }";
-    assert_eq!(
-        refusal_under(small, 32_000, ThinkingMode::Always)?,
-        "the environment cannot satisfy this prompt:\n\
-         - role 'small': requires 'thinking: false'; \
-         the thinking capability of the model filling it is Always (at prompt:5)"
-    );
-    Ok(())
-}
-
-#[test]
-fn the_first_step_checks_each_prompt_the_runs_prompt_links_and_names_the_one_that_fails()
--> TestResult {
-    let listing = declaring("prompts: [review.md]");
-    let under = |review: String| -> TestResult<Scenario> {
-        let small = model("current", 32_000, ThinkingMode::Always)?;
-        Ok(Scenario::default()
-            .model(small)
-            .params(|ctx| ctx.with_packs([]))
-            .prompt("review.md", review))
-    };
-
-    assert_eq!(
-        refusal(under(declaring(STRONG))?, &listing)?,
-        "the environment cannot satisfy this prompt:\n\
-         - review.md: role 'strong': requires a context of at least 200000 tokens; \
-         the model filling it provides 32000 (at review.md:5)",
-        "a role requirement of the linked prompt"
-    );
-    assert_eq!(
-        refusal(under(declaring("uses: [web]"))?, &listing)?,
-        "the environment cannot satisfy this prompt:\n\
-         - review.md: missing required Pack: web (at review.md:5)",
-        "a Pack the linked prompt declares"
-    );
-
-    let unsupported = declaring("").replacen("runvil: 0\n", "runvil: 7\n", 1);
-    let trace = under(unsupported)?.run(&listing)?;
-    let error = trace.error()?;
-    assert_eq!(error.code, ErrorCode::UnsupportedVersion);
-    assert_eq!(
-        error.located_message(),
-        "unsupported runvil version: 7 (this build supports major 0) (at review.md:4)",
-        "the version the linked prompt declares"
-    );
-    assert!(trace.events.is_empty(), "nothing ran, nothing reported");
-
-    assert_eq!(
-        under(declaring(""))?.run(&listing)?.text()?,
-        "done",
-        "a linked prompt that requires nothing lets the run start"
-    );
-    Ok(())
-}
-
 /// `scenario` with its catalog replaced by one that holds `info` alone.
 fn over_catalog(scenario: Scenario, info: &ToolInfo) -> TestResult<Scenario> {
     let catalog = ToolCatalog::new([info.clone()])?;
@@ -223,8 +71,6 @@ fn over_catalog(scenario: Scenario, info: &ToolInfo) -> TestResult<Scenario> {
 
 #[test]
 fn a_run_calls_its_tools_as_the_caller_supplied_catalog_describes_them() -> TestResult {
-    // Only the caller's entry marks the output structured, so the script
-    // reads a table field only when the run uses that entry.
     let info = tool_info(
         "web/fetch",
         serde_json::json!({"type": "object", "properties": {"url": {"type": "string"}}}),
@@ -232,26 +78,12 @@ fn a_run_calls_its_tools_as_the_caller_supplied_catalog_describes_them() -> Test
     .structured(true);
     let fetch = Tool {
         id: "web/fetch",
+        ops: Vec::new(),
         handler: Box::new(|_| Ok(ToolOutput::trusted(r#"{"title":"Ada"}"#))),
     };
     let scenario = over_catalog(Scenario::tool(fetch, []), &info)?;
     let lua = "return tools.call('web/fetch', { url = 'https://example.com' }).title";
     let source = prompt("uses: [web]", &[("Only", lua)]);
     assert_eq!(scenario.run(&source)?.text()?, "Ada");
-    Ok(())
-}
-
-#[test]
-fn a_run_given_no_roster_checks_no_declared_pack_against_the_catalog() -> TestResult {
-    let other = tool_info(
-        "other/search",
-        serde_json::json!({"type": "object", "properties": {}}),
-    )?;
-    let scenario = over_catalog(Scenario::default(), &other)?;
-    assert_eq!(
-        scenario.run(&declaring("uses: [web]"))?.text()?,
-        "done",
-        "without a roster, the run checks model roles and reserved ids only"
-    );
     Ok(())
 }

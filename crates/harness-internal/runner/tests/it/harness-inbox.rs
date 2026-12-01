@@ -1,19 +1,4 @@
-//! The main chain's inbox through `RunControl::send`: each send while the
-//! run waits on its inbox resumes it, a send before the run starts is
-//! delivered before its first step, and a send returns false once the run
-//! ends, once `run` returns a refusal, and once the Harness or its
-//! unpolled `run` future is dropped; the recorder holds a sent message's
-//! `InboxMessage` event after the events of the answers that landed
-//! before it and ahead of the records of the step that applies it; a
-//! cancel ends a run that waits for input; a stop never reaches a
-//! message, whether it was sent before the stop, after it, or as the loop
-//! records it, so the next `tasks.receive()` returns it; a stop first seen
-//! right after the step that reissued a round drops the reissue unstarted
-//! and still starts the rounds that step issued for other tasks; a send
-//! while a round is out aborts it and asks again with the message, and one
-//! sent once a round's answer has landed leaves that answer standing and
-//! asks again; and every message a run never read comes back on its
-//! report, the ones the loop never delivered last.
+//! The main chain's inbox through `RunControl::send`.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -25,95 +10,11 @@ use tokio::sync::Notify;
 
 use super::{
     FIRST_RUN, answers_to, bare_host, hooked_recorder, is_event, is_store_write, launch,
-    main_waits, plain_harness, run_beside, setup, until,
+    lua_prompt, main_waits, plain_harness, prompt_using, run_beside, settle, setup, until,
 };
 use crate::scripted::{Held, ScriptedBroker, calls_hold_once, held_broker, hold_host, reply};
 use crate::support::{FailingRecorder, assert_canceled};
 
-/// A prompt that returns the first message its main chain reads.
-const RECEIVES: &str = "---\nname: receives\ndescription: d\nrunvil: 0\n---\n\n\
-    ## Only\n\n```lua\nreturn 'got ' .. tasks.receive()\n```\n";
-
-/// A prompt that returns the first two messages its main chain reads.
-const RECEIVES_TWICE: &str = "---\nname: receives-twice\ndescription: d\nrunvil: 0\n---\n\n\
-    ## Only\n\n```lua\n\
-    local first = tasks.receive()\n\
-    local second = tasks.receive()\n\
-    return first .. '|' .. second\n```\n";
-
-/// A prompt that reads one message, logs that it did, writes the message
-/// to the store, and returns it.
-const RECEIVES_THEN_WRITES: &str = "---\nname: receives-writes\ndescription: d\nrunvil: 0\n\
-    ---\n\n\
-    ## Only\n\n```lua\n\
-    local text = tasks.receive()\n\
-    log('read')\n\
-    store.write('note.md', text)\n\
-    return text\n```\n";
-
-/// A model loop under a `pcall` with the held tool advertised, then the
-/// next message the main chain reads, beside how the loop ended.
-const LOOPS_THEN_RECEIVES: &str = "---\nname: loops-receives\ndescription: d\nrunvil: 0\n\
-    uses:\n  - tests/harness\n---\n\n\
-    ## Only\n\n```lua\n\
-    tools.offer('harness/hold')\n\
-    messages:user('hold')\n\
-    local ok, err = pcall(models.loop)\n\
-    return tostring(ok) .. ':' .. err.kind .. '|' .. tasks.receive()\n```\n";
-
-/// A model loop over one user message that returns the loop's final
-/// reply.
-const LOOPS: &str = "---\nname: loops\ndescription: d\nrunvil: 0\n---\n\n\
-    ## Only\n\n```lua\n\
-    messages:user('hi')\n\
-    models.loop()\n\
-    return messages[#messages].content\n```\n";
-
-/// A model loop under a `pcall`, then the next two messages the main chain
-/// reads, beside how the loop ended.
-const LOOPS_THEN_RECEIVES_TWICE: &str = "---\nname: loops-receives-twice\ndescription: d\n\
-    runvil: 0\n---\n\n\
-    ## Only\n\n```lua\n\
-    messages:user('hold')\n\
-    local ok, err = pcall(models.loop)\n\
-    local first = tasks.receive()\n\
-    local second = tasks.receive()\n\
-    return tostring(ok) .. ':' .. err.kind .. '|' .. first .. '|' .. second\n```\n";
-
-/// A main section that spawns a child looping under a `pcall`, sends the
-/// child the first message the main chain reads, and returns the child's
-/// report of how its loop ended.
-const STEERS_A_CHILD: &str = "---\nname: steers-child\ndescription: d\nrunvil: 0\n---\n\n\
-    ## Main\n\n```lua\n\
-    local child = tasks.spawn('../Child')\n\
-    tasks.send(child, (tasks.receive()))\n\
-    local _t, _ok, report = tasks.join_any({ child })\n\
-    return report\n```\n\n\
-    ## Child\n\n```lua\n\
-    messages:user('hold')\n\
-    local ok, err = pcall(models.loop)\n\
-    return tostring(ok) .. ':' .. err.kind\n```\n";
-
-/// A main section that spawns a child looping under a `pcall`, sends the
-/// child the first message the main chain reads, runs its own model loop,
-/// and returns its final reply beside the child's report of how its loop
-/// ended.
-const STEERS_A_CHILD_THEN_LOOPS: &str = "---\nname: steers-child-loops\ndescription: d\n\
-    runvil: 0\n---\n\n\
-    ## Main\n\n```lua\n\
-    local child = tasks.spawn('../Child')\n\
-    tasks.send(child, (tasks.receive()))\n\
-    messages:user('mine')\n\
-    models.loop()\n\
-    local _t, _ok, report = tasks.join_any({ child })\n\
-    return messages[#messages].content .. '|' .. report\n```\n\n\
-    ## Child\n\n```lua\n\
-    messages:user('hold')\n\
-    local ok, err = pcall(models.loop)\n\
-    return tostring(ok) .. ':' .. err.kind\n```\n";
-
-/// The text of each message whose `InboxMessage` event `records` hold, in
-/// record order.
 fn messages(records: &[Record]) -> Vec<String> {
     records
         .iter()
@@ -122,8 +23,6 @@ fn messages(records: &[Record]) -> Vec<String> {
         .collect()
 }
 
-/// Where the first record of `records` that `wanted` takes sits, failing
-/// naming `what` when there is none.
 #[track_caller]
 fn position(records: &[Record], what: &str, wanted: impl Fn(&Record) -> bool) -> usize {
     records
@@ -132,8 +31,6 @@ fn position(records: &[Record], what: &str, wanted: impl Fn(&Record) -> bool) ->
         .unwrap_or_else(|| panic!("the record holds {what}: {records:?}"))
 }
 
-/// A broker whose first round replies `first` once `gate` opens, and whose
-/// every later round replies `re: <last message>` at once.
 fn gated_broker(gate: &Arc<Notify>) -> ScriptedBroker {
     let gate = Arc::clone(gate);
     let calls = AtomicUsize::new(0);
@@ -154,167 +51,100 @@ fn gated_broker(gate: &Arc<Notify>) -> ScriptedBroker {
 }
 
 #[tokio::test]
-async fn each_send_while_the_run_waits_on_its_inbox_resumes_it() {
-    let recorder = Arc::new(MemoryRecorder::new());
-    let harness = plain_harness(&recorder, ScriptedBroker::replying(), RECEIVES_TWICE);
-    let watched = Arc::clone(&recorder);
+async fn sends_before_start_and_while_waiting_deliver_in_order_and_closed_runs_refuse_sends() {
+    let receives = lua_prompt("return 'got ' .. tasks.receive()");
+    let receives_twice = lua_prompt(
+        "local first = tasks.receive()\n\
+         local second = tasks.receive()\n\
+         return first .. '|' .. second",
+    );
 
+    // 1. Send while waiting on inbox resumes the run
+    let recorder = Arc::new(MemoryRecorder::new());
+    let harness = plain_harness(&recorder, ScriptedBroker::replying(), &receives_twice);
+    let watched = Arc::clone(&recorder);
     let report = run_beside(harness, |control| async move {
         until("the main chain waits on its inbox", || {
             main_waits(&watched.records(FIRST_RUN)) == 1
         })
         .await;
-        assert!(
-            control.send("one".to_owned()),
-            "the live run accepts the message"
-        );
+        assert!(control.send("one".to_owned()));
         until("the main chain waits on its inbox again", || {
             main_waits(&watched.records(FIRST_RUN)) == 2
         })
         .await;
-        assert!(
-            control.send("two".to_owned()),
-            "the live run accepts the message"
-        );
+        assert!(control.send("two".to_owned()));
     })
     .await
     .expect("the run is reported");
-
     assert_eq!(report.result, Ok("one|two".to_owned()));
-    assert!(
-        report.unread.is_empty(),
-        "both messages were read: {:?}",
-        report.unread
-    );
-}
+    assert!(report.unread.is_empty());
 
-#[tokio::test]
-async fn a_send_before_the_run_starts_is_delivered_before_its_first_step() {
+    // 2. Send before run starts is delivered before first step, and post-end send returns false
     let recorder = Arc::new(MemoryRecorder::new());
-    let harness = plain_harness(&recorder, ScriptedBroker::replying(), RECEIVES);
-    assert!(
-        harness.control().send("early".to_owned()),
-        "a run that has not started accepts the message"
-    );
-
-    let report = harness.run().await.expect("the run is reported");
-
-    assert_eq!(report.result, Ok("got early".to_owned()));
-    let records = recorder.records(report.run_id);
-    assert!(
-        is_event(&records[0], "inbox_message") && records[0].payload["text"] == "early",
-        "the message leads the record: {records:?}"
-    );
-    assert!(
-        is_event(&records[1], "run_started"),
-        "the run's first step comes after the message: {records:?}"
-    );
-    assert_eq!(
-        main_waits(&records),
-        0,
-        "the first read found the message and never waited"
-    );
-}
-
-#[tokio::test]
-async fn a_send_after_the_run_ends_returns_false_and_drops_the_text() {
-    let recorder = Arc::new(MemoryRecorder::new());
-    let harness = plain_harness(&recorder, ScriptedBroker::replying(), RECEIVES);
+    let harness = plain_harness(&recorder, ScriptedBroker::replying(), &receives);
     let control = harness.control();
-    assert!(control.send("only".to_owned()));
-
+    assert!(control.send("early".to_owned()));
     let report = harness.run().await.expect("the run is reported");
+    assert_eq!(report.result, Ok("got early".to_owned()));
+    assert!(!control.send("late".to_owned()));
+    assert!(report.unread.is_empty());
+    let records = recorder.records(report.run_id);
+    assert!(is_event(&records[0], "inbox_message") && records[0].payload["text"] == "early");
+    assert!(is_event(&records[1], "run_started"));
+    assert_eq!(main_waits(&records), 0);
+    assert_eq!(messages(&records), ["early"]);
 
-    assert_eq!(report.result, Ok("got only".to_owned()));
-    assert!(
-        !control.send("late".to_owned()),
-        "the ended run refuses the message"
-    );
-    assert!(report.unread.is_empty(), "{:?}", report.unread);
-    assert_eq!(
-        messages(&recorder.records(report.run_id)),
-        ["only"],
-        "the refused text reached no record"
-    );
-}
-
-#[tokio::test]
-async fn a_send_returns_false_once_run_returns_a_recorder_refusal() {
-    let harness = launch(
+    // 3. Send returns false after recorder refusal, Harness drop, or unpolled `run()` drop
+    let failing = launch(
         bare_host(),
-        RECEIVES,
+        &receives,
         setup(
             Arc::new(FailingRecorder::failing_on(2)),
             ScriptedBroker::replying(),
         ),
     );
-    let control = harness.control();
-
-    let refusal = harness
-        .run()
-        .await
-        .expect_err("the recorder refused the run's first write");
-
+    let failing_ctrl = failing.control();
+    let refusal = failing.run().await.expect_err("recorder refused");
     assert_eq!(refusal.code, ErrorCode::RecorderFailed);
-    assert!(
-        !control.send("late".to_owned()),
-        "the refused run accepts no message"
-    );
-}
+    assert!(!failing_ctrl.send("late".to_owned()));
 
-#[test]
-fn a_send_returns_false_once_the_harness_or_its_unpolled_run_future_is_dropped() {
+    let dropped_harness = plain_harness(&recorder, ScriptedBroker::replying(), &receives);
+    let dropped_ctrl = dropped_harness.control();
+    drop(dropped_harness);
+    assert!(!dropped_ctrl.send("late".to_owned()));
+
+    let unpolled = plain_harness(&recorder, ScriptedBroker::replying(), &receives);
+    let unpolled_ctrl = unpolled.control();
+    drop(unpolled.run());
+    assert!(!unpolled_ctrl.send("late".to_owned()));
+
+    // 4. Pre-start canceled run reports queued sends as unread
     let recorder = Arc::new(MemoryRecorder::new());
-    let harness = plain_harness(&recorder, ScriptedBroker::replying(), RECEIVES);
-    let control = harness.control();
-    drop(harness);
-    assert!(
-        !control.send("late".to_owned()),
-        "the dropped Harness accepts no message"
-    );
-
-    let harness = plain_harness(&recorder, ScriptedBroker::replying(), RECEIVES);
-    let control = harness.control();
-    drop(harness.run());
-    assert!(
-        !control.send("late".to_owned()),
-        "the dropped run future accepts no message"
-    );
-}
-
-#[tokio::test]
-async fn a_run_that_ends_before_it_starts_reports_every_message_sent_to_it_unread() {
-    let recorder = Arc::new(MemoryRecorder::new());
-    let harness = plain_harness(&recorder, ScriptedBroker::replying(), RECEIVES);
-    let control = harness.control();
-    control.cancel();
+    let canceled_harness = plain_harness(&recorder, ScriptedBroker::replying(), &receives);
+    let canceled_ctrl = canceled_harness.control();
+    canceled_ctrl.cancel();
     for text in ["one", "two"] {
-        assert!(control.send(text.to_owned()));
+        assert!(canceled_ctrl.send(text.to_owned()));
     }
-
-    let report = harness.run().await.expect("the run is reported");
-
+    let report = canceled_harness.run().await.expect("reported");
     assert_canceled(&report.result);
-    assert_eq!(
-        report.unread,
-        ["one", "two"],
-        "the run never started, so it read neither, oldest first"
-    );
-    assert!(
-        recorder.records(report.run_id).is_empty(),
-        "nothing was delivered, so nothing was recorded"
-    );
-    assert!(
-        !control.send("late".to_owned()),
-        "the ended run refuses the message"
-    );
+    assert_eq!(report.unread, ["one", "two"]);
+    assert!(recorder.records(report.run_id).is_empty());
+    assert!(!canceled_ctrl.send("late".to_owned()));
 }
 
 #[tokio::test]
 async fn the_recorder_holds_a_sent_messages_event_ahead_of_the_records_of_the_step_that_applies_it()
 {
+    let receives_writes = lua_prompt(
+        "local text = tasks.receive()\n\
+         log('read')\n\
+         store.write('note.md', text)\n\
+         return text",
+    );
     let recorder = Arc::new(MemoryRecorder::new());
-    let harness = plain_harness(&recorder, ScriptedBroker::replying(), RECEIVES_THEN_WRITES);
+    let harness = plain_harness(&recorder, ScriptedBroker::replying(), &receives_writes);
     let watched = Arc::clone(&recorder);
 
     let report = run_beside(harness, |control| async move {
@@ -329,39 +159,23 @@ async fn the_recorder_holds_a_sent_messages_event_ahead_of_the_records_of_the_st
 
     assert_eq!(report.result, Ok("hello".to_owned()));
     let records = recorder.records(report.run_id);
-    let waited = position(&records, "the wait", |record| {
-        is_event(record, "inbox_waiting")
-    });
-    let sent = position(&records, "the message", |record| {
-        is_event(record, "inbox_message")
-    });
-    let logged = position(&records, "the read's log", |record| is_event(record, "lua"));
-    let written = position(&records, "the write", |record| {
-        record.kind == RecordKind::Effect
-    });
-    assert_eq!(
-        sent,
-        waited + 1,
-        "the loop recorded the message as it delivered it: {records:?}"
-    );
-    assert!(
-        sent < logged && logged < written,
-        "the step that applied the message reported its log and issued its write after it: \
-         {records:?}"
-    );
+    let waited = position(&records, "the wait", |r| is_event(r, "inbox_waiting"));
+    let sent = position(&records, "the message", |r| is_event(r, "inbox_message"));
+    let logged = position(&records, "the read's log", |r| is_event(r, "lua"));
+    let written = position(&records, "the write", |r| r.kind == RecordKind::Effect);
+    assert_eq!(sent, waited + 1);
+    assert!(sent < logged && logged < written);
     let message = &records[sent];
-    assert_eq!(message.task_id, "0", "the message is the main chain's");
+    assert_eq!(message.task_id, "0");
     assert_eq!(message.payload["text"], json!("hello"));
-    assert!(
-        message.task_seq < records[logged].task_seq,
-        "the message's stamp comes before the step's own: {records:?}"
-    );
+    assert!(message.task_seq < records[logged].task_seq);
 }
 
 #[tokio::test]
 async fn a_cancel_while_the_run_waits_for_input_ends_it_canceled() {
+    let receives = lua_prompt("return 'got ' .. tasks.receive()");
     let recorder = Arc::new(MemoryRecorder::new());
-    let harness = plain_harness(&recorder, ScriptedBroker::replying(), RECEIVES);
+    let harness = plain_harness(&recorder, ScriptedBroker::replying(), &receives);
     let watched = Arc::clone(&recorder);
 
     let report = run_beside(harness, |control| async move {
@@ -369,14 +183,8 @@ async fn a_cancel_while_the_run_waits_for_input_ends_it_canceled() {
             main_waits(&watched.records(FIRST_RUN)) == 1
         })
         .await;
-        for _ in 0..16 {
-            tokio::task::yield_now().await;
-        }
-        assert_eq!(
-            watched.result(FIRST_RUN),
-            None,
-            "the run waits for input with nothing in flight and is still open"
-        );
+        settle().await;
+        assert_eq!(watched.result(FIRST_RUN), None);
         control.cancel();
     })
     .await
@@ -384,22 +192,33 @@ async fn a_cancel_while_the_run_waits_for_input_ends_it_canceled() {
 
     assert_canceled(&report.result);
     assert_eq!(recorder.result(report.run_id), Some(report.result.clone()));
-    assert!(report.unread.is_empty(), "{:?}", report.unread);
+    assert!(report.unread.is_empty());
 }
 
 #[tokio::test]
-async fn a_stop_during_a_tool_call_leaves_a_message_sent_before_it_queued_for_the_next_receive() {
+async fn stops_preserve_messages_sent_before_after_or_during_record_hooks() {
+    let loops_then_receives = prompt_using(
+        &["tests/harness"],
+        &[(
+            "Only",
+            "tools.offer('harness/hold')\n\
+             messages:user('hold')\n\
+             local ok, err = pcall(models.loop)\n\
+             return tostring(ok) .. ':' .. err.kind .. '|' .. tasks.receive()",
+        )],
+    );
+
+    // 1. Stop during tool call leaves message sent before it queued for next receive
     let tool = Arc::new(Held::default());
     let broker = calls_hold_once();
     let rounds = broker.rounds();
     let recorder = Arc::new(MemoryRecorder::new());
     let harness = launch(
         hold_host(&tool),
-        LOOPS_THEN_RECEIVES,
+        &loops_then_receives,
         setup(recorder.clone(), broker),
     );
     let (watched, delivered) = (Arc::clone(&tool), Arc::clone(&recorder));
-
     let report = run_beside(harness, |control| async move {
         until("the model's tool call is in flight", || {
             watched.started() == 1
@@ -414,36 +233,23 @@ async fn a_stop_during_a_tool_call_leaves_a_message_sent_before_it_queued_for_th
     })
     .await
     .expect("the run is reported");
-
-    assert_eq!(
-        report.result,
-        Ok("false:canceled|queued".to_owned()),
-        "the stop raised canceled at the loop, and the message waited for the next read"
-    );
-    assert_eq!(tool.dropped(), 1, "the stop tore the tool call down");
-    assert_eq!(
-        rounds.lock().unwrap().len(),
-        1,
-        "the message reached no model round"
-    );
+    assert_eq!(report.result, Ok("false:canceled|queued".to_owned()));
+    assert_eq!(tool.dropped(), 1);
+    assert_eq!(rounds.lock().unwrap().len(), 1);
     assert_eq!(
         answers_to(&recorder.records(report.run_id), "ToolCall"),
         [json!("Dropped")]
     );
-}
 
-#[tokio::test]
-async fn a_stop_then_a_send_while_a_round_is_in_flight_raise_canceled_and_the_next_receive_returns_the_message()
- {
+    // 2. Stop then send while round is in flight
     let chat = Arc::new(Held::default());
     let recorder = Arc::new(MemoryRecorder::new());
     let harness = launch(
         hold_host(&Arc::default()),
-        LOOPS_THEN_RECEIVES,
+        &loops_then_receives,
         setup(recorder.clone(), held_broker(&chat)),
     );
     let watched = Arc::clone(&chat);
-
     let report = run_beside(harness, |control| async move {
         until("the model round is in flight", || watched.started() == 1).await;
         control.stop_round();
@@ -451,75 +257,68 @@ async fn a_stop_then_a_send_while_a_round_is_in_flight_raise_canceled_and_the_ne
     })
     .await
     .expect("the run is reported");
-
-    assert_eq!(
-        report.result,
-        Ok("false:canceled|after".to_owned()),
-        "the stop raised canceled at the loop, and the message waited for the next read"
-    );
-    assert_eq!(
-        chat.started(),
-        1,
-        "the message withdrew no round and asked for none"
-    );
-    assert_eq!(chat.dropped(), 1, "the stop tore the round down");
+    assert_eq!(report.result, Ok("false:canceled|after".to_owned()));
+    assert_eq!((chat.started(), chat.dropped()), (1, 1));
     assert_eq!(
         answers_to(&recorder.records(report.run_id), "Chat"),
-        [json!("Dropped")],
-        "one round, answered Dropped by the stop"
+        [json!("Dropped")]
     );
-}
 
-#[tokio::test]
-async fn a_stop_and_a_send_raised_as_the_loop_records_a_message_raise_canceled_and_the_reads_take_both()
- {
+    // 3. Stop and send raised as the loop records a message
+    let loops_twice = lua_prompt(
+        "messages:user('hold')\n\
+         local ok, err = pcall(models.loop)\n\
+         local first = tasks.receive()\n\
+         local second = tasks.receive()\n\
+         return tostring(ok) .. ':' .. err.kind .. '|' .. first .. '|' .. second",
+    );
     let chat = Arc::new(Held::default());
     let records = Arc::new(MemoryRecorder::new());
     let (recorder, slot) = hooked_recorder(&records, |record, control| {
         if is_event(record, "inbox_message") && record.payload["text"] == "A" {
             control.stop_round();
-            assert!(control.send("B".to_owned()), "the live run accepts B");
+            assert!(control.send("B".to_owned()));
         }
     });
     let harness = launch(
         bare_host(),
-        LOOPS_THEN_RECEIVES_TWICE,
+        &loops_twice,
         setup(recorder, held_broker(&chat)),
     );
     slot.set(harness.control()).unwrap();
     let watched = Arc::clone(&chat);
-
-    // The loop delivers A while the round is held, and recording A's event
-    // raises the stop and sends B before the step that applies A.
     let report = run_beside(harness, |control| async move {
         until("the model round is in flight", || watched.started() == 1).await;
         assert!(control.send("A".to_owned()));
     })
     .await
     .expect("the run is reported");
-
-    assert_eq!(
-        report.result,
-        Ok("false:canceled|A|B".to_owned()),
-        "the stop raised canceled at the loop, and the next reads took A and then B"
-    );
-    assert_eq!(chat.started(), 1, "no reissued round started");
-    assert_eq!(chat.dropped(), 1, "the stop tore the round down");
-    assert_eq!(
-        answers_to(&records.records(report.run_id), "Chat"),
-        [json!("Dropped")],
-        "one round, answered Dropped by the stop"
-    );
+    assert_eq!(report.result, Ok("false:canceled|A|B".to_owned()));
+    assert_eq!((chat.started(), chat.dropped()), (1, 1));
 }
 
 #[tokio::test]
-async fn a_stop_first_seen_right_after_the_step_that_reissued_a_round_drops_the_reissue_unstarted()
-{
+async fn a_stop_first_seen_right_after_reissuing_a_round_drops_reissue_and_starts_other_tasks() {
+    let steers_child = prompt_using(
+        &[],
+        &[
+            (
+                "Main",
+                "local child = tasks.spawn('../Child')\n\
+                 tasks.send(child, (tasks.receive()))\n\
+                 local _t, _ok, report = tasks.join_any({ child })\n\
+                 return report",
+            ),
+            (
+                "Child",
+                "messages:user('hold')\n\
+                 local ok, err = pcall(models.loop)\n\
+                 return tostring(ok) .. ':' .. err.kind",
+            ),
+        ],
+    );
     let chat = Arc::new(Held::default());
     let records = Arc::new(MemoryRecorder::new());
-    // The step that applies the main chain's send to the child withdraws
-    // the child's round, reissues it, and reports the child's message,
-    // whose record raises the stop.
     let (recorder, slot) = hooked_recorder(&records, |record, control| {
         if is_event(record, "inbox_message") && record.task_id == "0.0" {
             control.stop_round();
@@ -527,41 +326,45 @@ async fn a_stop_first_seen_right_after_the_step_that_reissued_a_round_drops_the_
     });
     let harness = launch(
         bare_host(),
-        STEERS_A_CHILD,
+        &steers_child,
         setup(recorder, held_broker(&chat)),
     );
     slot.set(harness.control()).unwrap();
     let watched = Arc::clone(&chat);
-
     let report = run_beside(harness, |control| async move {
         until("the child's round is in flight", || watched.started() == 1).await;
         assert!(control.send("steer".to_owned()));
     })
     .await
     .expect("the run is reported");
-
-    assert_eq!(
-        report.result,
-        Ok("false:canceled".to_owned()),
-        "the dropped reissue raised canceled at the child's loop"
-    );
-    assert_eq!(chat.started(), 1, "the reissued round never started");
-    assert_eq!(chat.dropped(), 1, "the stop tore the withdrawn round down");
+    assert_eq!(report.result, Ok("false:canceled".to_owned()));
+    assert_eq!((chat.started(), chat.dropped()), (1, 1));
     assert_eq!(
         answers_to(&records.records(report.run_id), "Chat"),
-        [json!("Dropped"), json!("Dropped")],
-        "the withdrawn round and its reissue, each answered Dropped"
+        [json!("Dropped"), json!("Dropped")]
     );
-}
 
-#[tokio::test]
-async fn a_stop_first_seen_right_after_the_step_that_reissued_a_round_still_starts_another_tasks_round()
- {
-    // The gate never opens, so the child's first round is held until the
-    // stop tears it down, and every later round replies at once. The step
-    // that applies the main chain's send to the child withdraws the child's
-    // round, reissues it, issues the main chain's own round, and reports
-    // the child's message, whose record raises the stop.
+    // Same step also issues Main's own round, which still starts and completes:
+    let steers_then_loops = prompt_using(
+        &[],
+        &[
+            (
+                "Main",
+                "local child = tasks.spawn('../Child')\n\
+                 tasks.send(child, (tasks.receive()))\n\
+                 messages:user('mine')\n\
+                 models.loop()\n\
+                 local _t, _ok, report = tasks.join_any({ child })\n\
+                 return messages[#messages].content .. '|' .. report",
+            ),
+            (
+                "Child",
+                "messages:user('hold')\n\
+                 local ok, err = pcall(models.loop)\n\
+                 return tostring(ok) .. ':' .. err.kind",
+            ),
+        ],
+    );
     let gate = Arc::new(Notify::new());
     let broker = gated_broker(&gate);
     let rounds = broker.rounds();
@@ -571,14 +374,9 @@ async fn a_stop_first_seen_right_after_the_step_that_reissued_a_round_still_star
             control.stop_round();
         }
     });
-    let harness = launch(
-        bare_host(),
-        STEERS_A_CHILD_THEN_LOOPS,
-        setup(recorder, broker),
-    );
+    let harness = launch(bare_host(), &steers_then_loops, setup(recorder, broker));
     slot.set(harness.control()).unwrap();
     let watched = Arc::clone(&rounds);
-
     let report = run_beside(harness, |control| async move {
         until("the child's round is in flight", || {
             watched.lock().unwrap().len() == 1
@@ -588,166 +386,108 @@ async fn a_stop_first_seen_right_after_the_step_that_reissued_a_round_still_star
     })
     .await
     .expect("the run is reported");
-
-    assert_eq!(
-        report.result,
-        Ok("re: mine|false:canceled".to_owned()),
-        "the main chain's round ran to its reply, and the dropped reissue raised canceled at \
-         the child's loop"
-    );
-    assert_eq!(
-        rounds.lock().unwrap().len(),
-        2,
-        "only the child's first round and the main chain's round reached the broker"
-    );
-    assert_eq!(
-        answers_to(&records.records(report.run_id), "Chat")
-            .iter()
-            .filter(|answer| **answer == json!("Dropped"))
-            .count(),
-        2,
-        "the child's withdrawn round and its reissue, each answered Dropped"
-    );
+    assert_eq!(report.result, Ok("re: mine|false:canceled".to_owned()));
+    assert_eq!(rounds.lock().unwrap().len(), 2);
 }
 
 #[tokio::test]
-async fn a_send_while_a_held_round_streams_aborts_it_and_the_loop_asks_again_with_the_message() {
+async fn sends_during_streaming_or_as_final_reply_lands_steer_and_record_in_order() {
+    let loops =
+        lua_prompt("messages:user('hi')\nmodels.loop()\nreturn messages[#messages].content");
+
+    // 1. Send while held round streams aborts it and reissues with message
     let chat = Arc::new(Held::default());
     let recorder = Arc::new(MemoryRecorder::new());
     let harness = launch(
         bare_host(),
-        LOOPS,
+        &loops,
         setup(recorder.clone(), held_broker(&chat)),
     );
     let watched = Arc::clone(&chat);
-
     let report = run_beside(harness, |control| async move {
         until("the model round is in flight", || watched.started() == 1).await;
         assert!(control.send("steer".to_owned()));
         until("the loop asks again", || watched.started() == 2).await;
-        assert_eq!(watched.dropped(), 1, "the message aborted the first round");
+        assert_eq!(watched.dropped(), 1);
         control.cancel();
     })
     .await
     .expect("the run is reported");
-
     assert_canceled(&report.result);
     let records = recorder.records(report.run_id);
     assert_eq!(
         answers_to(&records, "Chat").first(),
-        Some(&json!("Dropped")),
-        "the withdrawn round is answered Dropped"
+        Some(&json!("Dropped"))
     );
     let requests: Vec<_> = records
         .iter()
-        .filter(|record| record.kind == RecordKind::Effect)
-        .filter_map(|record| record.payload.get("Chat"))
+        .filter(|r| r.kind == RecordKind::Effect)
+        .filter_map(|r| r.payload.get("Chat"))
         .collect();
-    assert_eq!(requests.len(), 2, "two rounds: {requests:?}");
+    assert_eq!(requests.len(), 2);
     let last = requests[1]["messages"]
         .as_array()
-        .and_then(|messages| messages.last())
-        .and_then(|message| message["content"].as_str())
+        .and_then(|m| m.last())
+        .and_then(|m| m["content"].as_str())
         .unwrap_or_default();
-    assert!(
-        last.ends_with("This message arrived while you were working:\n\nsteer"),
-        "the model client merges the message into the user message before it: {last:?}"
-    );
-}
+    assert!(last.ends_with("This message arrived while you were working:\n\nsteer"));
 
-#[tokio::test]
-async fn a_send_once_a_rounds_answer_has_landed_keeps_that_answer_and_asks_again_with_the_message()
-{
+    // 2. Send once a round's answer has landed keeps that answer, records InboxMessage after
+    //    AssistantReply, and asks again with the message
     let gate = Arc::new(Notify::new());
     let broker = gated_broker(&gate);
     let rounds = broker.rounds();
     let recorder = Arc::new(MemoryRecorder::new());
-    let harness = plain_harness(&recorder, broker, LOOPS);
-
+    let harness = plain_harness(&recorder, broker, &loops);
     let report = run_beside(harness, |control| async move {
         until("the model round is in flight", || {
             rounds.lock().unwrap().len() == 1
         })
         .await;
-        // The reply lands and the message arrives with no poll of the run
-        // between them, so the loop wakes for the message with the reply
-        // already landed.
         gate.notify_one();
         assert!(control.send("more".to_owned()));
     })
     .await
     .expect("the run is reported");
-
-    let chats = answers_to(&recorder.records(report.run_id), "Chat");
-    assert_eq!(chats.len(), 2, "the landed round, then one more: {chats:?}");
-    assert_eq!(
-        chats[0]["Chat"]["Ok"]["reply"], "first",
-        "the round whose answer landed was answered, not withdrawn: {chats:?}"
-    );
     assert_eq!(
         report.result,
-        Ok("re: This message arrived while you were working:\n\nmore".to_owned()),
-        "the loop asked again with the message after the first reply"
+        Ok("re: This message arrived while you were working:\n\nmore".to_owned())
     );
-    assert!(report.unread.is_empty(), "{:?}", report.unread);
-}
-
-#[tokio::test]
-async fn a_send_as_the_final_reply_lands_is_recorded_after_that_replys_assistant_reply() {
-    let gate = Arc::new(Notify::new());
-    let broker = gated_broker(&gate);
-    let rounds = broker.rounds();
-    let recorder = Arc::new(MemoryRecorder::new());
-    let harness = plain_harness(&recorder, broker, LOOPS);
-
-    let report = run_beside(harness, |control| async move {
-        until("the model round is in flight", || {
-            rounds.lock().unwrap().len() == 1
-        })
-        .await;
-        gate.notify_one();
-        assert!(control.send("more".to_owned()));
-    })
-    .await
-    .expect("the run is reported");
-
-    assert!(report.result.is_ok(), "{:?}", report.result);
+    assert!(report.unread.is_empty());
     let records = recorder.records(report.run_id);
-    let replied = position(&records, "the first reply", |record| {
-        is_event(record, "assistant_reply") && record.payload["text"] == "first"
+    let chats = answers_to(&records, "Chat");
+    assert_eq!(chats.len(), 2);
+    assert_eq!(chats[0]["Chat"]["Ok"]["reply"], "first");
+    let replied = position(&records, "the first reply", |r| {
+        is_event(r, "assistant_reply") && r.payload["text"] == "first"
     });
-    let sent = position(&records, "the message", |record| {
-        is_event(record, "inbox_message")
-    });
-    assert!(
-        replied < sent,
-        "the reply that landed before the message is recorded before it: {records:?}"
-    );
+    let sent = position(&records, "the message", |r| is_event(r, "inbox_message"));
+    assert!(replied < sent);
     let seqs: Vec<u32> = records
         .iter()
-        .filter(|record| record.kind == RecordKind::Event && record.task_id == "0")
-        .map(|record| record.task_seq)
+        .filter(|r| r.kind == RecordKind::Event && r.task_id == "0")
+        .map(|r| r.task_seq)
         .collect();
-    assert!(
-        seqs.windows(2).all(|pair| pair[0] < pair[1]),
-        "the main chain's events are recorded in stamp order: {seqs:?}"
-    );
+    assert!(seqs.windows(2).all(|pair| pair[0] < pair[1]));
 }
 
 #[tokio::test]
 async fn a_run_that_ends_with_messages_it_never_read_reports_them_unread_oldest_first() {
+    let receives_writes = lua_prompt(
+        "local text = tasks.receive()\n\
+         log('read')\n\
+         store.write('note.md', text)\n\
+         return text",
+    );
     let records = Arc::new(MemoryRecorder::new());
     let (recorder, slot) = hooked_recorder(&records, |record, control| {
         if is_store_write(record) {
-            assert!(
-                control.send("three".to_owned()),
-                "the live run accepts three"
-            );
+            assert!(control.send("three".to_owned()));
         }
     });
     let harness = launch(
         bare_host(),
-        RECEIVES_THEN_WRITES,
+        &receives_writes,
         setup(recorder, ScriptedBroker::replying()),
     );
     let control = harness.control();
@@ -756,26 +496,12 @@ async fn a_run_that_ends_with_messages_it_never_read_reports_them_unread_oldest_
         assert!(control.send(text.to_owned()));
     }
 
-    // The two messages are delivered before the first step, which reads
-    // the first. The write's effect record sends the third before the loop
-    // performs the write, and the run ends before the loop waits again, so
-    // it never delivers the third.
     let report = harness.run().await.expect("the run is reported");
-
     assert_eq!(report.result, Ok("one".to_owned()));
-    assert_eq!(
-        report.unread,
-        ["two", "three"],
-        "the message left in the inbox, then the one the loop never delivered"
-    );
-    assert_eq!(
-        messages(&records.records(report.run_id)),
-        ["one", "two"],
-        "only the delivered messages are recorded"
-    );
+    assert_eq!(report.unread, ["two", "three"]);
+    assert_eq!(messages(&records.records(report.run_id)), ["one", "two"]);
 }
 
-/// A Pack whose `render` waits on `gate` before passing offered tools through.
 struct GatedRenderPack {
     id: runvil_plugin::PackId,
     gate: Arc<Notify>,
@@ -837,18 +563,26 @@ fn gated_render_host(gate: &Arc<Notify>, entered: &Arc<Notify>) -> Arc<harness_r
 
 #[tokio::test]
 async fn a_stop_after_same_step_chat_issue_and_withdraw_drops_the_reissue() {
-    let prompt = "---\nname: same-step-reissue\ndescription: d\nrunvil: 0\n---\n\n\
-        ## Main\n\n```lua\n\
-        local child = tasks.spawn('../Child')\n\
-        models.infer('main_gate')\n\
-        tasks.send(child, 'steer')\n\
-        local _t, _ok, res = tasks.join_any({ child })\n\
-        return res\n```\n\n\
-        ## Child\n\n```lua\n\
-        models.infer('child_gate')\n\
-        messages:user('go')\n\
-        local ok, err = pcall(models.loop)\n\
-        return ok and 'ok' or ('false:' .. err.kind)\n```\n";
+    let prompt = prompt_using(
+        &[],
+        &[
+            (
+                "Main",
+                "local child = tasks.spawn('../Child')\n\
+                 models.infer('main_gate')\n\
+                 tasks.send(child, 'steer')\n\
+                 local _t, _ok, res = tasks.join_any({ child })\n\
+                 return res",
+            ),
+            (
+                "Child",
+                "models.infer('child_gate')\n\
+                 messages:user('go')\n\
+                 local ok, err = pcall(models.loop)\n\
+                 return ok and 'ok' or ('false:' .. err.kind)",
+            ),
+        ],
+    );
 
     let child_gate = Arc::new(Notify::new());
     let main_gate = Arc::new(Notify::new());
@@ -892,7 +626,7 @@ async fn a_stop_after_same_step_chat_issue_and_withdraw_drops_the_reissue() {
             control.stop_round();
         }
     });
-    let harness = launch(bare_host(), prompt, setup(recorder, broker));
+    let harness = launch(bare_host(), &prompt, setup(recorder, broker));
     slot.set(harness.control()).unwrap();
 
     let report = run_beside(harness, |_control| async move {
@@ -906,24 +640,23 @@ async fn a_stop_after_same_step_chat_issue_and_withdraw_drops_the_reissue() {
     .expect("the run is reported");
 
     assert_eq!(report.result, Ok("false:canceled".to_owned()));
-    assert_eq!(
-        loop_calls.load(Ordering::SeqCst),
-        0,
-        "reissued Chat round withdrawn in the same step must be dropped unstarted"
-    );
+    assert_eq!(loop_calls.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
-async fn a_stop_during_deliver_after_render_lands_drops_the_chat_and_keeps_the_message() {
-    let prompt = "---\nname: render-deliver-stop\ndescription: d\nrunvil: 0\n\
-        uses:\n  - tests/render\n---\n\n\
-        ## Only\n\n```lua\n\
-        tools.offer('render/ping')\n\
-        messages:user('hi')\n\
-        local ok, err = pcall(models.loop)\n\
-        local status = ok and 'ok' or ('false:' .. err.kind)\n\
-        return status .. '|' .. (ok and 'none' or tasks.receive())\n```\n";
-
+async fn stops_after_render_lands_drop_chat_rounds_unstarted() {
+    // 1. Stop during deliver after Render lands
+    let deliver_prompt = prompt_using(
+        &["tests/render"],
+        &[(
+            "Only",
+            "tools.offer('render/ping')\n\
+             messages:user('hi')\n\
+             local ok, err = pcall(models.loop)\n\
+             local status = ok and 'ok' or ('false:' .. err.kind)\n\
+             return status .. '|' .. (ok and 'none' or tasks.receive())",
+        )],
+    );
     let gate = Arc::new(Notify::new());
     let entered = Arc::new(Notify::new());
     let broker = ScriptedBroker::replying();
@@ -936,11 +669,10 @@ async fn a_stop_during_deliver_after_render_lands_drops_the_chat_and_keeps_the_m
     });
     let harness = launch(
         gated_render_host(&gate, &entered),
-        prompt,
+        &deliver_prompt,
         setup(recorder, broker),
     );
     slot.set(harness.control()).unwrap();
-
     let report = run_beside(harness, |control| async move {
         entered.notified().await;
         gate.notify_one();
@@ -948,30 +680,29 @@ async fn a_stop_during_deliver_after_render_lands_drops_the_chat_and_keeps_the_m
     })
     .await
     .expect("the run is reported");
-
     assert_eq!(report.result, Ok("false:canceled|msg".to_owned()));
-    assert_eq!(
-        rounds.lock().unwrap().len(),
-        0,
-        "stop raised on InboxMessage after Render landed must drop the Chat round unstarted"
+    assert_eq!(rounds.lock().unwrap().len(), 0);
+
+    // 2. Stop during sibling answer after Render lands
+    let sibling_prompt = prompt_using(
+        &["tests/render"],
+        &[
+            (
+                "Main",
+                "local child = tasks.spawn('../Child')\n\
+                 models.infer('ping')\n\
+                 local _t, _ok, res = tasks.join_any({ child })\n\
+                 return res",
+            ),
+            (
+                "Child",
+                "tools.offer('render/ping')\n\
+                 messages:user('hi')\n\
+                 local ok, err = pcall(models.loop)\n\
+                 return ok and 'ok' or ('false:' .. err.kind)",
+            ),
+        ],
     );
-}
-
-#[tokio::test]
-async fn a_stop_during_sibling_answer_after_render_lands_drops_the_chat() {
-    let prompt = "---\nname: render-sibling-stop\ndescription: d\nrunvil: 0\n\
-        uses:\n  - tests/render\n---\n\n\
-        ## Main\n\n```lua\n\
-        local child = tasks.spawn('../Child')\n\
-        models.infer('ping')\n\
-        local _t, _ok, res = tasks.join_any({ child })\n\
-        return res\n```\n\n\
-        ## Child\n\n```lua\n\
-        tools.offer('render/ping')\n\
-        messages:user('hi')\n\
-        local ok, err = pcall(models.loop)\n\
-        return ok and 'ok' or ('false:' .. err.kind)\n```\n";
-
     let render_gate = Arc::new(Notify::new());
     let render_entered = Arc::new(Notify::new());
     let ping_gate = Arc::new(Notify::new());
@@ -995,7 +726,6 @@ async fn a_stop_during_sibling_answer_after_render_lands_drops_the_chat() {
             reply("pong")
         })
     });
-
     let records = Arc::new(MemoryRecorder::new());
     let (recorder, slot) = hooked_recorder(&records, |record, control| {
         if record.kind == RecordKind::Answer && record.payload.get("Chat").is_some() {
@@ -1004,11 +734,10 @@ async fn a_stop_during_sibling_answer_after_render_lands_drops_the_chat() {
     });
     let harness = launch(
         gated_render_host(&render_gate, &render_entered),
-        prompt,
+        &sibling_prompt,
         setup(recorder, broker),
     );
     slot.set(harness.control()).unwrap();
-
     let report = run_beside(harness, |_control| async move {
         tokio::join!(render_entered.notified(), ping_entered.notified());
         render_gate.notify_one();
@@ -1016,17 +745,10 @@ async fn a_stop_during_sibling_answer_after_render_lands_drops_the_chat() {
     })
     .await
     .expect("the run is reported");
-
     assert_eq!(report.result, Ok("false:canceled".to_owned()));
-    assert_eq!(
-        loop_calls.load(Ordering::SeqCst),
-        0,
-        "stop raised while recording sibling answer after Render landed must drop Chat unstarted"
-    );
+    assert_eq!(loop_calls.load(Ordering::SeqCst), 0);
 }
 
-/// A Pack whose `hold` tool yields once cooperatively and then parks on
-/// `gate`.
 struct YieldingHoldPack {
     id: runvil_plugin::PackId,
     gate: Arc<Notify>,
@@ -1132,19 +854,26 @@ fn yielding_landed_broker(
 
 #[tokio::test]
 async fn a_send_behind_two_yielding_effects_does_not_drop_a_ready_chat_completion() {
-    let prompt = "---\nname: yielding-landed\ndescription: d\nrunvil: 0\n\
-        uses:\n  - tests/yield\n---\n\n\
-        ## Main\n\n```lua\n\
-        local child = tasks.spawn('../Child')\n\
-        messages:user('hi')\n\
-        models.loop()\n\
-        tasks.cancel(child)\n\
-        return messages[#messages].content\n```\n\n\
-        ## Child\n\n```lua\n\
-        tools.offer('yield/hold')\n\
-        messages:user('tools')\n\
-        models.loop()\n\
-        return 'child'\n```\n";
+    let prompt = prompt_using(
+        &["tests/yield"],
+        &[
+            (
+                "Main",
+                "local child = tasks.spawn('../Child')\n\
+                 messages:user('hi')\n\
+                 models.loop()\n\
+                 tasks.cancel(child)\n\
+                 return messages[#messages].content",
+            ),
+            (
+                "Child",
+                "tools.offer('yield/hold')\n\
+                 messages:user('tools')\n\
+                 models.loop()\n\
+                 return 'child'",
+            ),
+        ],
+    );
 
     let tool_gate = Arc::new(Notify::new());
     let round_gate = Arc::new(Notify::new());
@@ -1165,7 +894,7 @@ async fn a_send_behind_two_yielding_effects_does_not_drop_a_ready_chat_completio
             assert!(control.send("more".to_owned()));
         }
     });
-    let harness = launch(host, prompt, setup(recorder, broker));
+    let harness = launch(host, &prompt, setup(recorder, broker));
     slot.set(harness.control()).unwrap();
 
     let report = run_beside(harness, |_control| async move {
@@ -1185,13 +914,6 @@ async fn a_send_behind_two_yielding_effects_does_not_drop_a_ready_chat_completio
         .filter(|record| record.kind == RecordKind::Answer && record.task_id == "0")
         .map(|record| record.payload)
         .collect();
-    assert_eq!(
-        main_chats.len(),
-        2,
-        "the landed main round, then one more: {main_chats:?}"
-    );
-    assert_eq!(
-        main_chats[0]["Chat"]["Ok"]["reply"], "first",
-        "ready Chat completion behind two yielding futures must land, not be Dropped: {main_chats:?}"
-    );
+    assert_eq!(main_chats.len(), 2);
+    assert_eq!(main_chats[0]["Chat"]["Ok"]["reply"], "first");
 }

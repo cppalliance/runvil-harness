@@ -6,133 +6,43 @@
 use super::*;
 
 #[test]
-fn an_ok_infer_answer_round_trips_through_lua() {
-    let lua = Lua::new();
-    let (envelope, retained) = answer_envelope(&lua, Ok(Answer::Infer("completion".to_owned())))
-        .expect("the envelope renders");
-    assert!(retained.is_none());
-    let (ok, result) = echo_through_lua(&lua, envelope);
-    assert!(ok);
-    let Value::String(text) = result else {
-        panic!("expected a string result, got {result:?}");
-    };
-    assert_eq!(text.to_str().expect("the text is UTF-8"), "completion");
-}
-
-#[test]
-fn an_ok_call_answer_round_trips_through_lua() {
-    let lua = Lua::new();
-    let (envelope, retained) =
-        answer_envelope(&lua, Ok(Answer::Call(Some("chain text".to_owned()))))
-            .expect("the envelope renders");
-    assert!(retained.is_none());
-    let (ok, result) = echo_through_lua(&lua, envelope);
-    assert!(ok);
-    let Value::String(text) = result else {
-        panic!("expected a string result, got {result:?}");
-    };
-    assert_eq!(text.to_str().expect("the text is UTF-8"), "chain text");
-}
-
-#[test]
-fn a_call_answer_with_no_text_resumes_as_nil_and_an_empty_text_as_a_string() {
-    // A chain that ended with no text and a chain that returned the empty
-    // string are two answers, and the call's value tells them apart.
-    let lua = Lua::new();
-    let (envelope, retained) =
-        answer_envelope(&lua, Ok(Answer::Call(None))).expect("the envelope renders");
-    assert!(retained.is_none());
-    let (ok, result) = echo_through_lua(&lua, envelope);
-    assert!(ok, "a chain that ended with no text still succeeded");
-    assert!(
-        matches!(result, Value::Nil),
-        "expected nil for a chain with no text, got {result:?}"
-    );
-
-    let (envelope, _) =
-        answer_envelope(&lua, Ok(Answer::Call(Some(String::new())))).expect("the envelope renders");
-    let (ok, result) = echo_through_lua(&lua, envelope);
-    assert!(ok);
-    let Value::String(text) = result else {
-        panic!("expected a string for the empty text, got {result:?}");
-    };
-    assert_eq!(text.to_str().expect("the text is UTF-8"), "");
-}
-
-#[test]
-fn an_ok_receive_answer_resumes_the_message_text() {
-    let lua = Lua::new();
-    let (envelope, retained) = answer_envelope(&lua, Ok(Answer::Receive("as sent".to_owned())))
-        .expect("the envelope renders");
-    assert!(retained.is_none());
-    let (ok, result) = echo_through_lua(&lua, envelope);
-    assert!(ok);
-    let Value::String(text) = result else {
-        panic!("expected a string result, got {result:?}");
-    };
-    assert_eq!(text.to_str().expect("the text is UTF-8"), "as sent");
-}
-
-#[test]
-fn an_ok_reply_answer_resumes_the_owners_message_text() {
-    let lua = Lua::new();
-    let (envelope, retained) =
-        answer_envelope(&lua, Ok(Answer::Reply("now shorten it".to_owned())))
-            .expect("the envelope renders");
-    assert!(retained.is_none());
-    let (ok, result) = echo_through_lua(&lua, envelope);
-    assert!(ok);
-    let Value::String(text) = result else {
-        panic!("expected a string result, got {result:?}");
-    };
-    assert_eq!(text.to_str().expect("the text is UTF-8"), "now shorten it");
-}
-
-#[test]
-fn an_ok_send_answer_resumes_whether_the_text_was_queued() {
-    let lua = Lua::new();
-    for queued in [true, false] {
-        let (envelope, retained) =
-            answer_envelope(&lua, Ok(Answer::Send(queued))).expect("the envelope renders");
-        assert!(retained.is_none());
-        let (ok, result) = echo_through_lua(&lua, envelope);
-        assert!(ok);
-        assert_eq!(result, Value::Boolean(queued));
-    }
-}
-
-#[test]
-fn an_ok_arrivals_answer_resumes_its_messages_as_a_sequence_oldest_first() {
-    let lua = Lua::new();
-    let texts = vec!["first".to_owned(), "second".to_owned()];
-    let (envelope, retained) =
-        answer_envelope(&lua, Ok(Answer::Arrivals(texts))).expect("the envelope renders");
-    assert!(retained.is_none());
-    let (ok, result) = echo_through_lua(&lua, envelope);
-    assert!(ok);
-    let Value::Table(sequence) = result else {
-        panic!("expected a sequence, got {result:?}");
-    };
-    let read: Vec<String> = sequence
-        .sequence_values::<String>()
-        .collect::<mlua::Result<_>>()
-        .expect("every entry is a string");
-    assert_eq!(read, ["first", "second"]);
-}
-
-#[test]
-fn an_ok_spawn_answer_resumes_the_task_id_as_its_path_text() {
-    let lua = Lua::new();
-    let task: TaskId = "0.2".parse().expect("a task id parses");
-    let (envelope, retained) =
-        answer_envelope(&lua, Ok(Answer::Spawn(task))).expect("the envelope renders");
-    assert!(retained.is_none());
-    let (ok, result) = echo_through_lua(&lua, envelope);
-    assert!(ok);
-    let Value::String(text) = result else {
-        panic!("expected a string result, got {result:?}");
-    };
-    assert_eq!(text.to_str().expect("the text is UTF-8"), "0.2");
+fn ok_answers_round_trip_through_lua() {
+    assert_ok_answers([
+        (Answer::Infer("completion".to_owned()), json!("completion")),
+        (
+            Answer::Call(Some("chain text".to_owned())),
+            json!("chain text"),
+        ),
+        (Answer::Call(None), json!(null)),
+        (Answer::Call(Some(String::new())), json!("")),
+        (Answer::Receive("as sent".to_owned()), json!("as sent")),
+        (Answer::Receive(String::new()), json!("")),
+        (
+            Answer::Reply("now shorten it".to_owned()),
+            json!("now shorten it"),
+        ),
+        (Answer::Reply(String::new()), json!("")),
+        (Answer::Send(true), json!(true)),
+        (Answer::Send(false), json!(false)),
+        (
+            Answer::Arrivals(vec!["first".to_owned(), "second".to_owned()]),
+            json!(["first", "second"]),
+        ),
+        (Answer::Arrivals(vec![]), json!([])),
+        (Answer::Spawn("0.2".parse().expect("task id")), json!("0.2")),
+        (Answer::Timer("0.3".parse().expect("task id")), json!("0.3")),
+        (
+            Answer::ToolCallResult(ToolCallOutcome::Plain("echoed: hi".to_owned())),
+            json!("echoed: hi"),
+        ),
+        (
+            Answer::ToolCallResult(ToolCallOutcome::Structured(json!({
+                "text": "typed",
+                "images": [],
+            }))),
+            json!({ "text": "typed", "images": [] }),
+        ),
+    ]);
 }
 
 /// The quota failure every failed answer here holds, and the same failure
@@ -298,41 +208,6 @@ fn a_status_answer_derives_ok_from_the_phase() {
         assert_eq!(phase, state.tag(), "{state:?}");
         assert_eq!(status_ok, expected, "{state:?}");
     }
-}
-
-#[test]
-fn an_ok_plain_tool_call_answer_round_trips_as_a_string() {
-    let lua = Lua::new();
-    let (envelope, retained) = answer_envelope(
-        &lua,
-        Ok(Answer::ToolCallResult(ToolCallOutcome::Plain(
-            "echoed: hi".to_owned(),
-        ))),
-    )
-    .expect("the envelope renders");
-    assert!(retained.is_none());
-    let (ok, result) = echo_through_lua(&lua, envelope);
-    assert!(ok);
-    let Value::String(text) = result else {
-        panic!("expected a string result, got {result:?}");
-    };
-    assert_eq!(text.to_str().expect("the text is UTF-8"), "echoed: hi");
-}
-
-#[test]
-fn an_ok_structured_tool_call_answer_round_trips_as_a_table() {
-    let lua = Lua::new();
-    let outcome = ToolCallOutcome::Structured(json!({ "text": "typed", "images": [] }));
-    let (envelope, retained) =
-        answer_envelope(&lua, Ok(Answer::ToolCallResult(outcome))).expect("the envelope renders");
-    assert!(retained.is_none());
-    let (ok, text, images_len): (bool, String, i64) = lua
-        .load("local ok, result = ...; return ok, result.text, #result.images")
-        .call(envelope)
-        .expect("the table reads back through Lua");
-    assert!(ok);
-    assert_eq!(text, "typed");
-    assert_eq!(images_len, 0);
 }
 
 /// A fresh VM with the `tools` namespace installed and one adhoc tool,

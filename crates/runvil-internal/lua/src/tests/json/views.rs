@@ -38,10 +38,10 @@ fn json_encode_unseals_view_options() {
         encoded(&vm, "json.encode({ f = function() end }, args.opts)"),
         r#"{"f":"[function]"}"#
     );
-    assert_eq!(
-        caught(&vm, "json.encode({}, var.bad)"),
-        lua_error("json.encode: unknown option bogus")
-    );
+    vm.assert_raises(&[(
+        "json.encode({}, var.bad)",
+        "json.encode: unknown option bogus",
+    )]);
 }
 
 #[test]
@@ -83,20 +83,18 @@ fn var_at_its_127_levels_encodes_because_views_add_no_level() {
 #[test]
 fn sys_cannot_be_read_and_debug_mode_names_its_label() {
     let vm = json_vm();
-    assert_eq!(
-        caught(&vm, "json.encode(sys)"),
-        lua_error(
+    vm.assert_raises(&[
+        (
+            "json.encode(sys)",
             "json.encode: value cannot be read (sys is sealed); \
-             copy the fields you need into a plain table"
-        )
-    );
-    assert_eq!(
-        caught(&vm, "json.encode({ meta = sys })"),
-        lua_error(
+             copy the fields you need into a plain table",
+        ),
+        (
+            "json.encode({ meta = sys })",
             "json.encode: value.meta cannot be read (sys is sealed); \
-             copy the fields you need into a plain table"
-        )
-    );
+             copy the fields you need into a plain table",
+        ),
+    ]);
     assert_eq!(
         encoded(&vm, "json.encode(sys, { debug = true })"),
         r#""[cannot read: sys is sealed]""#
@@ -115,10 +113,10 @@ fn sys_cannot_be_read_and_debug_mode_names_its_label() {
 fn a_message_record_view_is_not_json_data() {
     let vm = json_vm();
     vm.exec("messages:user('u')\nrecord = messages[1]");
-    assert_eq!(
-        caught(&vm, "json.encode(record)"),
-        lua_error("json.encode: value must be JSON data, got userdata")
-    );
+    vm.assert_raises(&[(
+        "json.encode(record)",
+        "json.encode: value must be JSON data, got userdata",
+    )]);
     assert_eq!(
         encoded(&vm, "json.encode(record, { debug = true })"),
         r#""[userdata]""#
@@ -166,12 +164,14 @@ fn a_view_whose_data_table_contains_the_view_reports_the_cycle() {
         .globals()
         .raw_set("view", view)
         .expect("view global sets");
-    assert_eq!(
-        caught(&vm, "json.encode(view)"),
-        lua_error("json.encode: value.again contains itself")
-    );
-    assert_eq!(
-        caught(&vm, "json.encode({ view, view })"),
-        lua_error("json.encode: value[1].again contains itself")
-    );
+    vm.assert_raises(&[
+        (
+            "json.encode(view)",
+            "json.encode: value.again contains itself",
+        ),
+        (
+            "json.encode({ view, view })",
+            "json.encode: value[1].again contains itself",
+        ),
+    ]);
 }

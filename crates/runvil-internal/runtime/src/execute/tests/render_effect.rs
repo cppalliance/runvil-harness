@@ -13,7 +13,6 @@ use runvil_types::tools::ToolInfo;
 use super::fixtures::{echo_tool, scoped_tool};
 use super::models_loop::{loop_model_name, loop_scenario};
 use super::*;
-use crate::execute::run::{AnswerRecord, EffectRecord, PackToolSets};
 use crate::test_support::drive;
 use crate::test_support::rig::Rig;
 use crate::test_support::scenario::{chat_answer, text_of};

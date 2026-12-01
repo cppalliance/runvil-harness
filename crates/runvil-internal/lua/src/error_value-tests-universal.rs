@@ -29,34 +29,87 @@ fn string(name: &str, value: &str) -> (String, ErrorField) {
 }
 
 #[test]
-fn a_task_refusal_renders_its_kind_and_its_task_field() {
-    for (code, kind) in [
-        (ErrorCode::TaskNotOwned, ErrorKind::TaskNotOwned),
-        (ErrorCode::TaskConsumed, ErrorKind::TaskConsumed),
-        (ErrorCode::TaskCanceled, ErrorKind::Canceled),
+fn error_codes_render_their_documented_kinds_and_fact_fields() {
+    for (code, facts, kind, fields) in [
+        (
+            ErrorCode::TaskNotOwned,
+            vec![(ErrorFact::Task, Value::from("1.2"))],
+            ErrorKind::TaskNotOwned,
+            vec![string("task", "1.2")],
+        ),
+        (
+            ErrorCode::TaskConsumed,
+            vec![(ErrorFact::Task, Value::from("1.2"))],
+            ErrorKind::TaskConsumed,
+            vec![string("task", "1.2")],
+        ),
+        (
+            ErrorCode::TaskCanceled,
+            vec![(ErrorFact::Task, Value::from("1.2"))],
+            ErrorKind::Canceled,
+            vec![string("task", "1.2")],
+        ),
+        (
+            ErrorCode::Canceled,
+            Vec::new(),
+            ErrorKind::Canceled,
+            Vec::new(),
+        ),
+        (
+            ErrorCode::TasksLive,
+            vec![(ErrorFact::Tasks, Value::from(vec!["1", "1.2"]))],
+            ErrorKind::TasksLive,
+            vec![string("tasks", "1, 1.2")],
+        ),
+        (
+            ErrorCode::EmptyReply,
+            vec![(ErrorFact::FinishReason, Value::from("length"))],
+            ErrorKind::EmptyModelReply,
+            vec![string("finish_reason", "length")],
+        ),
+        (
+            ErrorCode::EmptyReply,
+            Vec::new(),
+            ErrorKind::EmptyModelReply,
+            Vec::new(),
+        ),
+        (
+            ErrorCode::Transport,
+            vec![(ErrorFact::Count, Value::from(3))],
+            ErrorKind::ModelFailure,
+            Vec::new(),
+        ),
+        (
+            ErrorCode::ContextExhausted,
+            vec![(ErrorFact::Reason, Value::from("precheck"))],
+            ErrorKind::ContextExhausted,
+            vec![string("reason", "precheck")],
+        ),
+        (
+            ErrorCode::OutOfScopeTool,
+            vec![(ErrorFact::Name, Value::from("echo"))],
+            ErrorKind::OutOfScopeTool,
+            vec![string("name", "echo")],
+        ),
+        (
+            ErrorCode::UnboundTool,
+            vec![(ErrorFact::Name, Value::from("echo"))],
+            ErrorKind::UnboundTool,
+            vec![string("name", "echo")],
+        ),
+        (
+            ErrorCode::ModelOnlyTool,
+            vec![(ErrorFact::Name, Value::from("echo"))],
+            ErrorKind::ModelOnlyTool,
+            vec![string("name", "echo")],
+        ),
     ] {
-        let refusal = error(code, &[(ErrorFact::Task, Value::from("1.2"))]);
         assert_eq!(
-            rendered(&refusal),
-            (kind, "the prose".to_owned(), vec![string("task", "1.2")]),
+            rendered(&error(code, &facts)),
+            (kind, "the prose".to_owned(), fields),
             "{code:?}"
         );
     }
-    let canceled = error(ErrorCode::Canceled, &[]);
-    assert_eq!(
-        rendered(&canceled),
-        (ErrorKind::Canceled, "the prose".to_owned(), Vec::new())
-    );
-}
-
-#[test]
-fn leaked_tasks_render_as_one_string_joined_by_commas() {
-    let leaked = error(
-        ErrorCode::TasksLive,
-        &[(ErrorFact::Tasks, Value::from(vec!["1", "1.2"]))],
-    );
-    assert_eq!(error_kind(&leaked), ErrorKind::TasksLive);
-    assert_eq!(error_fields(&leaked), vec![string("tasks", "1, 1.2")]);
 }
 
 #[test]
@@ -70,66 +123,6 @@ fn every_store_failure_renders_the_fields_its_variant_gives() {
                 converted.prose.clone(),
                 store_error_value_fields(&failure)
             ),
-            "{code:?}"
-        );
-    }
-}
-
-#[test]
-fn an_empty_reply_holds_its_prose_and_its_finish_reason() {
-    let empty = error(
-        ErrorCode::EmptyReply,
-        &[(ErrorFact::FinishReason, Value::from("length"))],
-    );
-    assert_eq!(
-        rendered(&empty),
-        (
-            ErrorKind::EmptyModelReply,
-            "the prose".to_owned(),
-            vec![string("finish_reason", "length")]
-        )
-    );
-    let bare = error(ErrorCode::EmptyReply, &[]);
-    assert_eq!(error_fields(&bare), Vec::new());
-}
-
-#[test]
-fn a_model_failure_holds_its_prose_and_no_fields() {
-    let failure = error(ErrorCode::Transport, &[(ErrorFact::Count, Value::from(3))]);
-    assert_eq!(
-        rendered(&failure),
-        (ErrorKind::ModelFailure, "the prose".to_owned(), Vec::new())
-    );
-}
-
-#[test]
-fn context_exhaustion_renders_its_reason() {
-    let exhausted = error(
-        ErrorCode::ContextExhausted,
-        &[(ErrorFact::Reason, Value::from("precheck"))],
-    );
-    assert_eq!(
-        rendered(&exhausted),
-        (
-            ErrorKind::ContextExhausted,
-            "the prose".to_owned(),
-            vec![string("reason", "precheck")]
-        )
-    );
-}
-
-#[test]
-fn a_refused_tool_call_renders_the_name_it_tried() {
-    for (code, kind) in [
-        (ErrorCode::OutOfScopeTool, ErrorKind::OutOfScopeTool),
-        (ErrorCode::UnboundTool, ErrorKind::UnboundTool),
-        (ErrorCode::ModelOnlyTool, ErrorKind::ModelOnlyTool),
-    ] {
-        let refusal = error(code, &[(ErrorFact::Name, Value::from("echo"))]);
-        assert_eq!(error_kind(&refusal), kind, "{code:?}");
-        assert_eq!(
-            error_fields(&refusal),
-            vec![string("name", "echo")],
             "{code:?}"
         );
     }

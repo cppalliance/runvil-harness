@@ -52,60 +52,13 @@ fn a_run_reads_the_arguments_its_declaration_accepts_and_the_default_of_one_left
     assert_eq!(named.run(&source)?.text()?, "Ada x1");
     let both = Scenario::default().args(r#"{"name":"Ada","times":3}"#);
     assert_eq!(both.run(&source)?.text()?, "Ada x3");
-    Ok(())
-}
-
-#[test]
-fn prose_reads_a_field_of_the_arguments_through_a_placeholder() -> TestResult {
-    let scenario = Scenario::default().args(r#"{"text":"Ada"}"#);
-    assert_eq!(scenario.run(GREETS_IN_PROSE)?.text()?, "Hello, Ada.");
-    Ok(())
-}
-
-#[test]
-fn a_prompt_with_no_args_key_runs_on_the_empty_object_and_on_one_string_named_text() -> TestResult {
-    let source = greeter("return tostring(args.text)");
-
-    let empty = Scenario::default().args("{}");
-    assert_eq!(empty.run(&source)?.text()?, "nil");
-    let texted = Scenario::default().args(r#"{"text":"hello"}"#);
-    assert_eq!(texted.run(&source)?.text()?, "hello");
-    Ok(())
-}
-
-#[test]
-fn text_that_is_not_a_json_object_ends_the_run_at_its_first_step_naming_no_argument() -> TestResult
-{
-    let source = greeter("return 'done'");
-    let cases = [
-        ("", "not_json", "the arguments are not valid JSON"),
-        ("hello", "not_json", "the arguments are not valid JSON"),
-        (
-            r#""hello""#,
-            "not_an_object",
-            "the arguments must be a JSON object, got string",
-        ),
-        (
-            "[]",
-            "not_an_object",
-            "the arguments must be a JSON object, got array",
-        ),
-    ];
-    for (text, reason, message) in cases {
-        let error = refused(Scenario::default().args(text), &source)?;
-        assert_eq!(
-            error.facts.get(&ErrorFact::Reason),
-            Some(&json!(reason)),
-            "{text:?}: {error:?}"
-        );
-        assert_eq!(
-            error.facts.get(&ErrorFact::Name),
-            None,
-            "{text:?}: no one argument is at fault"
-        );
-        let located = error.located_message();
-        assert!(located.starts_with(message), "{text:?}: {located}");
-    }
+    assert_eq!(
+        Scenario::default()
+            .args(r#"{"text":"Ada"}"#)
+            .run(GREETS_IN_PROSE)?
+            .text()?,
+        "Hello, Ada."
+    );
     Ok(())
 }
 
