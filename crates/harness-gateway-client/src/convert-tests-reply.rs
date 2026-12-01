@@ -29,7 +29,7 @@ async fn round_of(payloads: &[Value]) -> Completion {
         .complete(&[Message::user("hi")], None, &openai_options(), |_| {})
         .await
         .expect("a complete turn finishes");
-    into_engine_reply(&reply).expect("the reply converts")
+    into_engine_reply(reply).expect("the reply converts")
 }
 
 fn text_and_stop() -> [Value; 2] {
@@ -79,7 +79,7 @@ async fn streamed_text_usage_timings_and_client_timing_accumulate() {
         })
         .await
         .expect("a streamed text turn completes");
-    let completion = into_engine_reply(&reply).expect("the reply converts");
+    let completion = into_engine_reply(reply).expect("the reply converts");
     assert_eq!(
         completion.result(),
         &CompletionResult::Text("Hello!".to_owned())

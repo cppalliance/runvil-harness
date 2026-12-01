@@ -121,7 +121,7 @@ impl InferenceBroker for GatewayBroker {
                 .complete(&messages, tools, &options, on_delta)
                 .await
                 .map_err(into_error)?;
-            into_engine_reply(&reply).map(Box::new)
+            into_engine_reply(reply).map(Box::new)
         })
     }
 }

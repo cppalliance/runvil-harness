@@ -607,7 +607,7 @@ dependencies = [
 [[package]]
 name = "gateway-client"
 version = "0.1.0"
-source = "git+https://github.com/cppalliance/gateway-client?rev=91e4685c4bdbd70cc89a10fa791e1a37641f728f#91e4685c4bdbd70cc89a10fa791e1a37641f728f"
+source = "git+https://github.com/cppalliance/gateway-client?rev=46ead80f5f2f16677a6a4d6530d9e37271bebfff#46ead80f5f2f16677a6a4d6530d9e37271bebfff"
 dependencies = [
  "bytes",
  "libc",

@@ -234,38 +234,46 @@ fn parse_section<T: DeserializeOwned>(
 
 /// Builds the Engine's `Completion` from a client `Reply`, through the
 /// Engine's own constructors, so the Engine's checks run on every turn.
-pub(crate) fn into_engine_reply(reply: &Reply) -> Result<Completion, Error> {
-    let result = match reply.outcome() {
-        Outcome::Text(text) => CompletionResult::Text(text.clone()),
+pub(crate) fn into_engine_reply(reply: Reply) -> Result<Completion, Error> {
+    let Reply {
+        outcome,
+        model,
+        finish_reason,
+        reasoning,
+        usage,
+        timing,
+        diagnostics,
+        request,
+        response,
+    } = reply;
+    let result = match outcome {
+        Outcome::Text(text) => CompletionResult::Text(text),
         Outcome::ToolCalls(calls) => {
             let mut parts = Vec::with_capacity(calls.len());
             for call in calls {
-                let arguments = Value::Object(call.arguments().clone());
-                parts.push(
-                    ToolCall::from_parts(call.id(), call.name(), arguments).map_err(decoded)?,
-                );
+                let arguments = Value::Object(call.arguments);
+                parts.push(ToolCall::from_parts(call.id, call.name, arguments).map_err(decoded)?);
             }
             CompletionResult::ToolCalls(parts)
         }
     };
-    let mut completion = Completion::from_result(result, reply.model()).map_err(decoded)?;
+    let mut completion = Completion::from_result(result, model).map_err(decoded)?;
 
     // The model and usage diagnostics came from the client, in today's
     // order. Bound and control-escape them before the llama.cpp and vLLM
     // sections come next.
-    let mut diagnostics: Vec<String> = reply
-        .diagnostics()
+    let mut diagnostics: Vec<String> = diagnostics
         .iter()
         .map(|line| bound_diagnostic(line))
         .collect();
-    let llama = parse_section::<LlamaTimings>(reply.response(), "timings", &mut diagnostics);
-    let vllm = parse_section::<VllmMetrics>(reply.response(), "metrics", &mut diagnostics);
-    let usage = reply.usage().map(|u| {
+    let llama = parse_section::<LlamaTimings>(&response, "timings", &mut diagnostics);
+    let vllm = parse_section::<VllmMetrics>(&response, "metrics", &mut diagnostics);
+    let usage = usage.map(|u| {
         Usage::new(u.prompt_tokens, u.completion_tokens, u.total_tokens)
             .with_cached_tokens(u.cached_tokens)
             .with_reasoning_tokens(u.reasoning_tokens)
     });
-    let timing = reply.timing().map(|t| {
+    let timing = timing.map(|t| {
         ClientTiming::new(t.e2e_ms)
             .with_ttft_ms(t.ttft_ms)
             .with_mean_itl_ms(t.mean_itl_ms)
@@ -278,19 +286,16 @@ pub(crate) fn into_engine_reply(reply: &Reply) -> Result<Completion, Error> {
         .with_client(timing);
 
     completion = completion.with_metadata_diagnostics(diagnostics);
-    if let Some(reason) = reply.finish_reason() {
+    if let Some(reason) = finish_reason {
         completion = completion.with_finish_reason(reason);
     }
-    if let Some(reasoning) = reply.reasoning() {
+    if let Some(reasoning) = reasoning {
         completion = completion.with_reasoning_content(reasoning);
     }
     if measured {
         completion = completion.with_metrics(metrics);
     }
-    Ok(completion.with_raw(RawExchange::new(
-        reply.request().clone(),
-        reply.response().clone(),
-    )))
+    Ok(completion.with_raw(RawExchange::new(request, response)))
 }
 
 #[cfg(test)]
