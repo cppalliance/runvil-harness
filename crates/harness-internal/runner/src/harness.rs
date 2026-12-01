@@ -171,6 +171,10 @@ pub struct RunSetup {
     /// Host that reacts to a piece does so from its own code, outside the
     /// callback.
     pub streaming: Option<HostSink>,
+    /// The seed of the run this one resumes, as `RunMeta` gave it to the
+    /// recorder.
+    /// `None` draws a new seed from the OS random source.
+    pub seed: Option<RunSeed>,
 }
 
 impl RunSetup {
@@ -178,7 +182,8 @@ impl RunSetup {
     /// a run waits on. Every other field starts
     /// empty or at its default: an empty memory filesystem, no selection,
     /// the empty object `{}` as its args, `RunLimits::default()`, at most
-    /// 10 tool calls in flight, no user, and no streaming. Each of those
+    /// 10 tool calls in flight, no user, no streaming, and no seed, so the
+    /// run draws its own. Each of those
     /// fields has a method of its name that sets it and returns the
     /// setup.
     ///
@@ -204,6 +209,7 @@ impl RunSetup {
             max_tool_calls_in_flight: DEFAULT_MAX_TOOL_CALLS_IN_FLIGHT,
             has_user: false,
             streaming: None,
+            seed: None,
         }
     }
 
@@ -257,6 +263,19 @@ impl RunSetup {
         self.streaming = Some(Arc::new(sink));
         self
     }
+
+    /// Sets the run's seed, so that a run the Host resumes derives the same
+    /// nonce and the same `math.random` draws as the run it resumes.
+    ///
+    /// A Host passes back only the seed that `RunMeta` gave its recorder
+    /// for that run.
+    /// A seed the Host makes up may be guessable, and a guessable seed
+    /// makes a guessable nonce.
+    #[must_use]
+    pub fn seed(mut self, seed: RunSeed) -> RunSetup {
+        self.seed = Some(seed);
+        self
+    }
 }
 
 impl fmt::Debug for RunSetup {
@@ -271,6 +290,7 @@ impl fmt::Debug for RunSetup {
             .field("max_tool_calls_in_flight", &self.max_tool_calls_in_flight)
             .field("has_user", &self.has_user)
             .field("streaming", &self.streaming.is_some())
+            .field("seed", &self.seed)
             .finish_non_exhaustive()
     }
 }
@@ -410,7 +430,9 @@ impl Harness {
             ended: _ended,
         } = self;
 
-        let seed = RunSeed::from_bytes(rand::random());
+        let seed = setup
+            .seed
+            .unwrap_or_else(|| RunSeed::from_bytes(rand::random()));
         let started_at = setup.timer.now();
         let run_id = setup
             .recorder

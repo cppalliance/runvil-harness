@@ -24,8 +24,8 @@
 //! shares. For each run the launcher builds a [`RunSetup`] with the
 //! run's recorder, inference broker, and [`harness::Timer`], which also
 //! stamps the run's start as a [`Timestamp`], and with its filesystem,
-//! model selection, [`RunLimits`], tool-call cap, arguments, and whether
-//! a user answers it, and
+//! model selection, [`RunLimits`], tool-call cap, arguments, whether
+//! a user answers it, and the seed of a run it resumes, and
 //! [`Harness::new`] takes the Host, the parsed prompt or a clone of its
 //! `Arc`, and that setup.
 //! [`Harness::run`] runs the prompt to its end and returns its

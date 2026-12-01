@@ -80,7 +80,7 @@ Every find happens in `Host::parse` because a stock finder reads a file with a b
 
 ### `RunSetup::new` takes the recorder, the broker, and the timer, and every other field has a default
 
-`RunSetup::new(recorder, broker, timer)` sets the required fields. Every other field starts at a default: an empty in-memory file system in `vfs`, no selection in `selected_model`, the empty object `{}` in `args`, the default `RunLimits` in `limits`, 10 in `max_tool_calls_in_flight`, `false` in `has_user`, and no callback in `streaming`. The default limits include 24 loop rounds and 8 concurrent tasks.
+`RunSetup::new(recorder, broker, timer)` sets the required fields. Every other field starts at a default: an empty in-memory file system in `vfs`, no selection in `selected_model`, the empty object `{}` in `args`, the default `RunLimits` in `limits`, 10 in `max_tool_calls_in_flight`, `false` in `has_user`, no callback in `streaming`, and no seed in `seed`, so the Harness draws one. The default limits include 24 loop rounds and 8 concurrent tasks.
 
 `RunSetup::new` takes each service in the form in which the Host holds it: the service itself, an `Arc` of it, or an `Arc<dyn ..>` of its trait. A run shares each service, so the setup holds each one inside an `Arc`. `RunSetup::new` puts a service that arrives by itself into a new `Arc`, and it keeps an `Arc` that the Host hands over as it is. A Host that reads its recorder after the run therefore keeps a handle and hands over a clone of it, and the Host and the run hold the same recorder. The trait `IntoShared` names the forms, so a function of the Host takes a service in the same way.
 
@@ -119,6 +119,10 @@ The Harness delivers a failed prompt as a result that says why the prompt failed
 The Harness draws 32 random bytes for each run, builds a `RunSeed`, and passes it to the recorder in `RunMeta` and to the Engine.
 
 The Engine derives the nonce of the untrusted-output envelope from the seed, and a structural check forbids random sources in every Engine crate, so the Harness makes the draw. A seed read from a clock would be guessable, and a guessable seed makes a guessable nonce. [Tools and Packs](tools-and-packs.md) describes the envelope.
+
+A Host that resumes a run passes back, through `RunSetup::seed`, the seed that `RunMeta` gave its recorder, and the Harness uses it instead of drawing one.
+The resumed run then derives the same nonce and the same `math.random` draws as the run it resumes, so it uses no nonce that the run had not used already.
+A Host passes back only a seed that the Harness drew, because a seed it makes up may be guessable.
 
 ### The Harness waits for each Pack's `ready`, and a run that fails its start checks ends at the first step
 

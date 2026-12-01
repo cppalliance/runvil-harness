@@ -2,8 +2,9 @@
 //! the environment cannot meet is prepared, and its run's first step ends
 //! it with the Engine's own notice and no record before its end; a
 //! recorder that refuses the run's first record fails the run naming it;
-//! each run's begin draws a fresh seed and reads its start from the
-//! timer of its setup, both handed to the recorder, so two runs on one
+//! each run's begin draws a fresh seed, unless its setup gives one, and
+//! reads its start from the timer of its setup, both handed to the
+//! recorder, so two runs on one
 //! Host each start at their own clock; the setup's limits reach
 //! the prepared run; a setup built in one chain holds each value its
 //! methods set; each run starts with an empty store, which shares no
@@ -28,7 +29,7 @@ use harness_runner::{Harness, Host, RunReport, RunSetup};
 use runvil_engine::make_tool_error;
 use runvil_engine::model::{Completion, CompletionResult, ToolCall};
 use runvil_engine::vfs::{Origin, VfsRef};
-use runvil_engine::{Error, ErrorCode, ErrorFact, RunLimits, Timestamp};
+use runvil_engine::{Error, ErrorCode, ErrorFact, RunLimits, RunSeed, Timestamp};
 use runvil_plugin::{
     BoxFuture, Pack, PackFactory, PackId, PackInfo, ToolContext, ToolId, ToolInfo, ToolOutput,
 };
@@ -253,6 +254,18 @@ async fn two_runs_draw_different_seeds_and_both_begin_at_the_recorder_at_the_wal
             meta.started_at
         );
     }
+}
+
+#[tokio::test]
+async fn a_run_given_a_seed_begins_with_that_seed() {
+    let recorder = recorder();
+    let seed = RunSeed::from_bytes([7; 32]);
+    let report = report_of(PLAIN, bare_host(), setup_over(&recorder).seed(seed)).await;
+
+    let meta = recorder
+        .meta(report.run_id)
+        .expect("the recorder began the run");
+    assert_eq!(meta.seed, seed, "the run begins with the seed of its setup");
 }
 
 /// A Host's clock that always reads one instant; no test here reaches
