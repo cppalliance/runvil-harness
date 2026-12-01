@@ -145,7 +145,7 @@ impl HttpClient {
         &self,
         response: StreamableHttpPostResponse,
     ) -> StreamableHttpPostResponse {
-        if *self.startup.borrow() == StartupGate::Active
+        if *self.startup.borrow() != StartupGate::Disarmed
             && let StreamableHttpPostResponse::Sse(stream, session_id) = response
         {
             return StreamableHttpPostResponse::Sse(
@@ -233,10 +233,10 @@ impl StreamableHttpClient for HttpClient {
                 custom_headers,
             ))
             .await?;
-        Ok(if *self.startup.borrow() == StartupGate::Active {
-            wrap_startup_sse(stream, self.startup.clone())
-        } else {
+        Ok(if *self.startup.borrow() == StartupGate::Disarmed {
             stream
+        } else {
+            wrap_startup_sse(stream, self.startup.clone())
         })
     }
 
@@ -259,10 +259,10 @@ impl StreamableHttpClient for HttpClient {
                 max_sse_event_size,
             ))
             .await?;
-        Ok(if *self.startup.borrow() == StartupGate::Active {
-            wrap_startup_sse(stream, self.startup.clone())
-        } else {
+        Ok(if *self.startup.borrow() == StartupGate::Disarmed {
             stream
+        } else {
+            wrap_startup_sse(stream, self.startup.clone())
         })
     }
 }

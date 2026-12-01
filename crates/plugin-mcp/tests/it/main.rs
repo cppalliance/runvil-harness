@@ -184,20 +184,26 @@ async fn same_origin_307_redirects_are_refused_without_following() {
     use axum::response::IntoResponse;
     use axum::routing::post;
 
+    let mcp_hits = Arc::new(AtomicUsize::new(0));
+    let redirect_hits = Arc::clone(&mcp_hits);
     let target_hits = Arc::new(AtomicUsize::new(0));
     let hits = Arc::clone(&target_hits);
     let app = Router::new()
         .route(
             "/mcp",
-            post(|| async {
-                (
-                    StatusCode::TEMPORARY_REDIRECT,
-                    [(
-                        axum::http::header::LOCATION,
-                        HeaderValue::from_static("/v2/mcp"),
-                    )],
-                )
-                    .into_response()
+            post(move || {
+                let redirect_hits = Arc::clone(&redirect_hits);
+                async move {
+                    redirect_hits.fetch_add(1, Ordering::SeqCst);
+                    (
+                        StatusCode::TEMPORARY_REDIRECT,
+                        [(
+                            axum::http::header::LOCATION,
+                            HeaderValue::from_static("/v2/mcp"),
+                        )],
+                    )
+                        .into_response()
+                }
             }),
         )
         .route(
@@ -226,6 +232,10 @@ async fn same_origin_307_redirects_are_refused_without_following() {
     }));
     let entry = settled(&pack, "remote").await;
     assert_eq!(entry["status"], "error", "redirect must fail: {entry}");
+    assert!(
+        mcp_hits.load(Ordering::SeqCst) >= 1,
+        "client must reach /mcp and receive the 307 redirect"
+    );
     assert_eq!(
         target_hits.load(Ordering::SeqCst),
         0,
