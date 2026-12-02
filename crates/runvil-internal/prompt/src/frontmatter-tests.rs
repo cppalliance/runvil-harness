@@ -83,8 +83,33 @@ fn the_full_contract_declaration_parses_and_round_trips() {
     assert_eq!(fast.min_context(), None);
     assert_eq!(fast.thinking(), Some(false));
 
-    assert_eq!(fm.annotations().read_only_hint(), Some(true));
-    assert_eq!(fm.annotations().destructive_hint(), None);
+    assert_eq!(fm.tool_info().read_only_hint(), Some(true));
+    assert_eq!(fm.tool_info().destructive_hint(), None);
+    assert_eq!(prompt.tool_info(), fm.tool_info());
+}
+
+#[test]
+fn prompt_tool_info_mirrors_name_title_description_args_and_hints() {
+    let prompt = parse_ok(&prompt(
+        "
+        title: Greeter Prompt
+        args: { type: object, properties: { who: { type: string } }, required: [who] }
+        annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }
+        ",
+        &[],
+    ));
+    let info = prompt.tool_info();
+    assert_eq!(info.name(), prompt.frontmatter().name());
+    assert_eq!(info.title(), Some("Greeter Prompt"));
+    assert_eq!(info.description(), prompt.frontmatter().description());
+    assert_eq!(info.input_schema(), prompt.frontmatter().args().as_json());
+    assert_eq!(info.pack(), None);
+    assert_eq!(info.wire_name(), None);
+    assert_eq!(info.output_schema(), None);
+    assert_eq!(info.read_only_hint(), Some(true));
+    assert_eq!(info.destructive_hint(), Some(false));
+    assert_eq!(info.idempotent_hint(), Some(true));
+    assert_eq!(info.open_world_hint(), Some(false));
 }
 
 #[test]

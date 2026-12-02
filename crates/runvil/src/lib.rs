@@ -224,7 +224,6 @@ pub mod prompt {
     //! as a tool, and the prompts it lists, which its Lua may run with
     //! `execute`.
 
-    pub use runvil_engine::prompt::Annotations;
     pub use runvil_engine::prompt::ArgsSchema;
     pub use runvil_engine::prompt::Frontmatter;
     pub use runvil_engine::prompt::RoleRequirements;

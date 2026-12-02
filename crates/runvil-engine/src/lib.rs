@@ -139,7 +139,6 @@ pub mod prompt {
     //! arguments, model roles, behavior hints for publishing it as a tool,
     //! and the prompts it lists, which its Lua may run with `execute`.
 
-    pub use runvil_prompt::Annotations;
     pub use runvil_prompt::ArgsSchema;
     pub use runvil_prompt::Frontmatter;
     pub use runvil_prompt::RoleRequirements;

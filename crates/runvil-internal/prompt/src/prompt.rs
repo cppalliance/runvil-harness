@@ -13,6 +13,7 @@ use std::sync::Arc;
 
 use runvil_lua::LuaProgram;
 use runvil_types::error::{Error, place};
+use runvil_types::tools::ToolInfo;
 
 use crate::frontmatter::{PROMPTS_KEY, SplitSource};
 use crate::sections::{PromptBody, SectionWalker};
@@ -279,6 +280,13 @@ impl Prompt {
     #[must_use]
     pub fn frontmatter(&self) -> &Frontmatter {
         &self.frontmatter
+    }
+
+    /// Returns the unified [`ToolInfo`] describing this prompt as a
+    /// callable tool.
+    #[must_use]
+    pub fn tool_info(&self) -> &Arc<ToolInfo> {
+        self.frontmatter.tool_info()
     }
 
     /// Returns every other prompt the `prompts:` lists reach from this
