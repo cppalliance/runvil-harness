@@ -23,15 +23,16 @@
 //! design, so the loop answers it inline.
 
 use std::any::Any;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub use gateway_types::{Delta, PieceSink};
 use runvil_engine::effect::Round;
 use runvil_engine::model::{
-    Completion, CompletionOptions, Message, ModelBinding, ModelCatalog, ToolSchema,
-    make_completion_error, phrase,
+    Completion, CompletionOptions, Message, ModelBinding, ModelCatalog, make_completion_error,
+    phrase,
 };
-use runvil_engine::{BoxFuture, Error, ErrorCode, Timestamp};
+use runvil_engine::{BoxFuture, Error, ErrorCode, Timestamp, ToolInfo};
 
 /// A panic payload's message, when it carries one.
 pub(crate) fn panic_message(payload: &(dyn Any + Send)) -> &str {
@@ -83,7 +84,7 @@ pub trait InferenceBroker: Send + Sync {
         &self,
         binding: ModelBinding,
         messages: Vec<Message>,
-        tools: Vec<ToolSchema>,
+        tools: Vec<Arc<ToolInfo>>,
         options: CompletionOptions,
         round: Round,
         on_piece: Option<PieceSink>,
@@ -152,7 +153,7 @@ impl InferenceBroker for OfflineBroker {
         &self,
         _binding: ModelBinding,
         _messages: Vec<Message>,
-        _tools: Vec<ToolSchema>,
+        _tools: Vec<Arc<ToolInfo>>,
         _options: CompletionOptions,
         _round: Round,
         _on_piece: Option<PieceSink>,

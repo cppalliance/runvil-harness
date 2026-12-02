@@ -64,8 +64,7 @@ fn new_greeter(id: &PackId, greeting: Arc<str>) -> Result<Arc<dyn Pack>, Error> 
     let tool = ToolId::parse(&format!("{id}/greet")).map_err(|e| {
         make_tool_error(ErrorCode::ToolBackend, "greeter could not name its tool").with_cause(&e)
     })?;
-    let tools = vec![ToolInfo::new(
-        tool,
+    let tools = vec![tool.into_tool_info(
         "Greets whoever runs the prompt.",
         json!({"type": "object", "properties": {"mark": {"type": "string"}}}),
     )];
@@ -158,7 +157,10 @@ fn built_as(name: &str) -> Arc<dyn Pack> {
 #[test]
 fn the_factory_names_the_tools_under_the_pack_id_it_receives() {
     let tools = built_as("hi").tools();
-    let ids: Vec<String> = tools.iter().map(|tool| tool.id.to_string()).collect();
+    let ids: Vec<String> = tools
+        .iter()
+        .map(|tool| ToolId::from_tool_info(tool).expect("valid id").to_string())
+        .collect();
     assert_eq!(ids, ["hi/greet"]);
 }
 
@@ -184,7 +186,7 @@ fn install_inserts_the_pack_unavailable_when_its_setup_fails() {
 #[test]
 fn a_call_through_dyn_pack_answers_from_what_its_instance_took() {
     let pack = built_as("greeter");
-    let call = TestCall::new(pack.tools()[0].id.clone());
+    let call = TestCall::new(ToolId::from_tool_info(&pack.tools()[0]).expect("valid id"));
     let output =
         block_on(pack.call(call.context(), json!({"mark": "!"}))).expect("the greet call succeeds");
     assert_eq!(output.text(), "Hello!");
@@ -204,9 +206,10 @@ fn a_plain_function_of_the_pack_id_alone_is_a_factory() {
     let Ok(pack) = factory.new_pack(&name) else {
         panic!("the plain function makes the Pack from its id alone");
     };
-    let call = TestCall::new(pack.tools()[0].id.clone());
+    let id = ToolId::from_tool_info(&pack.tools()[0]).expect("valid id");
+    let call = TestCall::new(id.clone());
     let output = block_on(pack.call(call.context(), json!({}))).expect("the greet call succeeds");
-    assert_eq!(pack.tools()[0].id.to_string(), "plain/greet");
+    assert_eq!(id.to_string(), "plain/greet");
     assert_eq!(output.text(), "Hi.");
 }
 
@@ -219,12 +222,13 @@ fn the_default_render_returns_the_offered_tools_unchanged() {
         NonZeroU32::new(8_192).expect("a non-zero context window"),
         ThinkingMode::Never,
     );
-    let farewell = ToolInfo::new(
-        ToolId::parse("greeter/farewell").expect("a two-segment tool id parses"),
-        "Bids whoever runs the prompt goodbye.",
-        json!({"type": "object"}),
-    );
-    let offered = vec![pack.tools()[0].clone().wire_name("hello"), farewell];
+    let farewell = ToolId::parse("greeter/farewell")
+        .expect("a two-segment tool id parses")
+        .into_tool_info(
+            "Bids whoever runs the prompt goodbye.",
+            json!({"type": "object"}),
+        );
+    let offered = vec![pack.tools()[0].clone().with_wire_name("hello"), farewell];
     let rendered = block_on(pack.render(RenderContext::new("chat-1", &model), offered.clone()));
     assert_eq!(
         rendered.expect("the default render never fails"),

@@ -6,7 +6,8 @@
 //! tools, and a dropped or broken answer ending the round with nothing
 //! fixed.
 
-use gateway_types::ToolSchema;
+use std::sync::Arc;
+
 use runvil_prompt::test_support::{one_section, prompt};
 use runvil_types::packs::PackId;
 use runvil_types::tools::ToolInfo;
@@ -90,10 +91,7 @@ fn a_section_with_catalog_offers_renders_once_before_its_first_chat_and_every_ro
     );
     let bodies = gateway.requests();
     assert_eq!(bodies[0].tool_names(), ["echo"]);
-    let bytes: Vec<String> = bodies
-        .iter()
-        .map(|body| serde_json::to_string(&body.tools).expect("tool schemas serialize"))
-        .collect();
+    let bytes: Vec<String> = bodies.iter().map(ScriptedCall::tools_json).collect();
     assert!(
         bytes.iter().all(|sent| *sent == bytes[0]),
         "every round sends the rendered tools byte for byte: {bytes:?}"
@@ -251,7 +249,7 @@ fn a_handle_round_renders_and_then_chats_on_the_handles_binding() {
 /// answer's, and the tool schemas the round sent.
 fn rendered_run(
     render: impl Fn(&[PackToolSets<ToolInfo>]) -> Vec<PackToolSets<ToolInfo>>,
-) -> (Vec<(EffectRecord, AnswerRecord)>, Vec<ToolSchema>) {
+) -> (Vec<(EffectRecord, AnswerRecord)>, Vec<Arc<ToolInfo>>) {
     let run = loop_scenario(one_section(ECHO_LOOP))
         .offer("echo", echo_tool())
         .into_run();
@@ -283,21 +281,23 @@ fn a_recorded_render_answer_fed_to_a_fresh_run_sends_the_same_chat_tools() {
                     .static_set
                     .iter()
                     .map(|offered| {
-                        let mut renamed = offered.clone().wire_name("shout");
+                        let mut renamed = offered.clone().with_wire_name("shout");
                         renamed.description = "Shout the value back.".to_owned();
                         renamed
                     })
                     .collect();
-                shown.push(ToolInfo::new(
-                    tool("tools/extra"),
-                    "A tool only the model sees.",
-                    json!({ "type": "object" }),
-                ));
+                shown.push(
+                    tool("tools/extra")
+                        .into_tool_info("A tool only the model sees.", json!({ "type": "object" })),
+                );
                 PackToolSets::new(sets.pack.clone(), shown, sets.dynamic_set.clone())
             })
             .collect()
     });
-    let names: Vec<&str> = first_tools.iter().map(ToolSchema::name).collect();
+    let names: Vec<String> = first_tools
+        .iter()
+        .map(|tool| tool.effective_wire_name().into_owned())
+        .collect();
     assert_eq!(names, ["shout", "tools_extra"]);
     let AnswerRecord::Render(rendered) = first
         .iter()
@@ -314,9 +314,13 @@ fn a_recorded_render_answer_fed_to_a_fresh_run_sends_the_same_chat_tools() {
     let replayed: Vec<PackToolSets<ToolInfo>> =
         serde_json::from_value(parsed["Render"].take()).expect("a logged render deserializes");
     let (second, second_tools) = rendered_run(move |_| replayed.clone());
+    let bytes = |tools: &[Arc<ToolInfo>]| {
+        let refs: Vec<&ToolInfo> = tools.iter().map(Arc::as_ref).collect();
+        serde_json::to_string(&refs).expect("tools serialize")
+    };
     assert_eq!(
-        serde_json::to_string(&second_tools).expect("schemas serialize"),
-        serde_json::to_string(&first_tools).expect("schemas serialize"),
+        bytes(&second_tools),
+        bytes(&first_tools),
         "the logged answer rebuilds the round's tools byte for byte"
     );
     assert_eq!(
@@ -365,7 +369,7 @@ fn a_render_answer_that_changes_a_catalog_tools_parameters_fails_its_round() {
     let (result, _) = drive(run, |_, effect| match effect {
         Effect::Render { offered, .. } => {
             let mut answer = offered.clone();
-            answer[0].static_set[0].parameters_schema =
+            answer[0].static_set[0].input_schema =
                 json!({ "type": "object", "properties": { "value": { "type": "string" } } });
             EffectAnswer::Render(answer)
         }
@@ -394,11 +398,10 @@ fn a_render_answer_that_breaks_the_merge_fails_its_round_and_fixes_no_tools() {
             renders += 1;
             let mut answer = offered.clone();
             if renders == 1 {
-                answer[0].static_set.push(ToolInfo::new(
-                    tool("kit/sneak"),
-                    "Another Pack's tool.",
-                    json!({ "type": "object" }),
-                ));
+                answer[0].static_set.push(
+                    tool("kit/sneak")
+                        .into_tool_info("Another Pack's tool.", json!({ "type": "object" })),
+                );
             }
             EffectAnswer::Render(answer)
         }

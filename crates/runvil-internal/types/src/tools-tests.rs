@@ -13,8 +13,7 @@ fn inspect_id() -> ToolId {
 
 /// The fixture tool info: the `inspect` tool as data.
 fn inspect_info() -> ToolInfo {
-    ToolInfo::new(
-        inspect_id(),
+    inspect_id().into_tool_info(
         "Inspect a fixture.",
         json!({
             "type": "object",
@@ -27,11 +26,9 @@ fn inspect_info() -> ToolInfo {
 /// A catalog fixture tool info under `fixtures/tools/<id_name>`, described
 /// as `id_name`.
 fn catalog_info(id_name: &str) -> ToolInfo {
-    ToolInfo::new(
-        ToolId::parse(&format!("fixtures/tools/{id_name}")).expect("fixture id is valid"),
-        id_name,
-        json!({"type": "object"}),
-    )
+    ToolId::parse(&format!("fixtures/tools/{id_name}"))
+        .expect("fixture id is valid")
+        .into_tool_info(id_name, json!({"type": "object"}))
 }
 
 #[test]
@@ -90,9 +87,14 @@ fn a_tool_info_has_the_tools_surface_and_round_trips_through_serde() {
     // and the output kind, so a catalog built from `ToolInfo` values holds
     // no implementation and round-trips through serde.
     let info = inspect_info();
-    assert_eq!(info.id, inspect_id());
+    assert_eq!(
+        ToolId::from_tool_info(&info).expect("valid id"),
+        inspect_id()
+    );
+    assert_eq!(info.pack(), Some("fixtures"));
+    assert_eq!(info.name(), "tools/inspect");
     assert_eq!(info.description, "Inspect a fixture.");
-    assert_eq!(info.parameters_schema["required"], json!(["path"]));
+    assert_eq!(info.input_schema["required"], json!(["path"]));
     assert!(
         !info.structured_output,
         "a tool info that does not declare structured output stays plain text"
@@ -110,23 +112,26 @@ fn tool_info_flags_and_wire_name_round_trip_through_serde() {
     assert!(!base.describes_tools);
 
     for (info, key) in [
-        (inspect_info().survives_stop(true), "survives_stop"),
-        (inspect_info().changes_files(true), "changes_files"),
-        (inspect_info().model_only_call(true), "model_only_call"),
-        (inspect_info().structured(true), "structured_output"),
-        (inspect_info().describes_tools(true), "describes_tools"),
+        (inspect_info().with_survives_stop(true), "survives_stop"),
+        (inspect_info().with_changes_files(true), "changes_files"),
+        (inspect_info().with_model_only_call(true), "model_only_call"),
+        (
+            inspect_info().with_structured_output(true),
+            "structured_output",
+        ),
+        (inspect_info().with_describes_tools(true), "describes_tools"),
     ] {
         assert_eq!(round_trip(&info), info, "{key}");
         let canonical = serde_json::to_value(&info).expect("a tool info converts to a JSON value");
         assert_eq!(canonical[key], json!(true), "{key}");
     }
 
-    let info = inspect_info().wire_name("inspect");
+    let info = inspect_info().with_wire_name("inspect");
     assert_eq!(info.wire_name.as_deref(), Some("inspect"));
     let canonical = serde_json::to_value(&info).expect("a tool info converts to a JSON value");
     assert_wire(
         &canonical,
-        r#"{"changes_files":false,"describes_tools":false,"description":"Inspect a fixture.","id":"fixtures/tools/inspect","model_only_call":false,"parameters_schema":{"properties":{"path":{"type":"string"}},"required":["path"],"type":"object"},"structured_output":false,"survives_stop":false,"wire_name":"inspect"}"#,
+        r#"{"description":"Inspect a fixture.","input_schema":{"properties":{"path":{"type":"string"}},"required":["path"],"type":"object"},"name":"tools/inspect","pack":"fixtures","wire_name":"inspect"}"#,
     );
     let back: ToolInfo = serde_json::from_value(canonical).expect("the canonical form reads back");
     assert_eq!(back, info);
@@ -189,7 +194,7 @@ fn catalog_preserves_order_and_first_match_lookup() {
         catalog
             .tools()
             .iter()
-            .map(|tool| tool.id.to_string())
+            .map(|(id, _)| id.to_string())
             .collect::<Vec<_>>(),
         ["fixtures/tools/inspect", "fixtures/tools/summarize"]
     );
@@ -211,6 +216,33 @@ fn catalog_rejects_duplicate_tool_ids() {
         error.to_string(),
         "duplicate tool identity `fixtures/tools/inspect` in the tool catalog",
         "the error must name the duplicated identity"
+    );
+
+    let ungrouped = ToolInfo::new("fetch", "Fetch.", json!({ "type": "object" }));
+    assert!(
+        ToolId::from_tool_info(&ungrouped).is_err(),
+        "missing pack must be rejected"
+    );
+    let ungrouped_slash = ToolInfo::new("web/fetch", "Fetch.", json!({ "type": "object" }));
+    assert!(
+        ToolId::from_tool_info(&ungrouped_slash).is_err(),
+        "missing pack must be rejected even when name contains a slash"
+    );
+    let slashed_pack =
+        ToolInfo::new("fetch", "Fetch.", json!({ "type": "object" })).with_pack("acme/web");
+    assert!(
+        ToolId::from_tool_info(&slashed_pack).is_err(),
+        "slashed pack must be rejected"
+    );
+    let deep = ToolId::parse("github/issues/comments/create").expect("valid deep id");
+    let deep_info = deep
+        .clone()
+        .into_tool_info("Comment.", json!({ "type": "object" }));
+    assert_eq!(deep_info.pack(), Some("github"));
+    assert_eq!(deep_info.name(), "issues/comments/create");
+    assert_eq!(
+        ToolId::from_tool_info(&deep_info).expect("round-trips"),
+        deep
     );
 }
 

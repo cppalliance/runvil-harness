@@ -62,13 +62,16 @@ fn runtime_assert_failure_reports_chunk_name_and_line() {
 #[test]
 fn adhoc_tools_list_and_lookup_reads_fail_closed_on_poison() {
     let adhoc = AdhocTools::default();
-    let info = runvil_types::tools::ToolInfo::new(
-        runvil_types::tools::ToolId::parse("adhoc/grab").expect("a valid adhoc id"),
-        "Grab a value",
-        serde_json::json!({ "type": "object", "properties": {} }),
-    );
+    let id = runvil_types::tools::ToolId::parse("adhoc/grab").expect("a valid adhoc id");
+    let info = id
+        .clone()
+        .into_tool_info(
+            "Grab a value",
+            serde_json::json!({ "type": "object", "properties": {} }),
+        )
+        .with_wire_name("grab");
     adhoc
-        .register(crate::ToolBinding::from_info("grab", &info))
+        .register(crate::ToolBinding::new("grab", id, Arc::new(info)))
         .expect("registration succeeds before the poison");
     let handle = adhoc.entries_handle();
     let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

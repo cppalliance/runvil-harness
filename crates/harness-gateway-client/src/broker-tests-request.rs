@@ -2,26 +2,27 @@
 //! Engine run produced: the OpenAI function-call shape of a replayed tool
 //! turn, message order, tool wrapping, and the option fields. Each test
 //! sends the round through the broker to a mock gateway and reads back the
-//! body the gateway received. A `ToolSchema` and an assistant tool-call
-//! message have no public constructor, so [`tool_round`] takes both from a
-//! facade `Run` that went through one tool round.
+//! body the gateway received. An assistant tool-call message has no public
+//! constructor, so [`tool_round`] takes its round from a facade `Run` that
+//! went through one tool round.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex};
 
+use runvil::ToolInfo;
 use runvil::effect::Round as EffectRound;
 use runvil::event::ReplyOrigin;
 use runvil::harness::InferenceBroker;
 use runvil::ids::RoundId;
-use runvil::model::{CompletionOptions, Message, ToolSchema};
+use runvil::model::{CompletionOptions, Message};
 use runvil_engine::effect::{Effect, EffectAnswer, IssuedEffect};
 use runvil_engine::model::{
     Completion, CompletionResult, ModelId, ModelInfo, ModelRole, ThinkingMode, ToolCall,
 };
 use runvil_engine::{Prompt, Run, RunParams, RunSeed, Step, Timestamp};
-use runvil_engine::{ToolCatalog, ToolId, ToolInfo, ToolOutput};
+use runvil_engine::{ToolCatalog, ToolId, ToolOutput};
 use serde_json::{Value, json};
 
 use crate::test_support::{binding, broker_for, content_chunk, sse_body};
@@ -29,7 +30,7 @@ use crate::test_support::{binding, broker_for, content_chunk, sse_body};
 /// What a run's second `Chat` effect sent, after one tool round.
 struct Round {
     messages: Vec<Message>,
-    tools: Vec<ToolSchema>,
+    tools: Vec<Arc<ToolInfo>>,
     options: CompletionOptions,
 }
 
@@ -63,8 +64,9 @@ fn tool_round(offered: &[Offered]) -> Round {
     let tools: Vec<ToolInfo> = offered
         .iter()
         .map(|(name, description, parameters)| {
-            let id = ToolId::parse(&format!("example/test/{name}")).expect("a valid tool id");
-            ToolInfo::new(id, *description, parameters.clone())
+            ToolId::parse(&format!("example/test/{name}"))
+                .expect("a valid tool id")
+                .into_tool_info(*description, parameters.clone())
         })
         .collect();
     let model = ModelInfo::new(
@@ -171,7 +173,7 @@ fn recording_app(sent: Arc<Mutex<Option<Value>>>) -> axum::Router {
 /// the JSON body the gateway received.
 async fn body_sent(
     messages: Vec<Message>,
-    tools: Vec<ToolSchema>,
+    tools: Vec<Arc<ToolInfo>>,
     options: CompletionOptions,
 ) -> Value {
     let sent = Arc::new(Mutex::new(None));

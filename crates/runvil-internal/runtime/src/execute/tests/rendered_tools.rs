@@ -5,7 +5,9 @@
 //! whose merge fails, freezes nothing, one section's sets never reach
 //! another, and `models.infer` sends no tools either side of the freeze.
 
-use gateway_types::{ModelBinding, ModelInvocation, ToolSchema};
+use std::sync::Arc;
+
+use gateway_types::{ModelBinding, ModelInvocation, ToolInfo};
 use runvil_prompt::test_support::{one_section, prompt};
 use runvil_types::models::ModelId;
 
@@ -32,12 +34,9 @@ fn wide_models() -> ModelSet {
     models
 }
 
-/// Each round's tool schemas as the JSON the wire carries.
+/// Each round's tools as compact JSON.
 fn tool_bytes(bodies: &[ScriptedCall]) -> Vec<String> {
-    bodies
-        .iter()
-        .map(|body| serde_json::to_string(&body.tools).expect("tool schemas serialize"))
-        .collect()
+    bodies.iter().map(ScriptedCall::tools_json).collect()
 }
 
 #[test]
@@ -193,7 +192,10 @@ fn dynamic_offers_add_exactly_the_two_discovery_schemas_at_the_end_of_the_list()
             .run();
         gateway.requests().remove(0).tools
     };
-    let bytes = |tools: &[ToolSchema]| serde_json::to_string(tools).expect("schemas serialize");
+    let bytes = |tools: &[Arc<ToolInfo>]| {
+        let refs: Vec<&ToolInfo> = tools.iter().map(Arc::as_ref).collect();
+        serde_json::to_string(&refs).expect("tools serialize")
+    };
     let plain = run("");
     let dynamic = run("tools.offer_dynamic('tools')\ntools.offer_dynamic(tools.packs)\n");
     assert_eq!(dynamic.len(), plain.len() + 2, "{dynamic:?}");
@@ -202,9 +204,9 @@ fn dynamic_offers_add_exactly_the_two_discovery_schemas_at_the_end_of_the_list()
         bytes(&plain),
         "the offered tools keep their bytes and their places"
     );
-    let added: Vec<&str> = dynamic[plain.len()..]
+    let added: Vec<String> = dynamic[plain.len()..]
         .iter()
-        .map(ToolSchema::name)
+        .map(|tool| tool.effective_wire_name().into_owned())
         .collect();
     assert_eq!(added, ["GetDynamicTools", "CallDynamicTool"]);
 }

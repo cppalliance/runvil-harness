@@ -203,7 +203,6 @@ pub mod model {
     pub use runvil_engine::model::ThinkingMode;
     pub use runvil_engine::model::ToolArguments;
     pub use runvil_engine::model::ToolCall;
-    pub use runvil_engine::model::ToolSchema;
     pub use runvil_engine::model::make_completion_error;
     pub use runvil_engine::model::make_context_overflow_error;
     pub use runvil_engine::model::make_empty_reply_error;

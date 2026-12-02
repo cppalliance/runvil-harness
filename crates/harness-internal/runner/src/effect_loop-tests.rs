@@ -10,9 +10,7 @@ use std::time::Duration;
 
 use runvil_engine::cancel::CancelHandle;
 use runvil_engine::effect::Round;
-use runvil_engine::model::{
-    Completion, CompletionOptions, Message, ModelBinding, ModelCatalog, ToolSchema,
-};
+use runvil_engine::model::{Completion, CompletionOptions, Message, ModelBinding, ModelCatalog};
 use runvil_engine::{
     BoxFuture, Error, ErrorCode, Prompt, Run, RunParams, RunSeed, Step, Timestamp,
 };
@@ -35,11 +33,12 @@ fn lost_run() -> Run {
     let source = "---\nname: lost\ndescription: d\nrunvil: 0\n---\n\n## Only\n\n\
         ```lua\nreturn tools.call('tests/runner/wait')\n```\n";
     let prompt = Prompt::parse(&|_: &str| Ok(source.to_owned()), "prompt");
-    let wait = ToolInfo::new(
-        ToolId::parse("tests/runner/wait").expect("the wait tool id is valid"),
-        "Wait until the test answers.",
-        json!({ "type": "object", "properties": {} }),
-    );
+    let wait = ToolId::parse("tests/runner/wait")
+        .expect("the wait tool id is valid")
+        .into_tool_info(
+            "Wait until the test answers.",
+            json!({ "type": "object", "properties": {} }),
+        );
     let params = RunParams::new(SEED, Timestamp::UNIX_EPOCH)
         .with_tools(ToolCatalog::new([wait]).expect("the one-tool catalog is valid"));
     let mut run = Run::new(Arc::new(prompt.expect("the prompt parses")), "{}", params);
@@ -101,7 +100,7 @@ impl InferenceBroker for Unused {
         &self,
         _binding: ModelBinding,
         _messages: Vec<Message>,
-        _tools: Vec<ToolSchema>,
+        _tools: Vec<Arc<ToolInfo>>,
         _options: CompletionOptions,
         _round: Round,
         _on_piece: Option<PieceSink>,

@@ -158,12 +158,9 @@ fn program(source: &str) -> LuaProgram {
 /// A fixture tool as data: `fixtures/<name>`. The VM binds `ToolInfo`
 /// values and yields calls; no implementation is ever reached here.
 fn fixture_tool(name: &str) -> ToolInfo {
-    ToolInfo::new(
-        ToolId::parse(&format!("fixtures/{name}"))
-            .expect("a fixtures/<name> id is a valid tool id"),
-        "fixture",
-        json!({}),
-    )
+    ToolId::parse(&format!("fixtures/{name}"))
+        .expect("a fixtures/<name> id is a valid tool id")
+        .into_tool_info("fixture", json!({}))
 }
 
 /// Builds a fixture tool set directly: each `(name, description)` pair is

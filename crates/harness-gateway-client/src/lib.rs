@@ -31,15 +31,14 @@
 #[cfg(test)]
 mod test_support;
 
+use std::sync::Arc;
 use std::time::Duration;
 
 pub use gateway_client::{GatewayClient, GatewayEndpoint, SecretString};
 use runvil::effect::Round;
 use runvil::harness::{HostResources, InferenceBroker, PieceSink, Timer};
-use runvil::model::{
-    Completion, CompletionOptions, Message, ModelBinding, ModelCatalog, ToolSchema,
-};
-use runvil::{BoxFuture, Error};
+use runvil::model::{Completion, CompletionOptions, Message, ModelBinding, ModelCatalog};
+use runvil::{BoxFuture, Error, ToolInfo};
 use serde_json::{Value, json};
 
 /// The name of the Gateway's web search among a Host's resources. A
@@ -74,7 +73,7 @@ impl InferenceBroker for GatewayBroker {
         &self,
         binding: ModelBinding,
         messages: Vec<Message>,
-        tools: Vec<ToolSchema>,
+        tools: Vec<Arc<ToolInfo>>,
         options: CompletionOptions,
         round: Round,
         on_piece: Option<PieceSink>,

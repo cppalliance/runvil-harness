@@ -250,8 +250,8 @@ fn pack_tools(set: &ToolSet, adhoc: &AdhocTools) -> BTreeMap<PackId, PackTools> 
         .chain(usable)
         .map(|name| (name.clone(), Vec::new()))
         .collect();
-    for info in set.catalog().tools() {
-        packs.entry(info.id.pack()).or_default().push(&info.id);
+    for (id, _) in set.catalog().tools() {
+        packs.entry(id.pack()).or_default().push(id);
     }
     let mut packs: BTreeMap<PackId, PackTools> = packs
         .into_iter()

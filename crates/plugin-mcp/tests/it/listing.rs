@@ -25,7 +25,10 @@ async fn the_pack_offers_two_tools_under_its_name_and_is_ready_while_a_server_lo
     let pack = pack_over(json!({ "slow": { "url": silent.url } }));
 
     let tools = pack.tools();
-    let ids: Vec<String> = tools.iter().map(|t| t.id.to_string()).collect();
+    let ids: Vec<String> = tools
+        .iter()
+        .map(|t| t.qualified_name().into_owned())
+        .collect();
     assert_eq!(ids, ["mcp/get_dynamic_tools", "mcp/call_dynamic_tool"]);
     assert_eq!(
         tools[0].description,
@@ -39,7 +42,7 @@ async fn the_pack_offers_two_tools_under_its_name_and_is_ready_while_a_server_lo
          JSON object that matches the tool's input schema. List the servers' tools first to see it."
     );
     assert_eq!(
-        tools[1].parameters_schema["required"],
+        tools[1].input_schema["required"],
         json!(["namespace", "toolName"])
     );
     tokio::time::timeout(Duration::from_secs(1), pack.ready())

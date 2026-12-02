@@ -744,7 +744,7 @@ impl Requirements {
         self.reserved = catalog
             .tools()
             .iter()
-            .map(|tool| tool.id.pack())
+            .map(|(id, _)| id.pack())
             .chain(roster.into_iter().flat_map(BTreeMap::keys).cloned())
             .filter(PackId::is_reserved)
             .collect();

@@ -5,8 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use gateway_types::{
-    Completion, CompletionResult, Message, ModelBinding, RawExchange, ToolSchema,
-    make_completion_error, phrase,
+    Completion, CompletionResult, Message, ModelBinding, RawExchange, make_completion_error, phrase,
 };
 use runvil_lua::{
     Answer, ChatOutcome, ChatResult, MessageList, OverflowReason, RenderedTools,
@@ -25,7 +24,9 @@ use super::chain::Chain;
 use super::{ChainIndex, Continuation, Scheduler};
 use crate::execute::context::ReportingHandles;
 use crate::execute::run::{Effect, PackToolSets};
-use crate::execute::scope::{SectionOffers, freeze_tool_sets, offered_packs, tool_schema};
+use crate::execute::scope::{
+    SectionOffers, freeze_tool_sets, offered_packs, validate_binding_schema,
+};
 use crate::{Error, Result, error};
 
 /// Builds a JSON summary of an outbound model request when `emitter` has
@@ -35,7 +36,7 @@ pub(super) fn debug_request_body(
     emitter: &Emitter,
     binding: &ModelBinding,
     messages: &[Message],
-    tools: &[ToolSchema],
+    tools: &[Arc<ToolInfo>],
 ) -> Option<Box<Value>> {
     if !emitter.captures_debug() {
         return None;
@@ -46,10 +47,23 @@ pub(super) fn debug_request_body(
             "messages": messages,
         })
     } else {
+        let wrapped: Vec<Value> = tools
+            .iter()
+            .map(|tool| {
+                json!({
+                    "type": "function",
+                    "function": {
+                        "name": tool.effective_wire_name(),
+                        "description": &tool.description,
+                        "parameters": &tool.input_schema,
+                    },
+                })
+            })
+            .collect();
         json!({
             "model": binding.id().name(),
             "messages": messages,
-            "tools": tools,
+            "tools": wrapped,
         })
     };
     Some(Box::new(body))
@@ -333,17 +347,20 @@ impl Scheduler {
                     binding: binding.clone(),
                     offered,
                 };
-                self.issue(id, effect, Continuation::Render(binding));
+                self.issue(id, effect, Continuation::Render(Box::new(binding)));
                 return Ok(None);
             }
             let frozen = freeze_tool_sets(&offers, offered, tool_set.catalog(), emitter, section)?;
             list.attach_rendered_tools(frozen)
         };
-        let tools = rendered
+        for binding in &rendered.static_set {
+            validate_binding_schema(binding)?;
+        }
+        let tools: Vec<Arc<ToolInfo>> = rendered
             .static_set
             .iter()
-            .map(tool_schema)
-            .collect::<Result<Vec<_>>>()?;
+            .map(|binding| Arc::clone(binding.info()))
+            .collect();
         let conversation = match project_messages(&messages) {
             Ok(conversation) => conversation,
             Err(failure) => {
@@ -530,7 +547,7 @@ impl Scheduler {
                             .catalog()
                             .tools()
                             .iter()
-                            .any(|info| wire_name_of(info) == rogue.name());
+                            .any(|(_, info)| wire_name_of(info) == rogue.name());
                         Err(error::make_out_of_scope_tool_error(
                             rogue.name(),
                             global_exists,

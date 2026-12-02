@@ -15,7 +15,7 @@ async fn only_the_listing_tool_describes_tools() {
     let flags: Vec<(String, bool)> = mcp
         .tools()
         .iter()
-        .map(|tool| (tool.id.to_string(), tool.describes_tools))
+        .map(|tool| (tool.qualified_name().into_owned(), tool.describes_tools))
         .collect();
     assert_eq!(
         flags,

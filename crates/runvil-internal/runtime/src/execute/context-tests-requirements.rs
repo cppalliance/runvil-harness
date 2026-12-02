@@ -12,7 +12,7 @@ use runvil_types::error::ErrorCode;
 use runvil_types::models::{ModelRole, ThinkingMode};
 use runvil_types::packs::PackId;
 use runvil_types::timestamp::Timestamp;
-use runvil_types::tools::{ToolCatalog, ToolId, ToolInfo};
+use runvil_types::tools::{ToolCatalog, ToolId};
 use serde_json::json;
 
 use crate::execute::{Run, RunParams, Step};
@@ -59,11 +59,9 @@ fn params() -> RunParams {
 
 fn catalog(ids: &[&str]) -> ToolCatalog {
     ToolCatalog::new(ids.iter().map(|tool| {
-        ToolInfo::new(
-            ToolId::parse(tool).expect("a static valid tool id"),
-            format!("{tool} tool"),
-            json!({ "type": "object" }),
-        )
+        ToolId::parse(tool)
+            .expect("a static valid tool id")
+            .into_tool_info(format!("{tool} tool"), json!({ "type": "object" }))
     }))
     .expect("distinct ids make a valid catalog")
 }

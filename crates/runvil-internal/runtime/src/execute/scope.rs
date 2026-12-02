@@ -8,8 +8,9 @@
 
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
+use std::sync::Arc;
 
-use gateway_types::ToolSchema;
+use gateway_types::validate_tool_schema;
 use runvil_lua::{
     DiscoveryTool, OfferMode, OfferedTool, RenderedTools, SectionVm, ToolBinding, ToolSet,
     current_catalog_packs, current_dynamic_set, current_static_set, wire_name_of,
@@ -80,10 +81,10 @@ impl SectionOffers {
     ) -> Self {
         let mut packs: Vec<PackId> = Vec::new();
         for tool in static_tools.iter().chain(dynamic_tools) {
-            if let OfferedTool::Catalog(info) = tool
-                && !packs.contains(&info.id.pack())
+            if let OfferedTool::Catalog(id, _) = tool
+                && !packs.contains(&id.pack())
             {
-                packs.push(info.id.pack());
+                packs.push(id.pack());
             }
         }
         Self {
@@ -108,11 +109,11 @@ pub(super) fn offered_packs(offers: &SectionOffers) -> Vec<PackToolSets<ToolInfo
         (OfferMode::Dynamic, &offers.dynamic_tools),
     ] {
         for tool in tools {
-            let OfferedTool::Catalog(info) = tool else {
+            let OfferedTool::Catalog(id, info) = tool else {
                 continue;
             };
-            if let Some(slot) = packs.iter_mut().find(|held| held.pack == info.id.pack()) {
-                set_mut(slot, set).push(info.clone());
+            if let Some(slot) = packs.iter_mut().find(|held| held.pack == id.pack()) {
+                set_mut(slot, set).push((**info).clone());
             }
         }
     }
@@ -204,13 +205,25 @@ pub(super) fn merge_tool_sets(
     }
     refuse_clash(&static_set, &dynamic_set)?;
     for tool in static_set.iter().chain(&dynamic_set) {
-        tool_schema(&tool.binding)?;
+        validate_binding_schema(&tool.binding)?;
     }
     let bindings = |set: Vec<Laid>| set.into_iter().map(|tool| tool.binding).collect();
     Ok(RenderedTools {
         static_set: bindings(static_set),
         dynamic_set: bindings(dynamic_set),
     })
+}
+
+/// One Pack's validated rendered tools per set, paired with their parsed
+/// [`ToolId`]s.
+type CheckedPack = PackToolSets<(ToolId, ToolInfo)>;
+
+/// One Pack's validated rendered tools for `set`, to drain.
+fn checked_set_mut(sets: &mut CheckedPack, set: OfferMode) -> &mut Vec<(ToolId, ToolInfo)> {
+    match set {
+        OfferMode::Static => &mut sets.static_set,
+        OfferMode::Dynamic => &mut sets.dynamic_set,
+    }
 }
 
 /// Checks a render's answer against what it was `asked`, and returns it
@@ -224,7 +237,7 @@ fn check_render(
     asked: &[PackToolSets<ToolInfo>],
     answered: Vec<PackToolSets<ToolInfo>>,
     catalog: &ToolCatalog,
-) -> Result<Vec<PackToolSets<ToolInfo>>> {
+) -> Result<Vec<CheckedPack>> {
     if asked
         .iter()
         .map(|sets| &sets.pack)
@@ -243,17 +256,27 @@ fn check_render(
     answered
         .into_iter()
         .zip(asked)
-        .map(|(mut sets, offered)| {
-            for set in [OfferMode::Static, OfferMode::Dynamic] {
-                let tools = std::mem::take(set_mut(&mut sets, set));
-                let offered_set = match set {
-                    OfferMode::Static => &offered.static_set,
-                    OfferMode::Dynamic => &offered.dynamic_set,
-                };
-                let kept = check_set(&sets.pack, set, offered_set, tools, catalog)?;
-                *set_mut(&mut sets, set) = kept;
-            }
-            Ok(sets)
+        .map(|(sets, offered)| {
+            let PackToolSets {
+                pack,
+                static_set,
+                dynamic_set,
+            } = sets;
+            let kept_static = check_set(
+                &pack,
+                OfferMode::Static,
+                &offered.static_set,
+                static_set,
+                catalog,
+            )?;
+            let kept_dynamic = check_set(
+                &pack,
+                OfferMode::Dynamic,
+                &offered.dynamic_set,
+                dynamic_set,
+                catalog,
+            )?;
+            Ok(PackToolSets::new(pack, kept_static, kept_dynamic))
         })
         .collect()
 }
@@ -263,54 +286,64 @@ fn check_render(
 /// dropped.
 ///
 /// # Errors
-/// Returns a `ToolSetsInvalid` failure naming the first tool that sits in
-/// a set the Pack was not offered into, under another Pack's id, is a
-/// run catalog tool the section did not offer in `set`, or is an offered
-/// tool whose parameters differ from the ones it was offered with.
+/// Returns a `ToolSetsInvalid` failure naming the first tool that lacks a
+/// valid tool id, sits in a set the Pack was not offered into, sits under
+/// another Pack's id, is a run catalog tool the section did not offer in
+/// `set`, or is an offered tool whose parameters differ from the ones it
+/// was offered with.
 fn check_set(
     pack: &PackId,
     set: OfferMode,
     offered: &[ToolInfo],
     tools: Vec<ToolInfo>,
     catalog: &ToolCatalog,
-) -> Result<Vec<ToolInfo>> {
-    let mut kept: Vec<ToolInfo> = Vec::with_capacity(tools.len());
+) -> Result<Vec<(ToolId, ToolInfo)>> {
+    let mut kept: Vec<(ToolId, ToolInfo)> = Vec::with_capacity(tools.len());
     for tool in tools {
+        let id = ToolId::from_tool_info(&tool).map_err(|cause| {
+            error::make_tool_sets_error(format!(
+                "the {pack} Pack's render returned `{}` in the {set}, which is not a valid tool \
+                 id: {cause}",
+                tool.qualified_name()
+            ))
+        })?;
         if offered.is_empty() {
             return Err(error::make_tool_sets_error(format!(
                 "the {pack} Pack's render returned {}, a set the section did not offer the \
                  {pack} Pack into; a render returns tools only for the sets the section offered \
                  its Pack into",
-                error::tool_in_set(&tool.id, set)
+                error::tool_in_set(&id, set)
             )));
         }
-        if !pack.contains(&tool.id) {
+        if !pack.contains(&id) {
             return Err(error::make_tool_sets_error(format!(
                 "the {pack} Pack's render returned {}; a Pack renders only tools whose id \
                  starts with its own Pack id",
-                error::tool_in_set(&tool.id, set)
+                error::tool_in_set(&id, set)
             )));
         }
-        let held = offered.iter().find(|held| held.id == tool.id);
-        if held.is_none() && catalog.get(&tool.id).is_some() {
+        let held = offered
+            .iter()
+            .find(|held| held.pack == tool.pack && held.name == tool.name);
+        if held.is_none() && catalog.get(&id).is_some() {
             return Err(error::make_tool_sets_error(format!(
                 "the render returned {}, a run catalog tool the section did not offer in that \
                  set; a render returns a catalog tool only into a set the section offered it in",
-                error::tool_in_set(&tool.id, set)
+                error::tool_in_set(&id, set)
             )));
         }
         if let Some(held) = held
-            && held.parameters_schema != tool.parameters_schema
+            && held.input_schema != tool.input_schema
         {
             return Err(error::make_tool_sets_error(format!(
                 "the {pack} Pack's render returned {} with other parameters than the section \
                  offered it with; a render keeps a catalog tool's parameters, so it returns \
                  other parameters as a tool under a name of its own",
-                error::tool_in_set(&tool.id, set)
+                error::tool_in_set(&id, set)
             )));
         }
-        if !kept.iter().any(|held| held.id == tool.id) {
-            kept.push(tool);
+        if !kept.iter().any(|(held_id, _)| *held_id == id) {
+            kept.push((id, tool));
         }
     }
     Ok(kept)
@@ -321,7 +354,7 @@ fn check_set(
 fn lay_out(
     offers: &[OfferedTool],
     set: OfferMode,
-    rendered: &mut [PackToolSets<ToolInfo>],
+    rendered: &mut [CheckedPack],
     catalog: &ToolCatalog,
 ) -> Vec<Laid> {
     let mut laid = Vec::with_capacity(offers.len());
@@ -331,12 +364,12 @@ fn lay_out(
                 binding: binding.clone(),
                 adhoc: true,
             }),
-            OfferedTool::Catalog(info) => {
-                let pack = info.id.pack();
+            OfferedTool::Catalog(id, _) => {
+                let pack = id.pack();
                 if let Some(answer) = rendered.iter_mut().find(|answer| answer.pack == pack) {
-                    let block = std::mem::take(set_mut(answer, set));
-                    laid.extend(block.into_iter().map(|tool| Laid {
-                        binding: bind(tool, catalog),
+                    let block = std::mem::take(checked_set_mut(answer, set));
+                    laid.extend(block.into_iter().map(|(id, tool)| Laid {
+                        binding: bind(id, tool, catalog),
                         adhoc: false,
                     }));
                 }
@@ -348,15 +381,17 @@ fn lay_out(
 
 /// Binds a rendered tool under its wire name, with the catalog's output
 /// kind and flags when its id is a catalog tool's.
-fn bind(mut tool: ToolInfo, catalog: &ToolCatalog) -> ToolBinding {
-    if let Some(known) = catalog.get(&tool.id) {
+fn bind(id: ToolId, mut tool: ToolInfo, catalog: &ToolCatalog) -> ToolBinding {
+    if let Some(known) = catalog.get(&id) {
         tool.structured_output = known.structured_output;
         tool.describes_tools = known.describes_tools;
         tool.model_only_call = known.model_only_call;
         tool.survives_stop = known.survives_stop;
         tool.changes_files = known.changes_files;
     }
-    ToolBinding::from_info(&wire_name_of(&tool), &tool)
+    let alias = wire_name_of(&tool).into_owned();
+    tool.wire_name = Some(alias.clone());
+    ToolBinding::new(alias, id, Arc::new(tool))
 }
 
 /// Binds both discovery tools, in the order they join the Static Set, for
@@ -431,9 +466,12 @@ fn discovery_tools(dynamic_set: &[Laid]) -> Result<Vec<Laid>> {
             };
             let id = ToolId::parse(tool.id())
                 .map_err(|_| error::make_internal_error("a discovery tool's id is a tool id"))?;
-            let info = ToolInfo::new(id, description, parameters);
+            let info = id
+                .clone()
+                .into_tool_info(description, parameters)
+                .with_wire_name(tool.wire_name());
             Ok(Laid {
-                binding: ToolBinding::from_info(tool.wire_name(), &info),
+                binding: ToolBinding::new(tool.wire_name(), id, Arc::new(info)),
                 adhoc: false,
             })
         })
@@ -480,20 +518,15 @@ fn refuse_clash(static_set: &[Laid], dynamic_set: &[Laid]) -> Result<()> {
     Ok(())
 }
 
-/// The schema a round advertises `binding` under, built through the
-/// validated constructor, so a wire name outside
-/// `[A-Za-z][A-Za-z0-9_-]{0,63}` or a non-object parameter schema is
-/// refused rather than sent to the model.
+/// Validates that `binding` has a wire name matching
+/// `[A-Za-z][A-Za-z0-9_-]{0,63}` and an object parameter schema, so an
+/// invalid tool is refused rather than sent to the model.
 ///
 /// # Errors
 /// Returns a `ToolSchemaInvalid` failure that names the refusal.
-pub(super) fn tool_schema(binding: &ToolBinding) -> Result<ToolSchema> {
-    ToolSchema::new(
-        binding.alias().to_owned(),
-        binding.description().to_owned(),
-        binding.schema().clone(),
-    )
-    .map_err(|refusal| error::make_bind_schema_error(binding.alias(), &refusal))
+pub(super) fn validate_binding_schema(binding: &ToolBinding) -> Result<()> {
+    validate_tool_schema(binding.alias(), binding.schema())
+        .map_err(|refusal| error::make_bind_schema_error(binding.alias(), &refusal))
 }
 
 #[cfg(test)]

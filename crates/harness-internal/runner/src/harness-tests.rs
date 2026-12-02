@@ -7,9 +7,9 @@ use std::time::Duration;
 use runvil_engine::effect::Round;
 use runvil_engine::model::{
     Completion, CompletionOptions, Message, ModelBinding, ModelCatalog, ModelId, ModelInfo,
-    ThinkingMode, ToolSchema, make_completion_error, phrase,
+    ThinkingMode, make_completion_error, phrase,
 };
-use runvil_engine::{BoxFuture, Error, ErrorCode, ErrorFact, Timestamp};
+use runvil_engine::{BoxFuture, Error, ErrorCode, ErrorFact, Timestamp, ToolInfo};
 use serde_json::json;
 
 use super::*;
@@ -50,7 +50,7 @@ where
         &self,
         binding: ModelBinding,
         messages: Vec<Message>,
-        tools: Vec<ToolSchema>,
+        tools: Vec<Arc<ToolInfo>>,
         options: CompletionOptions,
         round: Round,
         on_piece: Option<PieceSink>,

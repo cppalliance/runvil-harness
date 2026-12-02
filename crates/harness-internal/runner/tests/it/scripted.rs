@@ -14,7 +14,7 @@ use harness_runner::performers::{Delta, InferenceBroker, PieceSink, Timer};
 use runvil_engine::effect::Round;
 use runvil_engine::model::{
     Completion, CompletionOptions, CompletionResult, Message, ModelBinding, ModelCatalog, ModelId,
-    ModelInfo, ThinkingMode, ToolCall, ToolSchema, make_completion_error, phrase,
+    ModelInfo, ThinkingMode, ToolCall, make_completion_error, phrase,
 };
 use runvil_engine::{Error, ErrorCode};
 use runvil_plugin::{
@@ -133,7 +133,7 @@ impl InferenceBroker for ScriptedBroker {
         &self,
         _binding: ModelBinding,
         messages: Vec<Message>,
-        tools: Vec<ToolSchema>,
+        tools: Vec<Arc<ToolInfo>>,
         options: CompletionOptions,
         round: Round,
         on_piece: Option<PieceSink>,
@@ -147,7 +147,10 @@ impl InferenceBroker for ScriptedBroker {
             .last()
             .map(|m| m.content().to_owned())
             .unwrap_or_default();
-        let advertised = tools.iter().map(|t| t.name().to_owned()).collect();
+        let advertised = tools
+            .iter()
+            .map(|t| t.effective_wire_name().into_owned())
+            .collect();
         self.asked
             .lock()
             .unwrap()
@@ -263,12 +266,13 @@ struct HoldPack {
 fn holding(held: &Arc<Held>, survives_stop: bool) -> impl PackFactory + use<> {
     let held = Arc::clone(held);
     move |name: &PackId| -> Result<Arc<dyn Pack>, Error> {
-        let info = ToolInfo::new(
-            ToolId::parse(&format!("{name}/hold")).unwrap(),
-            "Hold until the call is dropped.",
-            json!({ "type": "object", "properties": {} }),
-        )
-        .survives_stop(survives_stop);
+        let info = ToolId::parse(&format!("{name}/hold"))
+            .unwrap()
+            .into_tool_info(
+                "Hold until the call is dropped.",
+                json!({ "type": "object", "properties": {} }),
+            )
+            .with_survives_stop(survives_stop);
         Ok(Arc::new(HoldPack {
             held: Arc::clone(&held),
             tools: vec![info],

@@ -109,13 +109,15 @@ impl FnTool {
     /// The tool as data: the tool info the Engine binds and advertises,
     /// what a scenario installs in the run's catalog.
     pub(crate) fn info(&self) -> ToolInfo {
-        let info = ToolInfo::new(self.id(), &self.description, self.schema.clone())
-            .structured(self.structured)
-            .describes_tools(self.describes_tools)
-            .model_only_call(self.model_only_call)
-            .changes_files(self.changes_files);
+        let info = self
+            .id()
+            .into_tool_info(&self.description, self.schema.clone())
+            .with_structured_output(self.structured)
+            .with_describes_tools(self.describes_tools)
+            .with_model_only_call(self.model_only_call)
+            .with_changes_files(self.changes_files);
         match &self.wire_name {
-            Some(wire_name) => info.wire_name(wire_name),
+            Some(wire_name) => info.with_wire_name(wire_name),
             None => info,
         }
     }

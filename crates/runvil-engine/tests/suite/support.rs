@@ -159,11 +159,7 @@ pub(super) fn model(name: &str, window: u32, thinking: ThinkingMode) -> TestResu
 }
 
 pub(super) fn tool_info(id: &str, schema: Value) -> TestResult<ToolInfo> {
-    Ok(ToolInfo::new(
-        ToolId::parse(id)?,
-        "A tool the facade suite describes.",
-        schema,
-    ))
+    Ok(ToolId::parse(id)?.into_tool_info("A tool the facade suite describes.", schema))
 }
 
 /// Tells apart roots one process makes; nextest runs each test in its own

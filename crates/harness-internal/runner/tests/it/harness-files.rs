@@ -51,18 +51,16 @@ fn files_pack(on_pair: impl Fn() + Send + Sync + 'static) -> impl PackFactory {
     let on_pair: OnPair = Arc::new(on_pair);
     move |name: &PackId| -> Result<Arc<dyn Pack>, Error> {
         let tool = |tool: &str, description: &str| {
-            ToolInfo::new(
-                ToolId::parse(&format!("{name}/{tool}")).unwrap(),
-                description,
-                json!({ "type": "object", "properties": {} }),
-            )
+            ToolId::parse(&format!("{name}/{tool}"))
+                .unwrap()
+                .into_tool_info(description, json!({ "type": "object", "properties": {} }))
         };
         Ok(Arc::new(FilesPack {
             tools: vec![
                 tool("copy", "Copy one file to another."),
                 tool("cat", "Read one file."),
-                tool("put", "Write one file.").changes_files(true),
-                tool("append", "Add text to the end of one file.").changes_files(true),
+                tool("put", "Write one file.").with_changes_files(true),
+                tool("append", "Add text to the end of one file.").with_changes_files(true),
                 tool("pair", "Write two files at once."),
             ],
             on_pair: Arc::clone(&on_pair),

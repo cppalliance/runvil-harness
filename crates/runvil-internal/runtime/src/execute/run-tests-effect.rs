@@ -120,12 +120,10 @@ fn a_keep_equal_to_the_message_count_logs_no_messages() {
 /// it under the wire name `wire_name`.
 #[track_caller]
 fn tools_pack(description: &str, wire_name: &str) -> Vec<PackToolSets<ToolInfo>> {
-    let echo = ToolInfo::new(
-        ToolId::parse("tools/echo").expect("a fixture tool id"),
-        description,
-        json!({ "type": "object" }),
-    )
-    .wire_name(wire_name);
+    let echo = ToolId::parse("tools/echo")
+        .expect("a fixture tool id")
+        .into_tool_info(description, json!({ "type": "object" }))
+        .with_wire_name(wire_name);
     vec![PackToolSets::new(
         PackId::parse("tools").expect("a fixture Pack id"),
         vec![echo],
@@ -155,7 +153,7 @@ fn a_render_answer_records_each_rendered_tool_whole() {
     let canonical = answer.record();
     assert_eq!(
         canonical.to_string(),
-        r#"{"Render":[{"dynamic_set":[],"pack":"tools","static_set":[{"changes_files":false,"describes_tools":false,"description":"Shout the value.","id":"tools/echo","model_only_call":false,"parameters_schema":{"type":"object"},"structured_output":false,"survives_stop":false,"wire_name":"shout"}]}]}"#
+        r#"{"Render":[{"dynamic_set":[],"pack":"tools","static_set":[{"description":"Shout the value.","input_schema":{"type":"object"},"name":"echo","pack":"tools","wire_name":"shout"}]}]}"#
     );
     assert_eq!(canonical, record.record());
     assert_eq!(answer_round_trip(&record), record);

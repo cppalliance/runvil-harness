@@ -22,7 +22,7 @@ use rmcp::transport::streamable_http_client::{
     StreamableHttpPostResponse,
 };
 use rmcp::{ServiceError, ServiceExt};
-use runvil_plugin::{Error, ErrorCode, make_tool_error};
+use runvil_plugin::{Error, ErrorCode, ToolInfo, make_tool_error};
 use serde_json::{Value, json};
 use tokio::runtime::Handle;
 use tokio::sync::watch;
@@ -64,6 +64,8 @@ pub(crate) enum State {
 #[derive(Debug)]
 pub(crate) struct Ready {
     pub(crate) peer: Peer<RoleClient>,
+    /// Shared [`ToolInfo`] definitions for every listed MCP tool, keyed by tool name.
+    pub(crate) catalog: BTreeMap<String, Arc<ToolInfo>>,
     /// Pre-serialized JSON for `get_dynamic_tools(namespace, toolName)`, keyed by tool name.
     pub(crate) tools: BTreeMap<String, String>,
     /// Pre-serialized JSON for `get_dynamic_tools(namespace)`.
@@ -336,6 +338,43 @@ fn json_str(text: &str) -> Result<String, String> {
         .map_err(|_| "the MCP server's tool catalog could not be serialized".to_owned())
 }
 
+/// Converts an MCP [`rmcp::model::Tool`] from `namespace` into a unified
+/// [`ToolInfo`].
+fn mcp_tool_info(namespace: &str, tool: rmcp::model::Tool) -> ToolInfo {
+    let name = tool.name.into_owned();
+    let annotations = tool.annotations;
+    let title = tool
+        .title
+        .or_else(|| annotations.as_ref().and_then(|a| a.title.clone()));
+    let description = tool
+        .description
+        .as_deref()
+        .filter(|text| !text.is_empty())
+        .or(title.as_deref())
+        .unwrap_or(&name)
+        .to_owned();
+    let mut info = ToolInfo::new(
+        name,
+        description,
+        Value::Object((*tool.input_schema).clone()),
+    )
+    .with_pack(namespace.to_owned());
+    if let Some(title) = title {
+        info = info.with_title(title);
+    }
+    if let Some(output_schema) = tool.output_schema {
+        info = info.with_output_schema(Value::Object((*output_schema).clone()));
+    }
+    if let Some(annotations) = annotations {
+        info = info
+            .with_read_only_hint(annotations.read_only_hint)
+            .with_destructive_hint(annotations.destructive_hint)
+            .with_idempotent_hint(annotations.idempotent_hint)
+            .with_open_world_hint(annotations.open_world_hint);
+    }
+    info
+}
+
 /// Lists tools page by page under explicit page, count, byte, and cursor
 /// cycle bounds and builds a [`Ready`] snapshot with pre-serialized listing
 /// views so `Mcp::list` never clones or serializes tool schemas on the
@@ -351,6 +390,7 @@ async fn list_ready(
         r#"{{"namespace":{ns_json},"status":"ready","tools":["#
     );
     let mut summary_tools = Vec::new();
+    let mut catalog = BTreeMap::new();
     let mut tools = BTreeMap::new();
     let mut cursor: Option<String> = None;
     let mut seen_cursors: HashSet<String> = HashSet::new();
@@ -370,19 +410,14 @@ async fn list_ready(
             ));
         }
         for tool in result.tools {
-            let name = tool.name.to_string();
-            let description = tool
-                .description
-                .as_deref()
-                .or(tool.title.as_deref())
-                .unwrap_or(&name);
-            let name_json = json_str(&name)?;
-            let desc_json = json_str(description)?;
-            let schema_json = serde_json::to_string(&*tool.input_schema)
+            let info = Arc::new(mcp_tool_info(namespace, tool));
+            let name_json = json_str(&info.name)?;
+            let desc_json = json_str(&info.description)?;
+            let schema_json = serde_json::to_string(&info.input_schema)
                 .map_err(|_| "the MCP server's tool catalog could not be serialized".to_owned())?;
             approx_bytes = approx_bytes
-                .saturating_add(name.len())
-                .saturating_add(description.len())
+                .saturating_add(info.name.len())
+                .saturating_add(info.description.len())
                 .saturating_add(schema_json.len());
             if !summary_tools.is_empty() {
                 full_json.push(',');
@@ -400,10 +435,11 @@ async fn list_ready(
                 r#"{{"description":{desc_json},"inputSchema":{schema_json},"namespace":{ns_json},"tool":{name_json}}}"#
             );
             summary_tools.push(json!({
-                "description": description,
-                "tool": name,
+                "description": &info.description,
+                "tool": &info.name,
             }));
-            tools.entry(name).or_insert(single_json);
+            tools.entry(info.name.clone()).or_insert(single_json);
+            catalog.entry(info.name.clone()).or_insert(info);
         }
         match result.next_cursor {
             Some(next) if !next.is_empty() => {
@@ -424,6 +460,7 @@ async fn list_ready(
                 });
                 return Ok(Ready {
                     peer: service.peer().clone(),
+                    catalog,
                     tools,
                     full_json,
                     summary,

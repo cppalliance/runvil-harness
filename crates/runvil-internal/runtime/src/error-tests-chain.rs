@@ -7,7 +7,7 @@
 //! alone; and a store failure with no operation to render takes one fixed
 //! text.
 
-use gateway_types::{ToolSchema, make_completion_error, phrase};
+use gateway_types::{make_completion_error, phrase, validate_tool_schema};
 use runvil_prompt::Prompt;
 use runvil_types::error::ErrorCode;
 use runvil_vfs::VfsError;
@@ -40,7 +40,7 @@ fn an_internal_failure_built_with_a_cause_shows_its_text_once() {
 
 #[test]
 fn a_schema_build_failure_names_the_alias_and_ends_with_the_refusal() {
-    let refusal = ToolSchema::new("echo", "", serde_json::json!([]))
+    let refusal = validate_tool_schema("echo", &serde_json::json!([]))
         .expect_err("an array is not an object schema");
     let error = make_bind_schema_error("echo", &refusal);
     assert_eq!(error.code, ErrorCode::ToolSchemaInvalid);
@@ -101,13 +101,12 @@ fn the_lua_crates_failures_end_a_run_with_their_own_code_and_text() {
     )
     .expect_err("the block must not compile");
     let tool = runvil_types::tools::make_tool_error(ErrorCode::ToolBackend, "the backend refused");
-    let info = runvil_types::tools::ToolInfo::new(
-        runvil_types::tools::ToolId::parse("tools/echo").expect("a valid tool id"),
-        "echo tool",
-        serde_json::json!({ "type": "object" }),
-    );
+    let id = runvil_types::tools::ToolId::parse("tools/echo").expect("a valid tool id");
+    let info = id
+        .clone()
+        .into_tool_info("echo tool", serde_json::json!({ "type": "object" }));
     let dispatched = runvil_lua::prepare_dispatch(
-        &runvil_lua::ToolBinding::from_info("echo", &info),
+        &runvil_lua::ToolBinding::new("echo", id, std::sync::Arc::new(info)),
         None,
         Err(tool),
         &runvil_types::untrusted::GuardNonce::from_seed(&crate::test_support::scenario::TEST_SEED),

@@ -33,7 +33,7 @@ fn make_unbound_tool_call_error(tool_set: &ToolSet, name: &str) -> Error {
         .catalog()
         .tools()
         .iter()
-        .map(|info| info.id.to_string())
+        .map(|(id, _)| id.to_string())
         .collect();
     owned.sort_unstable();
     let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
@@ -99,14 +99,21 @@ impl Chain {
         {
             return Ok(ToolRoute::Adhoc(binding));
         }
-        let Some(info) = tool.and_then(|tool| tool_set.catalog().get(&tool)) else {
+        let Some((tool, info)) = tool.and_then(|tool| {
+            let info = tool_set.catalog().get(&tool)?;
+            Some((tool, info))
+        }) else {
             return Err(make_unbound_tool_call_error(tool_set, name));
         };
-        let id_text = info.id.to_string();
+        let id_text = tool.to_string();
         if info.model_only_call {
             return Err(error::make_model_only_tool_error(name, &id_text));
         }
-        Ok(ToolRoute::Catalog(ToolBinding::from_info(&id_text, info)))
+        Ok(ToolRoute::Catalog(ToolBinding::new(
+            id_text,
+            tool,
+            Arc::clone(info),
+        )))
     }
 
     /// The turn every report of a call at `site` carries.

@@ -19,7 +19,7 @@
 use std::sync::{Arc, Mutex, PoisonError};
 
 use gateway_types::{
-    Completion, CompletionOptions, CompletionResult, Message, Role, ToolCall, ToolSchema,
+    Completion, CompletionOptions, CompletionResult, Message, Role, ToolCall, ToolInfo,
     make_completion_error, make_empty_reply_error, phrase,
 };
 use runvil_types::error::{Error, ErrorCode, ErrorFact};
@@ -194,7 +194,7 @@ pub(crate) struct ScriptedCall {
     /// The conversation the round sent.
     pub(crate) messages: Vec<Message>,
     /// The tools the round advertised, in order.
-    pub(crate) tools: Vec<ToolSchema>,
+    pub(crate) tools: Vec<Arc<ToolInfo>>,
     /// The options the round ran under.
     pub(crate) options: CompletionOptions,
 }
@@ -213,8 +213,19 @@ impl ScriptedCall {
 
     /// The wire names of the tools the round advertised, in order.
     #[must_use]
-    pub(crate) fn tool_names(&self) -> Vec<&str> {
-        self.tools.iter().map(ToolSchema::name).collect()
+    pub(crate) fn tool_names(&self) -> Vec<String> {
+        self.tools
+            .iter()
+            .map(|tool| tool.effective_wire_name().into_owned())
+            .collect()
+    }
+
+    /// The round's tools serialized as compact JSON.
+    #[must_use]
+    pub(crate) fn tools_json(&self) -> String {
+        let refs: Vec<&ToolInfo> = self.tools.iter().map(Arc::as_ref).collect();
+        serde_json::to_string(&refs)
+            .unwrap_or_else(|error| panic!("a ToolInfo serializes to JSON: {error}"))
     }
 
     /// The content of every `tool`-role message in this round, in order.
@@ -352,7 +363,7 @@ impl ScriptedChat {
     pub fn complete_now(
         &self,
         messages: &[Message],
-        tools: &[ToolSchema],
+        tools: &[Arc<ToolInfo>],
         options: &CompletionOptions,
     ) -> Result<Completion, Error> {
         let index = {

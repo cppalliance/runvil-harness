@@ -203,7 +203,7 @@ fn a_render_may_rename_leave_out_list_model_only_tools_and_fallback_on_unsupport
         .iter()
         .map(|tool| {
             (
-                tool.id.to_string(),
+                tool.qualified_name().into_owned(),
                 tool.wire_name.as_deref(),
                 tool.description.as_str(),
                 tool.changes_files,
@@ -222,12 +222,9 @@ fn a_render_may_rename_leave_out_list_model_only_tools_and_fallback_on_unsupport
             ("fake/lite".to_owned(), None, "Edits with a patch.", true),
         ]
     );
+    assert_eq!(shown[0].input_schema, offered(&pack)[0].input_schema);
     assert_eq!(
-        shown[0].parameters_schema,
-        offered(&pack)[0].parameters_schema
-    );
-    assert_eq!(
-        shown[1].parameters_schema,
+        shown[1].input_schema,
         json!({ "type": "object", "properties": { "patch": { "type": "string" } } })
     );
 

@@ -40,15 +40,15 @@ fn a_wrapper_renders_the_catalog_tools_description_and_schema_unchanged() {
     let (_, direct) = called("tools.offer('tools/untrusted_echo')", "untrusted_echo");
     let (_, through) = called(WRAPPER, "search");
     let (catalog, wrapper) = (&direct[0].tools[0], &through[0].tools[0]);
-    assert_eq!(wrapper.name(), "search");
+    assert_eq!(wrapper.effective_wire_name(), "search");
     assert_eq!(
         wrapper.description(),
         catalog.description(),
         "the description is the catalog text, never in the envelope"
     );
     assert_eq!(
-        serde_json::to_string(wrapper.parameters()).expect("a schema serializes"),
-        serde_json::to_string(catalog.parameters()).expect("a schema serializes"),
+        serde_json::to_string(wrapper.input_schema()).expect("a schema serializes"),
+        serde_json::to_string(catalog.input_schema()).expect("a schema serializes"),
         "the schema is the same text"
     );
 }

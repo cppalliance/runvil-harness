@@ -27,7 +27,9 @@ struct Foreign;
 impl mlua::UserData for Foreign {}
 
 fn echo_handle() -> LuaToolHandle {
-    LuaToolHandle::from_info(&echo_tool())
+    let info = echo_tool();
+    let id = runvil_types::tools::ToolId::from_tool_info(&info).expect("valid id");
+    LuaToolHandle::new(id, std::sync::Arc::new(info))
 }
 
 fn string(lua: &Lua, text: &str) -> Value {

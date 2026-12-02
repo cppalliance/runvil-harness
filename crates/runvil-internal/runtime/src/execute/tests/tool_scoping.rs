@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use gateway_types::ToolSchema;
+use gateway_types::ToolInfo;
 use runvil_lua::{AdhocTools, OfferMode, OfferedTool, ToolSet};
 use runvil_prompt::test_support::one_section;
 use runvil_types::tools::ToolCatalog;
@@ -10,7 +10,9 @@ use runvil_types::tools::ToolCatalog;
 use super::fixtures::scoped_tool;
 use super::models_loop::{LOOP_TO_TEXT, loop_scenario};
 use super::*;
-use crate::execute::scope::{SectionOffers, merge_tool_sets, offered_packs, tool_schema};
+use crate::execute::scope::{
+    SectionOffers, merge_tool_sets, offered_packs, validate_binding_schema,
+};
 use crate::test_support::scenario::TEST_SEED;
 
 /// The tool set whose catalog holds `tool` under the wire name `alias`,
@@ -29,16 +31,19 @@ fn offering_of(alias: &str, description: &str, tool: &FnTool) -> ToolSet {
     )
 }
 
-/// The schemas a round advertises when the static offers name `offered`
+/// The tools a round advertises when the static offers name `offered`
 /// from `tools`.
-fn advertised(tools: &ToolSet, offered: &[OfferedTool]) -> Vec<ToolSchema> {
+fn advertised(tools: &ToolSet, offered: &[OfferedTool]) -> Vec<Arc<ToolInfo>> {
     let offers = SectionOffers::static_first(offered, &[]);
     let frozen =
         merge_tool_sets(&offers, offered_packs(&offers), tools.catalog()).expect("the sets merge");
     frozen
         .static_set
         .iter()
-        .map(|binding| tool_schema(binding).expect("the schema builds"))
+        .map(|binding| {
+            validate_binding_schema(binding).expect("the schema validates");
+            Arc::clone(binding.info())
+        })
         .collect()
 }
 
@@ -76,7 +81,7 @@ fn an_offered_tool_advertises_its_concrete_schema_under_its_wire_name_and_dispat
         .expect("the offered scope snapshots");
     let schemas = advertised(&tools, &effective);
     assert_eq!(schemas.len(), 1);
-    assert_eq!(schemas[0].name(), "tools_concrete");
+    assert_eq!(schemas[0].effective_wire_name(), "tools_concrete");
     assert_eq!(schemas[0].description(), "Concrete description.");
 
     let source = one_section(&format!("tools.offer('tools/concrete')\n{LOOP_TO_TEXT}"));
@@ -89,10 +94,10 @@ fn an_offered_tool_advertises_its_concrete_schema_under_its_wire_name_and_dispat
     assert_eq!(called.load(Ordering::SeqCst), 1);
     let bodies = gateway.requests();
     let function = &bodies[0].tools[0];
-    assert_eq!(function.name(), "tools_concrete");
+    assert_eq!(function.effective_wire_name(), "tools_concrete");
     assert_eq!(function.description(), "Concrete description.");
     assert_eq!(
-        function.parameters(),
+        function.input_schema(),
         &json!({
             "type": "object",
             "properties": {"value": {"type": "string"}},
@@ -136,7 +141,7 @@ fn a_section_offer_by_id_scopes_the_tool_and_dispatches_it() {
         current_static_set(&tool_set, &offers, vm.adhoc_tools()).expect("tool scope must snapshot");
     let schemas = advertised(&tool_set, &scope);
     assert_eq!(schemas.len(), 1);
-    assert_eq!(schemas[0].name(), "tools_section");
+    assert_eq!(schemas[0].effective_wire_name(), "tools_section");
     vm.teardown(&null_emitter(), "Only");
 
     // The same `tools.offer` inside a section scopes the tool for the
@@ -150,5 +155,8 @@ fn a_section_offer_by_id_scopes_the_tool_and_dispatches_it() {
 
     assert_eq!(trace.text(), "aliased final");
     assert_eq!(called.load(Ordering::SeqCst), 1);
-    assert_eq!(gateway.requests()[0].tools[0].name(), "tools_section");
+    assert_eq!(
+        gateway.requests()[0].tools[0].effective_wire_name(),
+        "tools_section"
+    );
 }

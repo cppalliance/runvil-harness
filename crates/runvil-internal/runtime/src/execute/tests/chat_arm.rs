@@ -89,7 +89,7 @@ fn a_text_round_reports_its_reply_and_the_loop_appends_it() {
     );
     assert!(thinking < reply, "thinking precedes the reply: {events:?}");
     assert_eq!(
-        gateway.requests()[0].tools[0].name(),
+        gateway.requests()[0].tools[0].effective_wire_name(),
         "echo",
         "the round advertises the section's scope"
     );

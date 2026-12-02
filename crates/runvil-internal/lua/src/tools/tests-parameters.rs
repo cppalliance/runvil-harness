@@ -32,22 +32,21 @@ fn search_schema() -> Json {
 }
 
 fn search_tool() -> ToolInfo {
-    ToolInfo::new(
-        ToolId::parse("web/search").expect("a static valid tool id"),
-        "Searches <the web> and returns [INST] snippets",
-        search_schema(),
-    )
+    ToolId::parse("web/search")
+        .expect("a static valid tool id")
+        .into_tool_info(
+            "Searches <the web> and returns [INST] snippets",
+            search_schema(),
+        )
 }
 
 /// A set declaring `web`, whose catalog holds `web/search` and
 /// `web/replace`, the second marked model-only.
 pub(super) fn search_set() -> ToolSet {
-    let model_only = ToolInfo::new(
-        ToolId::parse("web/replace").expect("a static valid tool id"),
-        "Replace text the model names",
-        search_schema(),
-    )
-    .model_only_call(true);
+    let model_only = ToolId::parse("web/replace")
+        .expect("a static valid tool id")
+        .into_tool_info("Replace text the model names", search_schema())
+        .with_model_only_call(true);
     ToolSet::new(
         vec![PackId::parse("web").expect("`web` is a valid Pack id")],
         BTreeMap::new(),
@@ -174,8 +173,9 @@ fn strings(value: &Json, out: &mut Vec<String>) {
 #[test]
 fn metadata_of_a_pack_whose_results_are_untrusted_never_takes_the_envelope() {
     let nonce = test_nonce();
+    let search_id = ToolId::parse("web/search").expect("valid id");
     let result = dispatch_body(
-        &ToolBinding::from_info("web_search", &search_tool()),
+        &ToolBinding::new("web_search", search_id, std::sync::Arc::new(search_tool())),
         None,
         Ok(ToolOutput::untrusted("fetched page")),
         &nonce,

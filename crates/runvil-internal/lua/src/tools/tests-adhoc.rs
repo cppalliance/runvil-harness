@@ -354,7 +354,7 @@ fn a_wrapper_of_a_catalog_tool_takes_its_description_and_schema_unchanged() {
     assert_eq!(wrapper.description(), catalog.description);
     assert_eq!(
         serde_json::to_string(wrapper.schema()).expect("a schema serializes"),
-        serde_json::to_string(&catalog.parameters_schema).expect("a schema serializes"),
+        serde_json::to_string(&catalog.input_schema).expect("a schema serializes"),
         "the rendered schema is the same text"
     );
     let parameters: Value = vm.eval("return tools.get('adhoc/search').parameters");
@@ -363,7 +363,7 @@ fn a_wrapper_of_a_catalog_tool_takes_its_description_and_schema_unchanged() {
         .from_value(parameters)
         .expect("the parameters table converts back to JSON");
     assert_eq!(
-        read, catalog.parameters_schema,
+        read, catalog.input_schema,
         "parameters deep-equals the catalog tool's"
     );
 }

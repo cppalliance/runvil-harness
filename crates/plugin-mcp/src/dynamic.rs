@@ -35,6 +35,8 @@ const CALL_DESCRIPTION: &str = "Call a tool of a configured MCP server by namesp
 /// are spawned on.
 #[derive(Debug)]
 pub(crate) struct Mcp {
+    get_id: ToolId,
+    call_id: ToolId,
     get: ToolInfo,
     call: ToolInfo,
     namespaces: Arc<BTreeMap<String, Server>>,
@@ -91,26 +93,28 @@ impl Mcp {
                     .with_cause(&e)
             })
         };
-        let get = ToolInfo::new(
-            id(GET)?,
-            GET_DESCRIPTION,
-            json!({
-                "type": "object",
-                "properties": {
-                    "namespace": {
-                        "type": "string",
-                        "description": "One server's namespace, as the listing with no arguments names it."
-                    },
-                    "toolName": {
-                        "type": "string",
-                        "description": "One tool's name within the namespace. Requires namespace."
+        let get_id = id(GET)?;
+        let call_id = id(CALL)?;
+        let get = get_id
+            .clone()
+            .into_tool_info(
+                GET_DESCRIPTION,
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "namespace": {
+                            "type": "string",
+                            "description": "One server's namespace, as the listing with no arguments names it."
+                        },
+                        "toolName": {
+                            "type": "string",
+                            "description": "One tool's name within the namespace. Requires namespace."
+                        }
                     }
-                }
-            }),
-        )
-        .describes_tools(true);
-        let call = ToolInfo::new(
-            id(CALL)?,
+                }),
+            )
+            .with_describes_tools(true);
+        let call = call_id.clone().into_tool_info(
             CALL_DESCRIPTION,
             json!({
                 "type": "object",
@@ -132,6 +136,8 @@ impl Mcp {
             }),
         );
         Ok(Mcp {
+            get_id,
+            call_id,
             get,
             call,
             namespaces,
@@ -145,7 +151,7 @@ impl Mcp {
             make_invalid_error(format!(
                 "no configured MCP server has the namespace `{name}`; call {} with no arguments \
                  to list the namespaces",
-                self.get.id
+                self.get_id
             ))
         })
     }
@@ -154,7 +160,7 @@ impl Mcp {
         make_invalid_error(format!(
             "the MCP server `{namespace}` has no tool `{tool}`; call {} with namespace \
              `{namespace}` to list its tools",
-            self.get.id
+            self.get_id
         ))
     }
 
@@ -206,15 +212,15 @@ impl Mcp {
     fn target(&self, namespace: &str, tool: &str) -> Result<(Peer<RoleClient>, String), Error> {
         match &*self.namespace(namespace)?.state.borrow() {
             State::Ready(ready) => ready
-                .tools
-                .get_key_value(tool)
-                .map(|(name, _)| (ready.peer.clone(), name.clone()))
+                .catalog
+                .get(tool)
+                .map(|info| (ready.peer.clone(), info.name.clone()))
                 .ok_or_else(|| self.make_unknown_tool_error(namespace, tool)),
             State::Starting => Err(make_tool_error(
                 ErrorCode::ToolOther,
                 format!(
                     "the MCP server `{namespace}` is still loading; call {} later to see when it is ready",
-                    self.get.id
+                    self.get_id
                 ),
             )),
             State::Failed(reason) => Err(make_tool_error(
@@ -267,9 +273,9 @@ impl Pack for Mcp {
         Box::pin(async move {
             let tool = cx.tool();
             let caller = cx.origin().caller;
-            if *tool == self.get.id {
+            if *tool == self.get_id {
                 self.list(args).map(ToolOutput::untrusted)
-            } else if *tool == self.call.id {
+            } else if *tool == self.call_id {
                 let text = self.call_tool(args).await?;
                 Ok(match caller {
                     ToolCaller::Script => ToolOutput::trusted(text),

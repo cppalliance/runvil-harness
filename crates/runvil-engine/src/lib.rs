@@ -48,10 +48,10 @@ pub use runvil_types::error::SourceLoc;
 /* Tool descriptions and catalogs, and the output or error that answers
    a tool call.
 */
+pub use gateway_types::ToolInfo;
 pub use runvil_types::tools::OutputTrust;
 pub use runvil_types::tools::ToolCatalog;
 pub use runvil_types::tools::ToolId;
-pub use runvil_types::tools::ToolInfo;
 pub use runvil_types::tools::ToolOutput;
 pub use runvil_types::tools::make_tool_error;
 
@@ -110,7 +110,6 @@ pub mod model {
     pub use gateway_types::Temperature;
     pub use gateway_types::ToolArguments;
     pub use gateway_types::ToolCall;
-    pub use gateway_types::ToolSchema;
     pub use gateway_types::make_completion_error;
     pub use gateway_types::make_context_overflow_error;
     pub use gateway_types::make_empty_reply_error;

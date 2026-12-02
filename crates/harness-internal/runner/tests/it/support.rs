@@ -14,9 +14,7 @@ use harness_runner::recorder::{
 };
 use harness_runner::{Harness, Host, PromptSet, RunControl, RunSetup};
 use runvil_engine::effect::Round;
-use runvil_engine::model::{
-    Completion, CompletionOptions, Message, ModelBinding, ModelCatalog, ToolSchema,
-};
+use runvil_engine::model::{Completion, CompletionOptions, Message, ModelBinding, ModelCatalog};
 use runvil_engine::{BoxFuture, Error, ErrorCode};
 use runvil_engine::{Prompt, PromptFinder, RunSeed};
 use runvil_engine::{ToolId, ToolInfo, ToolOutput};
@@ -193,11 +191,12 @@ pub(crate) fn lua_prompt(lua: &str) -> String {
 pub(crate) const WAITS: &str = "return tools.call('runner/wait')";
 
 pub(crate) fn wait_tool() -> ToolInfo {
-    ToolInfo::new(
-        ToolId::parse("runner/wait").expect("the wait tool id is valid"),
-        "Wait until the test's tool performer answers.",
-        json!({ "type": "object", "properties": {} }),
-    )
+    ToolId::parse("runner/wait")
+        .expect("the wait tool id is valid")
+        .into_tool_info(
+            "Wait until the test's tool performer answers.",
+            json!({ "type": "object", "properties": {} }),
+        )
 }
 
 pub(crate) fn host_with_tool(tool: impl Pack + 'static) -> Arc<Host> {
@@ -282,7 +281,7 @@ impl InferenceBroker for Unused {
         &self,
         _binding: ModelBinding,
         _messages: Vec<Message>,
-        _tools: Vec<ToolSchema>,
+        _tools: Vec<Arc<ToolInfo>>,
         _options: CompletionOptions,
         _round: Round,
         _on_piece: Option<PieceSink>,

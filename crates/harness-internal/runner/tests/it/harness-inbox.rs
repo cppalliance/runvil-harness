@@ -511,11 +511,7 @@ struct GatedRenderPack {
 impl runvil_plugin::Pack for GatedRenderPack {
     fn tools(&self) -> Vec<runvil_plugin::ToolInfo> {
         let tool_id = runvil_plugin::ToolId::parse(&format!("{}/ping", self.id)).unwrap();
-        vec![runvil_plugin::ToolInfo::new(
-            tool_id,
-            "ping",
-            json!({"type": "object"}),
-        )]
+        vec![tool_id.into_tool_info("ping", json!({"type": "object"}))]
     }
 
     fn render<'a>(
@@ -757,11 +753,7 @@ struct YieldingHoldPack {
 impl runvil_plugin::Pack for YieldingHoldPack {
     fn tools(&self) -> Vec<runvil_plugin::ToolInfo> {
         let tool_id = runvil_plugin::ToolId::parse(&format!("{}/hold", self.id)).unwrap();
-        vec![runvil_plugin::ToolInfo::new(
-            tool_id,
-            "hold",
-            json!({"type": "object"}),
-        )]
+        vec![tool_id.into_tool_info("hold", json!({"type": "object"}))]
     }
 
     fn call<'a>(
