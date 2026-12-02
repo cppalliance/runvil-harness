@@ -25,7 +25,7 @@
 //! run's recorder, inference broker, and [`harness::Timer`], which also
 //! stamps the run's start as a [`Timestamp`], and with its filesystem,
 //! model selection, [`RunLimits`], tool-call cap, arguments, whether
-//! a user answers it, and the seed of a run it resumes, and
+//! a user answers it, and the seed and the stops of a run it resumes, and
 //! [`Harness::new`] takes the Host, the parsed prompt or a clone of its
 //! `Arc`, and that setup.
 //! [`Harness::run`] runs the prompt to its end and returns its
@@ -39,7 +39,8 @@
 //! `canceled`. The record begins before anything else, so a run canceled
 //! before it starts, or one whose model cannot be resolved, is recorded
 //! too. The only error [`Harness::run`] returns is a `RecorderFailed`
-//! refusal: a recorder that refuses a write. A prompt that fails to parse
+//! refusal: a recorder that refuses a write, or a resumed run whose stops
+//! differ from the ones its setup gave it. A prompt that fails to parse
 //! is the caller's error from [`Host::parse`] and leaves no run record.
 //!
 //! The crate's `run-prompt` example runs one prompt from start to end.
@@ -89,11 +90,11 @@ pub mod harness {
     //! the function that inserts the library Plugins of a directory into
     //! a Pack registry apart from a `Host`,
     //! and the recorder that receives every effect, answer, and event of
-    //! a run, an event as its record and as the event itself, and the
-    //! result each run ends with, beside an in-memory
-    //! recorder, and three stock prompt finders: one prompt from text,
-    //! one from a file, and a set a Host fills from text, files, and
-    //! directories.
+    //! a run, an event as its record and as the event itself, a note of
+    //! each stop the loop acts on, and the result each run ends with,
+    //! beside an in-memory recorder, and three stock prompt finders: one
+    //! prompt from text, one from a file, and a set a Host fills from
+    //! text, files, and directories.
     //! A run's setup takes its recorder, its broker, and its timer each
     //! in the form in which the Host holds it, the service itself, an
     //! `Arc` of it, or an `Arc<dyn ..>` of its trait, and [`IntoShared`]
@@ -129,6 +130,8 @@ pub mod harness {
     pub use harness_runner::recorder::RunId;
     pub use harness_runner::recorder::RunMeta;
     pub use harness_runner::recorder::RunRecorder;
+    pub use harness_runner::recorder::StopAt;
+    pub use harness_runner::recorder::StopCheck;
     pub use harness_runner::recorder::make_recorder_error;
 }
 

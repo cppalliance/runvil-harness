@@ -85,6 +85,16 @@ impl Asked {
         Poll::Pending
     }
 
+    pub(crate) fn put_back(&self, call: EffectId, turned: bool) {
+        let mut queue = lock(&self.queue);
+        queue.calls.push_front(call);
+        queue.taken = if turned {
+            REQUESTS_PER_TURN - 1
+        } else {
+            queue.taken.saturating_sub(1)
+        };
+    }
+
     /// Counts one request whose call the loop took from the queue, and
     /// says whether the loop owes its executor a turn before it reports
     /// that request: once in every [`REQUESTS_PER_TURN`] requests of the

@@ -80,7 +80,9 @@ Every find happens in `Host::parse` because a stock finder reads a file with a b
 
 ### `RunSetup::new` takes the recorder, the broker, and the timer, and every other field has a default
 
-`RunSetup::new(recorder, broker, timer)` sets the required fields. Every other field starts at a default: an empty in-memory file system in `vfs`, no selection in `selected_model`, the empty object `{}` in `args`, the default `RunLimits` in `limits`, 10 in `max_tool_calls_in_flight`, `false` in `has_user`, no callback in `streaming`, and no seed in `seed`, so the Harness draws one. The default limits include 24 loop rounds and 8 concurrent tasks.
+`RunSetup::new(recorder, broker, timer)` sets the required fields.
+Every other field starts at a default: an empty in-memory file system in `vfs`, no selection in `selected_model`, the empty object `{}` in `args`, the default `RunLimits` in `limits`, 10 in `max_tool_calls_in_flight`, `false` in `has_user`, no callback in `streaming`, no seed in `seed`, so the Harness draws one, and no stops in `stops`.
+The default limits include 24 loop rounds and 8 concurrent tasks.
 
 `RunSetup::new` takes each service in the form in which the Host holds it: the service itself, an `Arc` of it, or an `Arc<dyn ..>` of its trait. A run shares each service, so the setup holds each one inside an `Arc`. `RunSetup::new` puts a service that arrives by itself into a new `Arc`, and it keeps an `Arc` that the Host hands over as it is. A Host that reads its recorder after the run therefore keeps a handle and hands over a clone of it, and the Host and the run hold the same recorder. The trait `IntoShared` names the forms, so a function of the Host takes a service in the same way.
 
@@ -110,7 +112,7 @@ A run has one way in, its arguments, and one way out, its result. The owner's ru
 
 ### `Harness::run` returns a `RunReport` for every run, and its one error is `RecorderFailed`
 
-`RunReport` has the fields `run_id`, `result`, and `unread`. `result` is the final text or the `Error` that ended the run, and a cancel is the error whose code is `canceled`. The record begins before the model lookup, so a failed lookup and an early cancel each produce a report. `Harness::run` returns `Err` in one case, a recorder that refused a write, with the code `RecorderFailed`. A report that a Host drops unread is a compiler warning, because a run that failed is an `Err` inside the report and an `Ok` from `Harness::run`.
+`RunReport` has the fields `run_id`, `result`, and `unread`. `result` is the final text or the `Error` that ended the run, and a cancel is the error whose code is `canceled`. The record begins before the model lookup, so a failed lookup and an early cancel each produce a report, except a failed lookup of a resumed run with stops left, which is refused. `Harness::run` returns `Err` in two cases, a recorder that refused a write and a resumed run whose stops differ from the ones its setup gave it, each with the code `RecorderFailed`. A report that a Host drops unread is a compiler warning, because a run that failed is an `Err` inside the report and an `Ok` from `Harness::run`.
 
 The Harness delivers a failed prompt as a result that says why the prompt failed, the same way it delivers a text that the prompt produced through inference.
 
@@ -252,7 +254,10 @@ A Host that uses the Gateway offers it to the Plugins it loads through the C con
 
 ### The Host supplies the `RunRecorder` and receives a run's events through it
 
-`RunRecorder` is a trait with the methods `begin_run(meta)`, `append(run, record)`, `append_event(run, record, event)`, and `end_run(run, result)`. `begin_run` returns a `RunId`, `append` adds the record of one effect or one answer, `append_event` adds the record of one event, and `end_run` closes the run. The Host chooses the storage: `MemoryRecorder` stores runs in memory, and Workshop's recorder writes a Turso database. Calls for different runs may overlap, so each recorder locks its own state.
+`RunRecorder` is a trait with the methods `begin_run(meta)`, `append(run, record)`, `append_event(run, record, event)`, `record_stop(run, stop)`, and `end_run(run, result)`.
+`begin_run` returns a `RunId`, `append` adds the record of one effect or one answer, `append_event` adds the record of one event, `record_stop` notes a stop the loop acts on, and `end_run` closes the run.
+The Host chooses the storage: `MemoryRecorder` stores runs in memory, and Workshop's recorder writes a Turso database.
+Calls for different runs may overlap, so each recorder locks its own state.
 
 A Host sees a run's events through its recorder: `append_event` is the one call in which the Harness passes an event to the Host. The call hands over the event's record and the event itself. Its default stores the record through `append`, so a recorder that only stores a run implements `append` and leaves `append_event` as it is. A recorder that wraps another recorder passes the call on to the `append_event` of that recorder.
 
@@ -302,7 +307,11 @@ A stop is a call of its own because a cancel ends the run. After a cancel, Works
 
 ### `RunControl::send` queues text for the main chain, and `RunReport::unread` returns what the run left unread
 
-`send` queues the text and returns `true`. The next time the loop waits, it delivers each queued message to the Engine, records the events of the delivery, and steps the run. Once the run has ended, `send` drops the text and returns `false`. `RunReport::unread` lists the messages still in the inbox at the end and the ones that the loop left undelivered, so that a Host can return them to the person who sent them.
+`send` queues the text and returns `true`.
+The next time the loop waits, it delivers each queued message to the Engine, records the events of the delivery, and steps the run.
+When a stop is raised as the loop takes the messages, the loop acts on the stop first and delivers them at a later wait, the next one unless another stop comes first.
+Once the run has ended, `send` drops the text and returns `false`.
+`RunReport::unread` lists the messages still in the inbox at the end and the ones that the loop left undelivered, so that a Host can return them to the person who sent them.
 
 `send` applies only to the main chain: a sub-agent is a task in the same run, and only a run has a `RunControl`. [Tasks and fanout](tasks-and-fanout.md) covers what the main chain does with a message.
 
@@ -316,15 +325,49 @@ A Host sets `has_user` to `true` when a person can answer the run's main chain, 
 
 ### A stop drops the effects in flight, and the run continues
 
-`stop_round` raises a flag. When the loop sees it, the loop aborts every effect in flight and every tool call waiting for a slot, answers each `Dropped`, and lowers the flag. A tool call whose `ToolInfo` sets `survives_stop` continues. The cancel flag is still clear, so each Lua call that waited raises the canceled error, and a `pcall` around it lets the prompt continue.
+`stop_round` raises a flag. When the loop sees it, the loop lowers the flag, aborts every effect in flight and every tool call waiting for a slot, and answers each `Dropped`. A tool call whose `ToolInfo` sets `survives_stop` continues. The cancel flag is still clear, so each Lua call that waited raises the canceled error, and a `pcall` around it lets the prompt continue.
 
 The loop lowers the flag even when the set of effects in flight is empty, so a stop leaves every later effect untouched. A stop drops tool calls as well as model rounds, because a tool call in flight inside `models.loop` would otherwise continue, and the agent would still be busy after the stop.
 
 ### A stop raised before a send takes effect first
 
-For a Host that calls `stop_round` and then `send`, the stop applies first: the loop drops the round in flight, `models.loop` raises the canceled error, and the message waits in the inbox for the chain's next read. The loop checks for a stop before each step and before it delivers a message. The Engine withdraws a model round that is in flight when a message is delivered, and issues it again with the message. A stop that the loop first sees after that step drops the reissued round unstarted, because the reissued round is the request that the Host stopped.
+For a Host that calls `stop_round` and then `send`, the stop applies first: the loop drops the round in flight, `models.loop` raises the canceled error, and the message waits in the inbox for the chain's next read.
+The loop checks for a stop as it takes a message and before each step, so a stop always applies before the step that applies the message.
+The Engine withdraws a model round that is in flight when a message is delivered, and issues it again with the message.
+A stop that the loop first sees after that step drops the reissued round unstarted, because the reissued round is the request that the Host stopped.
 
 A message leaves tool calls running. To cut a long tool call short, the Host stops the round and then sends.
+
+### The recorder notes each stop, and a resumed run acts on it at the same point
+
+The loop hands its recorder each stop it acts on through `RunRecorder::record_stop`, before the answers of the effects the stop drops.
+The note holds how many records the run had handed the recorder, which of the loop's checks for a stop since that record acted on it, the kind of that check, and how many effects the stop reached, in flight or waiting for a slot, those the step withdrew included.
+An effect the loop drops before it starts, in the same step or the next one, is not counted.
+The loop checks for a stop before each step, after each step before its effects start, and while it waits, and a wait counts as one check however often it wakes with nothing to do.
+A stop before a step that answered any effect is followed by another check before that step, because a Host that resumes the run frees the answer that comes after a note once the loop notes it, so the resumed loop takes inside the stop an answer the first run took at a later wait.
+A stop the loop sees as it takes messages is noted as the check of that wait, and the messages go back to the front of the queue, because a Host that resumes the run sends them again together at the first one's record.
+If the main chain starts another model round first, the message then withdraws and reissues it, which costs one model request, or, when that round's answer is ready at its first poll, the run takes the answer without the message, which waits for the chain's next read; that needs a stop raised from another thread just before the loop takes the message.
+A message that waits for the step that a landed `Render` of the main chain resumes goes to the run before the loop checks for a stop again, so a stop raised while the loop records that step's effects is acted on after the message, and its drops are recorded after the message's event.
+A stop the loop sees as it takes a tool call's file request is noted the same way, and the request stays with the call, so the run never issues the operation, unless the call survives stops, in which case the loop takes the request at a later wait.
+Once the loop hands a request to the run, it checks for a stop again only after it records the request's file effect and its answer, because a Host can ask for a file again only from that record.
+So a stop raised after the loop handed a request to the run, from another thread or while the recorder writes that request's records, lets that one operation run, and drops the call after it unless the call survives stops.
+The loop waits for `record_stop` before it drops anything, so a stop takes effect one recorder call later, and a recorder that refuses the note ends the run with the recorder's error before anything is dropped.
+The loop lowers the stop before it writes the note, so a stop raised while it writes the note or drops what the first one reached stays raised, and the loop notes it and acts on it at its next check, before the effects that check reaches are polled.
+A Host that resumes a run passes the notes back through `RunSetup::stops`, and the loop acts on each one at the check it names, as if the Host had raised a stop just before it.
+The loop reaches that check when the resumed run gets the same seed, the same start time, the same setup but its stops, and the same answers at the same records, and when its tool calls ask for the same files and each file request is made once the run has handed the recorder the records before the one that shows it, and not earlier, the messages whose records follow each other with no note between them are made together once the run has handed the records before the first of them, and not earlier, because a wait delivers every message it took before the next step, and each answer whose record comes after a note reaches the run only once the loop has noted that stop again; the waits where a message lands beside answers, below, are the exceptions.
+The loop refuses the run as `RecorderFailed`, with the `Reason` fact `stops_differ` and a message that names the note and what differed, and the run's own error as its cause when the run ended with one, when it passes a note, reaches a note's check with another kind or another count of effects, waits where a note at the same record names a later check, or ends with a note left, a failed model lookup included, because the resumed run then took another path.
+That refusal has the code `StopsDiffer` inside the Harness, and `Harness::run` makes it a `RecorderFailed` error, so a Host sees that code only as the `Reason` fact and the prose it keeps.
+Once the run's cancel flag is set, the loop stops refusing a passed note, another kind, another count, or a wait at a note's record; a run that ends with a note left is exempt only when the flag is set and its result is the `canceled` error, so a canceled resume ends with its recorded `canceled` error, while a run that a stop alone ended `canceled`, and a canceled run that ended with another result, are refused.
+The Host withholds those answers because an answer that lands first takes the note's place.
+For a note that reached nothing the records then still match, and the refusal for a passed note shows the difference.
+A stop the Host raises while the loop still holds notes is noted where the loop sees it, like any other stop, so the resumed run holds a note its first run did not, unless the loop sees it at a note's check, where the two are one stop.
+So a Host that lets its user stop a resumed run holds that stop until the loop noted every stop of `RunSetup::stops`.
+A message the loop takes at a wait where answers land beside it is recorded after those answers, so a Host that sends each message at its own record replays that wait without the message, and the resumed run diverges.
+That needs the message and the answers to arrive before the loop wakes for the first of them, or while it answers the ones already landed, and the recorder gets no note of such a wait today.
+When one of those answers is the main chain's `Render`, the message is recorded after the events and effects of the step that answer resumes, and a resumed run that answers an effect in that step without waiting diverges there too.
+A stop reaches only the effects in flight when the loop sees it, so its drops depend on the moment the loop sees it, and no record of the run alone shows that moment.
+The loop notes no cancel, so a Host that resumes a run cut between a cancel's drops and the run's end replays those drops without the cancel, and the run takes another path.
+The default of `record_stop` does nothing, so a recorder that only stores records needs no change, and a recorder that wraps another passes the call on.
 
 ### A cancel drops every effect and ends the run with the `canceled` error
 
@@ -336,7 +379,8 @@ A message leaves tool calls running. To cut a long tool call short, the Host sto
 
 Each of these items is still to be built.
 
-- **Replay and resume.** A driver that builds a run from a recorded seed and start time, passes the recorded answers to `Run::resume`, the messages to `Run::deliver`, and the file requests of tool calls to `Run::request_file`, and reports where the second run diverges. Today the recorder receives the seed, the start time, every answer, every message, and each file request of a tool call as the record of its `Vfs` effect.
+- **Replay and resume.** A driver that builds a run from a recorded seed and start time, passes the recorded answers to `Run::resume`, the messages to `Run::deliver`, and the file requests of tool calls to `Run::request_file`, and reports where the second run diverges.
+  Today the recorder receives the seed, the start time, every answer, every message, each file request of a tool call as the record of its `Vfs` effect, and each stop the loop acts on through `record_stop`.
 - **A model for each role.** Today `RunSetup` has a `selected_model`, which fills every role.
 - **Small records for large answers.** Today an answer record stores the whole tool output, or the whole file text for a `store` call, so the record contains a copy of everything a script reads. For a file operation of a tool call the answer record holds a receipt, such as the number of bytes of a read.
 - **Request limits for a Host.** Today `GatewayBroker` always gives a chat round a receive timeout of 120 seconds and a reply cap of 16 MiB. Its model list request has the same cap and waits as long as the Gateway takes to answer.

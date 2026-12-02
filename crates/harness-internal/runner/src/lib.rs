@@ -29,8 +29,9 @@
 //! the final text or the error that ended it, all inside the one future
 //! [`Harness::run`] returns. A cancel is
 //! the error whose code is `canceled`. A recorder
-//! that refuses a write is the only way a run ends without a recorded
-//! result, and that refusal, a `RecorderFailed` error, is the only error
+//! that refuses a write and a resumed run whose stops differ from the
+//! ones its setup gave it are the only ways a run ends without a recorded
+//! result, and either refusal, a `RecorderFailed` error, is the only error
 //! [`Harness::run`] returns. A prompt that fails to parse is its caller's
 //! error and leaves no run record.
 //!
@@ -65,14 +66,16 @@
 //!   that has landed or was aborted.
 //! - The recorder is written in loop order: a step's events before the
 //!   step's effects are issued, each effect before its performer starts,
-//!   each answer before the run resumes with it, and each sent message's
+//!   each answer before the run resumes with it, each stop's note before
+//!   the answers of the effects it drops, and each sent message's
 //!   `InboxMessage` event as the loop delivers it, after the events of
 //!   the answers resumed before it and before the step that applies it.
 //!   Every effect record has exactly one answer record; a dropped
 //!   effect's answer is `Dropped`.
 //! - The loop never reads an event to decide anything; control comes
 //!   from the run's own word (`Step` and the effects it withdraws), the
-//!   cancel flag, the Host's stop, and the messages the Host sends.
+//!   cancel flag, the Host's stop, the messages the Host sends, and the
+//!   stops of [`RunSetup::stops`].
 //! - A [`Host`] keeps the factory of every Pack its Plugins inserted
 //!   into the `PackRegistry` of its build and of the two built-in Packs,
 //!   `runvil/subagents` and `runvil/user`, which the Harness makes

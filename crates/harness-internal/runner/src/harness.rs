@@ -16,11 +16,11 @@ use runvil_engine::model::{ModelId, ModelInfo, ModelRole};
 use runvil_engine::vfs::VfsRef;
 use runvil_engine::{Error, ErrorCode, ErrorFact, Prompt, Run, RunLimits, RunParams, RunSeed};
 
-use crate::effect_loop::{RunControl, SendQueue, drive, finish_run};
+use crate::effect_loop::{RunControl, SendQueue, drive, finish_run, unreached};
 use crate::host::Host;
 use crate::packs::RunPacks;
 use crate::performers::{Delta, InferenceBroker, Timer, panic_message};
-use crate::recorder::{RunId, RunMeta, RunRecorder};
+use crate::recorder::{RunId, RunMeta, RunRecorder, StopAt};
 
 /// The tool calls a run has in flight at once unless its setup says
 /// otherwise.
@@ -175,6 +175,9 @@ pub struct RunSetup {
     /// recorder.
     /// `None` draws a new seed from the OS random source.
     pub seed: Option<RunSeed>,
+    /// The stops of the run this one resumes, in the order its recorder
+    /// noted them.
+    pub stops: Vec<StopAt>,
 }
 
 impl RunSetup {
@@ -182,8 +185,8 @@ impl RunSetup {
     /// a run waits on. Every other field starts
     /// empty or at its default: an empty memory filesystem, no selection,
     /// the empty object `{}` as its args, `RunLimits::default()`, at most
-    /// 10 tool calls in flight, no user, no streaming, and no seed, so the
-    /// run draws its own. Each of those
+    /// 10 tool calls in flight, no user, no streaming, no seed, so the
+    /// run draws its own, and no stops. Each of those
     /// fields has a method of its name that sets it and returns the
     /// setup.
     ///
@@ -210,6 +213,7 @@ impl RunSetup {
             has_user: false,
             streaming: None,
             seed: None,
+            stops: Vec::new(),
         }
     }
 
@@ -276,6 +280,13 @@ impl RunSetup {
         self.seed = Some(seed);
         self
     }
+
+    /// Sets the stops of the run this one resumes.
+    #[must_use]
+    pub fn stops(mut self, stops: Vec<StopAt>) -> RunSetup {
+        self.stops = stops;
+        self
+    }
 }
 
 impl fmt::Debug for RunSetup {
@@ -291,6 +302,7 @@ impl fmt::Debug for RunSetup {
             .field("has_user", &self.has_user)
             .field("streaming", &self.streaming.is_some())
             .field("seed", &self.seed)
+            .field("stops", &self.stops)
             .finish_non_exhaustive()
     }
 }
@@ -355,8 +367,17 @@ pub struct RunReport {
 /// recorded result in a [`RunReport`].
 fn unrecorded(run: Option<RunId>, refusal: &Error) -> Error {
     let code = ErrorCode::RecorderFailed;
-    let mut error =
-        Error::new(code, "the run could not be recorded", code.prose()).with_cause(refusal);
+    let prose = if refusal
+        .facts
+        .get(&ErrorFact::Reason)
+        .and_then(serde_json::Value::as_str)
+        == Some(crate::effect_loop::STOPS_DIFFER_REASON)
+    {
+        refusal.prose.as_str()
+    } else {
+        code.prose()
+    };
+    let mut error = Error::new(code, "the run could not be recorded", prose).with_cause(refusal);
     error.facts.clone_from(&refusal.facts);
     match run {
         Some(run) => {
@@ -412,11 +433,15 @@ impl Harness {
     /// is `RecorderFailed`.
     ///
     /// # Errors
-    /// Returns `RecorderFailed` when the recorder refuses a write. That is
-    /// the only error: the run is then not recorded to its end. Its
-    /// message holds the refusal after `the run could not be recorded: `,
-    /// and its `Run` fact is the run the recorder issued, absent when the
-    /// recorder refused to begin the run.
+    /// Returns `RecorderFailed` when the recorder refuses a write, or, with
+    /// the `Reason` fact `stops_differ`,
+    /// when a resumed run's stops differ from [`RunSetup::stops`]; a run
+    /// its Host canceled that ends with the `canceled` error is not refused
+    /// for the notes it left. Either way the code is `RecorderFailed`, and
+    /// the run is not recorded to its end. Its message holds the refusal
+    /// after `the run could not be recorded: `, and its `Run` fact is the
+    /// run the recorder issued, absent when the recorder refused to begin
+    /// the run.
     pub async fn run(self) -> Result<RunReport, Error> {
         Box::pin(self.run_to_end()).await
     }
@@ -455,6 +480,12 @@ impl Harness {
         let model = match model {
             Ok(model) => model,
             Err(error) => {
+                unreached(
+                    setup.stops.first().copied(),
+                    control.cancel.is_canceled() && error.is_canceled(),
+                    Some(&error),
+                )
+                .map_err(recorded)?;
                 return finish_run(&*setup.recorder, run_id, control.sends.end(), Err(error))
                     .await
                     .map_err(recorded);

@@ -41,6 +41,8 @@ mod inbox;
 mod stop;
 #[path = "harness-stop-cap.rs"]
 mod stop_cap;
+#[path = "harness-stop-replay.rs"]
+mod stop_replay;
 #[path = "harness-stop-timing.rs"]
 mod stop_timing;
 
