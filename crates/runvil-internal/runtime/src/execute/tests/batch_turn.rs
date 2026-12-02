@@ -116,17 +116,17 @@ const INFER_HANDLER: &str = "return 'inferred ' .. models.infer('inner prompt')"
 const OFFER_ECHO: &str = "tools.offer('tools/echo')\n";
 
 /// The refusal of a loop started while another runs in the section.
-const LOOP_RUNNING: &str = "a loop or a compactor is already running in this section; \
+const LOOP_RUNNING: &str = "a loop or a compaction is already running in this section; \
                             ask a side question with models.infer(prompt)";
 
-/// Lua text defining `run_loop(text, compactor)`, which appends the user
-/// message `text` to the section's list, runs `models.loop` under
-/// `compactor`, and returns the last record's text, followed by `body`.
+/// Lua text defining `run_loop(text)`, which appends the user message
+/// `text` to the section's list, runs `models.loop()`, and returns the
+/// last record's text, followed by `body`.
 fn with_run_loop(body: &str) -> String {
     format!(
-        "local function run_loop(text, compactor)\n\
+        "local function run_loop(text)\n\
            messages:user(text)\n\
-           models.loop(compactor)\n\
+           models.loop()\n\
            return messages[#messages].content\n\
          end\n\
          {body}"
@@ -196,28 +196,6 @@ fn a_handlers_loop_during_a_loop_raises_loop_running_as_a_lua_error() {
         gateway.call_count(),
         2,
         "the refused loop sends nothing and the outer loop goes on"
-    );
-}
-
-#[test]
-fn an_overflow_compactors_loop_raises_loop_running() {
-    let gateway = ScriptedChat::new(vec![]);
-    let source = one_section(&with_run_loop(
-        "local ok, err = pcall(run_loop, string.rep('x', 100000), function()\n\
-           models.loop()\n\
-         end)\n\
-         return tostring(ok) .. '|' .. err.kind .. '|' .. tostring(err)",
-    ));
-    let trace = loop_scenario(source).chat(&gateway).run();
-    assert_eq!(
-        trace.text(),
-        format!("false|lua|{}", refused(16, LOOP_RUNNING)),
-        "the refusal is placed on the compactor's own call"
-    );
-    assert_eq!(
-        gateway.call_count(),
-        0,
-        "the precheck refuses the outer round and the compactor's loop never starts"
     );
 }
 

@@ -66,9 +66,8 @@ const CONCAT_SOURCE: &str =
 pub enum ErrorKind {
     /// The model tool loop ran its iteration cap without a final reply.
     ToolLoopExhausted,
-    /// A request overflowed the model's context window and the selected
-    /// compactor did not compact, or a caller raised it through
-    /// `compactors.fail` with its own reason; includes `reason`.
+    /// A request overflowed the model's context window and compaction did
+    /// not make it fit; includes `reason`.
     ContextExhausted,
     /// The model returned a turn with no product; includes `finish_reason`
     /// when the backend supplied one.

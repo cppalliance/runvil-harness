@@ -20,9 +20,7 @@ fn a_refused_send_writes_no_record_and_the_resend_extends_the_last_issued_round(
          messages:user(string.rep('y', 400))\n\
          local ok, err = pcall(models.loop)\n\
          assert(not ok and err.reason == 'precheck', 'the precheck refuses the send')\n\
-         models.compact(function(reason)\n\
-           messages:replace(#messages, #messages, { role = 'user', content = 'zz' })\n\
-         end, 'test')\n\
+         messages:replace(#messages, #messages, { role = 'user', content = 'zz' })\n\
          models.loop()\n\
          return messages[#messages].content";
     let gateway = ScriptedChat::new(vec![reply_with_usage("ok", 3400, 100, None), text("done")]);

@@ -1,41 +1,45 @@
-//! The compactor surface: overflow reasons, the shipped policies, and the
-//! pre-dispatch precheck.
+//! Context-window precheck, usage anchoring, and the built-in Rust
+//! conversation compactor.
 //!
 //! A model request can fail to fit the model's context window twice: the
 //! pre-dispatch [`precheck`] can count the projected conversation, plus the
 //! room kept for the reply, past the window before anything leaves, and the
-//! broker can report the request
-//! as too large (a `ContextOverflow` failure, which the `chat` arm turns
-//! into the provider overflow). Either path calls the selected compactor
-//! with the [`OverflowReason`]'s tag, and the compactor edits the section's
-//! `messages` list in place; the loop then checks that the list shrank and
-//! retries the round. The shipped [`Compactor`] policies are
-//! `compactors.fail`, the omitted-compactor default, which always raises
-//! typed context exhaustion (a `ContextExhausted` failure), and
-//! `compactors.clear`, which removes every record and works only inside a
-//! compactor.
-//!
-//! The surface sits in this crate for the same reason the projection does:
-//! it owns the message records, the `chat` arm's precheck and overflow
-//! classification depend on it, and the loop's compactor call runs in Lua
-//! over the `compactors` global installed here.
+//! broker can report the request as too large (a `ContextOverflow` failure,
+//! which the `chat` arm turns into the provider overflow). Either path runs
+//! the built-in compactor over the section's `messages` list: it drops
+//! records marked `meta.compact = "discard"`, keeps the leading system
+//! block, the last two user turns, and any records marked
+//! `meta.compact = "pin"`, and summarizes the remaining records in the
+//! compaction window through an `infer` round into one user record marked
+//! `meta.summary = true`.
 
 use std::io;
 use std::num::NonZeroU32;
+use std::sync::Arc;
 
-use gateway_types::Message;
-use mlua::{Function, Lua, Table};
+use gateway_types::{Message, Role};
 use runvil_types::metrics::Usage;
-use serde_json::Value;
+use serde_json::{Value, json};
 
-use crate::error::{self, Result, make_context_exhausted_error, make_lua_runtime_error};
-use crate::messages::MessageList;
+use crate::protocol::{CompactHint, MessageContent, MessageRecord};
+
+/// The room in bytes kept for the summarized lines in a compaction prompt.
+const SUMMARY_ROOM_BYTES: usize = 48_000;
+
+/// The most bytes of a single record's JSON-encoded content included in a
+/// compaction prompt, cut back to a UTF-8 character boundary.
+const SUMMARY_RECORD_MAX_BYTES: usize = 1_500;
+
+/// The prefix of the summarization prompt sent to `infer`.
+pub(crate) const SUMMARY_PROMPT_PREFIX: &str = "Summarize this conversation:\n";
+
+/// The prefix of the replacement user record a summary produces.
+pub(crate) const SUMMARY_RECORD_PREFIX: &str = "Summary of the earlier conversation: ";
+
+/// The number of recent user turns preserved intact at the tail of the list.
+const KEPT_RECENT_USER_TURNS: usize = 2;
 
 /// Why a request cannot fit the model's context window.
-///
-/// These are the two overflow tags the loop passes to a compactor, which
-/// `exhaustion_detail` turns into a description. A compactor may also
-/// receive a caller's own reason through `models.compact`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OverflowReason {
     /// The pre-dispatch estimate exceeds the model's context window; the
@@ -47,7 +51,8 @@ pub enum OverflowReason {
 }
 
 impl OverflowReason {
-    /// Parses the invocation tag the compactor callback receives.
+    /// Parses an overflow reason tag.
+    #[must_use]
     pub(crate) fn from_tag(tag: &str) -> Option<OverflowReason> {
         match tag {
             "precheck" => Some(OverflowReason::Precheck),
@@ -56,10 +61,9 @@ impl OverflowReason {
         }
     }
 
-    /// The invocation tag the compactor callback receives, also the
-    /// `reason` field of a `make_context_exhausted_error` error table.
+    /// The `reason` field of a `make_context_exhausted_error` error table.
     #[must_use]
-    pub(crate) fn tag(self) -> &'static str {
+    pub(crate) const fn tag(self) -> &'static str {
         match self {
             OverflowReason::Precheck => "precheck",
             OverflowReason::Provider => "provider",
@@ -95,45 +99,10 @@ pub(crate) fn exhaustion_detail(reason: &str) -> &str {
     }
 }
 
-/// The compactor policies the `compactors` global ships; `Fail` is the one
-/// the loop reads when the compactor argument is omitted.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Compactor {
-    /// `compactors.fail`: always raises a `ContextExhausted` failure.
-    Fail,
-    /// `compactors.clear`: removes every record from the list, leaving its
-    /// last send and its frozen sets. It works only inside a compactor.
-    Clear,
-}
-
-impl Compactor {
-    /// Invokes the policy on `list` with `reason`, an overflow's tag or a
-    /// caller's own.
-    ///
-    /// # Errors
-    /// `Fail` always returns a `ContextExhausted` failure holding `reason`;
-    /// `Clear` returns a `LuaRuntime` failure when no compactor is running
-    /// over `list`, and leaves it unchanged.
-    pub(crate) fn invoke(self, list: &MessageList, reason: &str) -> Result<()> {
-        match self {
-            Compactor::Fail => Err(make_context_exhausted_error(reason)),
-            Compactor::Clear if !list.compacting() => Err(make_lua_runtime_error(
-                "compactors.clear works only inside a compactor; empty messages with \
-                 models.compact(compactors.clear, reason)"
-                    .to_owned(),
-            )),
-            Compactor::Clear => {
-                list.clear();
-                Ok(())
-            }
-        }
-    }
-}
-
 /// Rough characters-per-token divisor for the pre-dispatch estimate.
 ///
 /// The estimate has two uses, so a conservative heuristic serves both: the
-/// precheck that decides when a compactor runs, and the shrink rule that
+/// precheck that decides when compaction runs, and the shrink rule that
 /// measures a compaction after an overflow. Four characters per token tracks
 /// prose and code closely enough that a conversation well under the window
 /// passes and one well over it compacts.
@@ -261,6 +230,7 @@ pub fn precheck(
 /// The request's estimated prompt tokens: text characters over
 /// [`CHARS_PER_TOKEN`], plus per-message framing overhead. A compaction
 /// after an overflow must bring this below the estimate it started from.
+#[must_use]
 pub(crate) fn estimate_tokens(messages: &[Message]) -> u64 {
     let chars: u64 = messages.iter().map(message_chars).sum();
     chars / CHARS_PER_TOKEN + MESSAGE_OVERHEAD_TOKENS * messages.len() as u64
@@ -303,40 +273,163 @@ fn message_chars(message: &Message) -> u64 {
     content + calls
 }
 
-/// Installs the `compactors` global holding the shipped policies over the
-/// section's `list`.
-///
-/// Each policy is a Rust-backed function taking one reason string, the
-/// overflow's tag or the caller's own. `compactors.fail` raises typed
-/// context exhaustion holding that reason as an external error, so
-/// the `ContextExhausted` failure crosses the Lua boundary
-/// downcastable rather than flattened to text. The loop, which calls the
-/// selected compactor on an overflow round, normalizes that raise into
-/// the structured error table before re-raising it, so the kind reaches
-/// author code and the Engine alike; a direct call the block does not
-/// catch keeps the kind through the block's failure mapping, so the run
-/// ends as context exhaustion either way.
-/// The namespace installs during Engine injection, right after the
-/// section's `messages` list.
-///
-/// # Errors
-/// Returns a `LuaRuntime` failure if a function or the global install fails.
-pub(crate) fn install_compactors(lua: &Lua, globals: &Table, list: &MessageList) -> Result<()> {
-    let compactors = lua.create_table().map_err(error::make_lua_error)?;
-    for (name, policy) in [("fail", Compactor::Fail), ("clear", Compactor::Clear)] {
-        let list = list.clone();
-        let function: Function = lua
-            .create_function(move |_lua, reason: String| {
-                policy.invoke(&list, &reason).map_err(mlua::Error::external)
-            })
-            .map_err(error::make_lua_error)?;
-        compactors
-            .raw_set(name, function)
-            .map_err(error::make_lua_error)?;
+/// What the built-in compactor plans for a `MessageList`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CompactionPlan {
+    /// Nothing can be discarded or summarized.
+    Unchanged,
+    /// Only `meta.compact = "discard"` records were removed, leaving these
+    /// records with no summarization round needed.
+    DiscardOnly(Vec<Arc<MessageRecord>>),
+    /// Older records need summarization through an `infer` round.
+    Summarize(SummaryPlan),
+}
+
+/// A planned summarization round and the records that surround the summary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SummaryPlan {
+    /// The prompt text to send to `infer`.
+    pub(crate) prompt: String,
+    /// Leading `Role::System` records kept at the start of the list.
+    leading_system: Vec<Arc<MessageRecord>>,
+    /// Records in the compaction window marked `meta.compact = "pin"`,
+    /// preserved in order immediately after the summary record.
+    pinned: Vec<Arc<MessageRecord>>,
+    /// The recent turns kept intact at the tail of the list.
+    tail: Vec<Arc<MessageRecord>>,
+}
+
+impl SummaryPlan {
+    /// Assembles the compacted record list once the `infer` round returns
+    /// `summary`.
+    #[must_use]
+    pub(crate) fn into_records(self, summary: &str) -> Vec<Arc<MessageRecord>> {
+        let mut out =
+            Vec::with_capacity(self.leading_system.len() + 1 + self.pinned.len() + self.tail.len());
+        out.extend(self.leading_system);
+        out.push(Arc::new(MessageRecord {
+            role: Role::User,
+            content: MessageContent::Text(format!("{SUMMARY_RECORD_PREFIX}{summary}")),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            meta: Some(json!({ "summary": true })),
+        }));
+        out.extend(self.pinned);
+        out.extend(self.tail);
+        out
     }
-    globals
-        .raw_set("compactors", compactors)
-        .map_err(error::make_lua_error)
+}
+
+/// Plans one compaction pass over `records`.
+///
+/// 1. Drops any record or atomic tool-call unit marked
+///    [`CompactHint::Discard`] outside the leading system block.
+/// 2. Keeps the leading `Role::System` block and the last
+///    [`KEPT_RECENT_USER_TURNS`] user turns intact.
+/// 3. In the compaction window before those recent user turns, preserves
+///    any record or atomic tool-call unit marked [`CompactHint::Pin`] and
+///    builds a bounded summarization prompt over the remaining records.
+#[must_use]
+pub(crate) fn plan_compaction(records: &[Arc<MessageRecord>]) -> CompactionPlan {
+    let system_end = records
+        .iter()
+        .take_while(|record| record.role == Role::System)
+        .count();
+    let leading_system: Vec<Arc<MessageRecord>> =
+        records[..system_end].iter().map(Arc::clone).collect();
+    let body = &records[system_end..];
+    let pruned = crate::messages::prune_records(body);
+    let discarded = pruned.len() < body.len();
+
+    let mut cut = 0;
+    let mut turns = 0;
+    for (index, record) in pruned.iter().enumerate().rev() {
+        if record.role == Role::User {
+            turns += 1;
+            if turns == KEPT_RECENT_USER_TURNS {
+                cut = index;
+                break;
+            }
+        }
+    }
+
+    let window = &pruned[..cut];
+    let tail: Vec<Arc<MessageRecord>> = pruned[cut..].iter().map(Arc::clone).collect();
+
+    let mut pinned = Vec::new();
+    let mut summarizable = Vec::new();
+    let mut index = 0;
+    while index < window.len() {
+        let record = &window[index];
+        if record.role == Role::Assistant && !record.tool_calls.is_empty() {
+            let mut end = index + 1;
+            while end < window.len() && window[end].role == Role::Tool {
+                end += 1;
+            }
+            let unit = &window[index..end];
+            let is_pinned = record.compact_hint() == CompactHint::Pin
+                || unit[1..]
+                    .iter()
+                    .any(|tool| tool.compact_hint() == CompactHint::Pin);
+            if is_pinned {
+                pinned.extend(unit.iter().map(Arc::clone));
+            } else {
+                summarizable.extend(unit.iter().map(Arc::clone));
+            }
+            index = end;
+        } else {
+            if record.compact_hint() == CompactHint::Pin {
+                pinned.push(Arc::clone(record));
+            } else {
+                summarizable.push(Arc::clone(record));
+            }
+            index += 1;
+        }
+    }
+
+    if summarizable.is_empty() {
+        if discarded {
+            let mut out = Vec::with_capacity(leading_system.len() + pruned.len());
+            out.extend(leading_system);
+            out.extend(pruned);
+            return CompactionPlan::DiscardOnly(out);
+        }
+        return CompactionPlan::Unchanged;
+    }
+
+    let prompt = build_summary_prompt(&summarizable);
+    CompactionPlan::Summarize(SummaryPlan {
+        prompt,
+        leading_system,
+        pinned,
+        tail,
+    })
+}
+
+/// Builds the bounded summarization prompt from `records`, walking from
+/// newest to oldest within [`SUMMARY_ROOM_BYTES`] and truncating each
+/// JSON-encoded content at [`SUMMARY_RECORD_MAX_CHARS`] characters.
+fn build_summary_prompt(records: &[Arc<MessageRecord>]) -> String {
+    let mut lines = Vec::new();
+    let mut room = SUMMARY_ROOM_BYTES;
+    for record in records.iter().rev() {
+        let encoded =
+            serde_json::to_string(&record.content.to_json()).unwrap_or_else(|_| "\"\"".to_owned());
+        let excerpt = &encoded[..encoded.floor_char_boundary(SUMMARY_RECORD_MAX_BYTES)];
+        let line = format!("{}: {excerpt}", record.role.as_str());
+        if line.len() > room {
+            break;
+        }
+        room -= line.len();
+        lines.push(line);
+    }
+    lines.reverse();
+    let mut prompt = String::with_capacity(
+        SUMMARY_PROMPT_PREFIX.len() + (SUMMARY_ROOM_BYTES - room) + lines.len(),
+    );
+    prompt.push_str(SUMMARY_PROMPT_PREFIX);
+    prompt.push_str(&lines.join("\n"));
+    prompt
 }
 
 #[cfg(test)]

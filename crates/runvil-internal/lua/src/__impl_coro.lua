@@ -22,8 +22,7 @@
 -- `is_model_handle(value)` reports whether a value is a model handle, so
 -- the `infer` and `loop` entries can read a leading model handle before
 -- any yield, `loop_begin(...)` starts one `models.loop` call in Rust over
--- the run's round cap, the section's `compactors` table, and the section's
--- `messages` list, returning the
+-- the run's round cap and the section's `messages` list, returning the
 -- call's step function and its first action, `compact_begin(...)`
 -- starts one `models.compact` call over the same list the same way, and
 -- `mistyped(value, expected)` gives the name stock Lua has for the type of
@@ -271,10 +270,10 @@ end
 -- step returns. A Rust function called from Lua cannot yield, and cannot
 -- call a Lua function that may yield, so the step hands back what to do
 -- next instead of doing it: yield a request and pass every resume value
--- back; run an adhoc tool's handler between the depth captures, or the
--- compactor, under the raw pcall and pass `ok` and the first result back;
--- raise a value at level 0; or return nil. The raw pcall keeps a Rust
--- callback's failure in mlua's own form for the step to judge.
+-- back; run an adhoc tool's handler between the depth captures under the
+-- raw pcall and pass `ok` and the first result back; raise a value at
+-- level 0; or return nil. The raw pcall keeps a Rust callback's failure in
+-- mlua's own form for the step to judge.
 local function drive(guard, step, action, a, b)
   local _ <close> = guard
   while true do
@@ -285,9 +284,6 @@ local function drive(guard, step, action, a, b)
       local ok, value = raw_pcall(a, b)
       leave_adhoc_handler()
       action, a, b = step(ok, value)
-    elseif action == "compactor" then
-      local ok, failure = raw_pcall(a, b)
-      action, a, b = step(ok, failure)
     elseif action == "raise" then
       error(a, 0)
     else
@@ -296,15 +292,14 @@ local function drive(guard, step, action, a, b)
   end
 end
 
--- models.loop(compactor?) runs the section's `messages` list on the
--- section's current model, and models.loop(model, compactor?) runs every
--- round on the model handle's frozen binding. The compactor is optional in
--- both shapes. The Engine installs this as models.loop.
+-- models.loop() runs the section's `messages` list on the section's
+-- current model, and models.loop(model) runs every round on the model
+-- handle's frozen binding. The Engine installs this as models.loop.
 local function models_loop(...)
   return drive(loop_begin(...))
 end
 
--- models.compact(compactor, reason) runs `compactor(reason)` once over the
+-- models.compact(model?) runs the built-in compactor once over the
 -- section's `messages` list, outside any loop. The Engine installs it
 -- beside models.loop.
 local function models_compact(...)

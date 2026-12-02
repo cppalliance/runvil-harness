@@ -166,9 +166,7 @@ fn a_merged_history_falls_back_to_the_estimate() {
     // list the anchor measured, so the full estimate applies.
     let section = "messages:user(string.rep('x', 11000))\n\
          models.loop()\n\
-         models.compact(function(reason)\n\
-           messages:replace(#messages, #messages)\n\
-         end, 'test')\n\
+         messages:replace(#messages, #messages)\n\
          messages:user(string.rep('y', 4000))\n\
          local ok, err = pcall(models.loop)\n\
          if ok then return 'sent' end\n\
@@ -245,6 +243,8 @@ fn the_next_served_round_anchors_on_the_new_model() {
     // estimate of the third request is about 220 tokens.
     let section = "messages:user('xxxxx')\n\
          models.loop()\n\
+         messages:replace(#messages, #messages, { role = 'assistant', content = 'ok', meta = { compact = 'pin' } })\n\
+         messages:replace(1, 1, { role = 'user', content = 'xxxxx', meta = { compact = 'pin' } })\n\
          messages:user(string.rep('y', 400))\n\
          models.use('strong')\n\
          models.loop()\n\

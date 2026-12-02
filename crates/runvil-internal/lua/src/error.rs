@@ -60,9 +60,9 @@ pub fn make_lua_runtime_error(message: impl Into<String>) -> Error {
     make_failure_error(ErrorCode::LuaRuntime, message)
 }
 
-/// `compactors.fail` exhausted the model's context window, with `reason`:
-/// `precheck` or `provider` after an overflow, else the caller's own. The
-/// `Reason` fact is `reason`.
+/// A request exhausted the model's context window, with `reason`:
+/// `precheck` or `provider` after an overflow. The `Reason` fact is
+/// `reason`.
 #[must_use]
 pub fn make_context_exhausted_error(reason: &str) -> Error {
     let text = format!(

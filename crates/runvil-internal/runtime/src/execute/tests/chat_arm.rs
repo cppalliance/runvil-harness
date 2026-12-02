@@ -257,21 +257,14 @@ fn an_empty_reply_is_a_completed_round_the_loop_raises_as_empty_model_reply() {
 }
 
 #[test]
-fn a_context_overflow_resumes_with_its_reason_for_the_compactor() {
-    // The arm answers an overflow as a flag, not a raise, so the loop hands
-    // the reason to the compactor. The precheck refuses before any request
-    // leaves.
-    let compacting_loop = "local seen
-         local ok = pcall(models.loop, function(reason)
-           seen = reason
-           error('compacted', 0)
-         end)
-         assert(not ok, 'the compactor raise ends the loop')
-         return seen";
+fn a_context_overflow_resumes_with_its_reason_for_exhaustion() {
+    let check_overflow = "local ok, err = pcall(models.loop)
+         assert(not ok, 'an uncompactable overflow raises')
+         return err.reason";
     let gateway = ScriptedChat::new(vec![]);
     let source = one_section(&format!(
         "messages:user(string.rep('x', 100000))
-         {compacting_loop}"
+         {check_overflow}"
     ));
     let trace = loop_scenario(source).chat(&gateway).run();
     assert_eq!(trace.text(), "precheck");
@@ -286,7 +279,7 @@ fn a_context_overflow_resumes_with_its_reason_for_the_compactor() {
     let rounds = Arc::new(AtomicUsize::new(0));
     let source = one_section(&format!(
         "messages:user('a small prompt')
-         {compacting_loop}"
+         {check_overflow}"
     ));
     let trace = loop_scenario(source).chat_with(overflowing(&rounds)).run();
     assert_eq!(trace.text(), "provider");

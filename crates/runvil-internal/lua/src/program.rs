@@ -478,9 +478,9 @@ impl LuaProgram {
     ///
     /// A typed internal or substitution failure that already has a
     /// location returns as it was raised, so an internal failure keeps its
-    /// Rust line. A typed context exhaustion, such as an uncaught direct
-    /// `compactors.fail` call's, and an Engine quota refusal, recognized by
-    /// its typed value, keep their own failure, and every other failure,
+    /// Rust line. A typed context exhaustion and an Engine quota refusal,
+    /// recognized by its typed value, keep their own failure, and every
+    /// other failure,
     /// other typed failures included, returns a `LuaRuntime` failure with
     /// each chunk-relative line rewritten to an absolute prompt-source line
     /// by the program that owns that chunk, this one first when two share a

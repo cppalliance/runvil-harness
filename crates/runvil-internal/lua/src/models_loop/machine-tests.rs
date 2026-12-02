@@ -26,6 +26,7 @@ type V = &'static str;
 #[derive(Debug)]
 pub(super) enum Input<V> {
     Answered(std::result::Result<Box<ChatResult>, V>),
+    Summarized(std::result::Result<String, V>),
     Batched(std::result::Result<Vec<String>, V>),
     Dispatched(std::result::Result<String, V>),
     Adhoc {
@@ -46,7 +47,6 @@ impl<V: Clone> Machine<V> {
         list: MessageList,
         messages: V,
         handle: Option<V>,
-        compactor: V,
         on_task: bool,
     ) -> (Self, Then<V>) {
         Self::begin(
@@ -54,7 +54,6 @@ impl<V: Clone> Machine<V> {
             list,
             messages,
             handle,
-            compactor,
             on_task,
             CancelHook::default(),
             Arc::new(AtomicBool::new(false)),
@@ -77,9 +76,14 @@ impl<V: Clone> Machine<V> {
                 self.on_chat_arrived(compacted, texts)
             }
             (Phase::Checking, Input::Arrived(texts)) => self.on_checked(texts),
-            (Phase::Compacting(reason, snapshot), Input::Called { outcome, canceled }) => {
-                self.on_compacted(reason, snapshot, outcome, canceled)
-            }
+            (
+                Phase::Compacting {
+                    reason,
+                    snapshot,
+                    plan,
+                },
+                Input::Summarized(outcome),
+            ) => self.on_compacted(reason, snapshot, plan, outcome),
             (Phase::Batching, Input::Batched(Ok(texts))) => self.take_batch(texts),
             (Phase::Calling, Input::Dispatched(Ok(text))) => {
                 self.results.push(text);
@@ -104,6 +108,7 @@ impl<V: Clone> Machine<V> {
 fn show(then: &Then<V>) -> String {
     match then {
         Then::Chat { messages, handle } => format!("chat {messages} {}", handle.unwrap_or("-")),
+        Then::Infer { prompt, handle } => format!("infer {}|{prompt}", handle.unwrap_or("-")),
         Then::ToolCall { call, turn } => {
             format!(
                 "tool_call {} {} {}@{turn}",
@@ -114,13 +119,11 @@ fn show(then: &Then<V>) -> String {
             let ids: Vec<&str> = calls.iter().map(|call| call.id.as_str()).collect();
             format!("tool_calls {}@{turn}", ids.join(","))
         }
-        Then::Compact { compactor, reason } => format!("compact {compactor} {}", reason.tag()),
         Then::Handle { handler, args } => format!("handle {handler} {args}"),
         Then::Report(returned) => format!("report {}", returned.unwrap_or("raised")),
         Then::Arrivals => "arrivals".to_owned(),
         Then::Return => "return".to_owned(),
         Then::Raise(value) => format!("raise {value}"),
-        Then::RaiseNormalized(value) => format!("normalize {value}"),
         Then::RaiseNew(raised) => {
             let kind = error_kind(raised);
             match raised.facts.get(&ErrorFact::FinishReason) {
@@ -208,7 +211,7 @@ pub(super) fn from_operator(text: &str) -> String {
 /// A `models.loop` call on the main chain capped at `cap` rounds over
 /// `list`, at its first chat.
 fn chatting(cap: usize, list: &MessageList) -> Machine<V> {
-    let (machine, first) = Machine::begin_test(cap, list.clone(), "list", None, "compactor", false);
+    let (machine, first) = Machine::begin_test(cap, list.clone(), "list", None, false);
     assert_eq!(show(&first), "chat list -");
     machine
 }
@@ -222,8 +225,7 @@ pub(super) fn settle(machine: &mut Machine<V>) {
 
 #[test]
 fn a_zero_cap_raises_tool_loop_exhausted_before_any_chat() {
-    let (machine, first) =
-        Machine::begin_test(0, MessageList::default(), "list", None, "compactor", false);
+    let (machine, first) = Machine::begin_test(0, MessageList::default(), "list", None, false);
     assert_eq!(
         show(&first),
         "new tool_loop_exhausted|tool-call loop did not converge"
@@ -234,8 +236,7 @@ fn a_zero_cap_raises_tool_loop_exhausted_before_any_chat() {
 #[test]
 fn a_round_starts_with_the_chat_naming_the_handle_and_pushes_nothing() {
     let list = MessageList::default();
-    let (machine, first) =
-        Machine::begin_test(2, list.clone(), "list", Some("h"), "compactor", false);
+    let (machine, first) = Machine::begin_test(2, list.clone(), "list", Some("h"), false);
     assert_eq!(show(&first), "chat list h");
     assert!(matches!(machine.phase(), Phase::Chatting(_)));
     assert!(
@@ -254,7 +255,7 @@ fn each_round_outcome_is_judged_overflow_calls_reply_or_empty() {
     let cases = [
         (
             finished(ChatOutcome::Overflow(OverflowReason::Precheck)),
-            "compact compactor precheck",
+            "new context_exhausted|context exhausted: the request precheck overflowed the model's context window",
         ),
         (
             finished(ChatOutcome::ToolCalls(vec![echo_call("c1")])),
@@ -465,7 +466,7 @@ fn an_adhoc_call_reports_its_outcome_then_raises_the_handlers_value_first() {
 }
 
 #[test]
-fn cancellation_raises_a_failed_handler_or_compactor_raw_and_a_return_still_wins() {
+fn cancellation_raises_a_failed_handler_raw_and_a_return_still_wins() {
     let list = MessageList::default();
     let mut machine = handling(&list);
     assert_eq!(
@@ -477,36 +478,13 @@ fn cancellation_raises_a_failed_handler_or_compactor_raw_and_a_return_still_wins
         show(&machine.step(called(Ok("value"), true))),
         "report value"
     );
-    let overflow = ChatResult {
-        outcome: ChatOutcome::Overflow(OverflowReason::Provider),
-        ..round()
-    };
-    let cases = [
-        (Err("abort"), true, "raise abort"),
-        (Err("failure"), false, "normalize failure"),
-        (
-            Ok("returned"),
-            true,
-            "new context_exhausted|context exhausted: the provider rejected the request as \
-             exceeding the model's context window",
-        ),
-    ];
-    for (outcome, canceled, expected) in cases {
-        let mut machine = chatting(2, &list);
-        assert_eq!(
-            show(&machine.step(answered(overflow.clone()))),
-            "compact compactor provider"
-        );
-        assert_eq!(show(&machine.step(called(outcome, canceled))), expected);
-    }
 }
 
 #[test]
 fn an_input_its_phase_does_not_await_raises_internal() {
     let unexpected = "new internal|internal invariant violated: the models.loop step received \
                       an input its phase does not await";
-    let (mut machine, _) =
-        Machine::begin_test(2, MessageList::default(), "list", None, "compactor", false);
+    let (mut machine, _) = Machine::begin_test(2, MessageList::default(), "list", None, false);
     assert_eq!(show(&machine.step(dispatched("early"))), unexpected);
     assert_eq!(
         show(&machine.step(reply("late"))),
@@ -566,8 +544,7 @@ fn messages_that_answer_a_chat_append_under_the_main_chains_line_and_send_again_
 #[test]
 fn on_a_task_a_message_appends_under_the_owners_line() {
     let list = MessageList::default();
-    let (mut machine, first) =
-        Machine::begin_test(2, list.clone(), "list", None, "compactor", true);
+    let (mut machine, first) = Machine::begin_test(2, list.clone(), "list", None, true);
     assert_eq!(show(&first), "chat list -");
     assert_eq!(show(&machine.step(arrived(&["shorter"]))), "chat list -");
     assert_eq!(

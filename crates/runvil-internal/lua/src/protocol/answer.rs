@@ -84,7 +84,7 @@ pub enum ChatOutcome {
     /// The request was refused as too large before or by the provider:
     /// no round ran. The reason says which gate refused it, the
     /// pre-dispatch precheck or the provider; the loop's state machine
-    /// (`models_loop`) hands its tag to the compactor.
+    /// (`models_loop`) compacts the conversation and retries once.
     Overflow(OverflowReason),
     /// The round completed with reply text. A completion the caller builds
     /// can deliver an empty string, which the loop reads as no reply.

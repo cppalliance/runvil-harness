@@ -163,9 +163,7 @@ fn a_compaction_keeps_only_the_messages_before_the_first_change() {
          models.loop()\n\
          messages:user('two')\n\
          models.loop()\n\
-         models.compact(function(reason)\n\
-           messages:replace(2, 4, { role = 'user', content = 'one and two' })\n\
-         end, 'test')\n\
+         messages:replace(2, 4, { role = 'user', content = 'one and two' })\n\
          messages:user('three')\n\
          models.loop()\n\
          return messages[#messages].content",
@@ -206,9 +204,7 @@ fn an_add_then_a_remove_between_two_sends_adds_nothing_to_the_log() {
          models.loop()\n\
          messages:user('two')\n\
          messages:user('scratch')\n\
-         models.compact(function(reason)\n\
-           messages:replace(#messages, #messages)\n\
-         end, 'test')\n\
+         messages:replace(#messages, #messages)\n\
          models.loop()\n\
          return messages[#messages].content",
         vec![chat_answer(&text("a1")), chat_answer(&text("a2"))],
@@ -254,11 +250,9 @@ fn re_inserting_an_identical_record_adds_nothing_to_the_log() {
          models.loop()\n\
          messages:user('two')\n\
          models.loop()\n\
-         models.compact(function(reason)\n\
-           local first = messages[1]\n\
-           messages:replace(1, 1)\n\
-           messages:replace(1, 0, first)\n\
-         end, 'test')\n\
+         local first = messages[1]\n\
+         messages:replace(1, 1)\n\
+         messages:replace(1, 0, first)\n\
          messages:user('three')\n\
          models.loop()\n\
          return messages[#messages].content",
@@ -288,45 +282,51 @@ fn a_run_that_compacted_after_an_overflow_rebuilds_every_request_from_its_record
     let overflow = make_context_overflow_error(Some(5000), Some(4096), "too large");
     let (scenario, log) = echo_rounds(
         "messages:system('be brief')\n\
-         messages:user('one')\n\
+         messages:user('first turn is long enough that a short summary shrinks the list')\n\
          models.loop()\n\
          messages:user('two')\n\
-         models.loop(function(reason)\n\
-           local summary = models.infer('Summarize: ' .. messages[2].content)\n\
-           messages:replace(2, 3, { role = 'user', content = 'Summary: ' .. summary })\n\
-         end)\n\
+         models.loop()\n\
+         messages:user('three')\n\
+         models.loop()\n\
          return messages[#messages].content",
         vec![
             chat_answer(&text("a1")),
+            chat_answer(&text("a2")),
             EffectAnswer::Chat(Err(overflow)),
             chat_answer(&text("s1")),
-            chat_answer(&text("a2")),
+            chat_answer(&text("a3")),
         ],
     );
     let trace = scenario.run();
     let sent = log.take();
-    assert_eq!(trace.text(), "a2");
+    assert_eq!(trace.text(), "a3");
     assert_rebuilds(&trace, &sent);
     assert_eq!(
         sent.len(),
-        4,
-        "the first round, the overflowed one, the summary, and the retry"
+        5,
+        "the first two rounds, the overflowed third round, the summary, and the retry"
     );
     assert_eq!(
-        sent[3].shape(),
-        (Some(RoundId::new(1)), 1, &[user("Summary: s1\n\ntwo")][..]),
+        sent[4].shape(),
+        (
+            Some(RoundId::new(2)),
+            1,
+            &[
+                user("Summary of the earlier conversation: s1\n\ntwo"),
+                assistant("a2"),
+                user("three")
+            ][..]
+        ),
         "the retry logs the compacted suffix once"
     );
 }
 
 #[test]
-fn a_replacement_inside_a_compactor_that_differs_only_in_meta_adds_nothing_to_the_log() {
+fn a_replacement_that_differs_only_in_meta_adds_nothing_to_the_log() {
     let (scenario, log) = echo_rounds(
         "messages:user('one')\n\
          models.loop()\n\
-         models.compact(function()\n\
-           messages:replace(1, 1, { role = 'user', content = 'one', meta = { note = 'tagged' } })\n\
-         end, 'tag the first record')\n\
+         messages:replace(1, 1, { role = 'user', content = 'one', meta = { note = 'tagged' } })\n\
          local tagged = messages[1].meta.note\n\
          messages:user('two')\n\
          models.loop()\n\
@@ -353,9 +353,7 @@ fn removing_the_terminal_reply_and_resending_repeats_the_request_it_answered() {
     let (scenario, log) = echo_rounds(
         "messages:user('hello')\n\
          models.loop()\n\
-         models.compact(function(reason)\n\
-           messages:replace(#messages, #messages)\n\
-         end, 'test')\n\
+         messages:replace(#messages, #messages)\n\
          models.loop()\n\
          return messages[#messages].content",
         vec![

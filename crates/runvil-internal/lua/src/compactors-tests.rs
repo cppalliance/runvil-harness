@@ -1,79 +1,31 @@
-//! Tests for the `compactors` namespace and the context-window precheck.
+//! Tests for the context-window precheck, usage anchor, and built-in Rust
+//! compaction planner.
 
 use std::num::NonZeroU32;
+use std::sync::Arc;
 
 use gateway_types::{Message, Role};
-use mlua::Lua;
 use runvil_types::error::{ErrorCode, ErrorFact};
-use runvil_types::ids::RoundId;
 use runvil_types::metrics::Usage;
 use serde_json::{Value, json};
 
 use super::{
-    Compactor, OverflowReason, UsageAnchor, exhaustion_detail, install_compactors, output_reserve,
-    precheck,
+    CompactionPlan, OverflowReason, UsageAnchor, exhaustion_detail, output_reserve,
+    plan_compaction, precheck,
 };
-use crate::bindings::RenderedTools;
-use crate::error::{Error, make_context_exhausted_error, make_lua_runtime_error};
-use crate::messages::MessageList;
-use crate::tests::user;
+use crate::error::make_context_exhausted_error;
+use crate::protocol::{MessageContent, MessageRecord, ToolCallRecord};
+use crate::tests::{assistant, system, tool_result, user};
 
-/// A fresh VM whose `compactors` global runs over `list`.
-fn lua_with_compactors_over(list: &MessageList) -> Lua {
-    let lua = Lua::new();
-    let globals = lua.globals();
-    install_compactors(&lua, &globals, list).expect("compactors install cannot fail on a fresh VM");
-    lua
-}
-
-fn lua_with_compactors() -> Lua {
-    lua_with_compactors_over(&MessageList::default())
-}
-
-/// The error the fail policy returns for `reason`.
-fn fail_invoked(reason: OverflowReason) -> Error {
-    Compactor::Fail
-        .invoke(&MessageList::default(), reason.tag())
-        .expect_err("the fail policy always fails")
-}
-
-/// Extracts the universal error a `compactors.fail` raise brought across
-/// the Lua boundary (the typed error, never its flattened text).
-/// mlua wraps a callback's error in `CallbackError` for the traceback; the
-/// original external error is kept as its cause.
-fn raised_crate_error_ref(error: &mlua::Error) -> &Error {
-    let cause = match error {
-        mlua::Error::CallbackError { cause, .. } => cause.as_ref(),
-        other => other,
-    };
-    match cause {
-        mlua::Error::ExternalError(cause) => cause
-            .downcast_ref::<Error>()
-            .expect("the raise must hold the universal error, not text"),
-        other => panic!("expected an ExternalError holding the typed error, got {other:?}"),
-    }
-}
-
-/// The reason a raise held, when it was a context exhaustion.
-fn raised_reason(error: &mlua::Error) -> &str {
-    let raised = raised_crate_error_ref(error);
-    assert_eq!(
-        raised.code,
-        ErrorCode::ContextExhausted,
-        "expected ContextExhausted, got {raised:?}"
-    );
-    raised
-        .facts
-        .get(&ErrorFact::Reason)
-        .and_then(Value::as_str)
-        .expect("a context exhaustion names its reason")
+fn with_meta(mut record: MessageRecord, meta: Value) -> Arc<MessageRecord> {
+    record.meta = Some(meta);
+    Arc::new(record)
 }
 
 #[test]
-fn fail_policy_and_exhaustion_detail_format_reasons() {
+fn exhaustion_detail_formats_overflow_reasons() {
     for reason in [OverflowReason::Precheck, OverflowReason::Provider] {
-        let error = fail_invoked(reason);
-        assert_eq!(error, make_context_exhausted_error(reason.tag()));
+        let error = make_context_exhausted_error(reason.tag());
         assert_eq!(error.code, ErrorCode::ContextExhausted);
         assert_eq!(
             error.facts.get(&ErrorFact::Reason),
@@ -100,67 +52,126 @@ fn fail_policy_and_exhaustion_detail_format_reasons() {
 }
 
 #[test]
-fn compactors_fail_raises_typed_exhaustion_with_any_reason_from_lua() {
-    let lua = lua_with_compactors();
-    for reason in ["precheck", "provider", "manual", "Precheck", ""] {
-        let error = lua
-            .load(format!("compactors.fail('{reason}')"))
-            .exec()
-            .expect_err("compactors.fail always raises");
-        assert_eq!(raised_reason(&error), reason);
-    }
+fn plan_compaction_keeps_system_and_last_two_user_turns_and_summarizes_earlier_turns() {
+    let records = vec![
+        Arc::new(system("be brief")),
+        Arc::new(user("q1")),
+        Arc::new(assistant("a1")),
+        Arc::new(user("q2")),
+        Arc::new(assistant("a2")),
+        Arc::new(user("q3")),
+    ];
+    let CompactionPlan::Summarize(plan) = plan_compaction(&records) else {
+        panic!("expected a summarization plan");
+    };
+    assert_eq!(
+        plan.prompt,
+        "Summarize this conversation:\nuser: \"q1\"\nassistant: \"a1\""
+    );
+    let compacted = plan.into_records("condensed");
+    let summary_expected = MessageRecord {
+        role: Role::User,
+        content: MessageContent::Text("Summary of the earlier conversation: condensed".to_owned()),
+        tool_calls: Vec::new(),
+        tool_call_id: None,
+        meta: Some(json!({ "summary": true })),
+    };
+    assert_eq!(
+        compacted.iter().map(|r| (**r).clone()).collect::<Vec<_>>(),
+        vec![
+            system("be brief"),
+            summary_expected,
+            user("q2"),
+            assistant("a2"),
+            user("q3"),
+        ]
+    );
 }
 
 #[test]
-fn compactors_clear_removes_every_record_and_keeps_the_send_and_the_rendered_tools() {
-    let list = MessageList::default();
-    list.push(user("one")).unwrap();
-    let _ = list.attach_rendered_tools(RenderedTools::default());
-    let sent = [Message::user("one")];
-    let _ = list.commit(RoundId::new(0), "test-model", &sent);
-    let lua = lua_with_compactors_over(&list);
-    list.set_compacting(true);
-    lua.load("compactors.clear('manual')").exec().unwrap();
-    assert!(list.to_records().is_empty(), "every record is gone");
+fn plan_compaction_honors_pin_and_discard_hints_and_truncates_long_records_on_char_boundaries() {
+    let long = "é".repeat(2_000);
+    let records = vec![
+        Arc::new(system("rules")),
+        with_meta(user("ephemeral"), json!({ "compact": "discard" })),
+        with_meta(user("pinned fact"), json!({ "compact": "pin" })),
+        Arc::new(user(&long)),
+        Arc::new(assistant("a1")),
+        Arc::new(user("q2")),
+        Arc::new(assistant("a2")),
+        Arc::new(user("q3")),
+    ];
+    let CompactionPlan::Summarize(plan) = plan_compaction(&records) else {
+        panic!("expected Summarize");
+    };
     assert!(
-        list.rendered_tools().is_some(),
-        "the frozen sets stay attached"
+        !plan.prompt.contains("ephemeral"),
+        "discarded records stay out of the summary prompt"
+    );
+    assert!(
+        !plan.prompt.contains("pinned fact"),
+        "pinned records stay out of the summary prompt"
+    );
+    for line in plan.prompt.lines().skip(1) {
+        assert!(
+            line.chars().count() <= 1_515,
+            "each record excerpt is truncated at 1,500 chars: {}",
+            line.len()
+        );
+    }
+    let out = plan.into_records("sum");
+    assert_eq!(out.len(), 6);
+    assert_eq!(out[0].as_ref(), &system("rules"));
+    assert_eq!(
+        out[1].content,
+        MessageContent::Text("Summary of the earlier conversation: sum".to_owned())
     );
     assert_eq!(
-        list.commit(RoundId::new(1), "test-model", &sent),
-        Some((RoundId::new(0), 1)),
-        "the last send stays, so the next send still compares with it"
+        out[2].as_ref(),
+        with_meta(user("pinned fact"), json!({ "compact": "pin" })).as_ref()
     );
-    list.push(user("two")).unwrap();
-    Compactor::Clear
-        .invoke(&list, "precheck")
-        .expect("the clear policy succeeds");
-    assert!(list.to_records().is_empty());
+    assert_eq!(out[3].as_ref(), &user("q2"));
+    assert_eq!(out[4].as_ref(), &assistant("a2"));
+    assert_eq!(out[5].as_ref(), &user("q3"));
 }
 
 #[test]
-fn compactors_clear_raises_outside_a_compactor_and_leaves_the_records() {
-    let outside = "compactors.clear works only inside a compactor; empty messages with \
-                   models.compact(compactors.clear, reason)";
-    let list = MessageList::default();
-    list.push(user("one")).unwrap();
-    let lua = lua_with_compactors_over(&list);
-    let error = lua
-        .load("compactors.clear('manual')")
-        .exec()
-        .expect_err("compactors.clear refuses outside a compactor");
+fn plan_compaction_returns_discard_only_or_unchanged_when_nothing_is_summarizable() {
+    let only_two_turns = vec![
+        Arc::new(user("q1")),
+        Arc::new(assistant("a1")),
+        Arc::new(user("q2")),
+    ];
+    assert_eq!(plan_compaction(&only_two_turns), CompactionPlan::Unchanged);
+
+    let all_pinned = vec![
+        with_meta(user("q1"), json!({ "compact": "pin" })),
+        with_meta(
+            MessageRecord {
+                tool_calls: vec![ToolCallRecord {
+                    id: "c1".to_owned(),
+                    name: "echo".to_owned(),
+                    arguments: json!({}),
+                }],
+                ..assistant("")
+            },
+            json!({ "compact": "pin" }),
+        ),
+        Arc::new(tool_result("c1", "r1")),
+        Arc::new(user("q2")),
+        Arc::new(user("q3")),
+    ];
+    assert_eq!(plan_compaction(&all_pinned), CompactionPlan::Unchanged);
+
+    let discard_only = vec![
+        with_meta(user("drop"), json!({ "compact": "discard" })),
+        Arc::new(user("q1")),
+        Arc::new(user("q2")),
+    ];
     assert_eq!(
-        raised_crate_error_ref(&error),
-        &make_lua_runtime_error(outside),
-        "the Lua raise holds the lua-kind refusal"
+        plan_compaction(&discard_only),
+        CompactionPlan::DiscardOnly(vec![Arc::new(user("q1")), Arc::new(user("q2"))])
     );
-    let refused = Compactor::Clear.invoke(&list, "precheck");
-    assert_eq!(
-        refused,
-        Err(make_lua_runtime_error(outside)),
-        "the policy refuses the same way from Rust"
-    );
-    assert_eq!(list.to_records(), vec![user("one")], "no record is removed");
 }
 
 fn window(tokens: u32) -> NonZeroU32 {

@@ -1,12 +1,11 @@
 //! Contract tests for `models.loop`: the behaviors the loop's other
 //! suites leave unpinned, each driven through the public Lua surface over
 //! the section's `messages` list and asserting only what an author or the
-//! caller sees. The default and argument compactor, the empty-list check,
-//! an uncaught argument error, the single return value, and the
-//! compactor call sit here; the exit rules, the batch rule, tool results,
-//! and the event trace sit in `rounds`.
+//! caller sees. The handle argument check, the empty-list check, an
+//! uncaught argument error, and the single return value sit here; the exit
+//! rules, the batch rule, tool results, and the event trace sit in `rounds`.
 
-use runvil_prompt::test_support::{one_section, prompt};
+use runvil_prompt::test_support::one_section;
 
 use super::fixtures::structured_tool;
 use super::gateway::overflowing;
@@ -26,59 +25,16 @@ fn run_overflowing(source: String) -> (Trace, usize) {
 }
 
 #[test]
-fn the_default_compactor_is_whatever_compactors_fail_holds_at_the_call() {
-    // The default is read from `compactors.fail` at each call and never
-    // checked: an author's replacement becomes the default, and a
-    // non-function there lets an ordinary round run and fails only at an
-    // overflow round, with Lua's own call error as a string. `compactors`
-    // is per VM, so each section sets its own.
-    let gateway = ScriptedChat::new(vec![text("fine")]);
-    let source = prompt(
-        "",
-        &[
-            (
-                "Replaced",
-                "messages:user(string.rep('x', 100000))
-                 compactors.fail = function(reason) error('replaced: ' .. reason, 0) end
-                 local _, replaced = pcall(models.loop)
-                 var.replaced = replaced .. '|' .. #messages",
-            ),
-            (
-                "Number",
-                "compactors.fail = 42
-                 messages:user('hello')
-                 models.loop()
-                 local ordinary = #messages
-                 messages:user(string.rep('x', 100000))
-                 local _, called = pcall(models.loop)
-                 return var.replaced .. '|' .. ordinary .. '|' .. type(called) .. '|' .. called",
-            ),
-        ],
-    );
-    let trace = loop_scenario(source).chat(&gateway).run();
-    assert_eq!(
-        trace.text(),
-        "replaced: precheck|1|2|string|attempt to call a number value"
-    );
-    assert_eq!(
-        gateway.call_count(),
-        1,
-        "only the ordinary round sends a request"
-    );
-}
-
-#[test]
-fn a_light_userdata_compactor_is_named_userdata_as_lua_names_it() {
+fn a_light_userdata_argument_is_named_userdata_as_lua_names_it() {
     // A JSON null in a structured tool's result is a null light userdata,
     // which Lua's `type()` calls `userdata`.
     let gateway = ScriptedChat::new(vec![]);
     let source = one_section(
         "tools.offer('tools/structured')
          local null = tools.call('tools/structured', {}).none
-         local other = models.get('strong')
          messages:user('hello')
-         local ok, err = pcall(models.loop, other, null)
-         assert(not ok, 'a light userdata compactor is refused')
+         local ok, err = pcall(models.loop, null)
+         assert(not ok, 'a light userdata model argument is refused')
          return type(null) .. '|' .. err.kind .. '|' .. tostring(err) .. '|' .. #messages",
     );
     let trace = loop_scenario(source)
@@ -89,7 +45,7 @@ fn a_light_userdata_compactor_is_named_userdata_as_lua_names_it() {
         trace.text(),
         format!(
             "userdata|lua|{}|1",
-            refused(14, "compactor must be a function, got userdata")
+            refused(13, "model must be a model handle, got userdata")
         )
     );
     assert_eq!(gateway.call_count(), 0, "no round runs");
@@ -120,10 +76,7 @@ fn the_arity_error_still_raises_when_the_author_has_rebound_error() {
         "the raise ends the call before the cancel: {:?}",
         trace.result()
     );
-    assert_eq!(
-        trace.text(),
-        refused(12, "models.loop takes (compactor?) or (model, compactor?)")
-    );
+    assert_eq!(trace.text(), refused(12, "models.loop takes () or (model)"));
     assert!(trace.effects().is_empty(), "no round runs");
 }
 
@@ -161,7 +114,7 @@ fn an_uncaught_loop_arity_error_fails_the_run_naming_the_authors_prompt_line() {
     );
     let message = &error.message;
     assert!(
-        message.contains("models.loop takes (compactor?)"),
+        message.contains("models.loop takes () or (model)"),
         "the runtime error keeps the shim's message: {message}"
     );
     assert!(
@@ -187,35 +140,11 @@ fn each_loop_entry_returns_exactly_one_value() {
 }
 
 #[test]
-fn the_compactor_gets_only_the_reason_and_may_suspend_before_raising() {
-    // The compactor runs inside the block, so its own `models.infer`
-    // round suspends and resumes like any other.
-    let gateway = ScriptedChat::new(vec![text("summary")]);
-    let source = one_section(
-        "messages:user(string.rep('x', 100000))
-         local count, summary
-         local ok, err = pcall(models.loop, function(...)
-           count = select('#', ...)
-           summary = models.infer('summarize')
-           error('compacted after ' .. summary, 0)
-         end)
-         return tostring(ok) .. '|' .. count .. '|' .. err .. '|' .. #messages",
-    );
-    let trace = loop_scenario(source).chat(&gateway).run();
-    assert_eq!(trace.text(), "false|1|compacted after summary|1");
-    assert_eq!(
-        gateway.call_count(),
-        1,
-        "the compactor's infer round is the only request"
-    );
-}
-
-#[test]
-fn a_returning_compactor_that_shrank_nothing_raises_the_exact_exhaustion_text() {
+fn an_uncompactable_overflow_raises_the_exact_exhaustion_text() {
     let (trace, rounds) = run_overflowing(one_section(
         "messages:user('a small prompt')
-         local ok, err = pcall(models.loop, function() return 'summary' end)
-         assert(not ok, 'a compactor that shrank nothing raises')
+         local ok, err = pcall(models.loop)
+         assert(not ok, 'an uncompactable overflow raises')
          return err.kind .. '|' .. tostring(err) .. '|' .. #messages",
     ));
     assert_eq!(
@@ -225,18 +154,5 @@ fn a_returning_compactor_that_shrank_nothing_raises_the_exact_exhaustion_text() 
             ErrorCode::ContextExhausted.prose()
         )
     );
-    assert_eq!(rounds, 1, "the one round left and overflowed");
-}
-
-#[test]
-fn a_compactors_own_table_raise_reaches_the_caller_as_the_same_table() {
-    let (trace, rounds) = run_overflowing(one_section(
-        "messages:user('a small prompt')
-         local own = { reason = 'mine' }
-         local ok, err = pcall(models.loop, function() error(own) end)
-         return tostring(ok) .. '|' .. tostring(err == own) .. '|' \
-         .. tostring(getmetatable(err) == nil) .. '|' .. #messages",
-    ));
-    assert_eq!(trace.text(), "false|true|true|1");
     assert_eq!(rounds, 1, "the one round left and overflowed");
 }

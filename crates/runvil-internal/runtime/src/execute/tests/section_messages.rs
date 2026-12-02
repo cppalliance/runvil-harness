@@ -1,10 +1,10 @@
 //! The section's one `messages` list: every section entry gets a fresh,
 //! empty list with its VM, which keeps its identity for the section's
 //! whole life, is shared with the libraries the section requires, and
-//! cannot be reassigned or written through. Only a compactor can rewrite
-//! it with `replace` or `compactors.clear`. Both loop entries run over it
-//! and take only `(compactor?)`. A record's `meta` stays in the list and
-//! reaches tools, but never the model.
+//! cannot be reassigned or written through. Outside a running loop or
+//! compaction, Lua rewrites it with `replace`, `prune`, or `clear`. Both
+//! loop entries run over it and take `()` or `(model)`. A record's `meta`
+//! stays in the list and reaches tools, but never the model.
 
 use runvil_prompt::test_support::PromptSource;
 
@@ -30,7 +30,7 @@ const EDIT_RUNNING_REFUSAL: &str =
     "cannot edit messages while a loop or compaction is running in this section";
 
 /// The refusal of a loop started while another runs in the section.
-const LOOP_RUNNING: &str = "a loop or a compactor is already running in this section; \
+const LOOP_RUNNING: &str = "a loop or a compaction is already running in this section; \
                             ask a side question with models.infer(prompt)";
 
 /// Runs `source` over the loop models against `replies`, returning what
@@ -262,25 +262,20 @@ fn replace_prune_and_clear_raise_inside_a_running_loops_handler_and_work_before_
 }
 
 #[test]
-fn replace_and_compactors_clear_work_inside_an_overflow_compactor_and_inside_models_compact() {
+fn replace_prune_and_clear_work_between_loops_and_models_compact_summarizes() {
     let source = PromptSource::new().section(
         "Only",
-        "messages:user(string.rep('x', 100000))
-         models.loop(function(reason)
-           messages:replace(1, 1, { role = 'user', content = 'short' })
-         end)
+        "messages:user(string.rep('x', 100000), { compact = 'discard' })
+         messages:user('short')
+         models.loop()
          local out = { #messages .. ':' .. messages[1].content }
-         messages:user(string.rep('y', 100000))
-         models.loop(function(reason)
-           compactors.clear(reason)
-           messages:user('fresh')
-         end)
+         messages:clear()
+         messages:user('fresh')
+         models.loop()
          out[#out + 1] = #messages .. ':' .. messages[1].content
-         models.compact(function(reason)
-           messages:replace(#messages, #messages)
-         end, 'drop the reply')
+         messages:replace(#messages, #messages)
          out[#out + 1] = #messages .. ':' .. messages[1].content
-         models.compact(compactors.clear, 'start over')
+         messages:clear()
          out[#out + 1] = #messages
          return table.concat(out, '|')",
     );
@@ -289,7 +284,7 @@ fn replace_and_compactors_clear_work_inside_an_overflow_compactor_and_inside_mod
     assert_eq!(
         user_texts(&gateway),
         [vec!["short".to_owned()], vec!["fresh".to_owned()]],
-        "each retried round sends the list its compactor left"
+        "each round sends the list as edited"
     );
 }
 
@@ -327,7 +322,7 @@ fn meta_reaches_a_tool_through_a_view_but_never_the_model() {
 }
 
 #[test]
-fn the_loop_entry_takes_its_two_shapes_and_checks_the_compactor_before_a_running_loop() {
+fn the_loop_entry_takes_its_two_shapes_and_checks_its_arguments_before_a_running_loop() {
     let source = PromptSource::new().section(
         "Only",
         "local other = models.get('strong')
@@ -338,12 +333,10 @@ fn the_loop_entry_takes_its_two_shapes_and_checks_the_compactor_before_a_running
          end
          tools.offer(tools.adhoc({ name = 'probe', description = 'Probe the loop entry', parameters = { value = 'string' } }, function()
            refuse(function() return models.loop(nil, nil) end)
-           refuse(function() return models.loop(other, nil, nil) end)
+           refuse(function() return models.loop(other, nil) end)
            refuse(function() return models.loop(42) end)
            refuse(function() return models.loop() end)
            refuse(function() return models.loop(other) end)
-           refuse(function() return models.loop(other, 42) end)
-           refuse(function() return models.loop(compactors.fail) end)
            return 'probed'
          end))
          messages:user('probe the entry')
@@ -354,26 +347,18 @@ fn the_loop_entry_takes_its_two_shapes_and_checks_the_compactor_before_a_running
         &source,
         vec![calls(&[("c1", "probe", "{\"value\":\"x\"}")]), text("done")],
     );
-    let arity = "models.loop takes (compactor?) or (model, compactor?)";
-    let compactor = "compactor must be a function, got integer";
-    let expected = [
-        arity,
-        arity,
-        compactor,
-        LOOP_RUNNING,
-        LOOP_RUNNING,
-        compactor,
-        LOOP_RUNNING,
-    ]
-    .map(|message| format!("false:lua:{}", refused(13, message)));
+    let arity = "models.loop takes () or (model)";
+    let handle = "model must be a model handle, got integer";
+    let expected = [arity, arity, handle, LOOP_RUNNING, LOOP_RUNNING]
+        .map(|message| format!("false:lua:{}", refused(13, message)));
     let lines: Vec<&str> = out.lines().collect();
     assert_eq!(
-        lines[..7],
+        lines[..5],
         expected,
         "each function tail-calls the loop, so every refusal lands on the `pcall` line"
     );
     assert_eq!(
-        lines[7], "4",
+        lines[5], "4",
         "the user message, the call, its result, and the reply"
     );
     assert_eq!(gateway.call_count(), 2, "no refused entry sends a round");

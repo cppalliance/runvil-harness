@@ -13,7 +13,8 @@ use runvil_types::tools::ToolId;
 use serde_json::json;
 
 use super::{
-    LOOP_RUNNING, Machine, Phase, Then, act, engine_type_name, envelope_failure, loop_begin,
+    LOOP_RUNNING, Machine, Phase, Then, act, compact_begin, engine_type_name, envelope_failure,
+    loop_begin,
 };
 use crate::compactors::OverflowReason;
 use crate::error_value::{ErrorKind, error_kind, error_table, retained_error};
@@ -91,14 +92,12 @@ fn install_section_list(lua: &Lua) -> MessageList {
     list
 }
 
-/// `loop_begin` over a new flag on `lua`, capped at `max_rounds`, with an
-/// empty `compactors` table, and that flag. The guard and the section's
-/// list must already be installed.
+/// `loop_begin` over a new flag on `lua`, capped at `max_rounds`, and that
+/// flag. The guard and the section's list must already be installed.
 fn begin_with_flag(lua: &Lua, max_rounds: usize) -> (Function, Arc<AtomicBool>) {
     let running = Arc::new(AtomicBool::new(false));
-    let compactors = lua.create_table().unwrap();
     let hook = CancelHook::default();
-    let begin = loop_begin(lua, max_rounds, compactors, &running, &hook).unwrap();
+    let begin = loop_begin(lua, max_rounds, &running, &hook).unwrap();
     (begin, running)
 }
 
@@ -106,55 +105,48 @@ fn begin_with_flag(lua: &Lua, max_rounds: usize) -> (Function, Arc<AtomicBool>) 
 fn the_entry_checks_its_arguments_in_order_with_the_shims_texts() {
     let lua = Lua::new();
     install_section_list(&lua);
-    let (begin, _) = begin_with_flag(&lua, 2);
+    let (begin, running) = begin_with_flag(&lua, 2);
+    let compact = compact_begin(&lua, &running).unwrap();
     let outcomes: Vec<String> = lua
         .load(
-            "local begin, h, null = ...
-             local function probe(...)
-               local _ <close>, step, tag, value = begin(...)
+            "local begin, compact, h, null = ...
+             local function probe(entry, ...)
+               local _ <close>, step, tag, value = entry(...)
                if step then step(false, 'ended') end
-               return type(step) .. '|' .. tag .. '|' .. tostring(value.op or value)
+               return type(step) .. '|' .. tag .. '|' .. tostring(value and value.op or value)
              end
              return {
-               probe(h, nil, nil), probe(h, nil), probe(h, 1.5),
-               probe(h, 1.5, nil), probe(false, h), probe(5, h),
-               probe(false, nil, nil), probe(5, nil), probe(5), probe(null),
-               probe(), probe(nil), probe(h), probe(h, 5),
+               probe(begin, h, nil), probe(begin, 5, nil), probe(begin, 5), probe(begin, null),
+               probe(begin), probe(begin, nil), probe(begin, h),
+               probe(compact, h, nil), probe(compact, 5), probe(compact, null),
+               probe(compact), probe(compact, nil), probe(compact, h),
              }",
         )
-        .call((begin, handle(&lua), Value::NULL))
+        .call((begin, compact, handle(&lua), Value::NULL))
         .unwrap();
     let raise = |message: &str| format!("nil|raise|{}", refused(message));
-    let arity = raise("models.loop takes (compactor?) or (model, compactor?)");
-    let integer = raise("compactor must be a function, got integer");
-    let number = raise("compactor must be a function, got number");
-    let userdata = raise("compactor must be a function, got userdata");
+    let loop_arity = raise("models.loop takes () or (model)");
+    let compact_arity = raise("models.compact takes () or (model)");
+    let integer = raise("model must be a model handle, got integer");
+    let userdata = raise("model must be a model handle, got userdata");
     let started = "function|yield|chat".to_owned();
+    let noop = "nil|return|nil".to_owned();
     assert_eq!(
         outcomes,
         [
-            // Three arguments, whichever shape the first one starts.
-            arity.clone(),
-            // A handle then one argument is the handle shape.
-            started.clone(),
-            // A handle then a non-function compactor.
-            number,
-            arity.clone(),
-            // A non-handle first argument takes the section-model shape, so
-            // it may carry only one argument.
-            arity.clone(),
-            arity.clone(),
-            arity.clone(),
-            arity,
-            // That one argument is the compactor, checked after the arity.
+            loop_arity.clone(),
+            loop_arity,
             integer.clone(),
-            userdata,
-            // No arguments, a nil argument, a handle alone, and a handle
-            // with nil all take a documented shape.
+            userdata.clone(),
             started.clone(),
             started.clone(),
             started,
+            compact_arity,
             integer,
+            userdata,
+            noop.clone(),
+            noop.clone(),
+            noop,
         ]
     );
 }
@@ -188,14 +180,7 @@ fn a_running_loop_refuses_another_until_its_step_ends_or_fails() {
     let lua = Lua::new();
     install_section_list(&lua);
     let (begin, running) = begin_with_flag(&lua, 2);
-    let capped = loop_begin(
-        &lua,
-        0,
-        lua.create_table().unwrap(),
-        &running,
-        &CancelHook::default(),
-    )
-    .unwrap();
+    let capped = loop_begin(&lua, 0, &running, &CancelHook::default()).unwrap();
     let flag = Arc::clone(&running);
     let is_running = lua
         .create_function(move |_, ()| Ok(flag.load(Ordering::Relaxed)))
@@ -234,16 +219,19 @@ fn a_running_loop_refuses_another_until_its_step_ends_or_fails() {
     );
 }
 
-/// Raises the heap limit from the live heap until the overflow's step
-/// succeeds. A step that fails on its own clears `loop_running`, and must
-/// clear `compacting` too. A compactor return the step takes as
-/// `(true, value)` is read only after an overflow was judged, so it shows
-/// the failure came after the machine set `compacting`.
 #[test]
 fn a_step_failing_on_a_full_heap_after_an_overflow_leaves_no_flag_set() {
     let lua = Lua::new();
-    let list = install_section_list(&lua);
-    lua.load("messages:user('u')").exec().unwrap();
+    let _list = install_section_list(&lua);
+    lua.load(
+        "messages:user('a prompt long enough to summarize')\
+         :assistant('a1')\
+         :user('q2')\
+         :assistant('a2')\
+         :user('q3')",
+    )
+    .exec()
+    .unwrap();
     let (begin, running) = begin_with_flag(&lua, 2);
     let mut judged = false;
     for headroom in (0..64 * 1024).step_by(8) {
@@ -258,15 +246,9 @@ fn a_step_failing_on_a_full_heap_after_an_overflow_leaves_no_flag_set() {
         let stepped = step.call::<MultiValue>(envelope);
         lua.set_memory_limit(0).unwrap();
         let failed = stepped.is_err() && !running.load(Ordering::Relaxed);
-        if failed {
-            assert!(
-                !list.compacting(),
-                "a step that failed with {headroom} bytes of headroom left the list compacting"
-            );
-        }
-        let returned = step.call::<MultiValue>((true, "returned")).is_ok();
+        let returned = step.call::<MultiValue>((true, "summary")).is_ok();
         judged |= failed && returned;
-        assert!(!running.load(Ordering::Relaxed) && !list.compacting());
+        assert!(!running.load(Ordering::Relaxed));
         if stepped.is_ok() {
             break;
         }
@@ -317,7 +299,6 @@ fn a_chat_answer_resumes_as_a_chat_result_userdata_the_step_takes_whole() {
         MessageList::default(),
         Value::Nil,
         None,
-        Value::Nil,
         false,
         CancelHook::default(),
         Arc::new(AtomicBool::new(false)),
@@ -342,7 +323,6 @@ fn an_arrivals_answer_reads_as_its_messages_in_a_round_and_in_the_final_check() 
             list.clone(),
             Value::Nil,
             None,
-            Value::Nil,
             false,
             CancelHook::default(),
             Arc::new(AtomicBool::new(false)),
@@ -360,7 +340,6 @@ fn an_arrivals_answer_reads_as_its_messages_in_a_round_and_in_the_final_check() 
         MessageList::default(),
         Value::Nil,
         None,
-        Value::Nil,
         false,
         CancelHook::default(),
         Arc::new(AtomicBool::new(false)),
@@ -423,6 +402,17 @@ fn act_yields_each_request_as_the_protocol_parses_it() {
     ));
     let arrivals = parsed(&lua, Then::Arrivals);
     assert!(matches!(arrivals, Request::Arrivals), "got {arrivals:?}");
+    let infer = parsed(
+        &lua,
+        Then::Infer {
+            prompt: "Summarize".to_owned(),
+            handle: None,
+        },
+    );
+    assert!(
+        matches!(infer, Request::Infer { ref prompt, binding: None } if prompt == "Summarize"),
+        "got {infer:?}"
+    );
     let list = Value::UserData(lua.create_userdata(MessageList::default()).unwrap());
     let receiver = handle(&lua);
     for (handle, expected) in [(Some(receiver.clone()), receiver), (None, Value::Nil)] {
@@ -443,14 +433,6 @@ fn act_names_each_call_return_and_raise_with_its_values() {
     let lua = Lua::new();
     let value = |text: &str| Value::String(lua.create_string(text).unwrap());
     let tagged = |tag: &str, values: Vec<Value>| (tag.to_owned(), values);
-    let compact = Then::Compact {
-        compactor: value("f"),
-        reason: OverflowReason::Precheck,
-    };
-    assert_eq!(
-        action(&lua, compact),
-        tagged("compactor", vec![value("f"), value("precheck")])
-    );
     let handler = Then::Handle {
         handler: value("h"),
         args: value("a"),
@@ -464,14 +446,11 @@ fn act_names_each_call_return_and_raise_with_its_values() {
         action(&lua, Then::Raise(value("x"))),
         tagged("raise", vec![value("x")])
     );
-    let plain = Then::RaiseNormalized(value("plain"));
-    assert_eq!(action(&lua, plain), tagged("raise", vec![value("plain")]));
-    let typed = mlua::Error::external(crate::make_context_exhausted_error("precheck"));
     let mut new = make_completion_error(ErrorCode::EmptyReply, "empty");
     new.facts.insert(ErrorFact::FinishReason, "stop".into());
     let raised = [
         (
-            Then::RaiseNormalized(Value::Error(Box::new(typed))),
+            Then::RaiseNew(crate::make_context_exhausted_error("precheck")),
             "context_exhausted",
             "precheck",
         ),
