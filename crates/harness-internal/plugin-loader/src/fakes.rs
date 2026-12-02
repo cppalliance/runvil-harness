@@ -17,6 +17,7 @@ use std::task::{Context, Poll, Wake, Waker};
 use std::thread;
 use std::time::Duration;
 
+pub(crate) use runvil_plugin::ToolInfo;
 use runvil_plugin::testing::TestCall;
 use runvil_plugin::{
     BoxFuture, Error, Pack, PackRegistry, ToolContext, ToolFiles, ToolId, ToolOutput, VfsError,
@@ -25,15 +26,16 @@ use runvil_plugin::{
 pub(crate) use runvil_plugin_sys::{
     PluginEntry, RV_CALLER_MODEL, RV_CALLER_SCRIPT, RV_ERR_FILE, RV_ERR_MISUSE, RV_ERR_REFUSED,
     RV_ERR_UNSUPPORTED, RV_FILE_ERROR_IS_A_DIRECTORY, RV_FILE_ERROR_NOT_A_DIRECTORY,
-    RV_FILE_ERROR_NOT_FOUND, RV_FILE_ERROR_OTHER, RV_FILE_TYPE_DIRECTORY, RV_FILE_TYPE_FILE, RV_OK,
-    RV_PACK_DELETE, RV_PACK_NEW, RV_PACK_RENDER, RV_PENDING, RV_PLUGIN_LOAD, RV_PLUGIN_UNLOAD,
-    RV_RESULT_BACKEND, RV_RESULT_INVALID_ARGUMENTS, RV_RESULT_OTHER, RV_RESULT_TRANSPORT,
-    RV_RESULT_TRUSTED, RV_RESULT_UNTRUSTED, RV_TOOL_CALL, RV_TOOL_CANCEL, RV_TOOL_CHANGES_FILES,
-    RvBytes, RvCall, RvFileAnswer, RvHost, RvLoadArgs, RvPackInfo, RvPackNewArgs, RvPackRenderArgs,
-    RvPluginInfo, RvResultKind, RvStatus, RvStr, RvToolCallArgs, RvToolInfo, RvToolResult, RvVerb,
-    RvWaker,
+    RV_FILE_ERROR_NOT_FOUND, RV_FILE_ERROR_OTHER, RV_FILE_TYPE_DIRECTORY, RV_FILE_TYPE_FILE,
+    RV_MAX_TOOL_JSON, RV_MAX_TOOL_TEXT, RV_OK, RV_PACK_DELETE, RV_PACK_NEW, RV_PACK_RENDER,
+    RV_PENDING, RV_PLUGIN_LOAD, RV_PLUGIN_UNLOAD, RV_RESULT_BACKEND, RV_RESULT_INVALID_ARGUMENTS,
+    RV_RESULT_OTHER, RV_RESULT_TRANSPORT, RV_RESULT_TRUSTED, RV_RESULT_UNTRUSTED, RV_TOOL_CALL,
+    RV_TOOL_CANCEL, RvBytes, RvCall, RvFileAnswer, RvHost, RvLoadArgs, RvPackInfo, RvPackNewArgs,
+    RvPackRenderArgs, RvPluginInfo, RvResultKind, RvStatus, RvStr, RvToolCallArgs, RvToolInfo,
+    RvToolResult, RvVerb, RvWaker,
 };
 use serde_json::Value;
+pub(crate) use serde_json::json;
 
 use crate::plugin::{self, HOST, HostResources, Plugin, insert_plugin};
 
@@ -637,7 +639,7 @@ pub(crate) fn contract_holds(call: *mut RvCall, verb: RvVerb) -> bool {
         && args_hold
         && table.size == size_u32::<RvHost>()
         && table.api_major == 0
-        && table.api_minor == 8
+        && table.api_minor == 9
         && table.reserved == 0
 }
 
@@ -834,15 +836,23 @@ pub(crate) fn insert_pack(call: *mut RvCall, name: &str, description: &str) -> R
     insert_pack_info(call, &raw const info)
 }
 
-pub(crate) fn tool_info(name: &str) -> RvToolInfo {
+/// Builds an `RvToolInfo` over `json` (`&str` kept alive by the caller).
+pub(crate) fn tool_info_json(json: &str) -> RvToolInfo {
     RvToolInfo {
         size: size_u32::<RvToolInfo>(),
-        flags: 0,
-        name: rv_str(name),
-        wire_name: rv_str(""),
-        description: rv_str("A fake tool."),
-        parameters: rv_str(NO_PARAMETERS),
+        reserved: 0,
+        json: rv_str(json),
     }
+}
+
+/// Formats a default fake tool JSON string for `name`.
+pub(crate) fn default_tool_json(name: &str) -> String {
+    json!({
+        "name": name,
+        "description": "A fake tool.",
+        "input_schema": { "type": "object", "properties": {} }
+    })
+    .to_string()
 }
 
 /// Calls `add_tool` on an `RV_PACK_NEW` or `RV_PACK_RENDER` call with `as_ctx`.
@@ -865,155 +875,224 @@ pub(crate) fn add_tool_info(call: *mut RvCall, info: &RvToolInfo) -> RvStatus {
     add_tool_as(call, ctx(call), &raw const *info)
 }
 
+pub(crate) fn add_tool_str(call: *mut RvCall, json: &str) -> RvStatus {
+    add_tool_info(call, &tool_info_json(json))
+}
+
+pub(crate) fn add_tool_data(call: *mut RvCall, tool: &ToolInfo) -> RvStatus {
+    let encoded = serde_json::to_string(tool).expect("fake ToolInfo serializes");
+    add_tool_str(call, &encoded)
+}
+
 pub(crate) fn add_tool(call: *mut RvCall, name: &str) -> RvStatus {
-    add_tool_info(call, &tool_info(name))
+    let encoded = default_tool_json(name);
+    add_tool_str(call, &encoded)
+}
+
+/// Owned test fixture for an `RvToolInfo` call, keeping its JSON text alive
+/// across `add_fake_tool`.
+#[derive(Clone, Debug)]
+pub(crate) struct FakeToolInfo {
+    pub(crate) size: u32,
+    pub(crate) reserved: u32,
+    pub(crate) json: String,
+    pub(crate) raw_json: Option<RvStr>,
+}
+
+impl FakeToolInfo {
+    fn from_json(json: impl Into<String>) -> Self {
+        Self {
+            size: size_u32::<RvToolInfo>(),
+            reserved: 0,
+            json: json.into(),
+            raw_json: None,
+        }
+    }
+}
+
+pub(crate) fn add_fake_tool(call: *mut RvCall, fake: &FakeToolInfo) -> RvStatus {
+    let info = RvToolInfo {
+        size: fake.size,
+        reserved: fake.reserved,
+        json: fake.raw_json.unwrap_or_else(|| rv_str(&fake.json)),
+    };
+    add_tool_info(call, &info)
 }
 
 /// Shared invalid `RvToolInfo` cases tested against both `RV_PACK_NEW` and `RV_PACK_RENDER`.
-pub(crate) fn bad_tool_info_cases() -> Vec<(&'static str, RvToolInfo, &'static str)> {
+pub(crate) fn bad_tool_info_cases() -> Vec<(&'static str, FakeToolInfo, &'static str)> {
     static NAME_65: LazyLock<String> = LazyLock::new(|| "a".repeat(65));
     static WIRE_65: LazyLock<String> = LazyLock::new(|| "A".repeat(65));
     static DESC_65537: LazyLock<String> = LazyLock::new(|| "d".repeat(65537));
-    static PARAMS_65537: LazyLock<String> = LazyLock::new(|| " ".repeat(65537));
+    static JSON_OVER_MAX: LazyLock<String> = LazyLock::new(|| " ".repeat(RV_MAX_TOOL_JSON + 1));
     const BAD_TOOL_NAME: &str = "the tool's name is not one name segment, such as `fetch`";
     const BAD_WIRE_NAME: &str = "the tool's wire name must start with an ASCII letter and hold \
                                  only ASCII letters, digits, `_`, and `-`";
-    const BAD_SCHEMA: &str = "the tool's parameter schema is not the JSON text of an object";
-    const BAD_FLAGS: &str = "the tool's flags set a bit that is not one of the RV_TOOL constants";
+
+    let with_json = |value: Value| FakeToolInfo::from_json(value.to_string());
+    let base = || {
+        json!({
+            "name": "fetch",
+            "description": "A fake tool.",
+            "input_schema": { "type": "object", "properties": {} }
+        })
+    };
 
     vec![
-        ("two-segment name", tool_info("web/fetch"), BAD_TOOL_NAME),
-        ("empty name", tool_info(""), BAD_TOOL_NAME),
+        (
+            "two-segment name",
+            FakeToolInfo::from_json(default_tool_json("web/fetch")),
+            BAD_TOOL_NAME,
+        ),
+        (
+            "empty name",
+            FakeToolInfo::from_json(default_tool_json("")),
+            BAD_TOOL_NAME,
+        ),
         (
             "name over 64 bytes",
-            tool_info(&NAME_65),
+            FakeToolInfo::from_json(default_tool_json(&NAME_65)),
             "the tool's name is longer than 64 bytes",
         ),
         (
+            "empty wire name",
+            {
+                let mut v = base();
+                v["wire_name"] = json!("");
+                with_json(v)
+            },
+            BAD_WIRE_NAME,
+        ),
+        (
             "wire name with slash",
-            RvToolInfo {
-                wire_name: rv_str("web/fetch"),
-                ..tool_info("fetch")
+            {
+                let mut v = base();
+                v["wire_name"] = json!("web/fetch");
+                with_json(v)
             },
             BAD_WIRE_NAME,
         ),
         (
             "wire name starting with digit",
-            RvToolInfo {
-                wire_name: rv_str("0_fetch"),
-                ..tool_info("fetch")
+            {
+                let mut v = base();
+                v["wire_name"] = json!("0_fetch");
+                with_json(v)
             },
             BAD_WIRE_NAME,
         ),
         (
             "wire name starting with underscore",
-            RvToolInfo {
-                wire_name: rv_str("_fetch"),
-                ..tool_info("fetch")
+            {
+                let mut v = base();
+                v["wire_name"] = json!("_fetch");
+                with_json(v)
             },
             BAD_WIRE_NAME,
         ),
         (
             "wire name starting with hyphen",
-            RvToolInfo {
-                wire_name: rv_str("-fetch"),
-                ..tool_info("fetch")
+            {
+                let mut v = base();
+                v["wire_name"] = json!("-fetch");
+                with_json(v)
             },
             BAD_WIRE_NAME,
         ),
         (
             "wire name over 64 bytes",
-            RvToolInfo {
-                wire_name: rv_str(&WIRE_65),
-                ..tool_info("fetch")
+            {
+                let mut v = base();
+                v["wire_name"] = json!(&*WIRE_65);
+                with_json(v)
             },
             "the tool's wire name is longer than 64 bytes",
         ),
         (
             "empty description",
-            RvToolInfo {
-                description: rv_str(""),
-                ..tool_info("fetch")
+            {
+                let mut v = base();
+                v["description"] = json!("");
+                with_json(v)
             },
             "the tool's description is empty",
         ),
         (
             "description over 65536 bytes",
-            RvToolInfo {
-                description: rv_str(&DESC_65537),
-                ..tool_info("fetch")
+            {
+                let mut v = base();
+                v["description"] = json!(&*DESC_65537);
+                with_json(v)
             },
             "the tool's description is longer than 65536 bytes",
         ),
         (
-            "parameters not json",
-            RvToolInfo {
-                parameters: rv_str("{"),
-                ..tool_info("fetch")
-            },
-            BAD_SCHEMA,
+            "invalid json",
+            FakeToolInfo::from_json("{"),
+            "the tool's info is not valid ToolInfo JSON",
         ),
         (
-            "parameters not object",
-            RvToolInfo {
-                parameters: rv_str("[]"),
-                ..tool_info("fetch")
+            "input_schema not object",
+            {
+                let mut v = base();
+                v["input_schema"] = json!([]);
+                with_json(v)
             },
-            BAD_SCHEMA,
+            "the tool's input schema is not a JSON object",
         ),
         (
-            "parameters over 65536 bytes",
-            RvToolInfo {
-                parameters: rv_str(&PARAMS_65537),
-                ..tool_info("fetch")
+            "output_schema not object",
+            {
+                let mut v = base();
+                v["output_schema"] = json!("scalar");
+                with_json(v)
             },
-            "the tool's parameter schema is longer than 65536 bytes",
+            "the tool's output schema is not a JSON object",
+        ),
+        (
+            "json over 262144 bytes",
+            FakeToolInfo::from_json(JSON_OVER_MAX.clone()),
+            "the tool's JSON is longer than 262144 bytes",
+        ),
+        (
+            "json null with nonzero len",
+            FakeToolInfo {
+                raw_json: Some(RvStr {
+                    ptr: ptr::null(),
+                    len: 4,
+                }),
+                ..FakeToolInfo::from_json("")
+            },
+            "the tool's JSON has a NULL pointer and a nonzero length",
+        ),
+        (
+            "json not utf8",
+            FakeToolInfo {
+                raw_json: Some(rv_str_bytes(&[0xff, 0xfe])),
+                ..FakeToolInfo::from_json("")
+            },
+            "the tool's JSON is not UTF-8",
         ),
         (
             "short RvToolInfo size",
-            RvToolInfo {
-                size: 71,
-                ..tool_info("fetch")
+            FakeToolInfo {
+                size: 23,
+                ..FakeToolInfo::from_json(default_tool_json("fetch"))
             },
             "the info's size is shorter than RvToolInfo",
         ),
         (
-            "unknown flag bit",
-            RvToolInfo {
-                flags: 2,
-                ..tool_info("fetch")
+            "nonzero reserved field",
+            FakeToolInfo {
+                reserved: 1,
+                ..FakeToolInfo::from_json(default_tool_json("fetch"))
             },
-            BAD_FLAGS,
-        ),
-        (
-            "unknown flag bit beside valid flag",
-            RvToolInfo {
-                flags: RV_TOOL_CHANGES_FILES | 0x8000_0000,
-                ..tool_info("fetch")
-            },
-            BAD_FLAGS,
-        ),
-        (
-            "flags checked before name",
-            RvToolInfo {
-                flags: 2,
-                ..tool_info("web/fetch")
-            },
-            BAD_FLAGS,
+            "the info's reserved field is not zero",
         ),
     ]
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct OfferedTool {
-    pub(crate) name: String,
-    pub(crate) wire_name: String,
-    pub(crate) description: String,
-    pub(crate) parameters: String,
-    pub(crate) flags: u32,
-}
-
-pub(crate) fn offered_tools(call: *mut RvCall) -> Vec<OfferedTool> {
+pub(crate) fn offered_tools(call: *mut RvCall) -> Vec<ToolInfo> {
     let args = render_args(call);
     if args.offered_len == 0 {
         return Vec::new();
@@ -1022,28 +1101,17 @@ pub(crate) fn offered_tools(call: *mut RvCall) -> Vec<OfferedTool> {
     let infos = unsafe { slice::from_raw_parts(args.offered, args.offered_len) };
     infos
         .iter()
-        .map(|info| OfferedTool {
-            name: text(info.name),
-            wire_name: text(info.wire_name),
-            description: text(info.description),
-            parameters: text(info.parameters),
-            flags: info.flags,
+        .map(|info| {
+            assert_eq!(info.size, size_u32::<RvToolInfo>());
+            assert_eq!(info.reserved, 0);
+            serde_json::from_str::<ToolInfo>(&text(info.json))
+                .expect("the loader lends valid ToolInfo JSON")
         })
         .collect()
 }
 
-pub(crate) fn list_as_offered(call: *mut RvCall, tool: &OfferedTool) -> RvStatus {
-    add_tool_info(
-        call,
-        &RvToolInfo {
-            size: size_u32::<RvToolInfo>(),
-            flags: tool.flags,
-            name: rv_str(&tool.name),
-            wire_name: rv_str(&tool.wire_name),
-            description: rv_str(&tool.description),
-            parameters: rv_str(&tool.parameters),
-        },
-    )
+pub(crate) fn list_as_offered(call: *mut RvCall, tool: &ToolInfo) -> RvStatus {
+    add_tool_data(call, tool)
 }
 
 pub(crate) fn result(kind: RvResultKind, text: RvStr) -> RvToolResult {

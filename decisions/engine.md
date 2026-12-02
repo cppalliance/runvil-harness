@@ -287,7 +287,7 @@ A caller finds every item in this one crate. The owner's reason: "I dont want ty
 
 ### The facade re-exports an item that non-test code outside the Engine uses
 
-The facade re-exports an item when production code of a crate outside the Engine uses it. A use in a test, a bench, or a doc example is outside the rule, and the author rewrites the test. Every change to the surface appears as a difference in the facade's checked-in API listing. So the Engine builds every `ToolSchema`: a public constructor would widen the facade only for tests.
+The facade re-exports an item when production code of a crate outside the Engine uses it. A use in a test, a bench, or a doc example is outside the rule, and the author rewrites the test. Every change to the surface appears as a difference in the facade's checked-in API listing.
 
 The goal is a minimal surface in which every item is necessary. The owner's rule: "I want ZERO public API surface growth just for tests."
 
@@ -299,7 +299,7 @@ The limit applies to the surface only: the internal crates may use many external
 
 ### An operation reserved for Engine crates is a free function in a module outside the facade
 
-Some operations on a public type are reserved for Engine crates, such as building a `ToolSchema` or reading a prompt's sections. Each is a free function in a module of the crate that defines the type, and the facade omits that module.
+Some operations on a public type are reserved for Engine crates, such as validating prompt arguments or reading a prompt's sections. Each is a free function in a module of the crate that defines the type, and the facade omits that module.
 
 The operations are free functions because a free function in a module outside the facade is invisible on the type's docs page. A hidden trait implemented on a public type can render there as an impl that links into an internal crate.
 

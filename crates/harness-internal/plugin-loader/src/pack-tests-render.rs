@@ -16,7 +16,7 @@ use serde_json::json;
 
 use super::*;
 
-type Lent = (String, String, Vec<OfferedTool>, bool, bool);
+type Lent = (String, String, Vec<ToolInfo>, bool, bool);
 
 fn model() -> ModelInfo {
     ModelInfo::new(
@@ -42,15 +42,15 @@ fn render(
 
 fn add_two_tools(call: *mut RvCall) -> RvStatus {
     set_pack_run(call, instance(PACK_TAG));
-    add_tool_info(
+    add_tool_data(
         call,
-        &RvToolInfo {
-            flags: RV_TOOL_CHANGES_FILES,
-            wire_name: rv_str("Echo"),
-            description: rv_str("Echoes a text."),
-            parameters: rv_str(r#"{"type":"object","properties":{"text":{"type":"string"}}}"#),
-            ..tool_info("echo")
-        },
+        &ToolInfo::new(
+            "echo",
+            "Echoes a text.",
+            json!({ "type": "object", "properties": { "text": { "type": "string" } } }),
+        )
+        .with_wire_name("Echo")
+        .with_changes_files(true),
     );
     add_tool(call, "plain")
 }
@@ -98,22 +98,18 @@ fn a_render_is_lent_the_entry_the_model_as_sorted_json_and_the_tools_as_the_cata
     assert_eq!(
         tools,
         [
-            OfferedTool {
-                name: "echo".to_owned(),
-                wire_name: "Echo".to_owned(),
-                description: "Echoes a text.".to_owned(),
-                parameters:
-                    json!({ "type": "object", "properties": { "text": { "type": "string" } } })
-                        .to_string(),
-                flags: RV_TOOL_CHANGES_FILES,
-            },
-            OfferedTool {
-                name: "plain".to_owned(),
-                wire_name: String::new(),
-                description: "A fake tool.".to_owned(),
-                parameters: json!({ "type": "object", "properties": {} }).to_string(),
-                flags: 0,
-            },
+            ToolInfo::new(
+                "echo",
+                "Echoes a text.",
+                json!({ "type": "object", "properties": { "text": { "type": "string" } } }),
+            )
+            .with_wire_name("Echo")
+            .with_changes_files(true),
+            ToolInfo::new(
+                "plain",
+                "A fake tool.",
+                json!({ "type": "object", "properties": {} }),
+            ),
         ]
     );
     assert!(!null);
@@ -177,25 +173,22 @@ fn a_render_may_rename_leave_out_list_model_only_tools_and_fallback_on_unsupport
     let pack = made(script_render(add_two_tools, |call| {
         let offered = offered_tools(call);
         for tool in offered.iter().filter(|tool| tool.name == "echo") {
-            add_tool_info(
+            add_tool_data(
                 call,
-                &RvToolInfo {
-                    flags: tool.flags,
-                    wire_name: rv_str("Look"),
-                    description: rv_str("Look at a text."),
-                    parameters: rv_str(&tool.parameters),
-                    ..tool_info("echo")
-                },
+                &tool
+                    .clone()
+                    .with_wire_name("Look")
+                    .with_description("Look at a text."),
             );
         }
-        add_tool_info(
+        add_tool_data(
             call,
-            &RvToolInfo {
-                flags: RV_TOOL_CHANGES_FILES,
-                description: rv_str("Edits with a patch."),
-                parameters: rv_str(r#"{"type":"object","properties":{"patch":{"type":"string"}}}"#),
-                ..tool_info("lite")
-            },
+            &ToolInfo::new(
+                "lite",
+                "Edits with a patch.",
+                json!({ "type": "object", "properties": { "patch": { "type": "string" } } }),
+            )
+            .with_changes_files(true),
         )
     }));
     let shown = render(&pack, &model(), offered(&pack)).expect("the render succeeds");
@@ -236,22 +229,18 @@ fn a_render_may_rename_leave_out_list_model_only_tools_and_fallback_on_unsupport
         tools
     );
 
-    // Near-limit scientific notation schema round-trips through render.
+    // Scientific notation schema over 64 KiB round-trips cleanly within `RV_MAX_TOOL_JSON`.
     let pack = made(script_render(
         |call| {
             set_pack_run(call, instance(PACK_TAG));
             let schema = format!(
                 r#"{{"a":1e15,"p":"{}"}}"#,
-                "x".repeat(runvil_plugin_sys::RV_MAX_TOOL_TEXT - 17)
+                "x".repeat(RV_MAX_TOOL_TEXT - 17)
             );
-            assert_eq!(schema.len(), runvil_plugin_sys::RV_MAX_TOOL_TEXT);
-            add_tool_info(
-                call,
-                &RvToolInfo {
-                    parameters: rv_str(&schema),
-                    ..tool_info("big")
-                },
-            )
+            assert_eq!(schema.len(), RV_MAX_TOOL_TEXT);
+            let raw =
+                format!(r#"{{"name":"big","description":"A fake tool.","input_schema":{schema}}}"#);
+            add_tool_str(call, &raw)
         },
         |call| {
             for tool in &offered_tools(call) {
@@ -317,7 +306,7 @@ fn render_refusals_odd_status_and_all_render_function_misuses_fail_with_expected
         assert_render_misuse(
             label,
             detail,
-            Box::new(move |call| add_tool_info(call, &bad_info)),
+            Box::new(move |call| add_fake_tool(call, &bad_info)),
         );
     }
 
@@ -334,7 +323,10 @@ fn render_refusals_odd_status_and_all_render_function_misuses_fail_with_expected
         (
             "wrong ctx",
             "a render function was handed a ctx other than the open RV_PACK_RENDER call's",
-            |call| add_tool_as(call, instance(1), &tool_info("lite")),
+            |call| {
+                let encoded = default_tool_json("lite");
+                add_tool_as(call, instance(1), &tool_info_json(&encoded))
+            },
         ),
         (
             "null tool info",
@@ -384,7 +376,8 @@ fn render_refusals_odd_status_and_all_render_function_misuses_fail_with_expected
     }));
     render(&pack, &model(), offered(&pack)).expect("render succeeds");
     let stashed = ptr::without_provenance_mut::<c_void>(*stashed_addr.lock().expect("lock"));
-    let tool = tool_info("late");
+    let late_json = default_tool_json("late");
+    let tool = tool_info_json(&late_json);
     // SAFETY: `add_tool` checks the open session before reading `stashed`.
     let status = unsafe { crate::pack::add_tool::<RV_PACK_RENDER>(stashed, &raw const tool) };
     assert_eq!(status, RV_ERR_MISUSE);

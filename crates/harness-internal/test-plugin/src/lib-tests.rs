@@ -33,9 +33,9 @@ thread_local! {
     static INSERTED: RefCell<Vec<(String, String)>> = const { RefCell::new(Vec::new()) };
     /// The status `insert_pack` answers with.
     static INSERT_STATUS: Cell<RvStatus> = const { Cell::new(RV_OK) };
-    /// The name, wire name, parameters, and flags of every tool this
-    /// test's thread added.
-    static ADDED: RefCell<Vec<(String, String, String, RvToolFlags)>> =
+    /// The name, wire name, parameters, and `changes_files` flag of every tool
+    /// this test's thread added.
+    static ADDED: RefCell<Vec<(String, String, String, bool)>> =
         const { RefCell::new(Vec::new()) };
     /// How many `add_tool` calls answer `RV_OK` before one answers
     /// `RV_ERR_MISUSE`.
@@ -106,17 +106,22 @@ unsafe extern "C" fn add_tool(ctx: *mut c_void, info: *const RvToolInfo) -> RvSt
     // SAFETY: the entry point under test passes a live `RvToolInfo`.
     let info = unsafe { &*info };
     assert_eq!(info.size, size_of_u32::<RvToolInfo>());
-    assert!(info.description.len > 0, "each tool has a description");
+    assert_eq!(info.reserved, 0);
+    let json = copy(info.json);
+    assert!(
+        !string_of(&json, "description").is_empty(),
+        "each tool has a description"
+    );
     if ADDS_ALLOWED.get() == 0 {
         return RV_ERR_MISUSE;
     }
     ADDS_ALLOWED.set(ADDS_ALLOWED.get() - 1);
     ADDED.with_borrow_mut(|all| {
         all.push((
-            copy(info.name),
-            copy(info.wire_name),
-            copy(info.parameters),
-            info.flags,
+            string_of(&json, "name").to_owned(),
+            string_of(&json, "wire_name").to_owned(),
+            object_of(&json, "input_schema").to_owned(),
+            flag_of(&json, "changes_files"),
         ));
     });
     RV_OK
@@ -347,7 +352,7 @@ fn host_with(size: u32, api_major: u32, api_minor: u32) -> RvHost {
 
 /// A table the way the loader builds it.
 fn host() -> RvHost {
-    host_with(size_of_u32::<RvHost>(), 0, 8)
+    host_with(size_of_u32::<RvHost>(), 0, 9)
 }
 
 /// The `ctx` the tests hand the Plugin. The Plugin never reads through it,
@@ -512,17 +517,25 @@ fn new_pack(call: &mut RvCall) -> RvStatus {
 }
 
 /// Sends `RV_PACK_RENDER` on the Pack instance `call` carries, for the
-/// model text `model` and the tools `offered`.
-fn render(call: &mut RvCall, model: &str, offered: &[RvToolInfo]) -> RvStatus {
-    let args = render_args(size_of_u32::<RvPackRenderArgs>(), model, offered);
+/// model text `model` and the JSON tool strings `offered`.
+fn render(call: &mut RvCall, model: &str, offered: &[String]) -> RvStatus {
+    let infos: Vec<RvToolInfo> = offered
+        .iter()
+        .map(|json| RvToolInfo {
+            size: size_of_u32::<RvToolInfo>(),
+            reserved: 0,
+            json: rv_str(json),
+        })
+        .collect();
+    let args = render_args(size_of_u32::<RvPackRenderArgs>(), model, &infos);
     call.verb = RV_PACK_RENDER;
     call.args = (&raw const args).cast();
     send(call)
 }
 
 /// Every tool this test's thread has added, as the name, the wire name,
-/// the parameters, and the flags.
-fn added() -> Vec<(String, String, String, RvToolFlags)> {
+/// the parameters, and `changes_files`.
+fn added() -> Vec<(String, String, String, bool)> {
     ADDED.with_borrow(Clone::clone)
 }
 
@@ -619,13 +632,10 @@ fn the_infos_and_the_result_keep_the_layout_the_contract_pins() {
     assert_eq!(offset_of!(RvPackInfo, name), 8);
     assert_eq!(offset_of!(RvPackInfo, description), 24);
 
-    assert_eq!(size_of::<RvToolInfo>(), 72);
+    assert_eq!(size_of::<RvToolInfo>(), 24);
     assert_eq!(offset_of!(RvToolInfo, size), 0);
-    assert_eq!(offset_of!(RvToolInfo, flags), 4);
-    assert_eq!(offset_of!(RvToolInfo, name), 8);
-    assert_eq!(offset_of!(RvToolInfo, wire_name), 24);
-    assert_eq!(offset_of!(RvToolInfo, description), 40);
-    assert_eq!(offset_of!(RvToolInfo, parameters), 56);
+    assert_eq!(offset_of!(RvToolInfo, reserved), 4);
+    assert_eq!(offset_of!(RvToolInfo, json), 8);
 
     assert_eq!(size_of::<RvToolResult>(), 24);
     assert_eq!(offset_of!(RvToolResult, size), 0);
@@ -767,7 +777,6 @@ fn the_status_codes_the_result_kinds_and_the_tool_flag_keep_their_numbers() {
     assert_eq!(RV_FILE_TYPE_FILE, 1);
     assert_eq!(RV_FILE_TYPE_DIRECTORY, 2);
     assert_eq!(RV_FILE_TYPE_SYMLINK, 3);
-    assert_eq!(RV_TOOL_CHANGES_FILES, 1);
 }
 
 #[test]
@@ -780,7 +789,7 @@ fn the_verbs_and_the_version_keep_their_numbers() {
     assert_eq!(RV_TOOL_CANCEL, 6);
     assert_eq!(RV_PACK_RENDER, 7);
     assert_eq!(RV_API_MAJOR, 0);
-    assert_eq!(RV_API_MINOR, 8);
+    assert_eq!(RV_API_MINOR, 9);
     assert_eq!(RV_CALLER_MODEL, 0);
     assert_eq!(RV_CALLER_SCRIPT, 1);
 }
@@ -869,17 +878,17 @@ fn a_host_reporting_version_0_2_is_unsupported_and_leaves_no_instance() {
 }
 
 #[test]
-fn a_table_that_is_too_short_or_not_version_0_8_is_unsupported_and_leaves_no_instance() {
+fn a_table_that_is_too_short_or_not_version_0_9_is_unsupported_and_leaves_no_instance() {
     let full = size_of_u32::<RvHost>();
-    let short = [0, 4, 8, 12, full - 1].map(|size| (size, 0, 8));
+    let short = [0, 4, 8, 12, full - 1].map(|size| (size, 0, 9));
     let versions = [
-        (1, 8),
-        (2, 8),
-        (u32::MAX, 8),
+        (1, 9),
+        (2, 9),
+        (u32::MAX, 9),
         (0, 0),
-        (0, 6),
         (0, 7),
-        (0, 9),
+        (0, 8),
+        (0, 10),
         (0, u32::MAX),
     ]
     .map(|(major, minor)| (full, major, minor));
@@ -900,7 +909,7 @@ fn a_table_that_is_too_short_or_not_version_0_8_is_unsupported_and_leaves_no_ins
 
 #[test]
 fn a_table_longer_than_the_one_the_fixture_knows_still_loads() {
-    let host = host_with(size_of_u32::<RvHost>() + 32, 0, 8);
+    let host = host_with(size_of_u32::<RvHost>() + 32, 0, 9);
     let mut call = loaded(&host);
     assert!(!call.plugin.is_null());
     assert_eq!(unload(&mut call), RV_OK);
@@ -932,7 +941,7 @@ fn short_load_arguments_are_unsupported_and_leave_no_instance() {
 }
 
 #[test]
-fn a_host_that_is_not_0_8_is_rejected_before_null_args_are_noticed() {
+fn a_host_that_is_not_0_9_is_rejected_before_null_args_are_noticed() {
     let (status, _call) = send_verb(
         RV_PLUGIN_LOAD,
         &host_with(size_of_u32::<RvHost>(), 0, 2),
@@ -986,30 +995,30 @@ fn a_pack_instance_adds_its_tools_with_a_flag_on_each_that_changes_files_and_is_
     assert_eq!(new_pack(&mut call), RV_OK);
     assert!(!call.pack_run.is_null(), "a successful call sets pack_run");
     ADDED.with_borrow(|all| {
-        let tools: Vec<(&str, &str, &str, RvToolFlags)> = all
+        let tools: Vec<(&str, &str, &str, bool)> = all
             .iter()
-            .map(|(name, wire, parameters, flags)| {
-                (name.as_str(), wire.as_str(), parameters.as_str(), *flags)
+            .map(|(name, wire, parameters, changes)| {
+                (name.as_str(), wire.as_str(), parameters.as_str(), *changes)
             })
             .collect();
         assert_eq!(
             tools,
             [
-                ("hello", "", NO_PARAMETERS, 0),
-                ("steps", "", NO_PARAMETERS, 0),
-                ("never", "", NO_PARAMETERS, 0),
-                ("resources", "", NO_PARAMETERS, 0),
-                ("later", "", NO_PARAMETERS, 0),
-                ("stat", "", PATH_PARAMETERS, 0),
-                ("list", "", PATH_PARAMETERS, 0),
-                ("read", "", PATH_PARAMETERS, 0),
-                ("write", "", TEXT_PARAMETERS, RV_TOOL_CHANGES_FILES),
-                ("append", "", TEXT_PARAMETERS, RV_TOOL_CHANGES_FILES),
-                ("mkdir", "", RECURSIVE_PARAMETERS, RV_TOOL_CHANGES_FILES),
-                ("remove", "", RECURSIVE_PARAMETERS, RV_TOOL_CHANGES_FILES),
-                ("rename", "", PAIR_PARAMETERS, RV_TOOL_CHANGES_FILES),
-                ("copy", "", PAIR_PARAMETERS, RV_TOOL_CHANGES_FILES),
-                ("read_many", "", MANY_PARAMETERS, 0),
+                ("hello", "", NO_PARAMETERS, false),
+                ("steps", "", NO_PARAMETERS, false),
+                ("never", "", NO_PARAMETERS, false),
+                ("resources", "", NO_PARAMETERS, false),
+                ("later", "", NO_PARAMETERS, false),
+                ("stat", "", PATH_PARAMETERS, false),
+                ("list", "", PATH_PARAMETERS, false),
+                ("read", "", PATH_PARAMETERS, false),
+                ("write", "", TEXT_PARAMETERS, true),
+                ("append", "", TEXT_PARAMETERS, true),
+                ("mkdir", "", RECURSIVE_PARAMETERS, true),
+                ("remove", "", RECURSIVE_PARAMETERS, true),
+                ("rename", "", PAIR_PARAMETERS, true),
+                ("copy", "", PAIR_PARAMETERS, true),
+                ("read_many", "", MANY_PARAMETERS, false),
             ]
         );
     });
@@ -1060,8 +1069,8 @@ fn a_render_for_a_model_with_no_special_name_lists_the_offered_tools_as_lent() {
     assert_eq!(new_pack(&mut call), RV_OK);
     ADDED.with_borrow_mut(Vec::clear);
     let offered = [
-        render_info(0, HELLO, "Hi", "Says hello.", NO_PARAMETERS),
-        render_info(RV_TOOL_CHANGES_FILES, WRITE, "", "Writes.", TEXT_PARAMETERS),
+        tool_json(HELLO, "Hi", "Says hello.", NO_PARAMETERS, false),
+        tool_json(WRITE, "", "Writes.", TEXT_PARAMETERS, true),
     ];
     assert_eq!(render(&mut call, r#"{"name":"m"}"#, &offered), RV_OK);
     assert_eq!(
@@ -1071,13 +1080,13 @@ fn a_render_for_a_model_with_no_special_name_lists_the_offered_tools_as_lent() {
                 "hello".to_owned(),
                 "Hi".to_owned(),
                 NO_PARAMETERS.to_owned(),
-                0
+                false
             ),
             (
                 "write".to_owned(),
                 String::new(),
                 TEXT_PARAMETERS.to_owned(),
-                RV_TOOL_CHANGES_FILES
+                true
             ),
         ],
         "each tool comes back as it was lent"
@@ -1095,8 +1104,8 @@ fn the_shape_model_is_shown_hello_under_another_name_and_the_tool_only_it_sees()
     assert_eq!(new_pack(&mut call), RV_OK);
     ADDED.with_borrow_mut(Vec::clear);
     let offered = [
-        render_info(0, HELLO, "", "Says hello.", NO_PARAMETERS),
-        render_info(0, STEPS, "", "Takes steps.", NO_PARAMETERS),
+        tool_json(HELLO, "", "Says hello.", NO_PARAMETERS, false),
+        tool_json(STEPS, "", "Takes steps.", NO_PARAMETERS, false),
     ];
     assert_eq!(render(&mut call, r#"{"name":"shape"}"#, &offered), RV_OK);
     assert_eq!(
@@ -1106,13 +1115,13 @@ fn the_shape_model_is_shown_hello_under_another_name_and_the_tool_only_it_sees()
                 "hello".to_owned(),
                 "shown_hello".to_owned(),
                 NO_PARAMETERS.to_owned(),
-                0
+                false
             ),
             (
                 "lite".to_owned(),
                 String::new(),
                 NO_PARAMETERS.to_owned(),
-                0
+                false
             ),
         ],
         "hello is renamed and keeps its parameters, steps is left out, and lite is added"
@@ -1127,7 +1136,7 @@ fn a_render_for_the_models_that_decline_or_do_not_render_says_so() {
     let mut call = loaded(&host);
     assert_eq!(new_pack(&mut call), RV_OK);
     ADDED.with_borrow_mut(Vec::clear);
-    let offered = [render_info(0, HELLO, "", "Says hello.", NO_PARAMETERS)];
+    let offered = [tool_json(HELLO, "", "Says hello.", NO_PARAMETERS, false)];
     assert_eq!(
         render(&mut call, r#"{"name":"refuse"}"#, &offered),
         RV_ERR_REFUSED
@@ -1148,7 +1157,7 @@ fn a_render_for_the_models_that_decline_or_do_not_render_says_so() {
             "Not A Segment".to_owned(),
             String::new(),
             NO_PARAMETERS.to_owned(),
-            0
+            false
         )]
     );
     assert_eq!(delete_pack(&mut call), RV_OK);
@@ -1165,8 +1174,8 @@ fn a_render_with_no_offered_tool_lists_none_and_a_failing_add_stops_the_render()
     assert_eq!(added(), []);
 
     let offered = [
-        render_info(0, HELLO, "", "Says hello.", NO_PARAMETERS),
-        render_info(0, STEPS, "", "Takes steps.", NO_PARAMETERS),
+        tool_json(HELLO, "", "Says hello.", NO_PARAMETERS, false),
+        tool_json(STEPS, "", "Takes steps.", NO_PARAMETERS, false),
     ];
     ADDS_ALLOWED.set(1);
     assert_eq!(
@@ -1787,6 +1796,21 @@ fn a_number_is_the_digits_after_its_key_and_a_flag_is_set_only_by_true() {
     assert!(flag_of(r#"{"path":"/d","recursive":true}"#, "recursive"));
     assert!(!flag_of(r#"{"path":"/d","recursive":false}"#, "recursive"));
     assert!(!flag_of(r#"{"path":"/d"}"#, "recursive"));
+
+    let nested = r#"{"name":"hello","input_schema": {"type":"object","properties":{"msg":{"type":"string","description":"brace } and \"quote\""}}},"changes_files":true}"#;
+    assert_eq!(
+        object_of(nested, "input_schema"),
+        r#"{"type":"object","properties":{"msg":{"type":"string","description":"brace } and \"quote\""}}}"#
+    );
+    assert_eq!(object_of("{}", "input_schema"), NO_PARAMETERS);
+    assert_eq!(
+        object_of(r#"{"input_schema":"scalar"}"#, "input_schema"),
+        NO_PARAMETERS
+    );
+    assert_eq!(
+        object_of(r#"{"input_schema":{"unclosed":1"#, "input_schema"),
+        NO_PARAMETERS
+    );
 }
 
 #[test]

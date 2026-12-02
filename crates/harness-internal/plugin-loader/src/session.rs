@@ -8,12 +8,11 @@ use std::mem::size_of;
 use std::ptr::{self, NonNull};
 use std::slice;
 
-use runvil_plugin::{Error, ToolOutput, VfsOp};
+use runvil_plugin::{Error, ToolInfo, ToolOutput, VfsOp};
 use runvil_plugin_sys::{
     RV_ERR_MISUSE, RV_ERR_REFUSED, RV_MAX_LINE, RV_PACK_NEW, RV_PACK_RENDER, RV_PLUGIN_LOAD,
     RvStatus, RvStr, RvVerb,
 };
-use serde_json::Value;
 
 #[cfg(test)]
 #[path = "session-tests.rs"]
@@ -41,7 +40,7 @@ pub(crate) struct Session {
     /// The Packs `(name, description)` a load inserted, in order.
     pub(crate) packs: Vec<(String, String)>,
     /// The tools an `RV_PACK_NEW` or an `RV_PACK_RENDER` added, in order.
-    pub(crate) tools: Vec<AddedTool>,
+    pub(crate) tools: Vec<ToolInfo>,
     /// The result a step finished its call with.
     pub(crate) result: Option<Result<ToolOutput, Error>>,
     /// The file request a step made: the one operation a file function
@@ -62,22 +61,6 @@ impl Session {
             request: None,
         }
     }
-}
-
-/// A tool a Pack instance gave `add_tool`, copied.
-pub(crate) struct AddedTool {
-    /// One name segment.
-    pub(crate) name: String,
-    /// `None` for the wire name the Engine derives.
-    pub(crate) wire_name: Option<String>,
-    pub(crate) description: String,
-    /// The parsed JSON Schema, an object.
-    pub(crate) parameters: Value,
-    /// The original schema JSON text when re-serializing `parameters` grows
-    /// past `RV_MAX_TOOL_TEXT`, so `RV_PACK_RENDER` can lend a fitting copy.
-    pub(crate) raw_parameters: Option<String>,
-    /// Whether a call of the tool changes files of its run.
-    pub(crate) changes_files: bool,
 }
 
 /// Sends one call with `session` open on this thread. `send` gets the

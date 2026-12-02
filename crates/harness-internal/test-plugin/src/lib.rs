@@ -32,7 +32,7 @@
 //! - The entry point never unwinds: it has no `unwrap`, `expect`,
 //!   indexing, or arithmetic that can panic.
 //! - `RV_PLUGIN_LOAD` loads only when the `RvHost` table reports exactly
-//!   version 0.8, and checks that before it reads `args`.
+//!   version 0.9, and checks that before it reads `args`.
 //! - `RV_PLUGIN_LOAD` describes the Plugin exactly once, as `test-plugin`
 //!   at `0.1.0`, inserts its one Pack, and sets the instance pointer only
 //!   when both succeed. A failing load frees what it made, and so does a
@@ -55,8 +55,8 @@
 //! - A step makes one file request at most and then returns
 //!   `RV_PENDING`. The step after it reads the answer it is lent before
 //!   it returns, and keeps no pointer into it.
-//! - A tool whose calls change files sets `RV_TOOL_CHANGES_FILES`, and no
-//!   other tool does.
+//! - A tool whose calls change files sets `"changes_files":true` in its
+//!   `RvToolInfo` JSON, and no other tool does.
 //! - A file operation that fails never fails its call: a tool that makes
 //!   one request ends its call with a text that says so, and `read_many`
 //!   counts the failure and goes on.
@@ -132,11 +132,6 @@ const RV_FILE_TYPE_SYMLINK: RvFileType = 3;
 /// Why a file operation failed, in an `RvFileError`.
 type RvFileErrorKind = u32;
 
-/// What a tool does beyond answering its calls, in an `RvToolInfo`.
-type RvToolFlags = u32;
-/// A call of the tool changes files of its run.
-const RV_TOOL_CHANGES_FILES: RvToolFlags = 1;
-
 /// Who asked for a tool call, in an `RvToolCallArgs`.
 type RvCaller = u32;
 /// A model round asked for the call.
@@ -147,7 +142,7 @@ const RV_CALLER_SCRIPT: RvCaller = 1;
 /// The contract's major version, which the `RvHost` table must report.
 const RV_API_MAJOR: u32 = 0;
 /// The contract's minor version, which the `RvHost` table must report.
-const RV_API_MINOR: u32 = 8;
+const RV_API_MINOR: u32 = 9;
 
 /// The name this Plugin gives `describe_plugin`.
 const NAME: &str = "test-plugin";
@@ -342,16 +337,10 @@ struct RvPackInfo {
 struct RvToolInfo {
     /// `size_of::<RvToolInfo>()`.
     size: u32,
-    /// Zero, or `RV_TOOL_CHANGES_FILES`.
-    flags: RvToolFlags,
-    /// The tool's name within its Pack.
-    name: RvStr,
-    /// The name a model calls the tool by, or empty.
-    wire_name: RvStr,
-    /// What the tool does.
-    description: RvStr,
-    /// The JSON text of the tool's parameter schema.
-    parameters: RvStr,
+    /// Zero.
+    reserved: u32,
+    /// The JSON text of the tool's `ToolInfo` object.
+    json: RvStr,
 }
 
 /// How a tool call ended, which a step tells `finish`.
@@ -794,7 +783,7 @@ unsafe fn args<'a, T>(call: *mut RvCall) -> Result<&'a T, RvStatus> {
     Ok(unsafe { &*args })
 }
 
-/// The fixture's Plugin entry point, speaking contract 0.8.
+/// The fixture's Plugin entry point, speaking contract 0.9.
 ///
 /// # Safety
 /// `call` must point to a valid `RvCall` made as the C contract requires:
@@ -907,74 +896,87 @@ unsafe fn unload(call: *mut RvCall) -> RvStatus {
 }
 
 /// The fixture's tools, in the order `RV_PACK_NEW` adds them: the name,
-/// the description, the parameters, and the flags of each.
-const TOOLS: [(&str, &str, &str, RvToolFlags); 15] = [
+/// the description, the parameters, and whether calls change files.
+const TOOLS: [(&str, &str, &str, bool); 15] = [
     (
         HELLO,
         "Answers hello and its arguments in one step.",
         NO_PARAMETERS,
-        0,
+        false,
     ),
-    (STEPS, "Answers in its third step.", NO_PARAMETERS, 0),
-    (NEVER, "Never answers.", NO_PARAMETERS, 0),
+    (STEPS, "Answers in its third step.", NO_PARAMETERS, false),
+    (NEVER, "Never answers.", NO_PARAMETERS, false),
     (
         RESOURCES,
         "Answers the resources of the Host in its second step.",
         NO_PARAMETERS,
-        0,
+        false,
     ),
     (
         LATER,
         "Answers once a thread it started has woken its call.",
         NO_PARAMETERS,
-        0,
+        false,
     ),
-    (STAT, "Says what a path names.", PATH_PARAMETERS, 0),
-    (LIST, "Lists a directory.", PATH_PARAMETERS, 0),
-    (READ, "Answers the text of a file.", PATH_PARAMETERS, 0),
+    (STAT, "Says what a path names.", PATH_PARAMETERS, false),
+    (LIST, "Lists a directory.", PATH_PARAMETERS, false),
+    (READ, "Answers the text of a file.", PATH_PARAMETERS, false),
     (
         WRITE,
         "Writes a text as the whole of a file.",
         TEXT_PARAMETERS,
-        RV_TOOL_CHANGES_FILES,
+        true,
     ),
     (
         APPEND,
         "Adds a text to the end of a file.",
         TEXT_PARAMETERS,
-        RV_TOOL_CHANGES_FILES,
+        true,
     ),
-    (
-        MKDIR,
-        "Makes a directory.",
-        RECURSIVE_PARAMETERS,
-        RV_TOOL_CHANGES_FILES,
-    ),
+    (MKDIR, "Makes a directory.", RECURSIVE_PARAMETERS, true),
     (
         REMOVE,
         "Removes a file or a directory.",
         RECURSIVE_PARAMETERS,
-        RV_TOOL_CHANGES_FILES,
+        true,
     ),
     (
         RENAME,
         "Moves a file or a directory.",
         PAIR_PARAMETERS,
-        RV_TOOL_CHANGES_FILES,
+        true,
     ),
-    (
-        COPY,
-        "Copies a file.",
-        PAIR_PARAMETERS,
-        RV_TOOL_CHANGES_FILES,
-    ),
+    (COPY, "Copies a file.", PAIR_PARAMETERS, true),
     (
         READ_MANY,
         "Reads many files of a directory, one in each step.",
         MANY_PARAMETERS,
-        0,
+        false,
     ),
 ];
+
+/// Formats a tool's `ToolInfo` JSON text from its parts.
+fn tool_json(
+    name: &str,
+    wire_name: &str,
+    description: &str,
+    input_schema: &str,
+    changes_files: bool,
+) -> String {
+    let wire = if wire_name.is_empty() {
+        String::new()
+    } else {
+        format!(r#","wire_name":"{wire_name}""#)
+    };
+    let changes = if changes_files {
+        r#","changes_files":true"#
+    } else {
+        ""
+    };
+    format!(
+        r#"{{"name":"{name}"{wire},"description":"{description}","input_schema":{input_schema}{changes}}}"#
+    )
+}
 
 /// Handles `RV_PACK_NEW`: makes the Pack instance, adds each of its
 /// [`TOOLS`] through the call's `ctx`, and only then hands the instance
@@ -994,17 +996,15 @@ unsafe fn pack_new(call: *mut RvCall) -> RvStatus {
         return RV_ERR_MISUSE;
     }
     let pack_run = Box::new(PackRun::new());
-    for (name, description, parameters, flags) in TOOLS {
+    for (name, description, parameters, changes_files) in TOOLS {
+        let json = tool_json(name, "", description, parameters, changes_files);
         let info = RvToolInfo {
             size: size_of_u32::<RvToolInfo>(),
-            flags,
-            name: rv_str(name),
-            wire_name: rv_str(""),
-            description: rv_str(description),
-            parameters: rv_str(parameters),
+            reserved: 0,
+            json: rv_str(&json),
         };
         // SAFETY: `add_tool` and `ctx` are the call's own arguments, and
-        // `info` and its strings outlive the call.
+        // `info` and `json` outlive the call.
         let status = unsafe { (args.add_tool)(args.ctx, &raw const info) };
         if status != RV_OK {
             // `pack_run` drops here, so a failing call frees what it made.
@@ -1060,8 +1060,13 @@ unsafe fn pack_render(call: *mut RvCall) -> RvStatus {
             unsafe { (args.refuse)(args.ctx, reason) }
         }
         "misuse" => {
-            let info = render_info(0, "Not A Segment", "", "A tool.", NO_PARAMETERS);
-            // SAFETY: as above, and `info` and its strings outlive the call.
+            let json = tool_json("Not A Segment", "", "A tool.", NO_PARAMETERS, false);
+            let info = RvToolInfo {
+                size: size_of_u32::<RvToolInfo>(),
+                reserved: 0,
+                json: rv_str(&json),
+            };
+            // SAFETY: as above, and `info` and `json` outlive the call.
             unsafe { (args.add_tool)(args.ctx, &raw const info) }
         }
         "shape" => {
@@ -1087,25 +1092,6 @@ unsafe fn pack_render(call: *mut RvCall) -> RvStatus {
     }
 }
 
-/// An `RvToolInfo` of `flags` for the tool `name` with the given wire
-/// name, description, and parameters.
-fn render_info(
-    flags: RvToolFlags,
-    name: &str,
-    wire_name: &str,
-    description: &str,
-    parameters: &str,
-) -> RvToolInfo {
-    RvToolInfo {
-        size: size_of_u32::<RvToolInfo>(),
-        flags,
-        name: rv_str(name),
-        wire_name: rv_str(wire_name),
-        description: rv_str(description),
-        parameters: rv_str(parameters),
-    }
-}
-
 /// Lists, for the `shape` model, the offered `hello` under another wire
 /// name and description, and then `lite`.
 ///
@@ -1115,25 +1101,31 @@ fn render_info(
 unsafe fn shape(args: &RvPackRenderArgs, offered: &[RvToolInfo]) -> RvStatus {
     for info in offered {
         // SAFETY: the caller guarantees the offered strings are valid.
-        if unsafe { text(info.name) } != HELLO {
+        let offered_json = unsafe { text(info.json) };
+        if string_of(offered_json, "name") != HELLO {
             continue;
         }
+        let schema = object_of(offered_json, "input_schema");
+        let changes = flag_of(offered_json, "changes_files");
+        let json = tool_json(HELLO, SHOWN_HELLO, SHOWN_HELLO_DESCRIPTION, schema, changes);
         let shown = RvToolInfo {
             size: size_of_u32::<RvToolInfo>(),
-            flags: info.flags,
-            name: info.name,
-            wire_name: rv_str(SHOWN_HELLO),
-            description: rv_str(SHOWN_HELLO_DESCRIPTION),
-            parameters: info.parameters,
+            reserved: 0,
+            json: rv_str(&json),
         };
         // SAFETY: `add_tool` and `ctx` are the call's own arguments, and
-        // `shown` and its strings outlive the call.
+        // `shown` and `json` outlive the call.
         let status = unsafe { (args.add_tool)(args.ctx, &raw const shown) };
         if status != RV_OK {
             return status;
         }
     }
-    let lite = render_info(0, LITE, "", LITE_DESCRIPTION, NO_PARAMETERS);
+    let lite_json = tool_json(LITE, "", LITE_DESCRIPTION, NO_PARAMETERS, false);
+    let lite = RvToolInfo {
+        size: size_of_u32::<RvToolInfo>(),
+        reserved: 0,
+        json: rv_str(&lite_json),
+    };
     // SAFETY: as above.
     unsafe { (args.add_tool)(args.ctx, &raw const lite) }
 }
@@ -1312,6 +1304,42 @@ fn number_of(arguments: &str, key: &str) -> u64 {
 /// `key` to true.
 fn flag_of(arguments: &str, key: &str) -> bool {
     arguments.contains(&format!(r#""{key}":true"#))
+}
+
+/// The JSON text of the object at `key` in `json`, or [`NO_PARAMETERS`]
+/// when `json` holds no balanced object there.
+fn object_of<'a>(json: &'a str, key: &str) -> &'a str {
+    let Some((_, after_key)) = json.split_once(&format!(r#""{key}":"#)) else {
+        return NO_PARAMETERS;
+    };
+    let rest = after_key.trim_start();
+    if !rest.starts_with('{') {
+        return NO_PARAMETERS;
+    }
+    let mut depth = 0_usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (index, &byte) in rest.as_bytes().iter().enumerate() {
+        if escaped {
+            escaped = false;
+        } else if in_string {
+            if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_string = false;
+            }
+        } else if byte == b'"' {
+            in_string = true;
+        } else if byte == b'{' {
+            depth = depth.saturating_add(1);
+        } else if byte == b'}' {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                return rest.get(..=index).unwrap_or(NO_PARAMETERS);
+            }
+        }
+    }
+    NO_PARAMETERS
 }
 
 /// Runs one step of a call of the file tool `tool`, a call that is in
