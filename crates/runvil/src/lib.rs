@@ -195,6 +195,7 @@ pub mod model {
     pub use runvil_engine::model::ModelId;
     pub use runvil_engine::model::ModelInfo;
     pub use runvil_engine::model::ModelInvocation;
+    pub use runvil_engine::model::ModelKind;
     pub use runvil_engine::model::ModelRole;
     pub use runvil_engine::model::RawExchange;
     pub use runvil_engine::model::Role;

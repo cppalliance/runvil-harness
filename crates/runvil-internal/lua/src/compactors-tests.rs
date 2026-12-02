@@ -17,6 +17,9 @@ use crate::error::make_context_exhausted_error;
 use crate::protocol::{MessageContent, MessageRecord, ToolCallRecord};
 use crate::tests::{assistant, system, tool_result, user};
 
+#[path = "compactors-tests-prune.rs"]
+mod prune;
+
 fn with_meta(mut record: MessageRecord, meta: Value) -> Arc<MessageRecord> {
     record.meta = Some(meta);
     Arc::new(record)
@@ -199,7 +202,7 @@ fn plan_compaction_returns_discard_only_or_unchanged_when_nothing_is_summarizabl
     ];
     assert_eq!(
         plan_compaction(&discard_only),
-        CompactionPlan::DiscardOnly(vec![Arc::new(user("q1")), Arc::new(user("q2"))])
+        CompactionPlan::Rewrite(vec![Arc::new(user("q1")), Arc::new(user("q2"))])
     );
 
     // 1,000 forty-character user records plus two kept user turns: the

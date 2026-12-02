@@ -118,6 +118,7 @@ pub mod model {
     pub use runvil_types::models::ModelCatalog;
     pub use runvil_types::models::ModelId;
     pub use runvil_types::models::ModelInfo;
+    pub use runvil_types::models::ModelKind;
     pub use runvil_types::models::ModelRole;
     pub use runvil_types::models::ThinkingMode;
 }

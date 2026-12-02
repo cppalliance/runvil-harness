@@ -135,7 +135,7 @@ pub use registry::PackRegistry;
 
 pub use runvil_types::error::{Error, ErrorCode, ErrorFact, SourceLoc};
 pub use runvil_types::future::BoxFuture;
-pub use runvil_types::models::{ModelId, ModelInfo, ThinkingMode};
+pub use runvil_types::models::{ModelId, ModelInfo, ModelKind, ThinkingMode};
 pub use runvil_types::packs::PackId;
 pub use runvil_types::tools::{
     OutputTrust, ToolCallOrigin, ToolCaller, ToolId, ToolInfo, ToolOutput, make_tool_error,

@@ -42,6 +42,7 @@ fn the_models_namespace_and_handles_expose_documented_fields_and_no_methods() {
     models.push(
         bound_role("default", "m1")
             .with_invocation(ModelInvocation::new().with_thinking(Some(true)))
+            .with_max_output(std::num::NonZeroU32::new(4096).expect("4096 is non-zero"))
             .with_provider("acme"),
     );
     let vm = TestVm::new().models(models).build();
@@ -53,8 +54,8 @@ fn the_models_namespace_and_handles_expose_documented_fields_and_no_methods() {
         (
             "local h = models.get('default'); \
              return h.label .. '|' .. h.model_id .. '|' .. h.description .. '|' .. h.context \
-             .. '|' .. tostring(h.thinking) .. '|' .. h.provider",
-            r#""default|m1|A general model for tests|8192|true|acme""#,
+             .. '|' .. h.max_output .. '|' .. tostring(h.thinking) .. '|' .. h.provider",
+            r#""default|m1|A general model for tests|8192|4096|true|acme""#,
         ),
     ]);
     for method in ["infer", "loop"] {

@@ -50,7 +50,7 @@ use crate::data::data_of;
 use crate::error::{self, Error, Result, author_refusal, make_lua_runtime_error};
 use crate::order::whole_i64;
 use crate::projection::project_messages;
-use crate::protocol::{CompactHint, JsonSize, MessageRecord, parse_record};
+use crate::protocol::{JsonSize, MessageRecord, parse_record};
 use crate::walk_budget::WalkBudget;
 
 /// The refusal of an assignment of the `messages` global.
@@ -376,37 +376,7 @@ impl MessageList {
 /// Returns `records` with every record or atomic tool-call unit marked
 /// [`CompactHint::Discard`] removed.
 pub(crate) fn prune_records(records: &[Arc<MessageRecord>]) -> Vec<Arc<MessageRecord>> {
-    let mut kept = Vec::with_capacity(records.len());
-    let mut index = 0;
-    while index < records.len() {
-        let record = &records[index];
-        if record.role == Role::Assistant && !record.tool_calls.is_empty() {
-            let mut end = index + 1;
-            while end < records.len() && records[end].role == Role::Tool {
-                end += 1;
-            }
-            let unit = &records[index..end];
-            let has_pin = unit
-                .iter()
-                .any(|member| member.compact_hint() == CompactHint::Pin);
-            let discard = !has_pin
-                && (record.compact_hint() == CompactHint::Discard
-                    || (end > index + 1
-                        && unit[1..]
-                            .iter()
-                            .all(|tool| tool.compact_hint() == CompactHint::Discard)));
-            if !discard {
-                kept.extend(unit.iter().map(Arc::clone));
-            }
-            index = end;
-        } else {
-            if record.compact_hint() != CompactHint::Discard {
-                kept.push(Arc::clone(record));
-            }
-            index += 1;
-        }
-    }
-    kept
+    crate::compactors::prune_discard(records)
 }
 
 /// The records a compaction started from. A snapshot shares each record

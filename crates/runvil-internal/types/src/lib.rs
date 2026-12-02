@@ -66,7 +66,7 @@ pub mod ids;
 pub mod metrics;
 /// The public model vocabulary, re-exported from `gateway-types`.
 pub mod models {
-    pub use gateway_types::{ModelCatalog, ModelId, ModelInfo, ModelRole, ThinkingMode};
+    pub use gateway_types::{ModelCatalog, ModelId, ModelInfo, ModelKind, ModelRole, ThinkingMode};
 }
 pub mod names;
 pub mod packs;

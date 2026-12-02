@@ -9,8 +9,8 @@ use gateway_types::{
     make_completion_error, phrase,
 };
 use runvil_lua::{
-    Answer, ChatOutcome, ChatResult, MessageList, OverflowReason, RenderedTools, output_reserve,
-    precheck, project_messages, reply_message, wire_name_of,
+    Answer, ChatOutcome, ChatResult, MessageList, OverflowReason, RenderedTools,
+    binding_output_reserve, near_limit, precheck, project_messages, reply_message, wire_name_of,
 };
 use runvil_types::emitter::Emitter;
 use runvil_types::error::{ErrorCode, ErrorFact};
@@ -352,12 +352,22 @@ impl Scheduler {
             }
         };
         if let Some(context) = binding.context() {
-            let reserve = output_reserve(context, binding.invocation().max_tokens);
+            let reserve = binding_output_reserve(
+                context,
+                binding.invocation().max_tokens,
+                binding.max_output(),
+            );
             let anchor = chain.anchor.measured(binding.id());
             if let Err(reason) = precheck(&conversation, context, reserve, anchor) {
                 emitter.report(section, event_lifecycle::MODEL_TURN_FAILED);
                 return Ok(Some(Answer::Chat(Box::new(overflow_result(
                     reason,
+                    handles.turns.load(Ordering::Relaxed),
+                )))));
+            }
+            if near_limit(list, &conversation, context, reserve, anchor) {
+                return Ok(Some(Answer::Chat(Box::new(overflow_result(
+                    OverflowReason::Precheck,
                     handles.turns.load(Ordering::Relaxed),
                 )))));
             }

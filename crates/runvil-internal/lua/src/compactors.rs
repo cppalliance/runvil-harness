@@ -1,35 +1,45 @@
 //! Context-window precheck, usage anchoring, and the built-in Rust
 //! conversation compactor.
 //!
-//! A model request can fail to fit the model's context window twice: the
-//! pre-dispatch [`precheck`] can count the projected conversation, plus the
-//! room kept for the reply, past the window before anything leaves, and the
-//! broker can report the request as too large (a `ContextOverflow` failure,
-//! which the `chat` arm turns into the provider overflow). Either path runs
-//! the built-in compactor over the section's `messages` list: it drops
-//! records marked `meta.compact = "discard"`, keeps the leading system
-//! block, the last two user turns, and any records marked
-//! `meta.compact = "pin"`, and summarizes the remaining records in the
-//! compaction window through an `infer` round into one user record marked
-//! `meta.summary = true`.
+//! A model request can trigger compaction before dispatch (when [`precheck`]
+//! or [`near_limit`] sees the conversation past its window budget) or after
+//! the broker reports `ContextOverflow`. Compaction runs a stepped
+//! deterministic ladder first (`meta.compact = "discard"` removal, completed
+//! tool-argument elision, and old tool-output clipping) and returns
+//! [`CompactionPlan::Rewrite`] without an `infer` round whenever a
+//! deterministic step frees enough room; otherwise it summarizes older turns
+//! through an `infer` round into one user record marked `meta.summary = true`.
+
+mod prompt;
+mod prune;
 
 use std::io;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
-use gateway_types::{Message, Role};
+use gateway_types::{Message, ModelBinding, Role};
 use runvil_types::metrics::Usage;
 use serde_json::{Value, json};
 
-use crate::protocol::{CompactHint, MessageContent, MessageRecord};
+#[cfg(test)]
+pub(crate) use self::prune::{
+    CLIP_OUTPUT_HEAD_BYTES, CLIP_OUTPUT_MIN_BYTES, CLIP_OUTPUT_TAIL_BYTES, ELIDE_ARG_MIN_BYTES,
+};
+pub(crate) use self::prune::{
+    clip_old_tool_outputs, elide_completed_tool_args, flatten_units, group_units, prune_discard,
+    split_leading_system,
+};
+use crate::messages::MessageList;
+use crate::projection::project_messages;
+use crate::protocol::{CompactHint, ContentPart, MessageContent, MessageRecord};
 
 /// The most bytes a compaction prompt may take in total, `SUMMARY_PROMPT_PREFIX`
 /// and newline separators included.
-const SUMMARY_ROOM_BYTES: usize = 48_000;
+pub(crate) const SUMMARY_ROOM_BYTES: usize = 48_000;
 
 /// The most bytes of a single record's JSON-encoded summary representation
 /// included in a compaction prompt, cut back to a UTF-8 character boundary.
-const SUMMARY_RECORD_MAX_BYTES: usize = 1_500;
+pub(crate) const SUMMARY_RECORD_MAX_BYTES: usize = 1_500;
 
 /// The prefix of the summarization prompt sent to `infer`.
 pub(crate) const SUMMARY_PROMPT_PREFIX: &str = "Summarize this conversation:\n";
@@ -39,6 +49,40 @@ pub(crate) const SUMMARY_RECORD_PREFIX: &str = "Summary of the earlier conversat
 
 /// The number of recent user turns preserved intact at the tail of the list.
 const KEPT_RECENT_USER_TURNS: usize = 2;
+
+/// Rough characters-per-token divisor for the pre-dispatch estimate.
+pub(crate) const CHARS_PER_TOKEN: u64 = 4;
+
+/// Per-message framing overhead, in tokens: the role, separators, and
+/// tool-call envelope a serialized message adds beyond its text.
+pub(crate) const MESSAGE_OVERHEAD_TOKENS: u64 = 4;
+
+/// The default output reserve never exceeds this many tokens when
+/// `max_output` is unknown.
+const DEFAULT_RESERVE_CAP: u32 = 8192;
+
+/// The default output reserve when `max_output` is known on the model catalog
+/// entry never exceeds this many tokens.
+const MAX_OUTPUT_RESERVE_CAP: u32 = 20_000;
+
+/// Context windows at or below this token count use the small-window tier.
+const SMALL_WINDOW_MAX_TOKENS: u32 = 32_768;
+
+/// Soft proactive compaction threshold as a percentage of usable input
+/// (`context - reserve`).
+const NEAR_LIMIT_PERCENT: u64 = 85;
+
+/// Target post-rewrite usage as a percentage of usable input for a
+/// deterministic step to skip `infer`.
+const REWRITE_TARGET_PERCENT: u64 = 75;
+
+/// Minimum savings as a percentage of usable input for a deterministic
+/// rewrite to skip `infer`.
+const REWRITE_MIN_SAVINGS_PERCENT: u64 = 15;
+
+/// Minimum estimated tokens in the summarizable window before a soft
+/// [`near_limit`] check triggers an `infer` summary.
+const MIN_PROACTIVE_SUMMARIZE_TOKENS: u64 = 512;
 
 /// Why a request cannot fit the model's context window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,23 +144,6 @@ pub(crate) fn exhaustion_detail(reason: &str) -> &str {
     }
 }
 
-/// Rough characters-per-token divisor for the pre-dispatch estimate.
-///
-/// The estimate has two uses, so a conservative heuristic serves both: the
-/// precheck that decides when compaction runs, and the shrink rule that
-/// measures a compaction after an overflow. Four characters per token tracks
-/// prose and code closely enough that a conversation well under the window
-/// passes and one well over it compacts.
-const CHARS_PER_TOKEN: u64 = 4;
-
-/// Per-message framing overhead, in tokens: the role, separators, and
-/// tool-call envelope a serialized message adds beyond its text.
-const MESSAGE_OVERHEAD_TOKENS: u64 = 4;
-
-/// The default output reserve never exceeds this many tokens, however
-/// large the window is.
-const DEFAULT_RESERVE_CAP: u32 = 8192;
-
 /// The tokens the precheck keeps free in the window for the model's reply.
 ///
 /// This is the binding's `max_tokens` when it sets one, otherwise one
@@ -127,20 +154,113 @@ const DEFAULT_RESERVE_CAP: u32 = 8192;
 /// overflow reply is the backstop for a request the cap lets through.
 #[must_use]
 pub fn output_reserve(context: NonZeroU32, max_tokens: Option<NonZeroU32>) -> u32 {
+    binding_output_reserve(context, max_tokens, None)
+}
+
+/// The tokens kept free in `context` for the model's reply when the catalog's
+/// `max_output` limit is also known.
+///
+/// When `max_tokens` is set on the binding, it is clamped to `max_output`
+/// when `max_output` is present. When `max_tokens` is absent and `max_output`
+/// is present, the reserve is `max_output` capped at `20,000` tokens (and at
+/// `max(window / 4, 8_192)`). In every case the reserve never exceeds half
+/// the window.
+#[must_use]
+pub fn binding_output_reserve(
+    context: NonZeroU32,
+    max_tokens: Option<NonZeroU32>,
+    max_output: Option<NonZeroU32>,
+) -> u32 {
     let window = context.get();
-    let wanted = max_tokens.map_or_else(|| (window / 8).min(DEFAULT_RESERVE_CAP), NonZeroU32::get);
+    let wanted = match (max_tokens, max_output) {
+        (Some(cap), Some(limit)) => cap.get().min(limit.get()),
+        (Some(cap), None) => cap.get(),
+        (None, Some(limit)) => limit
+            .get()
+            .min((window / 4).max(DEFAULT_RESERVE_CAP))
+            .min(MAX_OUTPUT_RESERVE_CAP),
+        (None, None) => (window / 8).min(DEFAULT_RESERVE_CAP),
+    };
     wanted.min(window / 2)
+}
+
+/// Context-window tier for selecting compaction parameters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WindowTier {
+    /// Small context windows (`<= 32,768` tokens).
+    Small,
+    /// Large context windows (`> 32,768` tokens) or bindings without a window.
+    Large,
+}
+
+/// Token budget parameters derived from the active model binding.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct CompactionBudget {
+    /// The model's context window in tokens, when known.
+    pub(crate) context: Option<NonZeroU32>,
+    /// Tokens reserved for the model's output reply.
+    pub(crate) reserve: u32,
+}
+
+impl CompactionBudget {
+    /// Builds a budget from an optional `context` window and output `reserve`.
+    #[must_use]
+    pub(crate) const fn new(context: Option<NonZeroU32>, reserve: u32) -> Self {
+        Self { context, reserve }
+    }
+
+    /// Resolves a compaction budget from an optional [`ModelBinding`].
+    #[must_use]
+    pub(crate) fn from_binding(binding: Option<&ModelBinding>) -> Self {
+        let Some(binding) = binding else {
+            return Self::default();
+        };
+        let Some(context) = binding.context() else {
+            return Self::default();
+        };
+        let reserve = binding_output_reserve(
+            context,
+            binding.invocation().max_tokens,
+            binding.max_output(),
+        );
+        Self {
+            context: Some(context),
+            reserve,
+        }
+    }
+
+    /// The usable input token capacity (`context - reserve`), when `context`
+    /// is known.
+    #[must_use]
+    pub(crate) fn usable_input(self) -> Option<u64> {
+        self.context
+            .map(|ctx| u64::from(ctx.get()).saturating_sub(u64::from(self.reserve)))
+    }
+
+    /// Returns the window tier (`Small` for `<= 32,768` tokens, `Large`
+    /// otherwise).
+    #[must_use]
+    pub(crate) const fn tier(self) -> WindowTier {
+        match self.context {
+            Some(ctx) if ctx.get() <= SMALL_WINDOW_MAX_TOKENS => WindowTier::Small,
+            _ => WindowTier::Large,
+        }
+    }
+
+    /// How many recent tool-call batches deterministic pruning leaves
+    /// untouched.
+    #[must_use]
+    pub(crate) const fn keep_recent_batches(self) -> usize {
+        match self.tier() {
+            WindowTier::Small => 2,
+            WindowTier::Large => 5,
+        }
+    }
 }
 
 /// What a served round taught the precheck about its conversation: the
 /// projected messages the round sent, and the tokens the provider counted
 /// for them plus the reply.
-///
-/// The next request counts from it when it extends the sent messages with
-/// the reply (see [`precheck`]). It keeps the sent messages themselves, not
-/// a hash, so the prefix test is exact: a rewritten, compacted, or merged
-/// history can never anchor on a count that was measured for another
-/// conversation.
 #[derive(Debug, Clone)]
 pub struct UsageAnchor {
     sent: Vec<Message>,
@@ -152,13 +272,6 @@ impl UsageAnchor {
     /// Anchors on `sent`, the messages a round carried, `reply`, the projected
     /// assistant message that round produced, and the `usage` the provider
     /// reported for that round.
-    ///
-    /// The count is the prompt tokens plus the completion tokens less any
-    /// reported reasoning tokens: the history never resends reasoning, so
-    /// counting it would overflow early, and reasoning subtraction is clamped
-    /// to completion tokens so an inconsistent provider count never erodes
-    /// `prompt_tokens`. The total already covers `reply`, so `reply` is never
-    /// estimated again when the next round keeps it intact.
     #[must_use]
     pub fn new(sent: Vec<Message>, reply: Message, usage: &Usage) -> UsageAnchor {
         let completion = u64::from(usage.completion_tokens)
@@ -180,8 +293,7 @@ impl UsageAnchor {
 
     /// The request's token count measured from this anchor, or `None` when
     /// the request does not extend the sent messages with the exact anchored
-    /// assistant reply. The count is the anchor plus the estimate of the
-    /// messages after the reply.
+    /// assistant reply.
     fn count(&self, messages: &[Message]) -> Option<u64> {
         let sent = self.sent.len();
         let reply = messages.get(sent)?;
@@ -196,19 +308,6 @@ impl UsageAnchor {
 /// from the projected wire messages and refuse the dispatch when the count
 /// plus the `reserve` kept for the reply exceeds the model's context
 /// window. A count plus reserve equal to the window passes.
-///
-/// With an `anchor`, the count starts from the provider's own token numbers
-/// when the request has more messages than the anchor sent, its first
-/// messages equal the sent ones, and the next message is an assistant
-/// message, the reply the anchor already covers. The count is then the
-/// anchor plus the estimate of the messages after that reply. Any other
-/// request, and a call with no anchor, counts by the full estimate.
-///
-/// The estimate counts message text and tool-call argument characters; an
-/// image part contributes nothing (its token cost bears no relation to the
-/// URL's length), and tool schemas and the system template are not
-/// counted, so an image-heavy conversation can still overflow at the
-/// provider - the provider-overflow path covers it.
 ///
 /// # Errors
 /// Returns [`OverflowReason::Precheck`] when the count plus the reserve
@@ -228,6 +327,46 @@ pub fn precheck(
     Ok(())
 }
 
+/// Checks whether a request that passed [`precheck`] has crossed the soft
+/// `85%` threshold of usable input (`context - reserve`) and holds
+/// compactable history (either a deterministic [`CompactionPlan::Rewrite`] or
+/// at least [`MIN_PROACTIVE_SUMMARIZE_TOKENS`] of summarizable records).
+#[must_use]
+pub fn near_limit(
+    list: &MessageList,
+    messages: &[Message],
+    context: NonZeroU32,
+    reserve: u32,
+    anchor: Option<&UsageAnchor>,
+) -> bool {
+    near_limit_records(&list.records_shared(), messages, context, reserve, anchor)
+}
+
+#[must_use]
+pub(crate) fn near_limit_records(
+    records: &[Arc<MessageRecord>],
+    messages: &[Message],
+    context: NonZeroU32,
+    reserve: u32,
+    anchor: Option<&UsageAnchor>,
+) -> bool {
+    let usable = u64::from(context.get()).saturating_sub(u64::from(reserve));
+    let count = anchor
+        .and_then(|anchor| anchor.count(messages))
+        .unwrap_or_else(|| estimate_tokens(messages));
+    if count.saturating_mul(100) <= usable.saturating_mul(NEAR_LIMIT_PERCENT) {
+        return false;
+    }
+    let budget = CompactionBudget::new(Some(context), reserve);
+    match plan_compaction_with_budget(records, budget) {
+        CompactionPlan::Unchanged => false,
+        CompactionPlan::Rewrite(_) => true,
+        CompactionPlan::Summarize(plan) => {
+            plan.summarizable_tokens >= MIN_PROACTIVE_SUMMARIZE_TOKENS
+        }
+    }
+}
+
 /// The request's estimated prompt tokens: text characters over
 /// [`CHARS_PER_TOKEN`], plus per-message framing overhead. A compaction
 /// after an overflow must bring this below the estimate it started from.
@@ -235,6 +374,17 @@ pub fn precheck(
 pub(crate) fn estimate_tokens(messages: &[Message]) -> u64 {
     let chars: u64 = messages.iter().map(message_chars).sum();
     chars / CHARS_PER_TOKEN + MESSAGE_OVERHEAD_TOKENS * messages.len() as u64
+}
+
+/// Estimates the projected token count of `records` via [`project_messages`],
+/// falling back to a direct record character sum when projection fails.
+#[must_use]
+pub(crate) fn estimate_records_tokens(records: &[Arc<MessageRecord>]) -> u64 {
+    if let Ok(projected) = project_messages(records) {
+        return estimate_tokens(&projected);
+    }
+    let chars: u64 = records.iter().map(|record| record_chars(record)).sum();
+    chars / CHARS_PER_TOKEN + MESSAGE_OVERHEAD_TOKENS * records.len() as u64
 }
 
 /// Counting sink for estimating serialized JSON byte length without allocating
@@ -252,8 +402,8 @@ impl io::Write for ByteCounter {
     }
 }
 
-/// One message's estimated character weight: its text (a plain string, or
-/// the text parts of a multimodal array) plus its serialized tool calls.
+/// One wire message's estimated character weight: its text plus its
+/// serialized tool calls.
 fn message_chars(message: &Message) -> u64 {
     let content = match &message.content {
         Value::String(text) => text.len() as u64,
@@ -274,14 +424,40 @@ fn message_chars(message: &Message) -> u64 {
     content + calls
 }
 
+/// One [`MessageRecord`]'s estimated character weight.
+pub(crate) fn record_chars(record: &MessageRecord) -> u64 {
+    let content = match &record.content {
+        MessageContent::Text(text) => text.len() as u64,
+        MessageContent::Parts(parts) => parts
+            .iter()
+            .filter_map(|part| match part {
+                ContentPart::Text(text) => Some(text.len() as u64),
+                ContentPart::ImageUrl(_) => None,
+            })
+            .sum(),
+    };
+    let calls = if record.tool_calls.is_empty() {
+        0
+    } else {
+        let mut counter = ByteCounter(0);
+        for call in &record.tool_calls {
+            let _ = serde_json::to_writer(&mut counter, &call.arguments);
+            counter.0 += (call.id.len() + call.name.len() + 45) as u64;
+        }
+        counter.0
+    };
+    content + calls
+}
+
 /// What the built-in compactor plans for a `MessageList`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum CompactionPlan {
-    /// Nothing can be discarded or summarized.
+    /// Nothing can be discarded, pruned, or summarized.
     Unchanged,
-    /// Only `meta.compact = "discard"` records were removed, leaving these
-    /// records with no summarization round needed.
-    DiscardOnly(Vec<Arc<MessageRecord>>),
+    /// Deterministic pruning (`discard` removal, completed tool-argument
+    /// elision, or old tool-output clipping) shortened the conversation
+    /// without needing an `infer` summarization round.
+    Rewrite(Vec<Arc<MessageRecord>>),
     /// Older records need summarization through an `infer` round.
     Summarize(SummaryPlan),
 }
@@ -291,6 +467,8 @@ pub(crate) enum CompactionPlan {
 pub(crate) struct SummaryPlan {
     /// The prompt text to send to `infer`.
     pub(crate) prompt: String,
+    /// Estimated token weight of the records summarized by this plan.
+    pub(crate) summarizable_tokens: u64,
     /// Leading `Role::System` records kept at the start of the list.
     leading_system: Vec<Arc<MessageRecord>>,
     /// Records in the compaction window marked `meta.compact = "pin"`,
@@ -321,27 +499,60 @@ impl SummaryPlan {
     }
 }
 
-/// Plans one compaction pass over `records`.
-///
-/// 1. Drops any record or atomic tool-call unit marked
-///    [`CompactHint::Discard`] outside the leading system block.
-/// 2. Keeps the leading `Role::System` block and the last
-///    [`KEPT_RECENT_USER_TURNS`] user turns intact.
-/// 3. In the compaction window before those recent user turns, preserves
-///    any record or atomic tool-call unit marked [`CompactHint::Pin`] and
-///    builds a bounded summarization prompt over the remaining records.
+/// Plans one compaction pass over `records` with the default budget.
+#[cfg(test)]
 #[must_use]
 pub(crate) fn plan_compaction(records: &[Arc<MessageRecord>]) -> CompactionPlan {
-    let system_end = records
-        .iter()
-        .take_while(|record| record.role == Role::System)
-        .count();
-    let leading_system: Vec<Arc<MessageRecord>> =
-        records[..system_end].iter().map(Arc::clone).collect();
-    let body = &records[system_end..];
-    let pruned = crate::messages::prune_records(body);
-    let discarded = pruned.len() < body.len();
+    plan_compaction_with_budget(records, CompactionBudget::default())
+}
 
+/// Plans one compaction pass over `records` under `budget`.
+///
+/// Climbs the deterministic pruning ladder first (`prune_discard`, then
+/// `elide_completed_tool_args`, then `clip_old_tool_outputs`). Returns
+/// [`CompactionPlan::Rewrite`] without an `infer` round whenever a step
+/// reduces the projected token estimate and either leaves no summarizable
+/// records before the kept tail or frees at least `15%` of `usable_input`
+/// while bringing estimated tokens to or below `75%` of `usable_input`.
+#[must_use]
+pub(crate) fn plan_compaction_with_budget(
+    records: &[Arc<MessageRecord>],
+    budget: CompactionBudget,
+) -> CompactionPlan {
+    let before_tokens = estimate_records_tokens(records);
+    let (leading_system, body) = split_leading_system(records);
+
+    let after_discard = prune_discard(body);
+    let mut units = group_units(&after_discard);
+    if units.len() < group_units(body).len() {
+        let candidate = combine_records(&leading_system, &after_discard);
+        if rewrite_suffices(&candidate, before_tokens, budget) {
+            return CompactionPlan::Rewrite(candidate);
+        }
+    }
+
+    let keep_batches = budget.keep_recent_batches();
+    let (elided_units, args_elided) = elide_completed_tool_args(&units, keep_batches);
+    if args_elided {
+        units = elided_units;
+        let flat = flatten_units(units.clone());
+        let candidate = combine_records(&leading_system, &flat);
+        if rewrite_suffices(&candidate, before_tokens, budget) {
+            return CompactionPlan::Rewrite(candidate);
+        }
+    }
+
+    let (clipped_units, outputs_clipped) = clip_old_tool_outputs(&units, keep_batches);
+    if outputs_clipped {
+        units = clipped_units;
+        let flat = flatten_units(units.clone());
+        let candidate = combine_records(&leading_system, &flat);
+        if rewrite_suffices(&candidate, before_tokens, budget) {
+            return CompactionPlan::Rewrite(candidate);
+        }
+    }
+
+    let pruned = flatten_units(units);
     let mut cut = 0;
     let mut turns = 0;
     for (index, record) in pruned.iter().enumerate().rev() {
@@ -359,139 +570,63 @@ pub(crate) fn plan_compaction(records: &[Arc<MessageRecord>]) -> CompactionPlan 
 
     let mut pinned = Vec::new();
     let mut summarizable = Vec::new();
-    let mut index = 0;
-    while index < window.len() {
-        let record = &window[index];
-        if record.role == Role::Assistant && !record.tool_calls.is_empty() {
-            let mut end = index + 1;
-            while end < window.len() && window[end].role == Role::Tool {
-                end += 1;
-            }
-            let unit = &window[index..end];
-            let is_pinned = record.compact_hint() == CompactHint::Pin
-                || unit[1..]
-                    .iter()
-                    .any(|tool| tool.compact_hint() == CompactHint::Pin);
-            if is_pinned {
-                pinned.extend(unit.iter().map(Arc::clone));
-            } else {
-                summarizable.extend(unit.iter().map(Arc::clone));
-            }
-            index = end;
+    for unit in group_units(window) {
+        if unit.compact_hint() == CompactHint::Pin {
+            pinned.extend(unit.records().iter().map(Arc::clone));
         } else {
-            if record.compact_hint() == CompactHint::Pin {
-                pinned.push(Arc::clone(record));
-            } else {
-                summarizable.push(Arc::clone(record));
-            }
-            index += 1;
+            summarizable.extend(unit.records().iter().map(Arc::clone));
         }
     }
 
     if summarizable.is_empty() {
-        if discarded {
-            let mut out = Vec::with_capacity(leading_system.len() + pruned.len());
-            out.extend(leading_system);
-            out.extend(pruned);
-            return CompactionPlan::DiscardOnly(out);
+        let candidate = combine_records(&leading_system, &pruned);
+        if estimate_records_tokens(&candidate) < before_tokens {
+            return CompactionPlan::Rewrite(candidate);
         }
         return CompactionPlan::Unchanged;
     }
 
-    let prompt = build_summary_prompt(&summarizable);
+    let summarizable_tokens = estimate_records_tokens(&summarizable);
+    let prompt = prompt::build_summary_prompt(&summarizable);
     CompactionPlan::Summarize(SummaryPlan {
         prompt,
+        summarizable_tokens,
         leading_system,
         pinned,
         tail,
     })
 }
 
-/// One tool call in an assistant record's summary representation.
-#[derive(serde::Serialize)]
-struct SummaryToolCall<'a> {
-    id: &'a str,
-    name: &'a str,
-    arguments: &'a Value,
+/// Combines `leading_system` and `body` into a single record vector.
+fn combine_records(
+    leading_system: &[Arc<MessageRecord>],
+    body: &[Arc<MessageRecord>],
+) -> Vec<Arc<MessageRecord>> {
+    let mut out = Vec::with_capacity(leading_system.len() + body.len());
+    out.extend(leading_system.iter().map(Arc::clone));
+    out.extend(body.iter().map(Arc::clone));
+    out
 }
 
-/// An assistant tool-call record's summary representation, placing
-/// `tool_calls` first so long visible content cannot push call details past
-/// [`SUMMARY_RECORD_MAX_BYTES`].
-#[derive(serde::Serialize)]
-struct SummaryAssistantCalls<'a> {
-    tool_calls: Vec<SummaryToolCall<'a>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    content: Option<Value>,
-}
-
-/// A tool-result record's summary representation, placing `tool_call_id`
-/// first so a truncated result excerpt still names the call it answered.
-#[derive(serde::Serialize)]
-struct SummaryToolResult<'a> {
-    tool_call_id: &'a str,
-    content: Value,
-}
-
-/// JSON-encodes `record` for [`build_summary_prompt`], preserving the plain
-/// content representation for text-only records and including tool-call names,
-/// arguments, and matching call identifiers for tool-call and tool-result
-/// records.
-fn encode_summary_record(record: &MessageRecord) -> String {
-    if !record.tool_calls.is_empty() {
-        let tool_calls = record
-            .tool_calls
-            .iter()
-            .map(|call| SummaryToolCall {
-                id: &call.id,
-                name: &call.name,
-                arguments: &call.arguments,
-            })
-            .collect();
-        let content = match &record.content {
-            MessageContent::Text(text) if text.is_empty() => None,
-            content => Some(content.to_json()),
-        };
-        serde_json::to_string(&SummaryAssistantCalls {
-            tool_calls,
-            content,
-        })
-        .unwrap_or_else(|_| "\"\"".to_owned())
-    } else if let Some(tool_call_id) = record.tool_call_id.as_deref() {
-        serde_json::to_string(&SummaryToolResult {
-            tool_call_id,
-            content: record.content.to_json(),
-        })
-        .unwrap_or_else(|_| "\"\"".to_owned())
-    } else {
-        serde_json::to_string(&record.content.to_json()).unwrap_or_else(|_| "\"\"".to_owned())
+/// Whether `candidate` shrinks `before_tokens` enough to return
+/// [`CompactionPlan::Rewrite`] without an `infer` round: only when
+/// `usable_input` is known and `candidate` freed at least `15%` of
+/// `usable_input` while landing at or below `75%` of `usable_input`.
+fn rewrite_suffices(
+    candidate: &[Arc<MessageRecord>],
+    before_tokens: u64,
+    budget: CompactionBudget,
+) -> bool {
+    let after_tokens = estimate_records_tokens(candidate);
+    if after_tokens >= before_tokens {
+        return false;
     }
-}
-
-/// Builds the bounded summarization prompt from `records`, walking from
-/// newest to oldest within [`SUMMARY_ROOM_BYTES`] and truncating each
-/// JSON-encoded record representation at [`SUMMARY_RECORD_MAX_BYTES`] bytes
-/// on a UTF-8 character boundary.
-fn build_summary_prompt(records: &[Arc<MessageRecord>]) -> String {
-    let mut lines: Vec<String> = Vec::new();
-    let mut room = SUMMARY_ROOM_BYTES.saturating_sub(SUMMARY_PROMPT_PREFIX.len());
-    for record in records.iter().rev() {
-        let encoded = encode_summary_record(record);
-        let excerpt = &encoded[..encoded.floor_char_boundary(SUMMARY_RECORD_MAX_BYTES)];
-        let line = format!("{}: {excerpt}", record.role.as_str());
-        let separator = usize::from(!lines.is_empty());
-        let cost = line.len() + separator;
-        if cost > room {
-            break;
-        }
-        room -= cost;
-        lines.push(line);
-    }
-    lines.reverse();
-    let mut prompt = String::with_capacity(SUMMARY_ROOM_BYTES - room);
-    prompt.push_str(SUMMARY_PROMPT_PREFIX);
-    prompt.push_str(&lines.join("\n"));
-    prompt
+    let Some(usable) = budget.usable_input() else {
+        return false;
+    };
+    let target = usable.saturating_mul(REWRITE_TARGET_PERCENT) / 100;
+    let min_savings = (usable.saturating_mul(REWRITE_MIN_SAVINGS_PERCENT) / 100).max(64);
+    after_tokens <= target && before_tokens.saturating_sub(after_tokens) >= min_savings
 }
 
 #[cfg(test)]

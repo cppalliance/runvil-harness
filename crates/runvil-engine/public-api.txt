@@ -76,6 +76,7 @@ auto runvil_engine::model::ModelCatalog: Freeze, RefUnwindSafe, Send, Sync, Unpi
 auto runvil_engine::model::ModelId: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
 auto runvil_engine::model::ModelInfo: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
 auto runvil_engine::model::ModelInvocation: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
+auto runvil_engine::model::ModelKind: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
 auto runvil_engine::model::ModelRole: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
 auto runvil_engine::model::RawExchange: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
 auto runvil_engine::model::Role: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
@@ -169,6 +170,7 @@ derives runvil_engine::model::ModelCatalog: Clone, Debug, Default, Eq, PartialEq
 derives runvil_engine::model::ModelId: Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd
 derives runvil_engine::model::ModelInfo: Clone, Debug, Eq, PartialEq
 derives runvil_engine::model::ModelInvocation: Clone, Debug, Default, Eq, PartialEq
+derives runvil_engine::model::ModelKind: Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize
 derives runvil_engine::model::ModelRole: Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd
 derives runvil_engine::model::RawExchange: Clone, Debug, Eq, PartialEq
 derives runvil_engine::model::Role: Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize
@@ -223,6 +225,7 @@ impl core::fmt::Display for runvil_engine::ToolId
 impl core::fmt::Display for runvil_engine::effect::EffectId
 impl core::fmt::Display for runvil_engine::ids::ChainId
 impl core::fmt::Display for runvil_engine::ids::TaskId
+impl core::fmt::Display for runvil_engine::model::ModelKind
 impl core::fmt::Display for runvil_engine::model::Role
 impl core::fmt::Display for runvil_engine::packs::GlobalName
 impl core::fmt::Display for runvil_engine::packs::PackId
@@ -277,11 +280,13 @@ pub const fn runvil_engine::Timestamp::unix_millis(self) -> i64
 pub const fn runvil_engine::effect::EffectId::get(self) -> u64
 pub const fn runvil_engine::ids::RoundId::get(self) -> u64
 pub const fn runvil_engine::ids::RoundId::new(id: u64) -> Self
+pub const fn runvil_engine::model::ModelKind::as_str(self) -> &'static str
 pub const fn runvil_engine::model::ModelRole::as_str(self) -> &'static str
 pub const fn runvil_engine::model::Role::as_str(self) -> &'static str
 pub const fn runvil_engine::vfs::Access::id(&self) -> runvil_engine::vfs::ExecId
 pub const runvil_engine::Timestamp::UNIX_EPOCH: runvil_engine::Timestamp
 pub const runvil_engine::model::ModelId::GATEWAY: &'static str
+pub const runvil_engine::model::ModelKind::ALL: [runvil_engine::model::ModelKind; 7]
 pub const runvil_engine::model::ModelRole::ALL: [runvil_engine::model::ModelRole; 5]
 pub const runvil_engine::model::Role::ALL: &'static [runvil_engine::model::Role]
 pub enum runvil_engine::ErrorCode
@@ -292,6 +297,7 @@ pub enum runvil_engine::effect::EffectAnswer
 pub enum runvil_engine::effect::VfsAsker
 pub enum runvil_engine::event::ReplyOrigin
 pub enum runvil_engine::model::CompletionResult
+pub enum runvil_engine::model::ModelKind
 pub enum runvil_engine::model::ModelRole
 pub enum runvil_engine::model::Role
 pub enum runvil_engine::model::ThinkingMode
@@ -435,11 +441,13 @@ pub fn runvil_engine::model::ModelBinding::context(&self) -> core::option::Optio
 pub fn runvil_engine::model::ModelBinding::description(&self) -> &str
 pub fn runvil_engine::model::ModelBinding::id(&self) -> &runvil_engine::model::ModelId
 pub fn runvil_engine::model::ModelBinding::invocation(&self) -> &runvil_engine::model::ModelInvocation
+pub fn runvil_engine::model::ModelBinding::max_output(&self) -> core::option::Option<core::num::nonzero::NonZeroU32>
 pub fn runvil_engine::model::ModelBinding::new(alias: impl core::convert::Into<alloc::string::String>, description: impl core::convert::Into<alloc::string::String>, id: runvil_engine::model::ModelId, invocation: runvil_engine::model::ModelInvocation, context: impl core::convert::Into<core::option::Option<core::num::nonzero::NonZeroU32>>) -> Self
 pub fn runvil_engine::model::ModelBinding::provider(&self) -> core::option::Option<&str>
 pub fn runvil_engine::model::ModelBinding::render_info(&self) -> runvil_engine::model::ModelInfo
 pub fn runvil_engine::model::ModelBinding::with_catalog_info(self, info: runvil_engine::model::ModelInfo) -> Self
 pub fn runvil_engine::model::ModelBinding::with_invocation(self, invocation: runvil_engine::model::ModelInvocation) -> Self
+pub fn runvil_engine::model::ModelBinding::with_max_output(self, max_output: impl core::convert::Into<core::option::Option<core::num::nonzero::NonZeroU32>>) -> Self
 pub fn runvil_engine::model::ModelBinding::with_provider(self, provider: impl core::convert::Into<alloc::string::String>) -> Self
 pub fn runvil_engine::model::ModelCatalog::contains(&self, id: &runvil_engine::model::ModelId) -> bool
 pub fn runvil_engine::model::ModelCatalog::empty() -> Self
@@ -450,13 +458,31 @@ pub fn runvil_engine::model::ModelId::gateway(name: impl core::convert::Into<all
 pub fn runvil_engine::model::ModelId::name(&self) -> &str
 pub fn runvil_engine::model::ModelId::new(server: impl core::convert::Into<alloc::string::String>, name: impl core::convert::Into<alloc::string::String>) -> core::result::Result<runvil_engine::model::ModelId, runvil_engine::Error>
 pub fn runvil_engine::model::ModelId::server(&self) -> &str
+pub fn runvil_engine::model::ModelInfo::adaptive_thinking(&self) -> bool
 pub fn runvil_engine::model::ModelInfo::context(&self) -> core::option::Option<core::num::nonzero::NonZeroU32>
+pub fn runvil_engine::model::ModelInfo::default_effort(&self) -> core::option::Option<&str>
+pub fn runvil_engine::model::ModelInfo::default_temperature(&self) -> core::option::Option<runvil_engine::model::Temperature>
 pub fn runvil_engine::model::ModelInfo::description(&self) -> &str
+pub fn runvil_engine::model::ModelInfo::effort_levels(&self) -> &[alloc::string::String]
 pub fn runvil_engine::model::ModelInfo::id(&self) -> &runvil_engine::model::ModelId
+pub fn runvil_engine::model::ModelInfo::images(&self) -> bool
+pub fn runvil_engine::model::ModelInfo::kind(&self) -> core::option::Option<runvil_engine::model::ModelKind>
+pub fn runvil_engine::model::ModelInfo::max_output(&self) -> core::option::Option<core::num::nonzero::NonZeroU32>
 pub fn runvil_engine::model::ModelInfo::new(id: runvil_engine::model::ModelId, description: impl core::convert::Into<alloc::string::String>, context: impl core::convert::Into<core::option::Option<core::num::nonzero::NonZeroU32>>, thinking: impl core::convert::Into<core::option::Option<runvil_engine::model::ThinkingMode>>) -> runvil_engine::model::ModelInfo
+pub fn runvil_engine::model::ModelInfo::parallel_tool_calls(&self) -> bool
 pub fn runvil_engine::model::ModelInfo::provider(&self) -> core::option::Option<&str>
 pub fn runvil_engine::model::ModelInfo::thinking(&self) -> core::option::Option<runvil_engine::model::ThinkingMode>
+pub fn runvil_engine::model::ModelInfo::voices(&self) -> &[alloc::string::String]
+pub fn runvil_engine::model::ModelInfo::with_adaptive_thinking(self, adaptive_thinking: bool) -> Self
+pub fn runvil_engine::model::ModelInfo::with_default_effort(self, default_effort: impl core::convert::Into<alloc::string::String>) -> Self
+pub fn runvil_engine::model::ModelInfo::with_default_temperature(self, default_temperature: impl core::convert::Into<core::option::Option<runvil_engine::model::Temperature>>) -> Self
+pub fn runvil_engine::model::ModelInfo::with_effort_levels(self, effort_levels: alloc::vec::Vec<alloc::string::String>) -> Self
+pub fn runvil_engine::model::ModelInfo::with_images(self, images: bool) -> Self
+pub fn runvil_engine::model::ModelInfo::with_kind(self, kind: impl core::convert::Into<core::option::Option<runvil_engine::model::ModelKind>>) -> Self
+pub fn runvil_engine::model::ModelInfo::with_max_output(self, max_output: impl core::convert::Into<core::option::Option<core::num::nonzero::NonZeroU32>>) -> Self
+pub fn runvil_engine::model::ModelInfo::with_parallel_tool_calls(self, parallel_tool_calls: bool) -> Self
 pub fn runvil_engine::model::ModelInfo::with_provider(self, provider: impl core::convert::Into<alloc::string::String>) -> Self
+pub fn runvil_engine::model::ModelInfo::with_voices(self, voices: alloc::vec::Vec<alloc::string::String>) -> Self
 pub fn runvil_engine::model::ModelInvocation::new() -> runvil_engine::model::ModelInvocation
 pub fn runvil_engine::model::ModelInvocation::with_max_tokens(self, max_tokens: core::option::Option<core::num::nonzero::NonZeroU32>) -> runvil_engine::model::ModelInvocation
 pub fn runvil_engine::model::ModelInvocation::with_temperature(self, temperature: core::option::Option<runvil_engine::model::Temperature>) -> runvil_engine::model::ModelInvocation
@@ -1027,14 +1053,30 @@ pub runvil_engine::model::Message::content: serde_json::value::Value
 pub runvil_engine::model::Message::role: runvil_engine::model::Role
 pub runvil_engine::model::Message::tool_call_id: core::option::Option<alloc::string::String>
 pub runvil_engine::model::Message::tool_calls: core::option::Option<alloc::vec::Vec<serde_json::value::Value>>
+pub runvil_engine::model::ModelInfo::adaptive_thinking: bool
 pub runvil_engine::model::ModelInfo::context: core::option::Option<core::num::nonzero::NonZeroU32>
+pub runvil_engine::model::ModelInfo::default_effort: core::option::Option<alloc::string::String>
+pub runvil_engine::model::ModelInfo::default_temperature: core::option::Option<runvil_engine::model::Temperature>
 pub runvil_engine::model::ModelInfo::description: alloc::string::String
+pub runvil_engine::model::ModelInfo::effort_levels: alloc::vec::Vec<alloc::string::String>
 pub runvil_engine::model::ModelInfo::id: runvil_engine::model::ModelId
+pub runvil_engine::model::ModelInfo::images: bool
+pub runvil_engine::model::ModelInfo::kind: core::option::Option<runvil_engine::model::ModelKind>
+pub runvil_engine::model::ModelInfo::max_output: core::option::Option<core::num::nonzero::NonZeroU32>
+pub runvil_engine::model::ModelInfo::parallel_tool_calls: bool
 pub runvil_engine::model::ModelInfo::provider: core::option::Option<alloc::string::String>
 pub runvil_engine::model::ModelInfo::thinking: core::option::Option<runvil_engine::model::ThinkingMode>
+pub runvil_engine::model::ModelInfo::voices: alloc::vec::Vec<alloc::string::String>
 pub runvil_engine::model::ModelInvocation::max_tokens: core::option::Option<core::num::nonzero::NonZeroU32>
 pub runvil_engine::model::ModelInvocation::temperature: core::option::Option<runvil_engine::model::Temperature>
 pub runvil_engine::model::ModelInvocation::thinking: core::option::Option<bool>
+pub runvil_engine::model::ModelKind::Chat
+pub runvil_engine::model::ModelKind::Classifier
+pub runvil_engine::model::ModelKind::Embedding
+pub runvil_engine::model::ModelKind::Image
+pub runvil_engine::model::ModelKind::Speech
+pub runvil_engine::model::ModelKind::Transcription
+pub runvil_engine::model::ModelKind::Video
 pub runvil_engine::model::ModelRole::Creative
 pub runvil_engine::model::ModelRole::Default
 pub runvil_engine::model::ModelRole::Fast

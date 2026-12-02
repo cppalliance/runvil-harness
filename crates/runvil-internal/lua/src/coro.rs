@@ -272,9 +272,14 @@ pub(crate) fn install_shims(
     let is_model_handle = lua
         .create_function(|_, value: Value| Ok(crate::models::is_handle(&value)))
         .map_err(map_lua)?;
-    let loop_begin =
-        crate::models_loop::loop_begin(lua, max_tool_iterations, loop_running, cancel_hook)?;
-    let compact_begin = crate::models_loop::compact_begin(lua, loop_running)?;
+    let loop_begin = crate::models_loop::loop_begin(
+        lua,
+        max_tool_iterations,
+        selection,
+        loop_running,
+        cancel_hook,
+    )?;
+    let compact_begin = crate::models_loop::compact_begin(lua, selection, loop_running)?;
     let mistyped = crate::stdlib::mistyped(lua).map_err(map_lua)?;
     let argument_error = crate::stdlib::argument_error(lua).map_err(map_lua)?;
     let program = SHIM_PROGRAM.as_ref().map_err(Clone::clone)?;

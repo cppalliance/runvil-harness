@@ -59,6 +59,9 @@ impl UserData for LuaModelHandle {
         fields.add_field_method_get("context", |_, this| {
             Ok(this.binding.context().map(NonZeroU32::get))
         });
+        fields.add_field_method_get("max_output", |_, this| {
+            Ok(this.binding.max_output().map(NonZeroU32::get))
+        });
         fields.add_field_method_get("provider", |lua, this| {
             this.binding
                 .provider()

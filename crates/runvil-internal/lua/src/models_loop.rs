@@ -18,10 +18,10 @@
 //! the trampoline passes into the machine's typed input, steps the machine,
 //! and turns its next step into that action.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
-use gateway_types::{Role, make_completion_error, make_empty_reply_error};
+use gateway_types::{ModelBinding, Role, make_completion_error, make_empty_reply_error};
 use mlua::{
     AnyUserData, Function, Lua, MetaMethod, MultiValue, Table, UserData, UserDataMethods, Value,
 };
@@ -29,7 +29,8 @@ use runvil_types::error::{ErrorCode, ErrorFact};
 use runvil_types::metrics::ToolCallEvent;
 
 use crate::compactors::{
-    CompactionPlan, OverflowReason, SummaryPlan, estimate_tokens, plan_compaction,
+    CompactionBudget, CompactionPlan, OverflowReason, SummaryPlan, estimate_tokens,
+    plan_compaction_with_budget,
 };
 use crate::error::{
     self, Error, Result, authored, make_context_exhausted_error, make_lua_runtime_error,
@@ -38,6 +39,7 @@ use crate::error::{
 use crate::error_value::{error_table, lua_error_table};
 use crate::hardening::CancelHook;
 use crate::messages::{MessageList, Snapshot};
+use crate::models::{LuaModelHandle, selection_poisoned};
 use crate::protocol::{ChatOutcome, ChatResult, MessageContent, MessageRecord, ToolCallRecord};
 
 /// The invariant an input the machine's phase does not await breaks.
@@ -101,13 +103,15 @@ const COMPACT_RUNNING: &str =
 pub(crate) fn loop_begin(
     lua: &Lua,
     max_tool_iterations: usize,
+    selection: &Arc<Mutex<Option<ModelBinding>>>,
     loop_running: &Arc<AtomicBool>,
     hook: &CancelHook,
 ) -> Result<Function> {
+    let selection = Arc::clone(selection);
     let running = Arc::clone(loop_running);
     let hook = hook.clone();
     lua.create_function(move |lua, args: MultiValue| {
-        begin(lua, args, max_tool_iterations, &running, &hook)
+        begin(lua, args, max_tool_iterations, &selection, &running, &hook)
     })
     .map_err(error::make_lua_error)
 }
@@ -131,11 +135,26 @@ fn parse_optional_handle(
     }
 }
 
+/// Resolves the [`CompactionBudget`] for `handle` (when supplied) or the
+/// section's active model `selection`.
+fn resolve_budget(
+    handle: Option<&Value>,
+    selection: &Mutex<Option<ModelBinding>>,
+) -> mlua::Result<CompactionBudget> {
+    if let Some(Value::UserData(userdata)) = handle {
+        let model = userdata.borrow::<LuaModelHandle>()?;
+        return Ok(CompactionBudget::from_binding(Some(model.binding())));
+    }
+    let current = selection.lock().map_err(|_| selection_poisoned())?;
+    Ok(CompactionBudget::from_binding(current.as_ref()))
+}
+
 /// `loop_begin`'s body.
 fn begin(
     lua: &Lua,
     args: MultiValue,
     max_rounds: usize,
+    selection: &Arc<Mutex<Option<ModelBinding>>>,
     running: &Arc<AtomicBool>,
     hook: &CancelHook,
 ) -> mlua::Result<MultiValue> {
@@ -143,6 +162,7 @@ fn begin(
         Ok(handle) => handle,
         Err(message) => return refuse(lua, &message),
     };
+    let budget = resolve_budget(handle.as_ref(), selection)?;
     let messages = crate::globals::messages(lua).map_err(mlua::Error::external)?;
     let list = MessageList::clone(&*messages.borrow::<MessageList>()?);
     if running.load(Ordering::Relaxed) {
@@ -163,6 +183,7 @@ fn begin(
         hook.clone(),
         Arc::clone(running),
     );
+    machine.budget = budget;
     let started = !matches!(machine.phase, Phase::Done);
     let guard = if started {
         let guard = lua.create_userdata(LoopGuard {
@@ -194,32 +215,43 @@ fn begin(
 }
 
 /// Builds `compact_begin`, the shim chunk's argument after `loop_begin`.
-pub(crate) fn compact_begin(lua: &Lua, loop_running: &Arc<AtomicBool>) -> Result<Function> {
+pub(crate) fn compact_begin(
+    lua: &Lua,
+    selection: &Arc<Mutex<Option<ModelBinding>>>,
+    loop_running: &Arc<AtomicBool>,
+) -> Result<Function> {
+    let selection = Arc::clone(selection);
     let running = Arc::clone(loop_running);
-    lua.create_function(move |lua, args: MultiValue| compact(lua, args, &running))
+    lua.create_function(move |lua, args: MultiValue| compact(lua, args, &selection, &running))
         .map_err(error::make_lua_error)
 }
 
 /// `compact_begin`'s body.
-fn compact(lua: &Lua, args: MultiValue, running: &Arc<AtomicBool>) -> mlua::Result<MultiValue> {
+fn compact(
+    lua: &Lua,
+    args: MultiValue,
+    selection: &Arc<Mutex<Option<ModelBinding>>>,
+    running: &Arc<AtomicBool>,
+) -> mlua::Result<MultiValue> {
     let handle = match parse_optional_handle(args, COMPACT_ARITY) {
         Ok(handle) => handle,
         Err(message) => return refuse(lua, &message),
     };
+    let budget = resolve_budget(handle.as_ref(), selection)?;
     let messages = crate::globals::messages(lua).map_err(mlua::Error::external)?;
     let list = MessageList::clone(&*messages.borrow::<MessageList>()?);
     if running.load(Ordering::Relaxed) {
         return refuse(lua, COMPACT_RUNNING);
     }
     let snapshot = list.snapshot();
-    match plan_compaction(&list.records_shared()) {
+    match plan_compaction_with_budget(&list.records_shared(), budget) {
         CompactionPlan::Unchanged => {
             let mut action = act(lua, Then::Return)?;
             action.push_front(Value::Nil);
             action.push_front(Value::Nil);
             Ok(action)
         }
-        CompactionPlan::DiscardOnly(records) => {
+        CompactionPlan::Rewrite(records) => {
             list.set_records(records);
             let mut action = act(lua, Then::Return)?;
             action.push_front(Value::Nil);
@@ -447,6 +479,7 @@ pub(super) struct Machine<V> {
     list: MessageList,
     messages: V,
     handle: Option<V>,
+    budget: CompactionBudget,
     turn: u32,
     calls: Vec<ToolCallEvent>,
     results: Vec<String>,
@@ -587,6 +620,7 @@ impl<V: Clone> Machine<V> {
             list,
             messages,
             handle,
+            budget: CompactionBudget::default(),
             turn: 0,
             calls: Vec::new(),
             results: Vec::new(),
@@ -743,12 +777,12 @@ impl<V: Clone> Machine<V> {
             return Then::RaiseNew(make_context_exhausted_error(reason.tag()));
         }
         let snapshot = self.list.snapshot();
-        match plan_compaction(&self.list.records_shared()) {
+        match plan_compaction_with_budget(&self.list.records_shared(), self.budget) {
             CompactionPlan::Unchanged => {
                 self.list.restore(snapshot);
                 Then::RaiseNew(make_context_exhausted_error(reason.tag()))
             }
-            CompactionPlan::DiscardOnly(records) => {
+            CompactionPlan::Rewrite(records) => {
                 self.list.set_records(records);
                 match check(&self.list, &snapshot, Some(reason)) {
                     Ok(()) => self.chat(Some(snapshot)),

@@ -227,3 +227,60 @@ fn a_compaction_a_restore_and_a_clear_leave_the_rendered_tool_list_attached() {
         "the retry sends the same tool bytes"
     );
 }
+
+#[test]
+fn stepped_deterministic_clipping_rewrites_old_tool_outputs_without_an_infer_call() {
+    // On the 4,096-token window (usable = 3,584, 75% target = 2,688), an older
+    // tool batch with a 12,000-byte result (~3,000 tokens) plus two recent tool
+    // batches overflows; clipping the old tool output drops the conversation well
+    // below 2,688 tokens, so the loop rewrites `messages` in place and completes
+    // in a single model call with zero `infer` summary calls.
+    let gateway = ScriptedChat::new(vec![text("done")]);
+    let source = one_section(
+        "messages:user('q1')
+         messages:assistant('', { { id = 'c1', name = 'read', arguments = { path = 'a.rs' } } })
+         messages:tool(string.rep('x', 12000), 'c1')
+         messages:assistant('a1')
+         messages:user('q2')
+         messages:assistant('', { { id = 'c2', name = 'read', arguments = { path = 'b.rs' } } })
+         messages:tool('short2', 'c2')
+         messages:assistant('', { { id = 'c3', name = 'read', arguments = { path = 'c.rs' } } })
+         messages:tool('short3', 'c3')
+         messages:assistant('a2')
+         messages:user('q3')
+         models.loop()
+         return #messages .. '|' .. tostring(string.find(messages[3].content, 'truncated') ~= nil) \
+                .. '|' .. messages[#messages].content",
+    );
+    let trace = loop_scenario(source).chat(&gateway).run();
+    assert_eq!(trace.text(), "12|true|done");
+    assert_eq!(
+        gateway.call_count(),
+        1,
+        "deterministic clipping avoided the summary infer round"
+    );
+}
+
+#[test]
+fn proactive_near_limit_compacts_at_85_percent_before_hitting_the_gateway() {
+    // On the 4,096-token window (usable = 3,584, 85% = 3,046 tokens), a 3-turn
+    // conversation totaling ~3,200 tokens (~89% of usable, below the 3,584 hard
+    // precheck wall) triggers proactive compaction before the first round leaves.
+    let gateway = ScriptedChat::new(vec![text("condensed"), text("answered")]);
+    let source = one_section(
+        "messages:user(string.rep('x', 9600))
+         messages:assistant('a1')
+         messages:user('q2')
+         messages:assistant('a2')
+         messages:user(string.rep('y', 3200))
+         models.loop()
+         return #messages .. '|' .. tostring(messages[1].meta.summary) .. '|' .. messages[#messages].content",
+    );
+    let trace = loop_scenario(source).chat(&gateway).run();
+    assert_eq!(trace.text(), "5|true|answered");
+    assert_eq!(
+        gateway.call_count(),
+        2,
+        "proactive summary infer followed by the compacted chat round"
+    );
+}

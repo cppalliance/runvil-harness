@@ -137,7 +137,9 @@ pub use crate::bindings::{
     ToolBinding, ToolCallCounts, ToolOutputKind, ToolSet, wire_name_of,
 };
 pub use crate::collection::render_item;
-pub use crate::compactors::{OverflowReason, UsageAnchor, output_reserve, precheck};
+pub use crate::compactors::{
+    OverflowReason, UsageAnchor, binding_output_reserve, near_limit, output_reserve, precheck,
+};
 pub use crate::dispatch::{ScriptReport, ToolDispatch, prepare_dispatch, prepare_model_dispatch};
 pub use crate::error::{
     QuotaResource, make_context_exhausted_error, make_internal_at_error, make_internal_error,

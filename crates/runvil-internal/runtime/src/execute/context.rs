@@ -685,6 +685,7 @@ fn fill_model_set(
             ModelInvocation::new().with_thinking(thinking),
             info.context(),
         )
+        .with_max_output(info.max_output())
         .with_catalog_info(info);
         set.push(binding);
     }
