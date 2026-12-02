@@ -50,7 +50,7 @@ isProject: false
 
 ## Product Requirements
 
-Bring the runvil Rust workspace (`runvil`, branch `master`) into line with the Rust rulebook at `tools-public/rulebooks/rust-rulebook.md`, applying every rule that makes sense for this repository and leaving untouched every convention the repository has deliberately chosen and documented in `AGENTS.md`. The sweep is sized from five read-only scans over 611 production Rust files and 107 commits from the last five days.
+Bring the runvil Rust workspace (`runvil`, branch `master`) into line with the Rust rulebook at `../tools-public/rulebooks/rust-rulebook.md`, applying every rule that makes sense for this repository and leaving untouched every convention the repository has deliberately chosen and documented in `AGENTS.md`. The sweep is sized from five read-only scans over 611 production Rust files and 107 commits from the last five days.
 
 Requirements:
 

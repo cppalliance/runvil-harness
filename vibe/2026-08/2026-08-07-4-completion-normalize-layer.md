@@ -67,7 +67,7 @@ Execute tool loop: `EmptyModelReply` from `complete` fires `MODEL_TURN_FAILED` a
 
 ## Steps (lean vibe)
 
-Governing guides: `tools-public/rulebooks/vibe-rulebook.md` + `tools-public/rulebooks/rust-rulebook.md`. Lean protocol: targeted tests in implementer; parallel full suite + diff-only review; **one amend round**; max three findings; never ask between steps. Scratch: `cabinet/_scratch/vibe-review-runvil-normalize/vibe-review.md`.
+Governing guides: `../tools-public/rulebooks/vibe-rulebook.md` + `../tools-public/rulebooks/rust-rulebook.md`. Lean protocol: targeted tests in implementer; parallel full suite + diff-only review; **one amend round**; max three findings; never ask between steps. Scratch: `cabinet/_scratch/vibe-review-runvil-normalize/vibe-review.md`.
 
 ### Step 1 - Normalize module + hard-fail empty text
 

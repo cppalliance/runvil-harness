@@ -827,9 +827,9 @@ Pinned tests that must stay green, beside each item's Check:
 
 Refreshed outline, once the step's code is complete. Nothing from it is committed:
 
-- Build the before outline from the scope commit in a temporary worktree: `git worktree add "$env:TEMP\runvil-base" 9f6f8080e`, run the outline command below from that root with `<dir>` set to `$env:TEMP\runvil-outline-before`, then `git worktree remove "$env:TEMP\runvil-base"`.
-- Build the after outline from the runvil root with `<dir>` set to `$env:TEMP\runvil-outline-after`.
-- Outline command (vibelight is not on PATH; the release build is at `../vibelight/target/release/vibelight.exe`): `vibelight crates/runvil-internal/engine --follow "**" --profile analysis --facts --order modules --kill-list counts --md-source-links on --members impl --md-out <dir>/outlines --html-out <dir>/html`.
+- Resolve the vibelight binary from the checkout root first (`$vibelight = (Resolve-Path ../vibelight/target/release/vibelight.exe).Path`), then build the before outline from the scope commit in a temporary worktree: `git worktree add "$env:TEMP\runvil-base" 9f6f8080e`, run the outline command below from that worktree root with `<dir>` set to `$env:TEMP\runvil-outline-before`, then `git worktree remove "$env:TEMP\runvil-base"`.
+- Build the after outline from the checkout root with `<dir>` set to `$env:TEMP\runvil-outline-after`.
+- Outline command (vibelight is not on PATH; use `$vibelight` resolved from `../vibelight/target/release/vibelight.exe` at the checkout root): `& $vibelight crates/runvil-internal/engine --follow "**" --profile analysis --facts --order modules --kill-list counts --md-source-links on --members impl --md-out <dir>/outlines --html-out <dir>/html`.
 - Diff the two `runvil_engine.md` files, ignoring `Source:` lines: `git diff --no-index -I '^Source:' <before file> <after file>`.
 - Summarize the diff's changed declarations and doc comments in the step's return, and name any change that matches no item of the Technical Design or of this plan's work items, so the run can confirm each planned change appears and nothing else.
 

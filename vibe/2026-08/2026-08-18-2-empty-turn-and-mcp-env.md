@@ -119,7 +119,7 @@ This plan runs under the vibe-rulebook (../tools-public/rulebooks/vibe-rulebook.
 
 ## Final step: generate the design document
 
-After implementation is complete, generate the design document: spawn one subagent whose entire prompt is - read this plan at .cursor/plans/empty-turn_policy_and_mcp_env_loading_ff979c47.plan.md, grep for `<design-doc>`, and follow the block inside it.
+After implementation is complete, generate the design document: spawn one subagent whose entire prompt is - read this plan at `vibe/2026-08/2026-08-18-2-empty-turn-and-mcp-env.md`, grep for `<design-doc>`, and follow the block inside it.
 
 <design-doc>
 OUTPUT A DESIGN DOCUMENT, NOT CODE. Write one markdown file, design-empty-turn-exit-and-env-loading.md,
