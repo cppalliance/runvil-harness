@@ -201,9 +201,9 @@ The Engine resumes a block with a success or a failure. Every answer variant is 
 
 ### The rules of `models.loop` run in Rust, and a Lua trampoline performs each action
 
-`models.loop` is a short Lua function over a trampoline. The trampoline calls a Rust step function, performs the one action the step returns, and calls the step again with the outcome. The actions are: yield a request, call a tool handler, call the compactor, raise an error, and return. The Rust side is a state machine.
+`models.loop` is a short Lua function over a trampoline. The trampoline calls a Rust step function, performs the one action the step returns, and calls the step again with the outcome. The actions are: yield a request, call a tool handler, raise an error, and return. The Rust side is a state machine.
 
-The trampoline is Lua because a Rust function can yield only with mlua's `async` feature, and its call to a Lua function that yields fails. In the wider division, Lua in the prompt decides policy, such as compaction, and Rust runs the mechanics ([Model calls and conversations](models-and-conversations.md)).
+The trampoline is Lua because a Rust function can yield only with mlua's `async` feature, and its call to a Lua function that yields fails ([Model calls and conversations](models-and-conversations.md)).
 
 The loop's rules are in Rust because the loop works on the message list, and the list is a Rust object. A model's reply reaches the step function as a value that is opaque to the trampoline, which passes it along, and the step appends the records itself, so the Engine can keep data in the list that is hidden from Lua. The owner's reason: "we need to be able to manipulate the messages object. The messages object is in Rust". The owner expects to need this for requests to OpenAI endpoints and to Anthropic endpoints, which is planned work, and says of what the Engine then does with the list: "Lua can't see it." The Rust state machine also meets the owner's request that "the rules are unit-testable without a VM". The other calls with rules of their own, `tasks.fanout`, the `tasks` waits, and `require`, are Lua, and they work on values that Lua holds: task handles, results, and section code.
 
