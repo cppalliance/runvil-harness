@@ -13,7 +13,7 @@
 
 use std::sync::Arc;
 
-use harness_runner::recorder::{MemoryRecorder, Record, RecordKind};
+use harness_runner::recorder::{MemoryRecorder, Record, RecordKind, StopAt};
 use harness_runner::{Host, RunControl};
 use runvil_engine::Error;
 use runvil_engine::vfs::{MemoryBackend, Op, Origin, Policy, Verdict, VfsPath, VfsRef};
@@ -401,6 +401,7 @@ async fn two_calls_in_flight_at_once_each_get_the_outcomes_of_their_own_requests
 enum Raise {
     Stop,
     Cancel,
+    StopAndCancel,
 }
 
 impl Raise {
@@ -408,6 +409,10 @@ impl Raise {
         match self {
             Raise::Stop => control.stop_round(),
             Raise::Cancel => control.cancel(),
+            Raise::StopAndCancel => {
+                control.stop_round();
+                control.cancel();
+            }
         }
     }
 }
@@ -440,6 +445,7 @@ struct PairRun {
     /// Whether the setup's filesystem holds `/first.md`, and whether it
     /// holds `/second.md`.
     written: (bool, bool),
+    stops: Vec<StopAt>,
 }
 
 /// Runs [`PAIRS`] on a Host holding the fixture Pack and raises `raise`
@@ -480,6 +486,7 @@ async fn pair_run(raise: Raise, at: At) -> PairRun {
         call,
         trail,
         written,
+        stops: records.stops(report.run_id),
     }
 }
 
@@ -521,17 +528,16 @@ fn first_write(call: u64) -> Value {
 
 /// The two records, as [`trail`] shows them, of the store write that
 /// follows the dropped call in [`PAIRS`].
-fn store_write_after() -> [Value; 2] {
+fn store_write_after(id: u64) -> [Value; 2] {
     let effect = json!({ "Vfs": { "store": "0", "op": write_op("after.md", "kept") } });
     [
-        json!(["effect", 2, effect]),
-        json!(["answer", 2, { "Vfs": { "Ok": "Unit" } }]),
+        json!(["effect", id, effect]),
+        json!(["answer", id, { "Vfs": { "Ok": "Unit" } }]),
     ]
 }
 
 #[tokio::test]
-async fn a_stop_raised_as_a_call_asks_drops_the_call_and_answers_its_file_effect_dropped_unperformed()
- {
+async fn a_stop_raised_as_a_call_asks_drops_the_call_before_the_run_issues_its_file_effect() {
     let run = pair_run(Raise::Stop, At::TheAsk).await;
 
     assert_eq!(
@@ -539,19 +545,17 @@ async fn a_stop_raised_as_a_call_asks_drops_the_call_and_answers_its_file_effect
         Ok("false:canceled".to_owned()),
         "the pcall caught the dropped call and the run went on to its end"
     );
-    let [store_effect, store_answer] = store_write_after();
+    let [store_effect, store_answer] = store_write_after(1);
     assert_eq!(
         run.trail,
         json!([
             ["effect", 0, "ToolCall"],
             ["answer", 0, "Dropped"],
-            first_write(run.call),
-            ["answer", 1, "Dropped"],
             store_effect,
             store_answer,
         ]),
-        "the stop dropped the call, the file effect the run issued for the request the loop \
-         had reported is answered Dropped, and the second request is never issued"
+        "the stop dropped the call before the loop reported its first request, and neither \
+         request is ever issued"
     );
     assert_eq!(run.written, (false, false), "neither write was performed");
 }
@@ -565,7 +569,7 @@ async fn a_stop_raised_as_a_file_effect_goes_out_performs_it_and_drops_the_calls
         Ok("false:canceled".to_owned()),
         "the pcall caught the dropped call and the run went on to its end"
     );
-    let [store_effect, store_answer] = store_write_after();
+    let [store_effect, store_answer] = store_write_after(2);
     assert_eq!(
         run.trail,
         json!([
@@ -603,6 +607,25 @@ async fn a_cancel_raised_as_a_call_asks_ends_the_run_canceled_with_its_file_effe
         "the file effect the run issued for the reported request is answered Dropped with \
          the call, and the second request is never issued"
     );
+    assert_eq!(run.written, (false, false), "neither write was performed");
+}
+
+#[tokio::test]
+async fn a_stop_and_a_cancel_raised_as_a_call_asks_end_the_run_canceled_with_no_stop_noted() {
+    let run = pair_run(Raise::StopAndCancel, At::TheAsk).await;
+
+    assert_canceled(&run.result);
+    assert_eq!(
+        run.trail,
+        json!([
+            ["effect", 0, "ToolCall"],
+            first_write(run.call),
+            ["answer", 1, "Dropped"],
+            ["answer", 0, "Dropped"],
+        ]),
+        "the cancel wins over the stop, as a cancel alone does"
+    );
+    assert_eq!(run.stops, Vec::new(), "a canceled run notes no stop");
     assert_eq!(run.written, (false, false), "neither write was performed");
 }
 

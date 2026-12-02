@@ -211,3 +211,20 @@ fn a_request_wakes_a_loop_that_waits_on_the_empty_queue() {
     assert_eq!(loop_woken.count(), 1);
     assert_eq!(announced(&asked), Some(call));
 }
+
+#[test]
+fn a_request_put_back_and_taken_again_counts_once_toward_the_executors_turn() {
+    let asked = Asked::default();
+    let early = (1..REQUESTS_PER_TURN).filter(|_| asked.turn_due()).count();
+    asked.put_back(call_id(), false);
+    let again = asked.turn_due();
+    let turned = asked.turn_due();
+    asked.put_back(call_id(), turned);
+    let retaken = asked.turn_due();
+    let after = (1..REQUESTS_PER_TURN).filter(|_| asked.turn_due()).count();
+
+    assert_eq!(
+        (early, again, turned, retaken, after),
+        (0, false, true, true, 0)
+    );
+}

@@ -110,7 +110,7 @@
 //! main chain waits for input, which the loop leaves waiting for a send
 //! or a cancel.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::future::poll_fn;
 use std::num::NonZeroUsize;
@@ -128,7 +128,7 @@ use runvil_engine::effect::{Effect, EffectAnswer, EffectId, IssuedEffect, VfsAsk
 use runvil_engine::event::{Event, ReplyOrigin};
 use runvil_engine::ids::{ChainId, Provenance, TaskId};
 use runvil_engine::vfs::{Access, VfsError, VfsOp, VfsOutcome, perform_vfs_op};
-use runvil_engine::{BoxFuture, Error, ErrorCode};
+use runvil_engine::{BoxFuture, Error, ErrorCode, ErrorFact};
 use runvil_engine::{Run, Step};
 use runvil_plugin::ToolFiles;
 use tracing::Instrument as _;
@@ -136,7 +136,9 @@ use tracing::Instrument as _;
 use crate::harness::{RunReport, RunSetup};
 use crate::packs::RunPacks;
 use crate::performers::{PieceSink, panic_message};
-use crate::recorder::{Record, RecordKind, RunId, RunRecorder, make_recorder_error, refused};
+use crate::recorder::{
+    Record, RecordKind, RunId, RunRecorder, StopAt, StopCheck, make_recorder_error, refused,
+};
 use crate::tool_files::{Asked, CallDesk};
 
 /// The message of the failure a stalled run ends with.
@@ -185,7 +187,8 @@ impl RunControl {
     /// on `RunReport::unread`.
     ///
     /// Once the run has started, the loop that drives it delivers each
-    /// message the next time it waits, oldest first, and it handles a stop
+    /// message the next time it waits, or at a later wait when it sees a
+    /// stop as it takes the message, oldest first, and it handles a stop
     /// raised before a send first. So a Host that stops and then sends
     /// always gets the stop: the round in flight is dropped, and the
     /// message waits for the run's next read of its inbox instead of
@@ -213,8 +216,10 @@ impl RunControl {
     /// A stop reaches only the effects in flight or waiting when the loop
     /// that drives the run sees it. The loop looks for a stop while it
     /// waits for an answer, before each step, and before it starts a
-    /// step's effects. It drops the effects the stop reaches, if any, then
-    /// lowers the stop.
+    /// step's effects, except in the step after it hands the run a file
+    /// request. It lowers the stop, notes it to the recorder, then drops
+    /// the effects it reaches, if any, so a stop raised meanwhile is seen at
+    /// the loop's next look; a recorder that refuses the note ends the run.
     ///
     /// A message that arrives while a model round has no answer withdraws
     /// the round, and the run reissues it with the message appended. A
@@ -305,6 +310,10 @@ impl SendQueue {
         let mut sends = self.lock();
         sends.ended = true;
         std::mem::take(&mut sends.queued)
+    }
+
+    fn prepend(&self, texts: Vec<String>) {
+        self.lock().queued.splice(0..0, texts);
     }
 
     fn lock(&self) -> MutexGuard<'_, Sends> {
@@ -407,8 +416,32 @@ pub(crate) async fn drive(
         asked: Arc::new(Asked::default()),
         pending_sends: Vec::new(),
         rendered_tasks: Vec::new(),
+        carried: Vec::new(),
+        appended: 0,
+        checks: 0,
+        checked_after: 0,
+        stops: setup.stops.iter().copied().collect(),
+        expected: None,
+        requested: false,
     };
     Box::pin(driver.drive()).await
+}
+
+pub(crate) fn unreached(
+    next: Option<StopAt>,
+    canceled: bool,
+    ended: Option<&Error>,
+) -> Result<(), Error> {
+    match next {
+        Some(note) if !canceled => {
+            let refusal = differs(note, "the run ended");
+            Err(match ended {
+                Some(error) => refusal.with_cause(error),
+                None => refusal,
+            })
+        }
+        _ => Ok(()),
+    }
 }
 
 /// One run being driven.
@@ -431,6 +464,13 @@ struct Driver<'a> {
     /// Tasks whose `EffectAnswer::Render(_)` resumed `Run` since the
     /// previous step completed.
     rendered_tasks: Vec<TaskId>,
+    carried: Vec<TaskId>,
+    appended: u64,
+    checks: u32,
+    checked_after: u64,
+    stops: VecDeque<StopAt>,
+    expected: Option<StopAt>,
+    requested: bool,
 }
 
 /// What ended the loop's wait.
@@ -461,14 +501,22 @@ impl Driver<'_> {
             // stepping, so a cancel never lets `act_on_stop` launch waiting
             // stop-surviving tool calls, and a stop raised after a `Render`
             // landed still reaches the `Chat` round queued inside `Run`.
+            let requested = std::mem::take(&mut self.requested);
             let mut stopped = if self.control.cancel.is_canceled() {
                 self.rendered_tasks.clear();
+                self.carried.clear();
                 Vec::new()
-            } else if self.control.stop.is_raised() {
-                self.act_on_stop(Reach::AllButSurvivors).await?;
-                std::mem::take(&mut self.rendered_tasks)
+            } else if requested {
+                Vec::new()
+            } else if let Some(stop) = self.stop_due(StopCheck::BeforeStep)? {
+                let answered = self.act_on_stop(Reach::AllButSurvivors, stop).await?;
+                self.carried.append(&mut self.rendered_tasks);
+                if answered {
+                    continue;
+                }
+                std::mem::take(&mut self.carried)
             } else {
-                Vec::new()
+                std::mem::take(&mut self.carried)
             };
             match self.run.step() {
                 Step::Done {
@@ -476,6 +524,12 @@ impl Driver<'_> {
                     events,
                     mut unread,
                 } => {
+                    unreached(
+                        self.stops.front().copied(),
+                        self.control.cancel.is_canceled()
+                            && result.as_ref().is_err_and(Error::is_canceled),
+                        result.as_ref().err(),
+                    )?;
                     unread.extend(std::mem::take(&mut self.pending_sends));
                     unread.extend(self.control.sends.end());
                     self.commit_events(events).await?;
@@ -489,12 +543,22 @@ impl Driver<'_> {
                     withdrawn,
                     waiting_for_input,
                 } => {
+                    debug_assert!(
+                        !requested
+                            || self.control.cancel.is_canceled()
+                            || (events.is_empty() && withdrawn.is_empty() && effects.len() == 1)
+                    );
                     self.commit_events(events).await?;
                     if self.control.cancel.is_canceled() {
                         self.drop_step_effects(effects).await?;
                         continue;
                     }
-                    let mut answered = if self.control.stop.is_raised() {
+                    let due = if requested {
+                        None
+                    } else {
+                        self.stop_due(StopCheck::AfterStep)?
+                    };
+                    let mut answered = if let Some(stop) = due {
                         stopped.extend(self.flights.round_tasks(&withdrawn));
                         for issued in &effects {
                             if matches!(issued.effect, Effect::Chat { round, .. } if round.origin == ReplyOrigin::Chat)
@@ -509,7 +573,7 @@ impl Driver<'_> {
                         } else {
                             Reach::StopOrWithdrawn(&withdrawn)
                         };
-                        self.act_on_stop(reach).await?
+                        self.act_on_stop(reach, stop).await?
                     } else {
                         self.rendered_tasks.clear();
                         if withdrawn.is_empty() {
@@ -542,9 +606,6 @@ impl Driver<'_> {
                             self.drop_in_flight(Reach::All).await?;
                             continue;
                         }
-                        if self.control.stop.is_raised() {
-                            self.act_on_stop(Reach::AllButSurvivors).await?;
-                        }
                         let texts = std::mem::take(&mut self.pending_sends);
                         self.deliver(texts).await?;
                         continue;
@@ -553,16 +614,19 @@ impl Driver<'_> {
                         continue;
                     }
                     if self.flights.is_empty() && !waiting_for_input {
+                        let stalled =
+                            Error::new(ErrorCode::Internal, STALLED, ErrorCode::Internal.prose());
+                        unreached(self.stops.front().copied(), false, Some(&stalled))?;
                         self.flights.clear();
                         let mut unread = std::mem::take(&mut self.pending_sends);
                         unread.extend(self.control.sends.end());
-                        let stalled = Err(Error::new(
-                            ErrorCode::Internal,
-                            STALLED,
-                            ErrorCode::Internal.prose(),
-                        ));
-                        return finish_run(&*self.setup.recorder, self.run_id, unread, stalled)
-                            .await;
+                        return finish_run(
+                            &*self.setup.recorder,
+                            self.run_id,
+                            unread,
+                            Err(stalled),
+                        )
+                        .await;
                     }
                     self.await_answer().await?;
                 }
@@ -594,52 +658,80 @@ impl Driver<'_> {
     /// round whose answer arrived answered and does not withdraw it for the
     /// message.
     async fn await_answer(&mut self) -> Result<(), Error> {
-        match self.wake().await {
-            Woken::Cancel => self.drop_in_flight(Reach::All).await,
-            Woken::Stop => {
-                if self.control.cancel.is_canceled() {
-                    self.drop_in_flight(Reach::All).await
-                } else {
-                    self.act_on_stop(Reach::AllButSurvivors).await.map(drop)
+        let waiting = self.checkpoint(StopCheck::Waiting);
+        if !self.control.cancel.is_canceled() && self.replayed(waiting)? {
+            return self
+                .act_on_stop(Reach::AllButSurvivors, waiting)
+                .await
+                .map(drop);
+        }
+        if let Some(&next) = self.stops.front()
+            && next.after == waiting.after
+            && !self.control.cancel.is_canceled()
+        {
+            return Err(differs(next, &place(waiting)));
+        }
+        loop {
+            match self.wake().await {
+                Woken::Cancel => return self.drop_in_flight(Reach::All).await,
+                Woken::Stop => {
+                    return if self.control.cancel.is_canceled() {
+                        self.drop_in_flight(Reach::All).await
+                    } else {
+                        self.act_on_stop(Reach::AllButSurvivors, waiting)
+                            .await
+                            .map(drop)
+                    };
                 }
-            }
-            Woken::Sent(texts) => {
-                self.pending_sends.extend(texts);
-                if self.control.cancel.is_canceled() {
-                    return self.drop_in_flight(Reach::All).await;
+                Woken::Sent(texts) => {
+                    if self.control.cancel.is_canceled() {
+                        self.pending_sends.extend(texts);
+                        return self.drop_in_flight(Reach::All).await;
+                    }
+                    if self.control.stop.is_raised() {
+                        self.control.sends.prepend(texts);
+                        return self
+                            .act_on_stop(Reach::AllButSurvivors, waiting)
+                            .await
+                            .map(drop);
+                    }
+                    self.pending_sends.extend(texts);
+                    self.answer_landed().await?;
+                    if self.control.cancel.is_canceled() {
+                        return self.drop_in_flight(Reach::All).await;
+                    }
+                    if self.rendered_tasks.contains(&TaskId::from(ChainId::root())) {
+                        return Ok(());
+                    }
+                    let texts = std::mem::take(&mut self.pending_sends);
+                    return self.deliver(texts).await;
                 }
-                if self.control.stop.is_raised() {
-                    self.act_on_stop(Reach::AllButSurvivors).await?;
+                Woken::Asked(call) => {
+                    // Every Vfs effect is answered before the loop waits, so
+                    // none is outstanding during the turn, and the request
+                    // stays at its desk. A stop or a cancel raised during the
+                    // turn is handled as one raised while a call asks.
+                    let turned = self.asked.turn_due();
+                    if turned {
+                        give_a_turn().await;
+                    }
+                    if self.control.stop.is_raised() && !self.control.cancel.is_canceled() {
+                        self.asked.put_back(call, turned);
+                        return self
+                            .act_on_stop(Reach::AllButSurvivors, waiting)
+                            .await
+                            .map(drop);
+                    }
+                    if let Some(op) = self.flights.desk(call).and_then(|desk| desk.next_request()) {
+                        self.run.request_file(call, op);
+                        self.requested = true;
+                        return Ok(());
+                    }
                 }
-                if self.control.cancel.is_canceled() {
-                    return self.drop_in_flight(Reach::All).await;
+                Woken::Landed(id, provenance, answer) => {
+                    self.answer(id, provenance, answer).await?;
+                    return self.answer_landed().await;
                 }
-                self.answer_landed().await?;
-                if self.control.cancel.is_canceled() {
-                    return self.drop_in_flight(Reach::All).await;
-                }
-                if self.rendered_tasks.contains(&TaskId::from(ChainId::root())) {
-                    return Ok(());
-                }
-                let texts = std::mem::take(&mut self.pending_sends);
-                self.deliver(texts).await
-            }
-            Woken::Asked(call) => {
-                // Every Vfs effect is answered before the loop waits, so
-                // none is outstanding during the turn, and the request
-                // stays at its desk. A stop or a cancel raised during the
-                // turn is handled as one raised while a call asks.
-                if self.asked.turn_due() {
-                    give_a_turn().await;
-                }
-                if let Some(op) = self.flights.desk(call).and_then(|desk| desk.next_request()) {
-                    self.run.request_file(call, op);
-                }
-                Ok(())
-            }
-            Woken::Landed(id, provenance, answer) => {
-                self.answer(id, provenance, answer).await?;
-                self.answer_landed().await
             }
         }
     }
@@ -647,11 +739,66 @@ impl Driver<'_> {
     /// Acts on a raised stop: drops whatever is in flight that `reach` takes,
     /// which may be nothing, then lowers the stop. Returns whether it answered
     /// any effect, since each answer resumes a chain the run must step.
-    async fn act_on_stop(&mut self, reach: Reach<'_>) -> Result<bool, Error> {
-        let owed = self.flights.len();
-        self.drop_in_flight(reach).await?;
+    async fn act_on_stop(&mut self, reach: Reach<'_>, stop: StopAt) -> Result<bool, Error> {
+        let stop = StopAt {
+            reached: self.flights.reached(reach),
+            ..stop
+        };
+        if let Some(note) = self.expected.take()
+            && note.reached != stop.reached
+        {
+            let reached = effect_count(stop.reached);
+            return Err(differs(note, &format!("the stop reached {reached}")));
+        }
         self.control.stop.lower();
+        self.setup
+            .recorder
+            .record_stop(self.run_id, stop)
+            .await
+            .map_err(|error| refused(self.run_id, error))?;
+        let owed = self.flights.len();
+        let aborted = if self.control.cancel.is_canceled() {
+            self.flights.abort_all_from(reach)
+        } else {
+            self.flights.abort(reach)
+        };
+        self.drop_aborted(aborted).await?;
         Ok(self.flights.len() < owed)
+    }
+
+    fn stop_due(&mut self, at: StopCheck) -> Result<Option<StopAt>, Error> {
+        let here = self.checkpoint(at);
+        let replayed = self.replayed(here)?;
+        Ok((replayed || self.control.stop.is_raised()).then_some(here))
+    }
+
+    fn checkpoint(&mut self, at: StopCheck) -> StopAt {
+        if self.checked_after != self.appended {
+            self.checked_after = self.appended;
+            self.checks = 0;
+        }
+        self.checks += 1;
+        StopAt {
+            after: self.appended,
+            check: self.checks,
+            at,
+            reached: 0,
+        }
+    }
+
+    fn replayed(&mut self, here: StopAt) -> Result<bool, Error> {
+        let Some(&next) = self.stops.front() else {
+            return Ok(false);
+        };
+        if (next.after, next.check) > (here.after, here.check) {
+            return Ok(false);
+        }
+        if (next.after, next.check, next.at) != (here.after, here.check, here.at) {
+            return Err(differs(next, &place(here)));
+        }
+        self.stops.pop_front();
+        self.expected = Some(next);
+        Ok(true)
     }
 
     /// Waits for the cancel flag, a raised stop, a sent message, a tool
@@ -702,7 +849,12 @@ impl Driver<'_> {
     /// so whatever a dropped performer held is gone before the run steps
     /// on; an effect `reach` spared that landed meanwhile is answered too.
     async fn drop_in_flight(&mut self, reach: Reach<'_>) -> Result<(), Error> {
-        for (id, provenance) in self.flights.abort(reach) {
+        let aborted = self.flights.abort(reach);
+        self.drop_aborted(aborted).await
+    }
+
+    async fn drop_aborted(&mut self, aborted: Vec<(EffectId, Provenance)>) -> Result<(), Error> {
+        for (id, provenance) in aborted {
             self.answer(id, provenance, EffectAnswer::Dropped).await?;
         }
         self.answer_landed().await
@@ -868,6 +1020,7 @@ impl Driver<'_> {
                 .append_event(self.run_id, event_record, &event)
                 .await
                 .map_err(|error| refused(self.run_id, error))?;
+            self.appended += 1;
         }
         Ok(())
     }
@@ -888,7 +1041,9 @@ impl Driver<'_> {
             .recorder
             .append(self.run_id, record)
             .await
-            .map_err(|error| refused(self.run_id, error))
+            .map_err(|error| refused(self.run_id, error))?;
+        self.appended += 1;
+        Ok(())
     }
 }
 
@@ -1206,14 +1361,34 @@ impl Flights {
         None
     }
 
+    fn reached(&self, reach: Reach<'_>) -> u32 {
+        let reached = self
+            .slots
+            .iter()
+            .filter(|(id, flight)| reach.takes(**id, flight.survives_stop))
+            .count();
+        u32::try_from(reached).unwrap_or(u32::MAX)
+    }
+
     /// Takes every effect waiting or in flight that `reach` takes:
     /// drops each waiting call's future unstarted, aborts each effect in
     /// flight, and returns each one's id and provenance in effect order,
     /// for the loop to answer `Dropped`. Then starts waiting calls in the
     /// slots it freed, so it never starts a call the same reach takes.
     fn abort(&mut self, reach: Reach<'_>) -> Vec<(EffectId, Provenance)> {
-        let aborted: Vec<(EffectId, Provenance)> = self
-            .slots
+        let aborted = self.extract(reach);
+        fill_slots(&self.futures, &mut self.slots, self.cap);
+        aborted
+    }
+
+    fn abort_all_from(&mut self, first: Reach<'_>) -> Vec<(EffectId, Provenance)> {
+        let mut aborted = self.extract(first);
+        aborted.extend(self.extract(Reach::All));
+        aborted
+    }
+
+    fn extract(&mut self, reach: Reach<'_>) -> Vec<(EffectId, Provenance)> {
+        self.slots
             .extract_if(.., |id, flight| reach.takes(*id, flight.survives_stop))
             .map(|(id, flight)| {
                 match flight.state {
@@ -1224,9 +1399,7 @@ impl Flights {
                 }
                 (id, flight.provenance)
             })
-            .collect();
-        fill_slots(&self.futures, &mut self.slots, self.cap);
-        aborted
+            .collect()
     }
 }
 
@@ -1275,6 +1448,49 @@ fn record(
         effect_id,
         payload,
     }
+}
+
+fn effect_count(count: u32) -> String {
+    if count == 1 {
+        "1 effect".to_owned()
+    } else {
+        format!("{count} effects")
+    }
+}
+
+fn place(here: StopAt) -> String {
+    let StopAt {
+        after, check, at, ..
+    } = here;
+    let at = at.as_str();
+    format!("the loop was at check {check} {at} after record {after}")
+}
+
+pub(crate) const STOPS_DIFFER_REASON: &str = "stops_differ";
+
+pub(crate) const STOPS_DIFFER_PROSE: &str = "The resumed run took another path than its first run, \
+    so it stopped. Resume it with the setup it first ran with, or abandon it.";
+
+fn differs(note: StopAt, what: &str) -> Error {
+    let StopAt {
+        after,
+        check,
+        at,
+        reached,
+    } = note;
+    let at = at.as_str();
+    let reached = effect_count(reached);
+    let mut error = Error::new(
+        ErrorCode::RecorderFailed,
+        format!(
+            "the run differs from the stop it was given at check {check} {at} after record {after}, which reached {reached}: {what}"
+        ),
+        STOPS_DIFFER_PROSE,
+    );
+    error
+        .facts
+        .insert(ErrorFact::Reason, STOPS_DIFFER_REASON.into());
+    error
 }
 
 #[cfg(test)]

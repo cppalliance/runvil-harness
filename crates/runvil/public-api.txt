@@ -61,6 +61,8 @@ auto runvil::harness::Record: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSa
 auto runvil::harness::RecordKind: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
 auto runvil::harness::RunId: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
 auto runvil::harness::RunMeta: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
+auto runvil::harness::StopAt: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
+auto runvil::harness::StopCheck: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
 auto runvil::ids::AbandonReason: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
 auto runvil::ids::ChainId: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
 auto runvil::ids::Provenance: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
@@ -163,6 +165,8 @@ derives runvil::harness::Record: Clone, Debug, Eq, PartialEq
 derives runvil::harness::RecordKind: Clone, Copy, Debug, Eq, Hash, PartialEq
 derives runvil::harness::RunId: Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd
 derives runvil::harness::RunMeta: Clone, Debug, Eq, PartialEq
+derives runvil::harness::StopAt: Clone, Copy, Debug, Eq, PartialEq
+derives runvil::harness::StopCheck: Clone, Copy, Debug, Eq, Hash, PartialEq
 derives runvil::ids::AbandonReason: Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize
 derives runvil::ids::ChainId: Clone, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize
 derives runvil::ids::Provenance: Clone, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize
@@ -299,6 +303,7 @@ pub const fn runvil::Timestamp::unix_millis(self) -> i64
 pub const fn runvil::harness::RecordKind::as_str(self) -> &'static str
 pub const fn runvil::harness::RunId::from_raw(raw: i64) -> Self
 pub const fn runvil::harness::RunId::get(self) -> i64
+pub const fn runvil::harness::StopCheck::as_str(self) -> &'static str
 pub const fn runvil::ids::RoundId::get(self) -> u64
 pub const fn runvil::ids::RoundId::new(id: u64) -> Self
 pub const fn runvil::model::ModelKind::as_str(self) -> &'static str
@@ -318,6 +323,7 @@ pub enum runvil::ErrorFact
 pub enum runvil::event::ReplyOrigin
 pub enum runvil::harness::Delta
 pub enum runvil::harness::RecordKind
+pub enum runvil::harness::StopCheck
 pub enum runvil::model::CompletionResult
 pub enum runvil::model::ModelKind
 pub enum runvil::model::ModelRole
@@ -368,6 +374,7 @@ pub fn runvil::RunSetup::max_tool_calls_in_flight(self, max: core::num::nonzero:
 pub fn runvil::RunSetup::new(recorder: impl runvil::harness::IntoShared<dyn runvil::harness::RunRecorder>, broker: impl runvil::harness::IntoShared<dyn runvil::harness::InferenceBroker>, timer: impl runvil::harness::IntoShared<dyn runvil::harness::Timer>) -> runvil::RunSetup
 pub fn runvil::RunSetup::seed(self, seed: runvil::RunSeed) -> runvil::RunSetup
 pub fn runvil::RunSetup::selected_model(self, model: runvil::model::ModelId) -> runvil::RunSetup
+pub fn runvil::RunSetup::stops(self, stops: alloc::vec::Vec<runvil::harness::StopAt>) -> runvil::RunSetup
 pub fn runvil::RunSetup::streaming(self, sink: impl core::ops::function::Fn(runvil::effect::Round, runvil::harness::Delta) + core::marker::Send + core::marker::Sync + 'static) -> runvil::RunSetup
 pub fn runvil::RunSetup::vfs(self, vfs: runvil::vfs::VfsRef) -> runvil::RunSetup
 pub fn runvil::SourceLoc::line(file: impl core::convert::Into<alloc::string::String>, line: core::num::nonzero::NonZeroU32) -> runvil::SourceLoc
@@ -434,6 +441,7 @@ pub fn runvil::harness::MemoryRecorder::meta(&self, run: runvil::harness::RunId)
 pub fn runvil::harness::MemoryRecorder::new() -> Self
 pub fn runvil::harness::MemoryRecorder::records(&self, run: runvil::harness::RunId) -> alloc::vec::Vec<runvil::harness::Record>
 pub fn runvil::harness::MemoryRecorder::result(&self, run: runvil::harness::RunId) -> core::option::Option<core::result::Result<alloc::string::String, runvil::Error>>
+pub fn runvil::harness::MemoryRecorder::stops(&self, run: runvil::harness::RunId) -> alloc::vec::Vec<runvil::harness::StopAt>
 pub fn runvil::harness::Plugin::name(&self) -> &str
 pub fn runvil::harness::Plugin::source(&self) -> &runvil::harness::PluginSource
 pub fn runvil::harness::Plugin::version(&self) -> &str
@@ -450,6 +458,8 @@ pub fn runvil::harness::RunRecorder::append(&self, run: runvil::harness::RunId, 
 pub fn runvil::harness::RunRecorder::append_event<'a>(&'a self, run: runvil::harness::RunId, record: runvil::harness::Record, _event: &'a runvil::event::Event) -> runvil::BoxFuture<'a, core::result::Result<(), runvil::Error>> { .. }
 pub fn runvil::harness::RunRecorder::begin_run(&self, meta: runvil::harness::RunMeta) -> runvil::BoxFuture<'_, core::result::Result<runvil::harness::RunId, runvil::Error>>
 pub fn runvil::harness::RunRecorder::end_run(&self, run: runvil::harness::RunId, result: core::result::Result<alloc::string::String, runvil::Error>) -> runvil::BoxFuture<'_, core::result::Result<(), runvil::Error>>
+pub fn runvil::harness::RunRecorder::record_stop(&self, _run: runvil::harness::RunId, _stop: runvil::harness::StopAt) -> runvil::BoxFuture<'_, core::result::Result<(), runvil::Error>> { .. }
+pub fn runvil::harness::StopCheck::parse(text: &str) -> core::option::Option<Self>
 pub fn runvil::harness::Timer::now(&self) -> runvil::Timestamp { .. }
 pub fn runvil::harness::Timer::sleep(&self, duration: core::time::Duration) -> runvil::BoxFuture<'static, ()>
 pub fn runvil::harness::insert_plugin_dir(packs: &mut runvil::plugin::PackRegistry, directory: &std::path::Path, resources: &runvil::harness::HostResources) -> runvil::harness::PluginReport
@@ -812,6 +822,7 @@ pub runvil::RunSetup::max_tool_calls_in_flight: core::num::nonzero::NonZeroUsize
 pub runvil::RunSetup::recorder: alloc::sync::Arc<dyn runvil::harness::RunRecorder>
 pub runvil::RunSetup::seed: core::option::Option<runvil::RunSeed>
 pub runvil::RunSetup::selected_model: core::option::Option<runvil::model::ModelId>
+pub runvil::RunSetup::stops: alloc::vec::Vec<runvil::harness::StopAt>
 pub runvil::RunSetup::streaming: core::option::Option<runvil::harness::HostSink>
 pub runvil::RunSetup::timer: alloc::sync::Arc<dyn runvil::harness::Timer>
 pub runvil::RunSetup::vfs: runvil::vfs::VfsRef
@@ -1066,6 +1077,13 @@ pub runvil::harness::RecordKind::Event
 pub runvil::harness::RunMeta::flags: u32
 pub runvil::harness::RunMeta::seed: runvil::RunSeed
 pub runvil::harness::RunMeta::started_at: runvil::Timestamp
+pub runvil::harness::StopAt::after: u64
+pub runvil::harness::StopAt::at: runvil::harness::StopCheck
+pub runvil::harness::StopAt::check: u32
+pub runvil::harness::StopAt::reached: u32
+pub runvil::harness::StopCheck::AfterStep
+pub runvil::harness::StopCheck::BeforeStep
+pub runvil::harness::StopCheck::Waiting
 pub runvil::ids::AbandonReason::OwnerAborted
 pub runvil::ids::AbandonReason::OwnerFailed
 pub runvil::ids::AbandonReason::OwnerReturned
@@ -1352,6 +1370,7 @@ pub struct runvil::harness::PromptSet { /* private fields */ }
 pub struct runvil::harness::Record { .. }
 pub struct runvil::harness::RunId(/* private fields */)
 pub struct runvil::harness::RunMeta { .. }
+pub struct runvil::harness::StopAt { .. }
 pub struct runvil::ids::ChainId(/* private fields */)
 pub struct runvil::ids::RoundId(/* private fields */)
 pub struct runvil::ids::TaskId(/* private fields */)

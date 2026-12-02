@@ -2,7 +2,8 @@
 //! values it writes.
 //!
 //! The Harness hands a [`RunRecorder`] each run's start, then every
-//! effect, answer, and event in effect-loop order, then its end. The
+//! effect, answer, and event in effect-loop order, with a note of each
+//! stop the loop acts on, then its end. The
 //! Host supplies the recorder, so the Harness holds no database and no
 //! storage path. [`MemoryRecorder`] keeps runs in memory for tests and
 //! simple Hosts.
@@ -70,8 +71,9 @@ pub(crate) fn refused(run: RunId, mut error: Error) -> Error {
 ///
 /// For each run, the Harness calls [`begin_run`](Self::begin_run) once,
 /// then [`append`](Self::append) for the record of every effect and
-/// answer and [`append_event`](Self::append_event) for every event, then
-/// [`end_run`](Self::end_run) once. The recorder issues each run's
+/// answer, [`append_event`](Self::append_event) for every event, and
+/// [`record_stop`](Self::record_stop) for every stop the loop acts on,
+/// then [`end_run`](Self::end_run) once. The recorder issues each run's
 /// [`RunId`]. If a write returns an error, the Harness stops the run it
 /// belongs to and hands the error on as a `RecorderFailed` refusal,
 /// whatever code the recorder gave it.
@@ -122,6 +124,17 @@ pub trait RunRecorder: Send + Sync {
         _event: &'a Event,
     ) -> BoxFuture<'a, Result<(), Error>> {
         self.append(run, record)
+    }
+
+    /// Notes a stop the effect loop acts on, before the answers of the
+    /// effects it drops. The default does nothing. A recorder that wraps
+    /// another passes the call on. The loop lowers the stop before this
+    /// call, so a stop the recorder raises on its own run from here is a
+    /// new one that the loop notes at its next check, and a recorder that
+    /// raises one from every call keeps the loop noting stops without ever
+    /// waiting.
+    fn record_stop(&self, _run: RunId, _stop: StopAt) -> BoxFuture<'_, Result<(), Error>> {
+        Box::pin(std::future::ready(Ok(())))
     }
 
     /// Closes a run with its result: the run's final text, or the error
@@ -216,6 +229,58 @@ impl RecordKind {
     }
 }
 
+/// Where the effect loop acted on a stop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StopCheck {
+    /// Before a step.
+    BeforeStep,
+    /// After a step, before its effects start.
+    AfterStep,
+    /// While it waited for an answer, or as it took a message or a file
+    /// request then.
+    Waiting,
+}
+
+impl StopCheck {
+    /// The text that stores this check.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::BeforeStep => "before_step",
+            Self::AfterStep => "after_step",
+            Self::Waiting => "waiting",
+        }
+    }
+
+    /// Parses the stored text of a check. Returns `None` for any other
+    /// text.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "before_step" => Some(Self::BeforeStep),
+            "after_step" => Some(Self::AfterStep),
+            "waiting" => Some(Self::Waiting),
+            _ => None,
+        }
+    }
+}
+
+/// A stop the effect loop acted on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StopAt {
+    /// How many records the run had handed its recorder.
+    pub after: u64,
+    /// Which of the loop's checks for a stop since that record, counting from 1.
+    pub check: u32,
+    /// Where the loop acted.
+    pub at: StopCheck,
+    /// How many effects in flight or waiting for a slot the stop reached,
+    /// those the step withdrew included; an effect of the step that the
+    /// loop drops before it starts, such as a reissued round, is not
+    /// counted.
+    pub reached: u32,
+}
+
 /// One entry in a run's history, as the Harness appends it.
 ///
 /// The recorder decides each record's position and time.
@@ -254,6 +319,7 @@ pub struct MemoryRecorder {
 struct MemoryRun {
     meta: RunMeta,
     records: Vec<Record>,
+    stops: Vec<StopAt>,
     result: Option<Result<String, Error>>,
 }
 
@@ -272,6 +338,17 @@ impl MemoryRecorder {
         self.lock()
             .get(slot(run))
             .map(|found| found.records.clone())
+            .unwrap_or_default()
+    }
+
+    /// Returns the stops the effect loop noted for run `run`, in order.
+    ///
+    /// The list is empty when `run` lies outside the runs this recorder began.
+    #[must_use]
+    pub fn stops(&self, run: RunId) -> Vec<StopAt> {
+        self.lock()
+            .get(slot(run))
+            .map(|found| found.stops.clone())
             .unwrap_or_default()
     }
 
@@ -344,6 +421,7 @@ impl RunRecorder for MemoryRecorder {
             runs.push(MemoryRun {
                 meta,
                 records: Vec::new(),
+                stops: Vec::new(),
                 result: None,
             });
             Ok(RunId::from_raw(id))
@@ -354,6 +432,13 @@ impl RunRecorder for MemoryRecorder {
         Box::pin(async move {
             let mut runs = self.lock();
             open_run(&mut runs, run).map(|open| open.records.push(record))
+        })
+    }
+
+    fn record_stop(&self, run: RunId, stop: StopAt) -> BoxFuture<'_, Result<(), Error>> {
+        Box::pin(async move {
+            let mut runs = self.lock();
+            open_run(&mut runs, run).map(|open| open.stops.push(stop))
         })
     }
 

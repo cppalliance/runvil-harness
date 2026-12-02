@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use harness_runner::performers::{InferenceBroker, OfflineBroker, PieceSink, Timer};
 use harness_runner::recorder::{
-    MemoryRecorder, Record, RecordKind, RunId, RunMeta, RunRecorder, make_recorder_error,
+    MemoryRecorder, Record, RecordKind, RunId, RunMeta, RunRecorder, StopAt, make_recorder_error,
 };
 use harness_runner::{Harness, Host, PromptSet, RunControl, RunSetup};
 use runvil_engine::effect::Round;
@@ -514,6 +514,10 @@ impl RunRecorder for HookedRecorder {
             hook(&record, control);
         }
         self.records.append(run, record)
+    }
+
+    fn record_stop(&self, run: RunId, stop: StopAt) -> BoxFuture<'_, Result<(), Error>> {
+        self.records.record_stop(run, stop)
     }
 
     fn end_run(
