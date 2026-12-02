@@ -7,12 +7,16 @@
 //! wake of its Plugin does, sit in the `wake` child module.
 
 use std::ffi::c_void;
+use std::num::NonZeroU32;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use runvil_plugin::{ErrorCode, OutputTrust, VfsError, VfsOp, VfsOutcome};
+use runvil_plugin::{
+    ErrorCode, ModelId, ModelInfo, OutputTrust, ThinkingMode, ToolCallOrigin, ToolCaller,
+    ToolContext, VfsError, VfsOp, VfsOutcome,
+};
 use serde_json::json;
 
 use crate::fakes::*;
@@ -146,6 +150,73 @@ fn a_call_of_a_host_that_offers_nothing_is_lent_an_empty_object() {
     }));
     let output = call_tool(&*pack, "tool", json!({})).expect("the call succeeds");
     assert_eq!(output.text(), "{}");
+}
+
+#[test]
+fn every_step_of_a_call_is_lent_its_caller_section_entry_and_model() {
+    let lent = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&lent);
+    let pack = made(script_step(move |call| {
+        let args = step_args(call);
+        seen.lock().expect("lock").push((
+            args.caller,
+            text(args.section),
+            text(args.entry),
+            text(args.model),
+        ));
+        let steps = tool_call(call).addr();
+        if steps < 1 {
+            set_tool_call(call, ptr::without_provenance_mut(steps + 1));
+            wake_call(call);
+            return RV_PENDING;
+        }
+        finish(call, RV_RESULT_TRUSTED, "done")
+    }));
+
+    let call = test_call("tool");
+    let model = ModelInfo::new(
+        ModelId::gateway("m").expect("a valid model id"),
+        "The round's model",
+        NonZeroU32::new(4096).expect("a non-zero context window"),
+        ThinkingMode::Never,
+    )
+    .with_provider("acme");
+    let model_origin = ToolCallOrigin::new("Ask", ToolCaller::Model)
+        .with_entry("0.2")
+        .with_model("m");
+    let model_cx = ToolContext::new(call.context().tool(), &model_origin, call.context().files())
+        .with_model(&model);
+    block_on(pack.call(model_cx, json!({}))).expect("the model call succeeds");
+
+    let script_origin = ToolCallOrigin::new("Only", ToolCaller::Script).with_entry("0.0");
+    let script_cx = ToolContext::new(
+        call.context().tool(),
+        &script_origin,
+        call.context().files(),
+    );
+    block_on(pack.call(script_cx, json!({}))).expect("the script call succeeds");
+
+    let expected_model = (
+        RV_CALLER_MODEL,
+        "Ask".to_owned(),
+        "0.2".to_owned(),
+        r#"{"context":4096,"description":"The round's model","name":"m","provider":"acme","server":"gateway","thinking":"never"}"#.to_owned(),
+    );
+    let expected_script = (
+        RV_CALLER_SCRIPT,
+        "Only".to_owned(),
+        "0.0".to_owned(),
+        String::new(),
+    );
+    assert_eq!(
+        *lent.lock().expect("lock"),
+        [
+            expected_model.clone(),
+            expected_model,
+            expected_script.clone(),
+            expected_script
+        ]
+    );
 }
 
 #[test]

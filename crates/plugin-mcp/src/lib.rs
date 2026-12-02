@@ -13,10 +13,9 @@
 //!
 //! This Pack is compiled into the Host and is not a library Plugin. It
 //! uses parts of the Rust Pack API that the C contract has no form for:
-//! the caller of a call, the `describes_tools` flag, and a configuration
-//! at `install`. Its servers' tools are meant to join a section's
-//! Dynamic Set through `Pack::render`, which the contract has no verb
-//! for either.
+//! the `describes_tools` flag, and a configuration at `install`. Its
+//! servers' tools are meant to join a section's Dynamic Set through
+//! `Pack::render`.
 //!
 //! The Pack offers exactly two tools under the Pack id its factory
 //! receives, such as `mcp/get_dynamic_tools` under `mcp`, modeled on

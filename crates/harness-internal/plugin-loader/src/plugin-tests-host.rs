@@ -480,7 +480,7 @@ fn boundary_lengths_refusal_precedence_and_host_table_shape_hold() {
     // 3. Host table shape
     assert_eq!(
         (HOST.api_major, HOST.api_minor, HOST.reserved, HOST.size),
-        (0, 7, 0, 16)
+        (0, 8, 0, 16)
     );
     assert_eq!(usize::try_from(HOST.size), Ok(size_of::<RvHost>()));
 }

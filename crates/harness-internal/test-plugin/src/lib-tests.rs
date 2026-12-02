@@ -347,7 +347,7 @@ fn host_with(size: u32, api_major: u32, api_minor: u32) -> RvHost {
 
 /// A table the way the loader builds it.
 fn host() -> RvHost {
-    host_with(size_of_u32::<RvHost>(), 0, 7)
+    host_with(size_of_u32::<RvHost>(), 0, 8)
 }
 
 /// The `ctx` the tests hand the Plugin. The Plugin never reads through it,
@@ -418,7 +418,7 @@ fn step_args(
 ) -> RvToolCallArgs {
     RvToolCallArgs {
         size,
-        reserved: 0,
+        caller: RV_CALLER_MODEL,
         ctx: test_ctx(),
         tool: rv_str(tool),
         arguments: rv_str(arguments),
@@ -442,6 +442,9 @@ fn step_args(
             ctx: waker_ctx(),
             wake,
         },
+        section: rv_str("Only"),
+        entry: rv_str("0.0"),
+        model: rv_str(""),
     }
 }
 
@@ -712,9 +715,9 @@ fn the_arguments_structs_keep_the_layout_the_contract_pins() {
     assert_eq!(offset_of!(RvWaker, ctx), 0);
     assert_eq!(offset_of!(RvWaker, wake), 8);
 
-    assert_eq!(size_of::<RvToolCallArgs>(), 168);
+    assert_eq!(size_of::<RvToolCallArgs>(), 216);
     assert_eq!(offset_of!(RvToolCallArgs, size), 0);
-    assert_eq!(offset_of!(RvToolCallArgs, reserved), 4);
+    assert_eq!(offset_of!(RvToolCallArgs, caller), 4);
     assert_eq!(offset_of!(RvToolCallArgs, ctx), 8);
     assert_eq!(offset_of!(RvToolCallArgs, tool), 16);
     assert_eq!(offset_of!(RvToolCallArgs, arguments), 32);
@@ -733,6 +736,9 @@ fn the_arguments_structs_keep_the_layout_the_contract_pins() {
     assert_eq!(offset_of!(RvToolCallArgs, changes.copy), 128);
     assert_eq!(offset_of!(RvToolCallArgs, resources), 136);
     assert_eq!(offset_of!(RvToolCallArgs, waker), 152);
+    assert_eq!(offset_of!(RvToolCallArgs, section), 168);
+    assert_eq!(offset_of!(RvToolCallArgs, entry), 184);
+    assert_eq!(offset_of!(RvToolCallArgs, model), 200);
 }
 
 #[test]
@@ -774,7 +780,9 @@ fn the_verbs_and_the_version_keep_their_numbers() {
     assert_eq!(RV_TOOL_CANCEL, 6);
     assert_eq!(RV_PACK_RENDER, 7);
     assert_eq!(RV_API_MAJOR, 0);
-    assert_eq!(RV_API_MINOR, 7);
+    assert_eq!(RV_API_MINOR, 8);
+    assert_eq!(RV_CALLER_MODEL, 0);
+    assert_eq!(RV_CALLER_SCRIPT, 1);
 }
 
 #[test]
@@ -861,17 +869,17 @@ fn a_host_reporting_version_0_2_is_unsupported_and_leaves_no_instance() {
 }
 
 #[test]
-fn a_table_that_is_too_short_or_not_version_0_7_is_unsupported_and_leaves_no_instance() {
+fn a_table_that_is_too_short_or_not_version_0_8_is_unsupported_and_leaves_no_instance() {
     let full = size_of_u32::<RvHost>();
-    let short = [0, 4, 8, 12, full - 1].map(|size| (size, 0, 7));
+    let short = [0, 4, 8, 12, full - 1].map(|size| (size, 0, 8));
     let versions = [
-        (1, 7),
-        (2, 7),
-        (u32::MAX, 7),
+        (1, 8),
+        (2, 8),
+        (u32::MAX, 8),
         (0, 0),
-        (0, 5),
         (0, 6),
-        (0, 8),
+        (0, 7),
+        (0, 9),
         (0, u32::MAX),
     ]
     .map(|(major, minor)| (full, major, minor));
@@ -892,7 +900,7 @@ fn a_table_that_is_too_short_or_not_version_0_7_is_unsupported_and_leaves_no_ins
 
 #[test]
 fn a_table_longer_than_the_one_the_fixture_knows_still_loads() {
-    let host = host_with(size_of_u32::<RvHost>() + 32, 0, 7);
+    let host = host_with(size_of_u32::<RvHost>() + 32, 0, 8);
     let mut call = loaded(&host);
     assert!(!call.plugin.is_null());
     assert_eq!(unload(&mut call), RV_OK);
@@ -924,7 +932,7 @@ fn short_load_arguments_are_unsupported_and_leave_no_instance() {
 }
 
 #[test]
-fn a_host_that_is_not_0_7_is_rejected_before_null_args_are_noticed() {
+fn a_host_that_is_not_0_8_is_rejected_before_null_args_are_noticed() {
     let (status, _call) = send_verb(
         RV_PLUGIN_LOAD,
         &host_with(size_of_u32::<RvHost>(), 0, 2),
@@ -1328,6 +1336,29 @@ fn the_resources_tool_wakes_its_call_and_answers_what_its_second_step_is_lent() 
         [(RV_RESULT_TRUSTED, "{}".to_owned())],
         "a Host that offers nothing lends an empty object"
     );
+
+    FINISHED.with_borrow_mut(Vec::clear);
+    let args = RvToolCallArgs {
+        caller: RV_CALLER_SCRIPT,
+        section: rv_str("Ask"),
+        entry: rv_str("0.1"),
+        model: rv_str(""),
+        ..step_args(
+            size_of_u32::<RvToolCallArgs>(),
+            "hello",
+            r#"{"origin":true}"#,
+            ptr::null(),
+            NO_RESOURCES,
+        )
+    };
+    call.verb = RV_TOOL_CALL;
+    call.args = (&raw const args).cast();
+    assert_eq!(send(&mut call), RV_OK);
+    assert_eq!(
+        finished(),
+        [(RV_RESULT_TRUSTED, "script|Ask|0.1|".to_owned())]
+    );
+
     assert_eq!(delete_pack(&mut call), RV_OK);
     assert_eq!(unload(&mut call), RV_OK);
 }

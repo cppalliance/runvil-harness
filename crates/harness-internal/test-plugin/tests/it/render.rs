@@ -33,11 +33,12 @@ struct Shown {
 }
 
 /// A broker that lists one model, named `model`, calls the tool `wire`
-/// in its first round, and answers `done` in every later one. It keeps
-/// what each round showed it.
+/// with `args` in its first round, and answers `done` in every later
+/// one. It keeps what each round showed it.
 struct ModelBroker {
     model: &'static str,
     wire: &'static str,
+    args: serde_json::Value,
     rounds: AtomicUsize,
     shown: Arc<Mutex<Shown>>,
 }
@@ -82,10 +83,10 @@ impl InferenceBroker for ModelBroker {
                     .unwrap_or_default(),
             );
         }
-        let (model, wire) = (self.model, self.wire);
+        let (model, wire, args) = (self.model, self.wire, self.args.clone());
         Box::pin(async move {
             let result = if first {
-                let call = ToolCall::from_parts("call-1", wire, json!({ "a": 1 }))?;
+                let call = ToolCall::from_parts("call-1", wire, args)?;
                 CompletionResult::ToolCalls(vec![call])
             } else {
                 CompletionResult::Text("done".to_owned())
@@ -118,6 +119,7 @@ async fn run_over(
     let broker = ModelBroker {
         model,
         wire,
+        args: json!({ "a": 1 }),
         rounds: AtomicUsize::new(0),
         shown: Arc::clone(&shown),
     };
@@ -210,6 +212,40 @@ async fn a_model_the_library_leaves_alone_is_shown_the_offered_tool_as_it_was() 
         asks("a_model_the_library_leaves_alone", "m", "test_hello").await;
     assert_eq!(advertised, ["test_hello"]);
     assert_eq!(called, r#"hello {"a":1}"#);
+}
+
+#[tokio::test]
+async fn a_library_tool_call_receives_the_caller_section_entry_and_model() {
+    let dir = scratch("a_library_tool_call_receives_origin_and_model");
+    drop(copy_fixture(&dir, "plugin"));
+    let lua = "tools.offer('test/hello')\n\
+               messages:user('call the tool')\n\
+               models.loop()\n\
+               local from_script = tools.call('test/hello', { origin = true })\n\
+               return from_script";
+    let shown = Arc::new(Mutex::new(Shown::default()));
+    let broker = ModelBroker {
+        model: "m",
+        wire: "test_hello",
+        args: json!({ "origin": true }),
+        rounds: AtomicUsize::new(0),
+        shown: Arc::clone(&shown),
+    };
+    let host = Host::builder(FindTextPrompt::new(PROMPT, prompt(lua)))
+        .with_plugin_dir(&dir)
+        .build();
+    let parsed = host.parse(PROMPT).expect("the prompt parses");
+    let setup = RunSetup::new(Arc::new(MemoryRecorder::new()), broker, TokioTimer);
+    let report = Harness::new(host, parsed, setup)
+        .run()
+        .await
+        .expect("the recorder takes the run");
+    assert_eq!(report.result, Ok("script|Only|0.0|".to_owned()));
+    assert_eq!(
+        shown.lock().expect("the lock holds").last[1],
+        r#"model|Only|0.0|{"context":8192,"description":"A model named for what its render does","name":"m","server":"gateway","thinking":"never"}"#,
+    );
+    remove(&dir);
 }
 
 #[tokio::test]

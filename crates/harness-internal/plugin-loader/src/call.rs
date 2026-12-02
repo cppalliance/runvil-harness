@@ -13,19 +13,21 @@ use std::task::{Context, Poll, Waker};
 use std::{mem, panic, ptr};
 
 use runvil_plugin::{
-    BoxFuture, Error, ErrorCode, ToolFiles, ToolOutput, VfsError, VfsOutcome, make_tool_error,
+    BoxFuture, Error, ErrorCode, ToolCaller, ToolContext, ToolFiles, ToolOutput, VfsError,
+    VfsOutcome, make_tool_error,
 };
 use runvil_plugin_sys::{
-    RV_MAX_RESULT, RV_OK, RV_PENDING, RV_RESULT_BACKEND, RV_RESULT_INVALID_ARGUMENTS,
-    RV_RESULT_OTHER, RV_RESULT_TRANSPORT, RV_RESULT_TRUSTED, RV_RESULT_UNTRUSTED, RV_TOOL_CALL,
-    RV_TOOL_CANCEL, RvCall, RvStatus, RvToolCallArgs, RvToolResult, RvWaker,
+    RV_CALLER_MODEL, RV_CALLER_SCRIPT, RV_MAX_RESULT, RV_OK, RV_PENDING, RV_RESULT_BACKEND,
+    RV_RESULT_INVALID_ARGUMENTS, RV_RESULT_OTHER, RV_RESULT_TRANSPORT, RV_RESULT_TRUSTED,
+    RV_RESULT_UNTRUSTED, RV_TOOL_CALL, RV_TOOL_CANCEL, RvCall, RvCaller, RvStatus, RvToolCallArgs,
+    RvToolResult, RvWaker,
 };
 use serde_json::Value;
 
 use crate::file::{
     Answer, FINISH_AFTER_REQUEST, Wanted, file_bytes, file_flag, file_pair, file_path, file_read,
 };
-use crate::pack::EntryPack;
+use crate::pack::{EntryPack, model_text};
 use crate::session::{self, Field, Shape, answer, field, rv_str, shape, size_field};
 
 #[cfg(test)]
@@ -269,10 +271,21 @@ pub(crate) struct Steps<'a> {
     pack: &'a EntryPack,
     /// The call's files, which each request of a step is asked of.
     files: &'a dyn ToolFiles,
+    /// Who asked for the call: `RV_CALLER_MODEL` or `RV_CALLER_SCRIPT`.
+    caller: RvCaller,
     /// The tool's name within its Pack.
     tool: &'a str,
     /// The JSON text of the call's arguments.
     arguments: String,
+    /// The name of the section that made the call.
+    section: &'a str,
+    /// The section entry (`sys.id`) that made the call, or `""` when
+    /// none is named.
+    entry: &'a str,
+    /// The JSON text describing the model of the round that asked for
+    /// the call, or `""` when no model is named or `caller` is
+    /// `RV_CALLER_SCRIPT`.
+    model: String,
     /// The JSON text of the Host's resources as they were when the call
     /// started, which every step is lent.
     resources: String,
@@ -299,26 +312,32 @@ const _: () = {
 };
 
 impl<'a> Steps<'a> {
-    /// A call of the tool named `tool` on `pack` with `arguments`, whose
-    /// file requests are asked of `files`. The call starts here: the
-    /// Host's resources are read once, as they are now, and the call
+    /// A call on `pack` with `cx` and `arguments`. The call starts here:
+    /// the Host's resources are read once, as they are now, and the call
     /// takes a slot for its waker. Nothing is sent until the first poll.
-    pub(crate) fn new(
-        pack: &'a EntryPack,
-        tool: &'a str,
-        arguments: &Value,
-        files: &'a dyn ToolFiles,
-    ) -> Steps<'a> {
+    pub(crate) fn new(pack: &'a EntryPack, cx: &ToolContext<'a>, arguments: &Value) -> Steps<'a> {
         let plugin = &pack.plugin;
         // The text is built before the slot is taken. Reading a resource
         // runs the Host's code, which may panic, and a call that never
         // comes to be gives no slot back.
         let resources = plugin.resources.text();
+        let origin = cx.origin();
+        let (caller, model) = match origin.caller {
+            ToolCaller::Script => (RV_CALLER_SCRIPT, String::new()),
+            _ => (
+                RV_CALLER_MODEL,
+                cx.model().map(model_text).unwrap_or_default(),
+            ),
+        };
         Steps {
             pack,
-            files,
-            tool,
+            files: cx.files(),
+            caller,
+            tool: cx.tool().name(),
             arguments: arguments.to_string(),
+            section: &origin.section,
+            entry: origin.entry.as_deref().unwrap_or(""),
+            model,
             resources,
             parked: plugin.slots.take(),
             state: ptr::null_mut(),
@@ -398,7 +417,7 @@ impl Future for Steps<'_> {
         let (status, mut session) = session::open(RV_TOOL_CALL, |ctx| {
             let args = RvToolCallArgs {
                 size: size_field::<RvToolCallArgs>(),
-                reserved: 0,
+                caller: this.caller,
                 ctx,
                 tool: rv_str(this.tool),
                 arguments: rv_str(&this.arguments),
@@ -415,6 +434,9 @@ impl Future for Steps<'_> {
                 file_copy: file_pair::<true>,
                 resources: rv_str(&this.resources),
                 waker: this.parked.waker(),
+                section: rv_str(this.section),
+                entry: rv_str(this.entry),
+                model: rv_str(&this.model),
             };
             call.args = (&raw const args).cast();
             // SAFETY: `call` carries this call's own pointers and a live

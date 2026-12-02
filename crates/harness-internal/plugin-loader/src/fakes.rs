@@ -23,14 +23,15 @@ use runvil_plugin::{
     VfsOp, VfsOutcome,
 };
 pub(crate) use runvil_plugin_sys::{
-    PluginEntry, RV_ERR_FILE, RV_ERR_MISUSE, RV_ERR_REFUSED, RV_ERR_UNSUPPORTED,
-    RV_FILE_ERROR_IS_A_DIRECTORY, RV_FILE_ERROR_NOT_A_DIRECTORY, RV_FILE_ERROR_NOT_FOUND,
-    RV_FILE_ERROR_OTHER, RV_FILE_TYPE_DIRECTORY, RV_FILE_TYPE_FILE, RV_OK, RV_PACK_DELETE,
-    RV_PACK_NEW, RV_PACK_RENDER, RV_PENDING, RV_PLUGIN_LOAD, RV_PLUGIN_UNLOAD, RV_RESULT_BACKEND,
-    RV_RESULT_INVALID_ARGUMENTS, RV_RESULT_OTHER, RV_RESULT_TRANSPORT, RV_RESULT_TRUSTED,
-    RV_RESULT_UNTRUSTED, RV_TOOL_CALL, RV_TOOL_CANCEL, RV_TOOL_CHANGES_FILES, RvBytes, RvCall,
-    RvFileAnswer, RvHost, RvLoadArgs, RvPackInfo, RvPackNewArgs, RvPackRenderArgs, RvPluginInfo,
-    RvResultKind, RvStatus, RvStr, RvToolCallArgs, RvToolInfo, RvToolResult, RvVerb, RvWaker,
+    PluginEntry, RV_CALLER_MODEL, RV_CALLER_SCRIPT, RV_ERR_FILE, RV_ERR_MISUSE, RV_ERR_REFUSED,
+    RV_ERR_UNSUPPORTED, RV_FILE_ERROR_IS_A_DIRECTORY, RV_FILE_ERROR_NOT_A_DIRECTORY,
+    RV_FILE_ERROR_NOT_FOUND, RV_FILE_ERROR_OTHER, RV_FILE_TYPE_DIRECTORY, RV_FILE_TYPE_FILE, RV_OK,
+    RV_PACK_DELETE, RV_PACK_NEW, RV_PACK_RENDER, RV_PENDING, RV_PLUGIN_LOAD, RV_PLUGIN_UNLOAD,
+    RV_RESULT_BACKEND, RV_RESULT_INVALID_ARGUMENTS, RV_RESULT_OTHER, RV_RESULT_TRANSPORT,
+    RV_RESULT_TRUSTED, RV_RESULT_UNTRUSTED, RV_TOOL_CALL, RV_TOOL_CANCEL, RV_TOOL_CHANGES_FILES,
+    RvBytes, RvCall, RvFileAnswer, RvHost, RvLoadArgs, RvPackInfo, RvPackNewArgs, RvPackRenderArgs,
+    RvPluginInfo, RvResultKind, RvStatus, RvStr, RvToolCallArgs, RvToolInfo, RvToolResult, RvVerb,
+    RvWaker,
 };
 use serde_json::Value;
 
@@ -597,7 +598,7 @@ pub(crate) fn size_u32<T>() -> u32 {
     u32::try_from(size_of::<T>()).unwrap_or(0)
 }
 
-/// Whether `call` carries the fields the contract gives `verb` in v0.7.
+/// Whether `call` carries the fields the contract gives `verb` in v0.8.
 pub(crate) fn contract_holds(call: *mut RvCall, verb: RvVerb) -> bool {
     // SAFETY: `call` is the loader's live `RvCall` and `host` is the static table.
     let (call, table) = unsafe { (&*call, &*(*call).host) };
@@ -615,9 +616,14 @@ pub(crate) fn contract_holds(call: *mut RvCall, verb: RvVerb) -> bool {
     };
     let args_hold = match args_size {
         Some(size) if !call.args.is_null() => {
-            // SAFETY: each arguments struct begins with `(size, reserved, ctx)`.
+            // SAFETY: each arguments struct begins with `(size, u32, ctx)`.
             let args = unsafe { &*call.args.cast::<RvLoadArgs>() };
-            args.size == size && args.reserved == 0 && !args.ctx.is_null()
+            let second_field_holds = if verb == RV_TOOL_CALL {
+                matches!(args.reserved, RV_CALLER_MODEL | RV_CALLER_SCRIPT)
+            } else {
+                args.reserved == 0
+            };
+            args.size == size && second_field_holds && !args.ctx.is_null()
         }
         Some(_) => false,
         None => call.args.is_null(),
@@ -631,7 +637,7 @@ pub(crate) fn contract_holds(call: *mut RvCall, verb: RvVerb) -> bool {
         && args_hold
         && table.size == size_u32::<RvHost>()
         && table.api_major == 0
-        && table.api_minor == 7
+        && table.api_minor == 8
         && table.reserved == 0
 }
 

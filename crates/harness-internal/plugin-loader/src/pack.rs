@@ -154,7 +154,7 @@ impl Pack for EntryPack {
         cx: ToolContext<'a>,
         args: Value,
     ) -> BoxFuture<'a, Result<ToolOutput, Error>> {
-        Box::pin(Steps::new(self, cx.tool().name(), &args, cx.files()))
+        Box::pin(Steps::new(self, &cx, &args))
     }
 
     /// Sends RV_PACK_RENDER with the offered tools and the model as JSON
@@ -170,11 +170,12 @@ impl Pack for EntryPack {
 }
 
 /// The JSON text of an object that describes `model`, as the contract
-/// lends it to a render: `context`, `description`, `name`, `provider` when
-/// the catalog names one, `server`, and `thinking`, with the keys sorted.
-/// A model of a mode this loader does not know reads `never`, the claim
-/// that asks least of the model.
-fn model_text(model: &ModelInfo) -> String {
+/// lends it to a render and a tool call: `context` when the model
+/// reports one, `description`, `name`, `provider` when the catalog names
+/// one, `server`, and `thinking`, with the keys sorted. A model of a
+/// mode this loader does not know reads `never`, the claim that asks
+/// least of the model.
+pub(crate) fn model_text(model: &ModelInfo) -> String {
     let thinking = match model.thinking() {
         Some(ThinkingMode::Always) => "always",
         Some(ThinkingMode::Switchable) => "switchable",

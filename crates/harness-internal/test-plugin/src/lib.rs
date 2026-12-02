@@ -32,7 +32,7 @@
 //! - The entry point never unwinds: it has no `unwrap`, `expect`,
 //!   indexing, or arithmetic that can panic.
 //! - `RV_PLUGIN_LOAD` loads only when the `RvHost` table reports exactly
-//!   version 0.7, and checks that before it reads `args`.
+//!   version 0.8, and checks that before it reads `args`.
 //! - `RV_PLUGIN_LOAD` describes the Plugin exactly once, as `test-plugin`
 //!   at `0.1.0`, inserts its one Pack, and sets the instance pointer only
 //!   when both succeed. A failing load frees what it made, and so does a
@@ -137,10 +137,17 @@ type RvToolFlags = u32;
 /// A call of the tool changes files of its run.
 const RV_TOOL_CHANGES_FILES: RvToolFlags = 1;
 
+/// Who asked for a tool call, in an `RvToolCallArgs`.
+type RvCaller = u32;
+/// A model round asked for the call.
+const RV_CALLER_MODEL: RvCaller = 0;
+/// A section's Lua script called the tool, with `tools.call`.
+const RV_CALLER_SCRIPT: RvCaller = 1;
+
 /// The contract's major version, which the `RvHost` table must report.
 const RV_API_MAJOR: u32 = 0;
 /// The contract's minor version, which the `RvHost` table must report.
-const RV_API_MINOR: u32 = 7;
+const RV_API_MINOR: u32 = 8;
 
 /// The name this Plugin gives `describe_plugin`.
 const NAME: &str = "test-plugin";
@@ -508,8 +515,8 @@ struct RvWaker {
 struct RvToolCallArgs {
     /// `size_of::<RvToolCallArgs>()`.
     size: u32,
-    /// Zero.
-    reserved: u32,
+    /// Who asked for the call: `RV_CALLER_MODEL` or `RV_CALLER_SCRIPT`.
+    caller: RvCaller,
     /// The loader's context for this step.
     ctx: *mut c_void,
     /// The tool's name, as the instance gave it to `add_tool`.
@@ -531,6 +538,12 @@ struct RvToolCallArgs {
     resources: RvStr,
     /// The waker of this call, the same one at every step.
     waker: RvWaker,
+    /// The name of the section that made the call.
+    section: RvStr,
+    /// The section entry (`sys.id`) that made the call, or empty.
+    entry: RvStr,
+    /// The JSON text describing the round's model, or empty.
+    model: RvStr,
 }
 
 /// One call into the Plugin's entry point.
@@ -781,7 +794,7 @@ unsafe fn args<'a, T>(call: *mut RvCall) -> Result<&'a T, RvStatus> {
     Ok(unsafe { &*args })
 }
 
-/// The fixture's Plugin entry point, speaking contract 0.7.
+/// The fixture's Plugin entry point, speaking contract 0.8.
 ///
 /// # Safety
 /// `call` must point to a valid `RvCall` made as the C contract requires:
@@ -1175,6 +1188,20 @@ unsafe fn tool_call(call: *mut RvCall) -> RvStatus {
     // The result the call ends with in this step, or `None` for a call
     // that goes on.
     let ended = match tool {
+        HELLO if flag_of(arguments, "origin") => {
+            let caller = match args.caller {
+                RV_CALLER_MODEL => "model",
+                RV_CALLER_SCRIPT => "script",
+                _ => "other",
+            };
+            // SAFETY: the loader keeps the three strings valid for the step.
+            let (section, entry, model) =
+                unsafe { (text(args.section), text(args.entry), text(args.model)) };
+            Some((
+                RV_RESULT_TRUSTED,
+                format!("{caller}|{section}|{entry}|{model}"),
+            ))
+        }
         HELLO => Some((RV_RESULT_TRUSTED, format!("hello {arguments}"))),
         LITE => Some((RV_RESULT_TRUSTED, format!("lite {arguments}"))),
         STEPS if state.steps == 3 => Some((RV_RESULT_TRUSTED, "3 steps".to_owned())),
