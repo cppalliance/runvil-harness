@@ -2,10 +2,13 @@
 //! directly, whose files answer each request at once from the call's own
 //! filesystem, at the request's first poll and not before.
 
+use std::num::NonZeroU32;
 use std::task::{Context, Poll, Waker};
 
 use runvil_plugin::testing::TestCall;
-use runvil_plugin::{ToolCaller, ToolId, VfsError, VfsOp, VfsOutcome};
+use runvil_plugin::{
+    ModelId, ModelInfo, ThinkingMode, ToolCaller, ToolId, VfsError, VfsOp, VfsOutcome,
+};
 
 fn inspect() -> ToolId {
     ToolId::parse("acme/inspect").expect("a two-segment tool id parses")
@@ -111,6 +114,19 @@ fn a_test_call_with_a_caller_lends_that_caller() {
     assert_eq!(cx.tool(), &inspect());
     assert_eq!(cx.origin().caller, ToolCaller::Model);
     assert_eq!(cx.origin().section, "Test");
+    assert_eq!(cx.model(), None);
+
+    let model = ModelInfo::new(
+        ModelId::gateway("fast").expect("a valid model id"),
+        "A fast model",
+        NonZeroU32::new(4_096).expect("a non-zero context window"),
+        ThinkingMode::Never,
+    );
+    let call = TestCall::new(inspect()).with_model(model.clone());
+    let cx = call.context();
+    assert_eq!(cx.origin().caller, ToolCaller::Model);
+    assert_eq!(cx.origin().model.as_deref(), Some("fast"));
+    assert_eq!(cx.model(), Some(&model));
 }
 
 #[test]

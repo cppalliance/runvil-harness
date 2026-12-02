@@ -569,13 +569,14 @@ impl RunPacks {
         }
     }
 
-    /// Calls `tool` on its Pack instance with `args`, lending it `origin`
-    /// and `files`.
+    /// Calls `tool` on its Pack instance with `args`, lending it `origin`,
+    /// `model`, and `files`.
     pub(crate) fn call(
         &self,
         tool: ToolId,
         alias: String,
         origin: ToolCallOrigin,
+        model: Option<ModelInfo>,
         args: Value,
         files: Arc<dyn ToolFiles>,
     ) -> impl Future<Output = Result<ToolOutput, Error>> + Send + 'static {
@@ -594,6 +595,10 @@ impl RunPacks {
                 ));
             };
             let cx = ToolContext::new(&tool, &origin, files.as_ref());
+            let cx = match &model {
+                Some(model) => cx.with_model(model),
+                None => cx,
+            };
             pack.call(cx, args).await
         }
     }

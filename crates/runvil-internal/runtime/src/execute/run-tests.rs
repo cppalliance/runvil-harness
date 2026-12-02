@@ -159,6 +159,7 @@ fn a_tool_call_record_keeps_the_identity_alias_args_and_origin_but_no_stop_flag(
         alias: "echo".to_owned(),
         args: json!({ "value": "hi" }),
         origin: model_origin(),
+        model: None,
         survives_stop: true,
     };
     let record = effect.to_record();

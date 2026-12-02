@@ -1,6 +1,7 @@
 //! [`TestCall`]: lends a [`ToolContext`] to a Plugin crate's own tests.
 
 use runvil_types::future::BoxFuture;
+use runvil_types::models::ModelInfo;
 use runvil_types::tools::{ToolCallOrigin, ToolCaller, ToolId};
 use runvil_vfs::{Access, Origin, VfsError, VfsOp, VfsOutcome, VfsRef};
 
@@ -9,9 +10,10 @@ use crate::{ToolContext, ToolFiles};
 /// One tool call a test makes directly, without a Harness.
 ///
 /// It owns everything a [`ToolContext`] borrows: the called tool's id, a
-/// fresh in-memory filesystem of its own, and an origin naming the
+/// fresh in-memory filesystem of its own, an origin naming the
 /// section `Test` and a caller that is the script unless
-/// [`with_caller`](TestCall::with_caller) names another. The context's
+/// [`with_caller`](TestCall::with_caller) names another, and the model
+/// [`with_model`](TestCall::with_model) sets. The context's
 /// files reach that one filesystem, and a request through them is
 /// answered at once: its future performs the operation at its first poll
 /// and is ready then. So a test
@@ -23,6 +25,7 @@ pub struct TestCall {
     tool: ToolId,
     files: AnsweredAtOnce,
     origin: ToolCallOrigin,
+    model: Option<ModelInfo>,
 }
 
 /// The files of a [`TestCall`]: each request is performed at the first
@@ -58,6 +61,7 @@ impl TestCall {
             tool,
             files: AnsweredAtOnce(access),
             origin,
+            model: None,
         }
     }
 
@@ -69,9 +73,22 @@ impl TestCall {
         self
     }
 
+    /// Returns the call with `model` as the round's model, and its
+    /// origin naming `model`'s name under [`ToolCaller::Model`].
+    #[must_use]
+    pub fn with_model(mut self, model: ModelInfo) -> TestCall {
+        self.origin = ToolCallOrigin::new("Test", ToolCaller::Model).with_model(model.id().name());
+        self.model = Some(model);
+        self
+    }
+
     /// Lends the context to one call.
     #[must_use]
     pub fn context(&self) -> ToolContext<'_> {
-        ToolContext::new(&self.tool, &self.origin, &self.files)
+        let cx = ToolContext::new(&self.tool, &self.origin, &self.files);
+        match &self.model {
+            Some(model) => cx.with_model(model),
+            None => cx,
+        }
     }
 }

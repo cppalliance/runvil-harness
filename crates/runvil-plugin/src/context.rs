@@ -47,7 +47,8 @@ pub trait ToolFiles: Send + Sync {
 }
 
 /// What one tool call lends its Pack: facts about that call alone, the
-/// called tool's id, the call's files, and who made the call.
+/// called tool's id, the call's files, who made the call, and the model
+/// of the round that asked for it.
 ///
 /// The files are the call's one way to the run's filesystem. Every
 /// operation the call asks for runs under one identity, the call's own,
@@ -68,6 +69,7 @@ pub trait ToolFiles: Send + Sync {
 pub struct ToolContext<'a> {
     tool: &'a ToolId,
     origin: &'a ToolCallOrigin,
+    model: Option<&'a ModelInfo>,
     files: &'a dyn ToolFiles,
 }
 
@@ -76,20 +78,30 @@ impl fmt::Debug for ToolContext<'_> {
         f.debug_struct("ToolContext")
             .field("tool", &self.tool)
             .field("origin", &self.origin)
+            .field("model", &self.model)
             .finish_non_exhaustive()
     }
 }
 
 impl<'a> ToolContext<'a> {
-    /// Facts about one call: the tool id, its origin, and its files. The
-    /// Harness builds one per call.
+    /// Facts about one call: the tool id, its origin, and its files,
+    /// with no model until [`with_model`](Self::with_model) names one.
+    /// The Harness builds one per call.
     #[must_use]
     pub fn new(tool: &'a ToolId, origin: &'a ToolCallOrigin, files: &'a dyn ToolFiles) -> Self {
         Self {
             tool,
             origin,
+            model: None,
             files,
         }
+    }
+
+    /// Sets `model` as the model of the round that asked for the call.
+    #[must_use]
+    pub fn with_model(mut self, model: &'a ModelInfo) -> Self {
+        self.model = Some(model);
+        self
     }
 
     /// The tool that was called. A Pack with several tools matches on
@@ -110,6 +122,13 @@ impl<'a> ToolContext<'a> {
     #[must_use]
     pub fn origin(&self) -> &'a ToolCallOrigin {
         self.origin
+    }
+
+    /// Returns the model of the round that asked for the call, or `None`
+    /// for a script call.
+    #[must_use]
+    pub fn model(&self) -> Option<&'a ModelInfo> {
+        self.model
     }
 }
 
@@ -181,6 +200,16 @@ mod tests {
         assert!(std::ptr::addr_eq(cx.files(), &raw const files));
         assert_eq!(cx.tool().name(), "fetch");
         assert_eq!(cx.origin().caller, ToolCaller::Model);
+        assert_eq!(cx.model(), None);
+
+        let model = ModelInfo::new(
+            ModelId::gateway("analyst").expect("a valid model id"),
+            "A careful analysis model",
+            NonZeroU32::new(8_192).expect("a non-zero context window"),
+            ThinkingMode::Switchable,
+        );
+        let cx = cx.with_model(&model);
+        assert_eq!(cx.model(), Some(&model));
     }
 
     #[test]

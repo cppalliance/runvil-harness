@@ -581,9 +581,11 @@ pub fn runvil::plugin::PackRegistry::list(&self) -> impl core::iter::traits::ite
 pub fn runvil::plugin::PackRegistry::new() -> runvil::plugin::PackRegistry
 pub fn runvil::plugin::RenderContext::new(entry: &'a str, model: &'a runvil::model::ModelInfo) -> Self
 pub fn runvil::plugin::ToolContext::files(&self) -> &'a dyn runvil::plugin::ToolFiles
+pub fn runvil::plugin::ToolContext::model(&self) -> core::option::Option<&'a runvil::model::ModelInfo>
 pub fn runvil::plugin::ToolContext::new(tool: &'a runvil::ToolId, origin: &'a runvil::effect::ToolCallOrigin, files: &'a dyn runvil::plugin::ToolFiles) -> Self
 pub fn runvil::plugin::ToolContext::origin(&self) -> &'a runvil::effect::ToolCallOrigin
 pub fn runvil::plugin::ToolContext::tool(&self) -> &'a runvil::ToolId
+pub fn runvil::plugin::ToolContext::with_model(self, model: &'a runvil::model::ModelInfo) -> Self
 pub fn runvil::plugin::ToolFiles::request(&self, op: runvil::vfs::VfsOp) -> runvil::BoxFuture<'_, core::result::Result<runvil::vfs::VfsOutcome, runvil::vfs::VfsError>>
 pub fn runvil::prompt::Annotations::destructive_hint(&self) -> core::option::Option<bool>
 pub fn runvil::prompt::Annotations::idempotent_hint(&self) -> core::option::Option<bool>

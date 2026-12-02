@@ -794,13 +794,14 @@ impl Driver<'_> {
                 alias,
                 args,
                 origin,
+                model,
                 survives_stop,
             } => {
                 let desk = CallDesk::open(id, &self.asked);
                 let files: Arc<dyn ToolFiles> = Arc::clone(&desk) as _;
                 let call = self
                     .packs
-                    .call(tool, alias, origin, args, files)
+                    .call(tool, alias, origin, model, args, files)
                     .map(EffectAnswer::ToolCall);
                 self.flights
                     .queue(id, provenance, survives_stop, desk, Box::pin(call));

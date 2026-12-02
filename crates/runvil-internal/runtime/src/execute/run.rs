@@ -11,7 +11,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub use gateway_types::Round;
 use gateway_types::{
-    Completion, CompletionResult, Message, ModelBinding, Temperature, ToolCall, ToolSchema,
+    Completion, CompletionResult, Message, ModelBinding, ModelInfo, Temperature, ToolCall,
+    ToolSchema,
 };
 use runvil_prompt::Prompt;
 use runvil_types::error::Error;
@@ -421,6 +422,9 @@ pub enum Effect {
         /// Who made the call: the section and its entry, and the
         /// section's script or the model whose round asked for it.
         origin: ToolCallOrigin,
+        /// The model of the round that asked for the call; `None` for a
+        /// script call.
+        model: Option<ModelInfo>,
         /// Whether a stop leaves the call in flight, from the binding the
         /// call resolved to: the run catalog's flag for a catalog tool, and
         /// the flag the section entry's render gave a tool only the model

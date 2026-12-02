@@ -751,6 +751,7 @@ pub runvil_engine::effect::Effect::Timer::duration: core::time::Duration
 pub runvil_engine::effect::Effect::ToolCall { .. }
 pub runvil_engine::effect::Effect::ToolCall::alias: alloc::string::String
 pub runvil_engine::effect::Effect::ToolCall::args: serde_json::value::Value
+pub runvil_engine::effect::Effect::ToolCall::model: core::option::Option<runvil_engine::model::ModelInfo>
 pub runvil_engine::effect::Effect::ToolCall::origin: runvil_engine::effect::ToolCallOrigin
 pub runvil_engine::effect::Effect::ToolCall::survives_stop: bool
 pub runvil_engine::effect::Effect::ToolCall::tool: runvil_engine::ToolId

@@ -190,6 +190,11 @@ impl Pack for RenderPack {
         args: Value,
     ) -> BoxFuture<'a, Result<ToolOutput, Error>> {
         let origin = cx.origin();
+        assert_eq!(
+            cx.model().map(|model| model.id().name()),
+            origin.model.as_deref(),
+            "the call's model info matches the origin's model name"
+        );
         self.seen.calls.lock().unwrap().push(Called {
             tool: cx.tool().to_string(),
             entry: origin.entry.clone(),

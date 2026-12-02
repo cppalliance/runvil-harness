@@ -377,7 +377,7 @@ impl Scheduler {
             .anchor
             .sending(binding.id().clone(), conversation.clone());
         let round = self.effects.number_round(ReplyOrigin::Chat);
-        let after = list.commit(round.id, binding.id().name(), &conversation);
+        let after = list.commit(round.id, binding.render_info(), &conversation);
         let effect = Effect::Chat {
             binding,
             messages: conversation,

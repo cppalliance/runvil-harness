@@ -38,7 +38,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use gateway_types::{Message, Role};
+use gateway_types::{Message, ModelInfo, Role};
 use mlua::{
     AnyUserData, Function, Lua, LuaSerdeExt, MetaMethod, UserData, UserDataMethods, Value, Variadic,
 };
@@ -102,8 +102,8 @@ pub(crate) fn viewed_size(data: &AnyUserData) -> Option<JsonSize> {
 struct ListState {
     /// The records, in order, shared with the views read from them.
     records: Vec<Arc<MessageRecord>>,
-    /// The last issued send: its round, model name, and wire request.
-    last_send: Option<(RoundId, String, Vec<Message>)>,
+    /// The last issued send: its round, model, and wire request.
+    last_send: Option<(RoundId, ModelInfo, Vec<Message>)>,
     /// Attached at the first successful build and never detached.
     rendered: Option<Arc<RenderedTools>>,
     /// The section VM's flag set while `models.loop` or `models.compact` runs.
@@ -307,12 +307,17 @@ impl MessageList {
         Ok(this)
     }
 
-    /// Records `sent` as the list's send in `round` to the model named
-    /// `model`, and returns the previous send's round and how many leading
-    /// messages `sent` shares with that send; `None` on the first.
+    /// Records `sent` as the list's send in `round` to `model`, and
+    /// returns the previous send's round and how many leading messages
+    /// `sent` shares with that send; `None` on the first.
     #[must_use]
-    pub fn commit(&self, round: RoundId, model: &str, sent: &[Message]) -> Option<(RoundId, u64)> {
-        let latest = (round, model.to_owned(), sent.to_vec());
+    pub fn commit(
+        &self,
+        round: RoundId,
+        model: ModelInfo,
+        sent: &[Message],
+    ) -> Option<(RoundId, u64)> {
+        let latest = (round, model, sent.to_vec());
         let previous = self.state().last_send.replace(latest);
         previous.map(|(after, _, earlier)| {
             let keep = earlier
@@ -324,13 +329,13 @@ impl MessageList {
         })
     }
 
-    /// The name of the model the last send went to; none before the first.
+    /// Returns the model the last send went to; `None` before the first.
     #[must_use]
-    pub fn last_model(&self) -> Option<String> {
+    pub fn last_model(&self) -> Option<ModelInfo> {
         self.state()
             .last_send
             .as_ref()
-            .map(|(_, name, _)| name.clone())
+            .map(|(_, model, _)| model.clone())
     }
 
     /// The attached frozen sets, if they are attached.

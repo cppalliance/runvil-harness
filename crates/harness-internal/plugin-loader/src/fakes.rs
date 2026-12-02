@@ -1176,7 +1176,11 @@ pub(crate) fn seeded_call(name: &str, files: &[(&str, &str)]) -> TestCall {
 
 pub(crate) fn context_over<'a>(call: &'a TestCall, files: &'a dyn ToolFiles) -> ToolContext<'a> {
     let lent = call.context();
-    ToolContext::new(lent.tool(), lent.origin(), files)
+    let cx = ToolContext::new(lent.tool(), lent.origin(), files);
+    match lent.model() {
+        Some(model) => cx.with_model(model),
+        None => cx,
+    }
 }
 
 pub(crate) fn text_at(call: &TestCall, path: &str) -> Result<String, VfsError> {

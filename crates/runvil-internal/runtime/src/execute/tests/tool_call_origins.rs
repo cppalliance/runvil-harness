@@ -7,9 +7,11 @@
 use runvil_prompt::test_support::{one_section, prompt};
 
 use super::fixtures::echo_tool;
-use super::models_loop::{loop_model_name, loop_scenario};
+use super::models_loop::{loop_model_name, loop_models, loop_scenario};
 use super::*;
+use crate::test_support::drive;
 use crate::test_support::rig::{Rig, RigTrace};
+use crate::test_support::scenario::{chat_answer, text_of};
 /// Runs `source` over the loop models with `echo` in the catalog, its
 /// model rounds answered by `replies` in order.
 #[track_caller]
@@ -223,5 +225,51 @@ fn two_fanout_arms_of_one_section_name_different_entries() {
             script_call("Worker", "0.1.0")
         ],
         "each arm is its own entry of the one section"
+    );
+}
+
+#[test]
+fn a_model_tool_call_effect_carries_its_rounds_model_info_and_a_script_call_carries_none() {
+    let source = one_section(
+        "tools.offer('tools/echo')\n\
+         messages:user('first')\n\
+         models.loop()\n\
+         models.use('strong')\n\
+         messages:user('second')\n\
+         models.loop()\n\
+         return tools.call('tools/echo', { value = 'script' })",
+    );
+    let run = loop_scenario(source).offer("echo", echo_tool()).into_run();
+    let mut replies = vec![
+        calls(&[("call_1", "echo", r#"{"value":"a"}"#)]),
+        text("one"),
+        calls(&[("call_2", "echo", r#"{"value":"b"}"#)]),
+        text("two"),
+    ]
+    .into_iter();
+    let mut seen_models = Vec::new();
+    let (result, _) = drive(run, |_, effect| match effect {
+        Effect::Render { offered, .. } => EffectAnswer::Render(offered.clone()),
+        Effect::Chat { .. } => chat_answer(&replies.next().expect("a reply for each round")),
+        Effect::ToolCall { model, args, .. } => {
+            seen_models.push(model.clone());
+            let value = args["value"].as_str().unwrap_or_default();
+            EffectAnswer::ToolCall(Ok(ToolOutput::trusted(format!("echoed: {value}"))))
+        }
+        other => panic!("unexpected effect: {other:?}"),
+    });
+    assert_eq!(text_of(result), "echoed: script");
+    let models = loop_models();
+    let default_info = models
+        .binding("default")
+        .expect("default role exists")
+        .render_info();
+    let strong_info = models
+        .binding("strong")
+        .expect("strong role exists")
+        .render_info();
+    assert_eq!(
+        seen_models,
+        vec![Some(default_info), Some(strong_info), None]
     );
 }
