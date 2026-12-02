@@ -28,14 +28,14 @@ pack_fake!(
             *name = text(pack_args(call).pack);
         }
         set_pack_run(call, instance(PACK_TAG));
-        add_tool_info(
+        add_tool_data(
             call,
-            &RvToolInfo {
-                wire_name: rv_str("Fetch"),
-                description: rv_str("Fetches a page."),
-                parameters: rv_str(r#"{"type":"object","properties":{"url":{"type":"string"}}}"#),
-                ..tool_info("fetch")
-            },
+            &ToolInfo::new(
+                "fetch",
+                "Fetches a page.",
+                json!({ "type": "object", "properties": { "url": { "type": "string" } } }),
+            )
+            .with_wire_name("Fetch"),
         );
         add_tool(call, "search")
     },
@@ -85,20 +85,24 @@ fn a_plugins_pack_goes_into_the_registry_and_makes_instances_with_tools_and_flag
         && !tool.model_only_call
         && !tool.changes_files));
 
-    // Tool with `RV_TOOL_CHANGES_FILES` sets `changes_files` and nothing else.
+    // Tool with `changes_files: true` sets `changes_files` and preserves hints and metadata.
     let pack = made(script_pack_new(|call| {
         set_pack_run(call, instance(PACK_TAG));
         add_tool(call, "read");
-        add_tool_info(
+        add_tool_data(
             call,
-            &RvToolInfo {
-                flags: RV_TOOL_CHANGES_FILES,
-                ..tool_info("write")
-            },
+            &ToolInfo::new(
+                "write",
+                "A fake tool.",
+                json!({ "type": "object", "properties": {} }),
+            )
+            .with_title("Write File")
+            .with_read_only_hint(Some(false))
+            .with_changes_files(true),
         )
     }));
-    let flagged: Vec<(String, bool)> = pack
-        .tools()
+    let tools = pack.tools();
+    let flagged: Vec<(String, bool)> = tools
         .iter()
         .map(|tool| (tool.qualified_name().into_owned(), tool.changes_files))
         .collect();
@@ -109,6 +113,8 @@ fn a_plugins_pack_goes_into_the_registry_and_makes_instances_with_tools_and_flag
             ("fake/write".to_owned(), true)
         ]
     );
+    assert_eq!(tools[1].title(), Some("Write File"));
+    assert_eq!(tools[1].read_only_hint(), Some(false));
 
     // Instance with no tools is made.
     let empty_pack = made(script_pack_new(|call| {
@@ -152,7 +158,8 @@ fn pack_instances_keep_plugin_loaded_delete_once_with_pointer_and_unload_last() 
 
     // Calling callbacks through a stashed `RV_PACK_NEW` ctx after `RV_PACK_DELETE` answers misuse.
     let stashed = kept::PACK_CTX.load(Ordering::SeqCst);
-    let tool = tool_info("late");
+    let late_json = default_tool_json("late");
+    let tool = tool_info_json(&late_json);
     let done = result(RV_RESULT_TRUSTED, rv_str("done"));
     // SAFETY: callbacks validate the open session before reading `stashed`.
     unsafe {
@@ -273,7 +280,7 @@ fn every_pack_new_misuse_fails_instance_without_deleting_it() {
         assert_pack_misuse(
             label,
             detail,
-            Box::new(move |call| add_tool_info(call, &bad_info)),
+            Box::new(move |call| add_fake_tool(call, &bad_info)),
         );
     }
 
@@ -299,7 +306,10 @@ fn every_pack_new_misuse_fails_instance_without_deleting_it() {
         (
             "wrong ctx",
             "a Pack function was handed a ctx other than the open RV_PACK_NEW call's",
-            |call| add_tool_as(call, ptr::null_mut(), &tool_info("fetch")),
+            |call| {
+                let encoded = default_tool_json("fetch");
+                add_tool_as(call, ptr::null_mut(), &tool_info_json(&encoded))
+            },
         ),
         (
             "load function during pack_new",
@@ -316,20 +326,20 @@ fn every_pack_new_misuse_fails_instance_without_deleting_it() {
 fn tool_texts_at_their_bounds_are_accepted() {
     let pack = made(script_pack_new(|call| {
         set_pack_run(call, instance(PACK_TAG));
-        let padding = " ".repeat(65536 - NO_PARAMETERS.len());
-        add_tool_info(
-            call,
-            &RvToolInfo {
-                wire_name: rv_str(&"W".repeat(64)),
-                description: rv_str(&"d".repeat(65536)),
-                parameters: rv_str(&format!("{NO_PARAMETERS}{padding}")),
-                ..tool_info(&"t".repeat(64))
-            },
-        )
+        let prefix = format!(
+            r#"{{"name":"{}","wire_name":"{}","description":"{}","input_schema":{NO_PARAMETERS}}}"#,
+            "t".repeat(64),
+            "W".repeat(64),
+            "d".repeat(RV_MAX_TOOL_TEXT),
+        );
+        let padding = " ".repeat(RV_MAX_TOOL_JSON - prefix.len());
+        let raw = format!("{prefix}{padding}");
+        assert_eq!(raw.len(), RV_MAX_TOOL_JSON);
+        add_tool_str(call, &raw)
     }));
     let tools = pack.tools();
     assert_eq!(tools.len(), 1);
     assert_eq!(tools[0].name(), "t".repeat(64));
     assert_eq!(tools[0].wire_name.as_deref(), Some("W".repeat(64).as_str()));
-    assert_eq!(tools[0].description.len(), 65536);
+    assert_eq!(tools[0].description.len(), RV_MAX_TOOL_TEXT);
 }

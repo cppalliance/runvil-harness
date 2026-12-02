@@ -3,7 +3,6 @@
 //! RV_PACK_RENDER's `RvPackRenderArgs` carry, and the senders of
 //! RV_PACK_NEW, RV_PACK_RENDER, and RV_PACK_DELETE.
 
-use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem;
 use std::ptr;
@@ -14,25 +13,22 @@ use runvil_plugin::{
     ToolId, ToolInfo, ToolOutput, make_tool_error,
 };
 use runvil_plugin_sys::{
-    RV_ERR_UNSUPPORTED, RV_MAX_NAME, RV_MAX_TOOL_TEXT, RV_OK, RV_PACK_DELETE, RV_PACK_NEW,
-    RV_PACK_RENDER, RV_TOOL_CHANGES_FILES, RvCall, RvPackNewArgs, RvPackRenderArgs, RvStatus,
-    RvToolInfo, RvVerb,
+    RV_ERR_UNSUPPORTED, RV_MAX_NAME, RV_MAX_TOOL_JSON, RV_MAX_TOOL_TEXT, RV_OK, RV_PACK_DELETE,
+    RV_PACK_NEW, RV_PACK_RENDER, RvCall, RvPackNewArgs, RvPackRenderArgs, RvStatus, RvToolInfo,
+    RvVerb,
 };
 use serde_json::{Value, json};
 
 use crate::call::Steps;
 use crate::plugin::{Plugin, is_segment, new_call};
-use crate::session::{self, AddedTool, Field, Shape, answer, field, rv_str, shape, size_field};
+use crate::session::{self, Field, RESERVED, Shape, answer, field, rv_str, shape, size_field};
 
 #[cfg(test)]
 #[path = "pack-tests.rs"]
 mod tests;
 
 const TOOL_INFO: Shape = shape!("add_tool", "info", "RvToolInfo");
-const TOOL_NAME: Field = field!("the tool's name", 64, RV_MAX_NAME);
-const WIRE_NAME: Field = field!("the tool's wire name", 64, RV_MAX_NAME);
-const DESCRIPTION: Field = field!("the tool's description", 65536, RV_MAX_TOOL_TEXT);
-const PARAMETERS: Field = field!("the tool's parameter schema", 65536, RV_MAX_TOOL_TEXT);
+const TOOL_JSON: Field = field!("the tool's JSON", 262_144, RV_MAX_TOOL_JSON);
 
 /// Sends RV_PACK_NEW for `pack` on `plugin` and makes the run's instance
 /// from the tools the Plugin added.
@@ -53,41 +49,29 @@ pub(crate) fn new_pack(
         plugin: Arc::clone(plugin),
         id: id.clone(),
         instance,
-        tools: Vec::new(),
-        raw_parameters: HashMap::new(),
+        tools: Vec::with_capacity(added.len()),
     };
-    for mut tool in added {
-        let raw_parameters = tool.raw_parameters.take();
-        let (tool_id, info) = tool_info(id, tool)?;
-        if let Some(raw) = raw_parameters {
-            pack.raw_parameters.insert(tool_id, raw);
-        }
-        pack.tools.push(info);
+    for tool in added {
+        pack.tools.push(tool_info(id, tool)?);
     }
     Ok(Arc::new(pack))
 }
 
-/// The catalog entry of the tool `added` under the Pack id `id`. The
-/// entry says that the tool changes files when the tool's flags did.
-fn tool_info(id: &PackId, added: AddedTool) -> Result<(ToolId, ToolInfo), Error> {
-    let tool_id = ToolId::parse(&format!("{id}/{}", added.name)).map_err(|error| {
+/// Stamps the Host's Pack id `id` onto `tool` and verifies the resulting
+/// [`ToolId`].
+fn tool_info(id: &PackId, tool: ToolInfo) -> Result<ToolInfo, Error> {
+    let stamped = tool.with_pack(id.to_string());
+    ToolId::from_tool_info(&stamped).map_err(|error| {
         make_tool_error(
             ErrorCode::ToolOther,
             format!(
                 "the tool {} of the Pack {id} could not be named",
-                added.name
+                stamped.name
             ),
         )
         .with_cause(&error)
     })?;
-    let info = ToolInfo::new(added.name, added.description, added.parameters)
-        .with_pack(id.to_string())
-        .with_changes_files(added.changes_files);
-    let info = match added.wire_name {
-        Some(wire_name) => info.with_wire_name(wire_name),
-        None => info,
-    };
-    Ok((tool_id, info))
+    Ok(stamped)
 }
 
 /// One run's instance of a Pack that a Plugin's entry point made. It
@@ -101,9 +85,6 @@ pub(crate) struct EntryPack {
     /// passes back and the loader never reads through.
     instance: *mut c_void,
     tools: Vec<ToolInfo>,
-    /// Preserved schema text for catalog tools whose re-serialized JSON
-    /// grows past `RV_MAX_TOOL_TEXT`.
-    raw_parameters: HashMap<ToolId, String>,
 }
 
 impl EntryPack {
@@ -207,40 +188,33 @@ impl EntryPack {
         cx: &RenderContext<'_>,
         offered: Vec<ToolInfo>,
     ) -> Result<Vec<ToolInfo>, Error> {
+        let failed = |message: String| make_tool_error(ErrorCode::ToolOther, message);
         let model = model_text(cx.model);
-        let schemas: Vec<String> = offered
+        let mut jsons = Vec::with_capacity(offered.len());
+        for tool in &offered {
+            let mut lent = tool.clone();
+            lent.pack = None;
+            let json = serde_json::to_string(&lent).map_err(|error| {
+                failed(format!(
+                    "the tool {} of the Pack {} could not be serialized for RV_PACK_RENDER",
+                    tool.name, self.id
+                ))
+                .with_cause(&error)
+            })?;
+            if json.len() > RV_MAX_TOOL_JSON {
+                return Err(failed(format!(
+                    "the tool {} of the Pack {} exceeds the {RV_MAX_TOOL_JSON}-byte JSON limit for RV_PACK_RENDER",
+                    tool.name, self.id
+                )));
+            }
+            jsons.push(json);
+        }
+        let infos: Vec<RvToolInfo> = jsons
             .iter()
-            .map(|tool| {
-                let compact = tool.input_schema.to_string();
-                if compact.len() > RV_MAX_TOOL_TEXT {
-                    ToolId::from_tool_info(tool)
-                        .ok()
-                        .and_then(|id| self.raw_parameters.get(&id))
-                        .filter(|raw| {
-                            serde_json::from_str::<Value>(raw).ok().as_ref()
-                                == Some(&tool.input_schema)
-                        })
-                        .cloned()
-                        .unwrap_or(compact)
-                } else {
-                    compact
-                }
-            })
-            .collect();
-        let infos: Vec<RvToolInfo> = offered
-            .iter()
-            .zip(&schemas)
-            .map(|(tool, parameters)| RvToolInfo {
+            .map(|json| RvToolInfo {
                 size: size_field::<RvToolInfo>(),
-                flags: if tool.changes_files {
-                    RV_TOOL_CHANGES_FILES
-                } else {
-                    0
-                },
-                name: rv_str(&tool.name),
-                wire_name: rv_str(tool.wire_name.as_deref().unwrap_or("")),
-                description: rv_str(&tool.description),
-                parameters: rv_str(parameters),
+                reserved: 0,
+                json: rv_str(json),
             })
             .collect();
         let mut call = self.new_call(RV_PACK_RENDER);
@@ -264,10 +238,9 @@ impl EntryPack {
             // SAFETY: inserting the Plugin required its entry point to
             // follow the contract and not unwind, `call` is a live
             // `RvCall` of this instance that nothing else uses, and its
-            // `args` and everything they point at are live for the call.
+            // `args`, `infos`, and `jsons` stay live for the call.
             unsafe { self.send(&mut call) }
         });
-        let failed = |message: String| make_tool_error(ErrorCode::ToolOther, message);
         if let Some(reason) = session.refusal.take() {
             return Err(failed(format!(
                 "the Plugin {} declined to render the Pack {}: {reason}",
@@ -295,7 +268,7 @@ impl EntryPack {
         }
         mem::take(&mut session.tools)
             .into_iter()
-            .map(|tool| tool_info(&self.id, tool).map(|(_, info)| info))
+            .map(|tool| tool_info(&self.id, tool))
             .collect()
     }
 }
@@ -304,8 +277,8 @@ impl EntryPack {
 /// `RV_PACK_RENDER`) is given, validated. Returns RV_OK or RV_ERR_MISUSE.
 ///
 /// # Safety
-/// `info` must be NULL, or point at a readable `RvToolInfo` whose strings
-/// are valid for their lengths, for the duration of the call.
+/// `info` must be NULL, or point at a readable `RvToolInfo` whose `json`
+/// string is valid for its length, for the duration of the call.
 pub(crate) unsafe extern "C" fn add_tool<const VERB: RvVerb>(
     ctx: *mut c_void,
     info: *const RvToolInfo,
@@ -318,50 +291,62 @@ pub(crate) unsafe extern "C" fn add_tool<const VERB: RvVerb>(
     answer(ctx, VERB, |session| {
         // SAFETY: the caller makes `info` readable if it is not NULL.
         let info = unsafe { TOOL_INFO.read(info) }?;
-        if info.flags & !RV_TOOL_CHANGES_FILES != 0 {
-            return Err("the tool's flags set a bit that is not one of the RV_TOOL constants");
+        if info.reserved != 0 {
+            return Err(RESERVED);
         }
-        // SAFETY: the contract makes each string valid for its length.
-        let name = unsafe { TOOL_NAME.read(info.name) }?;
-        if !is_segment(&name) {
-            return Err("the tool's name is not one name segment, such as `fetch`");
-        }
-        if session.tools.iter().any(|tool| tool.name == name) {
-            return Err(twice);
-        }
-        // SAFETY: as above.
-        let wire_name = unsafe { WIRE_NAME.read(info.wire_name) }?;
-        if !wire_name.is_empty() && !is_wire_name(&wire_name) {
-            return Err(
-                "the tool's wire name must start with an ASCII letter and hold only ASCII letters, digits, `_`, and `-`",
-            );
-        }
-        // SAFETY: as above.
-        let description = unsafe { DESCRIPTION.read(info.description) }?;
-        if description.is_empty() {
-            return Err("the tool's description is empty");
-        }
-        // SAFETY: as above.
-        let raw = unsafe { PARAMETERS.read(info.parameters) }?;
-        let parameters = serde_json::from_str::<Value>(&raw)
-            .ok()
-            .filter(Value::is_object)
-            .ok_or("the tool's parameter schema is not the JSON text of an object")?;
-        let raw_parameters = (parameters.to_string().len() > RV_MAX_TOOL_TEXT).then_some(raw);
-        session.tools.push(AddedTool {
-            name,
-            wire_name: (!wire_name.is_empty()).then_some(wire_name),
-            description,
-            parameters,
-            raw_parameters,
-            changes_files: info.flags & RV_TOOL_CHANGES_FILES != 0,
-        });
+        // SAFETY: the contract makes `info.json` valid for its length.
+        let raw_json = unsafe { TOOL_JSON.read(info.json) }?;
+        let tool = serde_json::from_str::<ToolInfo>(&raw_json)
+            .map_err(|_| "the tool's info is not valid ToolInfo JSON")?;
+        validate_tool(&tool, &session.tools, twice)?;
+        session.tools.push(tool);
         Ok(RV_OK)
     })
 }
 
+/// Validates a parsed [`ToolInfo`] against the contract's field rules and
+/// checks that `existing` holds no tool with the same `name`.
+fn validate_tool(
+    tool: &ToolInfo,
+    existing: &[ToolInfo],
+    twice: &'static str,
+) -> Result<(), &'static str> {
+    if tool.name.len() > RV_MAX_NAME {
+        return Err("the tool's name is longer than 64 bytes");
+    }
+    if !is_segment(&tool.name) {
+        return Err("the tool's name is not one name segment, such as `fetch`");
+    }
+    if existing.iter().any(|held| held.name == tool.name) {
+        return Err(twice);
+    }
+    if let Some(wire) = &tool.wire_name {
+        if wire.len() > RV_MAX_NAME {
+            return Err("the tool's wire name is longer than 64 bytes");
+        }
+        if !is_wire_name(wire) {
+            return Err(
+                "the tool's wire name must start with an ASCII letter and hold only ASCII letters, digits, `_`, and `-`",
+            );
+        }
+    }
+    if tool.description.len() > RV_MAX_TOOL_TEXT {
+        return Err("the tool's description is longer than 65536 bytes");
+    }
+    if tool.description.is_empty() {
+        return Err("the tool's description is empty");
+    }
+    if !tool.input_schema.is_object() {
+        return Err("the tool's input schema is not a JSON object");
+    }
+    if tool.output_schema.as_ref().is_some_and(|s| !s.is_object()) {
+        return Err("the tool's output schema is not a JSON object");
+    }
+    Ok(())
+}
+
 /// Whether `name` starts with an ASCII letter followed by ASCII letters,
-/// digits, `_`, and `-`, matching Engine `ToolSchema` wire names.
+/// digits, `_`, and `-`.
 fn is_wire_name(name: &str) -> bool {
     let bytes = name.as_bytes();
     bytes.first().is_some_and(u8::is_ascii_alphabetic)
@@ -377,7 +362,7 @@ fn is_wire_name(name: &str) -> bool {
 /// The message of each failure is the reason the run goes without the
 /// Pack: the Plugin's own reason for a refusal, how the Plugin broke the
 /// contract, or the status it returned.
-fn send_pack_new(plugin: &Plugin, pack: &str) -> Result<(*mut c_void, Vec<AddedTool>), Error> {
+fn send_pack_new(plugin: &Plugin, pack: &str) -> Result<(*mut c_void, Vec<ToolInfo>), Error> {
     let mut call = new_call(RV_PACK_NEW, plugin.instance.plugin);
     let (status, mut session) = session::open(RV_PACK_NEW, |ctx| {
         let args = RvPackNewArgs {

@@ -307,7 +307,8 @@ fn insert_pack_and_cross_verb_misuses_fail_load_without_unloading() {
             "pack function called during load",
             "a Pack function was called outside RV_PACK_NEW",
             |call| {
-                let tool = tool_info("fetch");
+                let encoded = default_tool_json("fetch");
+                let tool = tool_info_json(&encoded);
                 // SAFETY: `add_tool` checks the open verb before reading `tool`.
                 unsafe { crate::pack::add_tool::<RV_PACK_NEW>(ctx(call), &raw const tool) }
             },
@@ -480,7 +481,7 @@ fn boundary_lengths_refusal_precedence_and_host_table_shape_hold() {
     // 3. Host table shape
     assert_eq!(
         (HOST.api_major, HOST.api_minor, HOST.reserved, HOST.size),
-        (0, 8, 0, 16)
+        (0, 9, 0, 16)
     );
     assert_eq!(usize::try_from(HOST.size), Ok(size_of::<RvHost>()));
 }

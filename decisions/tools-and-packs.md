@@ -86,7 +86,7 @@ The Harness makes the run's instance of each installed Pack, waits for each `rea
 
 ### Lua reads one catalog for the whole run, and the Engine builds the model's tool list once for each section entry
 
-The run's catalog lists every Pack tool's `ToolInfo` (its id, wire name, description, parameter schema, and flags) by tool id. `tools.get`, `tools.call`, and `tools.offer` look ids up in it. The Harness builds it before any Lua runs, so each lookup returns the same answer for the whole run. For each section entry, which is one execution of a section, the Engine builds what a model sees: the wire names, the Static Set, and the Dynamic Set.
+The run's catalog lists every Pack tool's `ToolInfo` (its `name`, `pack`, `wire_name`, `title`, `description`, `input_schema`, `output_schema`, behavior hints, and execution flags) by `ToolId`. `tools.get`, `tools.call`, and `tools.offer` look ids up in it. The Harness builds it before any Lua runs, so each lookup returns the same answer for the whole run. For each section entry, which is one execution of a section, the Engine builds what a model sees: the wire names, the Static Set, and the Dynamic Set.
 
 The Harness fixes the catalog in advance so that the Engine is deterministic and leaves all I/O to its caller. One catalog covers the whole run because the catalog is the same for every model.
 
@@ -201,7 +201,7 @@ This split defines the Engine and the Harness. The Engine returns the work it ne
 
 ### The model calls offered tools, and Lua calls any Pack tool
 
-The model calls the tools in its section's Static Set and Dynamic Set, by wire name. Lua calls any tool in the run's catalog by id with `tools.call`. A Rust Pack can flag a tool `model_only_call`, and a script's call of such a tool raises an error of kind `model_only_tool`. The flag is part of the catalog entry because Lua must be able to name the tool when it offers it. The contract gives a tool a name, a wire name, a description, a parameter schema, and the flag that says the tool changes files, so the other `ToolInfo` flags are still to be built for a library Pack.
+The model calls the tools in its section's Static Set and Dynamic Set, by wire name. Lua calls any tool in the run's catalog by id with `tools.call`. A Pack can flag a tool `model_only_call`, and a script's call of such a tool raises an error of kind `model_only_tool`. The flag is part of the catalog entry because Lua must be able to name the tool when it offers it.
 
 ### A Pack tool's failure returns to the model as text and raises in a script
 
@@ -359,7 +359,7 @@ A single function means one exported symbol, and a later version of the contract
 
 ### The contract has its own repository, and each 0.x version is a separate contract
 
-`runvil-plugin-api` contains the C header, the Rust mirror `runvil-plugin-sys`, and a safe SDK, `runvil-plugin-sdk`. While the major version is 0, a Plugin built for 0.8 loads only in a Host that reports 0.8. The Plugin reads the Host's version first in `RV_PLUGIN_LOAD` and answers any other version with `RV_ERR_UNSUPPORTED`.
+`runvil-plugin-api` contains the C header, the Rust mirror `runvil-plugin-sys`, and a safe SDK, `runvil-plugin-sdk`. While the major version is 0, a Plugin built for 0.9 loads only in a Host that reports 0.9. The Plugin reads the Host's version first in `RV_PLUGIN_LOAD` and answers any other version with `RV_ERR_UNSUPPORTED`.
 
 The contract has a repository of its own so that a Plugin depends on that repository only.
 
@@ -385,7 +385,7 @@ The loader makes each request through the files of the call, as a Rust Pack's to
 
 The contract has an error kind for a conflict between two tool calls, `RV_FILE_ERROR_CONFLICT`, and the Harness reports each failed operation under one of the other kinds, because the claims check belongs to a store alone and a tool reaches the Host's files.
 
-A tool whose calls change files sets the flag `RV_TOOL_CHANGES_FILES` when its Pack instance adds it. The loader then sets `changes_files` in the tool's `ToolInfo`, and the Engine runs each call of the tool alone and in order (see Tool calls).
+A tool whose calls change files sets `"changes_files": true` in its `RvToolInfo` JSON when its Pack instance adds it. The loader preserves `changes_files` in the tool's `ToolInfo`, and the Engine runs each call of the tool alone and in order (see Tool calls).
 
 ### Every tool call is lent the Host's resources as JSON text
 
@@ -401,7 +401,7 @@ A Host names each Plugin of the contract on the builder of its `Host`. `with_plu
 
 `std`, `bashkit`, and `web` are library Plugins. `plugin-mcp` is compiled into the Host and is a kind of its own. It is a Rust `install` function written against `runvil-plugin`, which the Host calls itself, so the contract's calls go to the library Plugins alone. The docs of `runvil-plugin` call that kind a linked Plugin as well. The move of `plugin-mcp` onto the contract is planned work.
 
-A Pack from the contract has tools, and a tool has a name, a wire name (starting with an ASCII letter, followed by ASCII letters, digits, `_`, and `-`), a description, parameters, and the flag that says it changes files. A Pack may also shape its tools for a model: the contract's render verb lends it the section entry, the model as JSON text, and the tools the section offered, and it lists the tools the model is shown. The other `ToolInfo` flags, the prelude, `ready`, a configuration at `install`, and a Pack inserted as unavailable exist in the Rust API alone. The contract is still to gain the ones that a shipped Pack uses.
+A Pack from the contract passes each tool through `RvToolInfo` as the JSON text of a unified `ToolInfo` object: required `name`, `description`, and `input_schema`, plus optional `pack`, `wire_name` (starting with an ASCII letter, followed by ASCII letters, digits, `_`, and `-`), `title`, `output_schema`, the four MCP behavior hints (`read_only_hint`, `destructive_hint`, `idempotent_hint`, `open_world_hint`), and the five execution flags (`structured_output`, `survives_stop`, `describes_tools`, `model_only_call`, `changes_files`). A Pack may also shape its tools for a model: the contract's render verb lends it the section entry, the model as JSON text, and the tools the section offered as `RvToolInfo` JSON, and it lists the tools the model is shown. The prelude, `ready`, a configuration at `install`, and a Pack inserted as unavailable exist in the Rust API alone. The contract is still to gain the ones that a shipped Pack uses.
 
 Each of those steps makes one `PluginReport`, which holds each Plugin that loaded and each failure. A Plugin that fails to load is a failure of the report, and a step that names a directory continues with the next library. A Pack that the registry refuses is a failure too, and its Plugin stays in the report, because the Plugin did load and its other Packs went in. The kinds are reported alike for the reason they are loaded alike: a Host reads one report whichever kind it loaded. A failure of a library names the library's path, and a failure of a C entry point has no path to name.
 
@@ -486,6 +486,6 @@ Each of these items is still to be built.
 - **Shell state that lasts across calls.** A shell that saves its state to a file of the run and loads it at its next call. Each `bash/shell` call builds a new shell, so the working directory, variables, and functions of one call end with it.
 - **Subagent tools.** The tools of `runvil/subagents`, and the wrapping of text that one model writes for another. The Pack only reserves its name.
 - **MCP in the Dynamic Set.** The `mcp` Pack rendering its servers' tools into the Dynamic Set, which retires its own tools, along with local servers and OAuth. The Pack offers its own tools, for remote servers.
-- **Filters and labels.** An offer narrowed by a hint such as read-only, and labels on `ToolInfo`, modeled on MCP's, for a future Ask mode. An offer names each tool or Pack, and the `ToolInfo` flags are `structured_output`, `survives_stop`, `describes_tools`, `model_only_call`, and `changes_files`.
+- **Filters.** An offer narrowed by a hint such as read-only for a future Ask mode. An offer names each tool or Pack, while `ToolInfo` already carries the four MCP behavior hints alongside the five execution flags (`structured_output`, `survives_stop`, `describes_tools`, `model_only_call`, and `changes_files`).
 - **Partial rounds.** Saving the finished results when a stop cuts a round short. The loop discards the whole round.
 - **Fetch settings.** A way for a Host to set the fetch limits. The fetch policy has a setter for each limit, and the contract hands a Plugin no configuration, so each Host runs the defaults.
