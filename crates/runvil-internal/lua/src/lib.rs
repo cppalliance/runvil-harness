@@ -63,7 +63,7 @@
 //!
 //! `messages` is the section's one conversation: a list the VM creates
 //! empty at each section entry and serves as a global that no assignment
-//! can rebind. `models.loop` runs over it, and a compactor rewrites it in
+//! can rebind. `models.loop` runs over it, and compaction rewrites it in
 //! place.
 //!
 //! Most of this crate's public items exist for `runvil-runtime`'s

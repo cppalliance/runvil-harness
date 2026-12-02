@@ -1,24 +1,22 @@
 //! The rules of `models.loop` and `models.compact`, run in Rust behind the
 //! loop shim.
 //!
-//! `models.loop` is a one-line entry over a
-//! Lua trampoline in `__impl_coro.lua` over `loop_begin`, which this
-//! module builds, and the step closure each call returns, which owns that
-//! call's machine. `models.loop` takes an optional leading model handle,
-//! which runs every round on that handle's frozen binding, and an optional
-//! compactor. `models.compact` is a second entry over the same
-//! trampoline and `compact_begin`, whose step settles one compactor call
-//! the way an overflowed round's is settled. A Rust function called from
-//! Lua cannot yield, and cannot call a Lua function that may yield, so
-//! each step returns to the trampoline with one action, named by its tag:
-//! `"yield"` a request and
-//! pass every resume value back; call a `"handler"` between
-//! `enter_adhoc_handler()` and `leave_adhoc_handler()`, or the
-//! `"compactor"`, under the raw `pcall` and pass `ok` and the first
-//! result back; `"raise"` a value with `error(value, 0)`; or `"return"`
-//! nil. This adapter reads the values the trampoline passes into the
-//! machine's typed input, steps the machine, and turns its next step into
-//! that action.
+//! `models.loop` is a one-line entry over a Lua trampoline in
+//! `__impl_coro.lua` over `loop_begin`, which this module builds, and the
+//! step closure each call returns, which owns that call's machine.
+//! `models.loop` takes an optional leading model handle, which runs every
+//! round on that handle's frozen binding. `models.compact` is a second
+//! entry over the same trampoline and `compact_begin`, running one
+//! compaction pass over the section's `messages` list on the given model
+//! handle or the section's current model. A Rust function called from Lua
+//! cannot yield, and cannot call a Lua function that may yield, so each
+//! step returns to the trampoline with one action, named by its tag:
+//! `"yield"` a request and pass every resume value back; call a `"handler"`
+//! between `enter_adhoc_handler()` and `leave_adhoc_handler()` under the
+//! raw `pcall` and pass `ok` and the first result back; `"raise"` a value
+//! with `error(value, 0)`; or `"return"` nil. This adapter reads the values
+//! the trampoline passes into the machine's typed input, steps the machine,
+//! and turns its next step into that action.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -30,12 +28,14 @@ use mlua::{
 use runvil_types::error::{ErrorCode, ErrorFact};
 use runvil_types::metrics::ToolCallEvent;
 
-use crate::compactors::{OverflowReason, estimate_tokens};
+use crate::compactors::{
+    CompactionPlan, OverflowReason, SummaryPlan, estimate_tokens, plan_compaction,
+};
 use crate::error::{
     self, Error, Result, authored, make_context_exhausted_error, make_lua_runtime_error,
     make_tool_loop_exhausted_error,
 };
-use crate::error_value::{error_table, lua_error_table, normalized};
+use crate::error_value::{error_table, lua_error_table};
 use crate::hardening::CancelHook;
 use crate::messages::{MessageList, Snapshot};
 use crate::protocol::{ChatOutcome, ChatResult, MessageContent, MessageRecord, ToolCallRecord};
@@ -50,22 +50,18 @@ const MAIN_ARRIVAL: &str = "This message arrived while you were working:";
 const TASK_ARRIVAL: &str = "The task that started you sent this message while you were working:";
 
 /// To-be-closed guard returned by `loop_begin` and `compact_begin` ahead of
-/// the step closure. Clears `loop_running` and `list.compacting` when `drive`
-/// exits via return, Lua error, or C-boundary yield error (such as inside
-/// `string.gsub`), and also on Rust `Drop`.
+/// the step closure. Clears `loop_running` when `drive` exits via return,
+/// Lua error, or C-boundary yield error (such as inside `string.gsub`), and
+/// also on Rust `Drop`.
 struct LoopGuard {
-    running: Option<Arc<AtomicBool>>,
-    list: MessageList,
+    running: Arc<AtomicBool>,
     active: AtomicBool,
 }
 
 impl LoopGuard {
     fn clear(&self) {
         if self.active.swap(false, Ordering::Relaxed) {
-            if let Some(running) = &self.running {
-                running.store(false, Ordering::Relaxed);
-            }
-            self.list.set_compacting(false);
+            self.running.store(false, Ordering::Relaxed);
         }
     }
 }
@@ -85,70 +81,71 @@ impl UserData for LoopGuard {
     }
 }
 
-/// `models.loop`'s refusal past its two argument shapes.
-const LOOP_ARITY: &str = "models.loop takes (compactor?) or (model, compactor?)";
+/// `models.loop`'s refusal past one argument.
+const LOOP_ARITY: &str = "models.loop takes () or (model)";
 
-/// `models.loop` called while a loop or a compactor runs in the same
+/// `models.loop` called while a loop or a compaction runs in the same
 /// section.
-const LOOP_RUNNING: &str = "a loop or a compactor is already running in this section; \
+const LOOP_RUNNING: &str = "a loop or a compaction is already running in this section; \
                             ask a side question with models.infer(prompt)";
 
-/// `models.compact`'s refusal past two arguments.
-const COMPACT_ARITY: &str = "models.compact takes (compactor, reason)";
+/// `models.compact`'s refusal past one argument.
+const COMPACT_ARITY: &str = "models.compact takes () or (model)";
 
-/// `models.compact` called while a loop or a compactor runs in the same
+/// `models.compact` called while a loop or a compaction runs in the same
 /// section.
 const COMPACT_RUNNING: &str =
-    "models.compact cannot start while a loop or a compactor is running in this section";
+    "models.compact cannot start while a loop or a compaction is already running in this section";
 
 /// Builds `loop_begin`, the shim chunk's argument before `compact_begin`.
 pub(crate) fn loop_begin(
     lua: &Lua,
     max_tool_iterations: usize,
-    compactors: Table,
     loop_running: &Arc<AtomicBool>,
     hook: &CancelHook,
 ) -> Result<Function> {
     let running = Arc::clone(loop_running);
     let hook = hook.clone();
     lua.create_function(move |lua, args: MultiValue| {
-        begin(lua, args, max_tool_iterations, &compactors, &running, &hook)
+        begin(lua, args, max_tool_iterations, &running, &hook)
     })
     .map_err(error::make_lua_error)
+}
+
+/// Validates the optional leading `model` handle argument of `models.loop`
+/// or `models.compact`.
+fn parse_optional_handle(
+    mut args: MultiValue,
+    arity_error: &'static str,
+) -> std::result::Result<Option<Value>, String> {
+    if args.len() > 1 {
+        return Err(arity_error.to_owned());
+    }
+    match args.pop_front() {
+        None | Some(Value::Nil) => Ok(None),
+        Some(value) if crate::models::is_handle(&value) => Ok(Some(value)),
+        Some(other) => Err(format!(
+            "model must be a model handle, got {}",
+            engine_type_name(&other)
+        )),
+    }
 }
 
 /// `loop_begin`'s body.
 fn begin(
     lua: &Lua,
-    mut args: MultiValue,
+    args: MultiValue,
     max_rounds: usize,
-    compactors: &Table,
     running: &Arc<AtomicBool>,
     hook: &CancelHook,
 ) -> mlua::Result<MultiValue> {
-    let handle = if args.front().is_some_and(crate::models::is_handle) {
-        args.pop_front()
-    } else {
-        None
-    };
-    if args.len() > 1 {
-        return refuse(lua, LOOP_ARITY);
-    }
-    let compactor = args.pop_front().unwrap_or(Value::Nil);
-    let compactor = match compactor {
-        Value::Nil => compactors.get::<Value>("fail")?,
-        function @ Value::Function(_) => function,
-        other => {
-            let message = format!(
-                "compactor must be a function, got {}",
-                engine_type_name(&other)
-            );
-            return refuse(lua, &message);
-        }
+    let handle = match parse_optional_handle(args, LOOP_ARITY) {
+        Ok(handle) => handle,
+        Err(message) => return refuse(lua, &message),
     };
     let messages = crate::globals::messages(lua).map_err(mlua::Error::external)?;
     let list = MessageList::clone(&*messages.borrow::<MessageList>()?);
-    if running.load(Ordering::Relaxed) || list.compacting() {
+    if running.load(Ordering::Relaxed) {
         return refuse(lua, LOOP_RUNNING);
     }
     let on_task = lua
@@ -162,7 +159,6 @@ fn begin(
         list,
         messages,
         handle,
-        compactor,
         on_task,
         hook.clone(),
         Arc::clone(running),
@@ -170,8 +166,7 @@ fn begin(
     let started = !matches!(machine.phase, Phase::Done);
     let guard = if started {
         let guard = lua.create_userdata(LoopGuard {
-            running: Some(Arc::clone(&machine.running)),
-            list: machine.list.clone(),
+            running: Arc::clone(&machine.running),
             active: AtomicBool::new(true),
         })?;
         Value::UserData(guard)
@@ -186,7 +181,6 @@ fn begin(
         let action = then.and_then(|then| act(lua, then));
         if action.is_err() {
             machine.running.store(false, Ordering::Relaxed);
-            machine.list.set_compacting(false);
         }
         action
     })?;
@@ -200,72 +194,79 @@ fn begin(
 }
 
 /// Builds `compact_begin`, the shim chunk's argument after `loop_begin`.
-pub(crate) fn compact_begin(
-    lua: &Lua,
-    loop_running: &Arc<AtomicBool>,
-    hook: &CancelHook,
-) -> Result<Function> {
+pub(crate) fn compact_begin(lua: &Lua, loop_running: &Arc<AtomicBool>) -> Result<Function> {
     let running = Arc::clone(loop_running);
-    let hook = hook.clone();
-    lua.create_function(move |lua, args: MultiValue| compact(lua, args, &running, &hook))
+    lua.create_function(move |lua, args: MultiValue| compact(lua, args, &running))
         .map_err(error::make_lua_error)
 }
 
 /// `compact_begin`'s body.
-fn compact(
-    lua: &Lua,
-    mut args: MultiValue,
-    running: &AtomicBool,
-    hook: &CancelHook,
-) -> mlua::Result<MultiValue> {
-    if args.len() > 2 {
-        return refuse(lua, COMPACT_ARITY);
-    }
-    let compactor = args.pop_front().unwrap_or(Value::Nil);
-    let reason = args.pop_front().unwrap_or(Value::Nil);
-    for (name, value, wanted) in [
-        ("compactor", &compactor, "function"),
-        ("reason", &reason, "string"),
-    ] {
-        if value.type_name() != wanted {
-            let message = format!("{name} must be a {wanted}, got {}", engine_type_name(value));
-            return refuse(lua, &message);
-        }
-    }
+fn compact(lua: &Lua, args: MultiValue, running: &Arc<AtomicBool>) -> mlua::Result<MultiValue> {
+    let handle = match parse_optional_handle(args, COMPACT_ARITY) {
+        Ok(handle) => handle,
+        Err(message) => return refuse(lua, &message),
+    };
     let messages = crate::globals::messages(lua).map_err(mlua::Error::external)?;
     let list = MessageList::clone(&*messages.borrow::<MessageList>()?);
-    if running.load(Ordering::Relaxed) || list.compacting() {
+    if running.load(Ordering::Relaxed) {
         return refuse(lua, COMPACT_RUNNING);
     }
-    let mut snapshot = Some(list.snapshot());
-    let hook = hook.clone();
-    let compacted = list.clone();
-    let step = lua.create_function_mut(move |lua, (ok, value): (Value, Value)| {
-        let Some(snapshot) = snapshot.take() else {
-            return Err(malformed(
-                "the models.compact step ran after its compaction ended",
-            ));
-        };
-        let outcome = if truthy(&ok) { Ok(value) } else { Err(value) };
-        let then = settle(&compacted, snapshot, outcome, hook.is_canceled(), None)
-            .map_or_else(|refusal| refusal, |_| Then::Return);
-        act(lua, then)
-    })?;
-    let guard = lua.create_userdata(LoopGuard {
-        running: None,
-        list: list.clone(),
-        active: AtomicBool::new(true),
-    })?;
-    let tag = Value::String(lua.create_string("compactor")?);
-    let action = MultiValue::from_vec(vec![
-        Value::UserData(guard),
-        Value::Function(step),
-        tag,
-        compactor,
-        reason,
-    ]);
-    list.set_compacting(true);
-    Ok(action)
+    let snapshot = list.snapshot();
+    match plan_compaction(&list.records_shared()) {
+        CompactionPlan::Unchanged => {
+            let mut action = act(lua, Then::Return)?;
+            action.push_front(Value::Nil);
+            action.push_front(Value::Nil);
+            Ok(action)
+        }
+        CompactionPlan::DiscardOnly(records) => {
+            list.set_records(records);
+            let mut action = act(lua, Then::Return)?;
+            action.push_front(Value::Nil);
+            action.push_front(Value::Nil);
+            Ok(action)
+        }
+        CompactionPlan::Summarize(plan) => {
+            let prompt = plan.prompt.clone();
+            let mut pending = Some((snapshot, plan));
+            let cleared = Arc::clone(running);
+            let step = lua.create_function_mut(move |lua, (ok, value): (Value, Value)| {
+                cleared.store(false, Ordering::Relaxed);
+                let Some((snapshot, plan)) = pending.take() else {
+                    return Err(malformed(
+                        "the models.compact step ran after its compaction ended",
+                    ));
+                };
+                let then = match answer(lua, truthy(&ok), value, text)? {
+                    Ok(summary) => {
+                        let compacted = plan.into_records(&summary);
+                        list.set_records(compacted);
+                        match check(&list, &snapshot, None) {
+                            Ok(()) => Then::Return,
+                            Err(refused) => {
+                                list.restore(snapshot);
+                                Then::RaiseNew(refused)
+                            }
+                        }
+                    }
+                    Err(failure) => {
+                        list.restore(snapshot);
+                        Then::Raise(failure)
+                    }
+                };
+                act(lua, then)
+            })?;
+            let guard = lua.create_userdata(LoopGuard {
+                running: Arc::clone(running),
+                active: AtomicBool::new(true),
+            })?;
+            let mut action = act(lua, Then::Infer { prompt, handle })?;
+            action.push_front(Value::Function(step));
+            action.push_front(Value::UserData(guard));
+            running.store(true, Ordering::Relaxed);
+            Ok(action)
+        }
+    }
 }
 
 /// The answer of `loop_begin` or `compact_begin` to a refused call.
@@ -292,16 +293,20 @@ fn answer<T>(
 
 /// Turns the machine's next step into the trampoline's tag and values:
 /// each request table in the shape its [`Then`] variant documents, a
-/// call's arguments converted with `to_value`, the overflow reason as its
-/// `tag()`, a normalized failure through `error_value::normalized`, and a
-/// new failure as its error table, with author prose when the prompt's Lua
-/// caused it.
+/// call's arguments converted with `to_value`, and a new failure as its
+/// error table, with author prose when the prompt's Lua caused it.
 fn act(lua: &Lua, then: Then<Value>) -> mlua::Result<MultiValue> {
     let (tag, values) = match then {
         Then::Chat { messages, handle } => {
             let handle = handle.unwrap_or(Value::Nil);
             let fields = [("messages", messages), ("handle", handle)];
             ("yield", vec![request(lua, "chat", fields)?])
+        }
+        Then::Infer { prompt, handle } => {
+            let prompt = Value::String(lua.create_string(&prompt)?);
+            let handle = handle.unwrap_or(Value::Nil);
+            let fields = [("prompt", prompt), ("handle", handle)];
+            ("yield", vec![request(lua, "infer", fields)?])
         }
         Then::ToolCalls { calls, turn } => {
             let entries = lua.create_table_with_capacity(calls.len(), 0)?;
@@ -328,10 +333,6 @@ fn act(lua: &Lua, then: Then<Value>) -> mlua::Result<MultiValue> {
             ];
             ("yield", vec![request(lua, "tool_call", fields)?])
         }
-        Then::Compact { compactor, reason } => {
-            let reason = Value::String(lua.create_string(reason.tag())?);
-            ("compactor", vec![compactor, reason])
-        }
         Then::Handle { handler, args } => ("handler", vec![handler, args]),
         Then::Report(returned) => {
             let ok = Value::Boolean(returned.is_some());
@@ -341,7 +342,6 @@ fn act(lua: &Lua, then: Then<Value>) -> mlua::Result<MultiValue> {
         Then::Arrivals => ("yield", vec![request(lua, "arrivals", [])?]),
         Then::Return => ("return", Vec::new()),
         Then::Raise(value) => ("raise", vec![value]),
-        Then::RaiseNormalized(failure) => ("raise", vec![normalized(lua, failure)?]),
         Then::RaiseNew(failure) => {
             let table = error_table(lua, &authored(lua, failure))?;
             ("raise", vec![Value::Table(table)])
@@ -447,7 +447,6 @@ pub(super) struct Machine<V> {
     list: MessageList,
     messages: V,
     handle: Option<V>,
-    compactor: V,
     turn: u32,
     calls: Vec<ToolCallEvent>,
     results: Vec<String>,
@@ -462,7 +461,11 @@ pub(super) struct Machine<V> {
 #[derive(Debug)]
 pub(super) enum Phase<V> {
     Chatting(Option<Snapshot>),
-    Compacting(OverflowReason, Snapshot),
+    Compacting {
+        reason: OverflowReason,
+        snapshot: Snapshot,
+        plan: SummaryPlan,
+    },
     Batching,
     Calling,
     Handling,
@@ -478,6 +481,10 @@ pub(super) enum Then<V> {
         messages: V,
         handle: Option<V>,
     },
+    Infer {
+        prompt: String,
+        handle: Option<V>,
+    },
     ToolCalls {
         calls: Vec<ToolCallEvent>,
         turn: u32,
@@ -485,10 +492,6 @@ pub(super) enum Then<V> {
     ToolCall {
         call: Box<ToolCallEvent>,
         turn: u32,
-    },
-    Compact {
-        compactor: V,
-        reason: OverflowReason,
     },
     Handle {
         handler: V,
@@ -498,7 +501,6 @@ pub(super) enum Then<V> {
     Arrivals,
     Return,
     Raise(V),
-    RaiseNormalized(V),
     RaiseNew(Error),
 }
 
@@ -527,9 +529,13 @@ impl Machine<Value> {
             }
             Phase::Checking if ok => Ok(self.on_checked(texts(value)?)),
             Phase::Checking => Err(malformed("the loop's inbox read failed")),
-            Phase::Compacting(reason, snapshot) => {
-                let outcome = if ok { Ok(value) } else { Err(value) };
-                Ok(self.on_compacted(reason, snapshot, outcome, self.hook.is_canceled()))
+            Phase::Compacting {
+                reason,
+                snapshot,
+                plan,
+            } => {
+                let summary = answer(lua, ok, value, text)?;
+                Ok(self.on_compacted(reason, snapshot, plan, summary))
             }
             Phase::Batching => Ok(match answer(lua, ok, value, texts)? {
                 Ok(texts) => self.take_batch(texts),
@@ -565,13 +571,11 @@ impl Machine<Value> {
 impl<V: Clone> Machine<V> {
     /// A loop over `list`, capped at `max_rounds` rounds, and its first
     /// step.
-    #[expect(clippy::too_many_arguments, reason = "constructs the state machine")]
     pub(super) fn begin(
         max_rounds: usize,
         list: MessageList,
         messages: V,
         handle: Option<V>,
-        compactor: V,
         on_task: bool,
         hook: CancelHook,
         running: Arc<AtomicBool>,
@@ -583,7 +587,6 @@ impl<V: Clone> Machine<V> {
             list,
             messages,
             handle,
-            compactor,
             turn: 0,
             calls: Vec::new(),
             results: Vec::new(),
@@ -618,12 +621,23 @@ impl<V: Clone> Machine<V> {
         &mut self,
         reason: OverflowReason,
         snapshot: Snapshot,
-        outcome: std::result::Result<V, V>,
-        canceled: bool,
+        plan: SummaryPlan,
+        outcome: std::result::Result<String, V>,
     ) -> Then<V> {
-        match settle(&self.list, snapshot, outcome, canceled, Some(reason)) {
-            Ok(snapshot) => self.chat(Some(snapshot)),
-            Err(refusal) => refusal,
+        let summary = match outcome {
+            Ok(summary) => summary,
+            Err(failure) => {
+                self.list.restore(snapshot);
+                return Then::Raise(failure);
+            }
+        };
+        self.list.set_records(plan.into_records(&summary));
+        match check(&self.list, &snapshot, Some(reason)) {
+            Ok(()) => self.chat(Some(snapshot)),
+            Err(refused) => {
+                self.list.restore(snapshot);
+                Then::RaiseNew(refused)
+            }
         }
     }
 
@@ -729,11 +743,33 @@ impl<V: Clone> Machine<V> {
             return Then::RaiseNew(make_context_exhausted_error(reason.tag()));
         }
         let snapshot = self.list.snapshot();
-        self.list.set_compacting(true);
-        self.phase = Phase::Compacting(reason, snapshot);
-        Then::Compact {
-            compactor: self.compactor.clone(),
-            reason,
+        match plan_compaction(&self.list.records_shared()) {
+            CompactionPlan::Unchanged => {
+                self.list.restore(snapshot);
+                Then::RaiseNew(make_context_exhausted_error(reason.tag()))
+            }
+            CompactionPlan::DiscardOnly(records) => {
+                self.list.set_records(records);
+                match check(&self.list, &snapshot, Some(reason)) {
+                    Ok(()) => self.chat(Some(snapshot)),
+                    Err(refused) => {
+                        self.list.restore(snapshot);
+                        Then::RaiseNew(refused)
+                    }
+                }
+            }
+            CompactionPlan::Summarize(plan) => {
+                let prompt = plan.prompt.clone();
+                self.phase = Phase::Compacting {
+                    reason,
+                    snapshot,
+                    plan,
+                };
+                Then::Infer {
+                    prompt,
+                    handle: self.handle.clone(),
+                }
+            }
         }
     }
 
@@ -828,28 +864,8 @@ impl<V: Clone> Machine<V> {
     }
 }
 
-/// Settles a compactor's raw `pcall` outcome over `list`.
-fn settle<V>(
-    list: &MessageList,
-    snapshot: Snapshot,
-    outcome: std::result::Result<V, V>,
-    canceled: bool,
-    overflow: Option<OverflowReason>,
-) -> std::result::Result<Snapshot, Then<V>> {
-    list.set_compacting(false);
-    let refusal = match outcome {
-        Err(failure) if canceled => Then::Raise(failure),
-        Err(failure) => Then::RaiseNormalized(failure),
-        Ok(_) => match check(list, &snapshot, overflow) {
-            Ok(()) => return Ok(snapshot),
-            Err(refused) => Then::RaiseNew(refused),
-        },
-    };
-    list.restore(snapshot);
-    Err(refusal)
-}
-
-/// Checks a compacted `list` against the rules [`settle`] names.
+/// Checks a compacted `list` against the structural rules and, after an
+/// `overflow`, the shrink rule.
 fn check(
     list: &MessageList,
     snapshot: &Snapshot,

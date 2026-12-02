@@ -108,8 +108,6 @@ struct ListState {
     rendered: Option<Arc<RenderedTools>>,
     /// The section VM's flag set while `models.loop` or `models.compact` runs.
     loop_running: Arc<AtomicBool>,
-    /// Set while a compaction runs over the list.
-    compacting: bool,
 }
 
 impl MessageList {
@@ -129,16 +127,27 @@ impl MessageList {
     }
 
     /// Whether an author edit (`replace`, `prune`, or `clear`) is refused:
-    /// while a loop or compaction runs and no Lua compactor is running.
+    /// while a loop or compaction runs in this section.
     fn edit_refused(&self) -> bool {
-        let state = self.state();
-        state.loop_running.load(Ordering::Relaxed) && !state.compacting
+        self.state().loop_running.load(Ordering::Relaxed)
     }
 
     /// Sets or clears the `loop_running` flag in unit tests.
     #[cfg(test)]
     pub(crate) fn set_loop_running(&self, running: bool) {
         self.state().loop_running.store(running, Ordering::Relaxed);
+    }
+
+    /// Returns a clone of the shared records, for compaction planning.
+    #[must_use]
+    pub(crate) fn records_shared(&self) -> Vec<Arc<MessageRecord>> {
+        self.state().records.clone()
+    }
+
+    /// Replaces the list's records wholesale; the last send and the frozen
+    /// sets stay.
+    pub(crate) fn set_records(&self, records: Vec<Arc<MessageRecord>>) {
+        self.state().records = records;
     }
 
     /// Returns a copy of the records in order, for a round's projection.
@@ -228,7 +237,8 @@ impl MessageList {
 
     /// Replaces the 1-based inclusive range `first..=last` with
     /// `records`, where `1 <= first <= last + 1 <= len + 1`, then checks
-    /// the leading-system rule. A refused edit leaves the list unchanged.
+    /// the leading-system and cross-record rules. A refused edit leaves
+    /// the list unchanged.
     fn replace(&self, first: usize, last: usize, records: Vec<MessageRecord>) -> Result<()> {
         let mut state = self.state();
         let len = state.records.len();
@@ -250,9 +260,12 @@ impl MessageList {
                 seen_non_system = true;
             }
         }
-        state
-            .records
-            .splice(first - 1..last, records.into_iter().map(Arc::new));
+        let mut edited = Vec::with_capacity(len - (last + 1 - first) + records.len());
+        edited.extend(state.records[..first - 1].iter().map(Arc::clone));
+        edited.extend(records.into_iter().map(Arc::new));
+        edited.extend(state.records[last..].iter().map(Arc::clone));
+        crate::projection::validate(&edited)?;
+        state.records = edited;
         Ok(())
     }
 
@@ -357,16 +370,6 @@ impl MessageList {
     /// Removes every record; the last send and the frozen sets stay.
     pub(crate) fn clear(&self) {
         self.state().records.clear();
-    }
-
-    /// Whether a compactor is running over the list.
-    pub(crate) fn compacting(&self) -> bool {
-        self.state().compacting
-    }
-
-    /// Sets or clears the flag [`MessageList::compacting`] reads.
-    pub(crate) fn set_compacting(&self, compacting: bool) {
-        self.state().compacting = compacting;
     }
 }
 

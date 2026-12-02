@@ -37,23 +37,21 @@ fn refusals(calls: &str) -> String {
 
 #[test]
 fn every_argument_form_runs_over_the_sections_list() {
-    let gateway = ScriptedChat::new(vec![text("r1"), text("r2"), text("r3"), text("r4")]);
+    let gateway = ScriptedChat::new(vec![text("r1"), text("r2"), text("r3")]);
     let source = one_section(
         "local other = models.get('strong')
          messages:user('one')
          models.loop()
          messages:user('two')
-         models.loop(compactors.fail)
+         models.loop(nil)
          messages:user('three')
          models.loop(other)
-         messages:user('four')
-         models.loop(other, compactors.fail)
          local replies = {}
          for i = 2, #messages, 2 do replies[#replies + 1] = messages[i].content end
          return #messages .. '|' .. table.concat(replies, ',')",
     );
     let trace = loop_scenario(source).chat(&gateway).run();
-    assert_eq!(trace.text(), "8|r1,r2,r3,r4");
+    assert_eq!(trace.text(), "6|r1,r2,r3");
     let models: Vec<String> = gateway
         .requests()
         .iter()
@@ -61,7 +59,7 @@ fn every_argument_form_runs_over_the_sections_list() {
         .collect();
     assert_eq!(
         models,
-        ["test-model", "test-model", "other-model", "other-model"],
+        ["test-model", "test-model", "other-model"],
         "a leading handle runs on the handle's binding, and its absence on the section's model"
     );
     let sizes: Vec<usize> = gateway
@@ -71,7 +69,7 @@ fn every_argument_form_runs_over_the_sections_list() {
         .collect();
     assert_eq!(
         sizes,
-        [1, 3, 5, 7],
+        [1, 3, 5],
         "each round sends the whole list the section built"
     );
 }
@@ -79,33 +77,22 @@ fn every_argument_form_runs_over_the_sections_list() {
 #[test]
 fn the_arity_error_counts_trailing_nils_in_both_shapes() {
     let out = refusals(
-        "function() return models.loop(compactors.fail, 1) end,
-         function() return models.loop(nil, nil) end,
-         function() return models.loop(other, compactors.fail, 1) end,
-         function() return models.loop(other, nil, nil) end,
-         function() return models.loop(other, compactors.fail, nil) end,",
+        "function() return models.loop(nil, nil) end,
+         function() return models.loop(other, nil) end,
+         function() return models.loop(other, 1) end,",
     );
-    let arity = format!(
-        "lua:{}",
-        refused(18, "models.loop takes (compactor?) or (model, compactor?)")
-    );
-    assert_eq!(out, format!("{arity}|{arity}|{arity}|{arity}|{arity}|1"));
+    let arity = format!("lua:{}", refused(16, "models.loop takes () or (model)"));
+    assert_eq!(out, format!("{arity}|{arity}|{arity}|1"));
 }
 
 #[test]
-fn the_compactor_is_checked_after_the_arity() {
-    // Every call but the last fails two adjacent checks, so the earlier
-    // check names the error.
+fn the_handle_is_checked_after_the_arity() {
     let out = refusals(
         "function() return models.loop(42, nil) end,
          function() return models.loop(42) end,
-         function() return models.loop(other, 42, nil) end,
          function() return models.loop(other, 42) end,",
     );
-    let arity = refused(17, "models.loop takes (compactor?) or (model, compactor?)");
-    let compactor = refused(17, "compactor must be a function, got integer");
-    assert_eq!(
-        out,
-        format!("lua:{arity}|lua:{compactor}|lua:{arity}|lua:{compactor}|1")
-    );
+    let arity = refused(16, "models.loop takes () or (model)");
+    let handle = refused(16, "model must be a model handle, got integer");
+    assert_eq!(out, format!("lua:{arity}|lua:{handle}|lua:{arity}|1"));
 }

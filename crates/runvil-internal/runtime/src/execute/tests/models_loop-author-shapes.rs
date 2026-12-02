@@ -34,51 +34,14 @@ fn the_research_person_shape_returns_the_last_reply() {
     );
 }
 
-/// The shipped chat agent's compactor: it keeps the system block and the
-/// last two user turns, and summarizes the rest into one user record from
-/// a capped excerpt of each record, cut on a character boundary, newest
-/// first within a total budget.
-/// With no record before the second-to-last user turn, it fails instead.
-const COMPACT: &str = r#"local function compact(reason)
-  local first = 1
-  while messages[first] and messages[first].role == "system" do
-    first = first + 1
-  end
-  local cut, turns = first, 0
-  for i = #messages, first, -1 do
-    if messages[i].role == "user" then
-      turns = turns + 1
-      if turns == 2 then cut = i break end
-    end
-  end
-  if cut == first then return compactors.fail(reason) end
-  local lines, room = {}, 48000
-  for i = cut - 1, first, -1 do
-    local text = json.encode(messages[i].content)
-    if #text > 1500 then text = text:sub(1, utf8.offset(text, 0, 1501) - 1) end
-    local line = messages[i].role .. ": " .. text
-    if #line > room then break end
-    room = room - #line
-    table.insert(lines, 1, line)
-  end
-  local summary = models.infer("Summarize this conversation:\n" .. table.concat(lines, "\n"))
-  messages:replace(first, cut - 1, {
-    role = "user",
-    content = "Summary of the earlier conversation: " .. summary,
-    meta = { summary = true },
-  })
-end
-"#;
-
 /// The shipped chat agent's turn loop over `inputs`, a Lua list of user
-/// texts: each turn appends its text and runs `models.loop(compact)`
-/// under the agent's `pcall`.
+/// texts: each turn appends its text and runs `models.loop()` under the
+/// agent's `pcall`.
 fn chat_turns(inputs: &str) -> String {
     format!(
-        "{COMPACT}
-         for _, text in ipairs({inputs}) do
+        "for _, text in ipairs({inputs}) do
            messages:user(text)
-           pcall(function() return models.loop(compact) end)
+           pcall(models.loop)
          end"
     )
 }

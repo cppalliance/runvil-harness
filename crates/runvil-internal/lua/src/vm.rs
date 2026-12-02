@@ -20,7 +20,6 @@ use crate::bindings::{
     AdhocTools, OFFERS_POISONED, OfferMode, OfferTarget, OfferedTool, Offers, ToolBinding,
     ToolCallCounts, ToolSet,
 };
-use crate::compactors::install_compactors;
 use crate::coro::{StashedFailure, block_guard, install_shims, take_failure};
 use crate::error::{self, Error, Result, authored_at, prompt_file, set_call_line};
 use crate::globals::{
@@ -260,8 +259,7 @@ impl SectionVm<Uninjected> {
                 selection,
                 &sys_live,
             )?;
-            install_messages(&self.lua, &self.messages)?;
-            install_compactors(&self.lua, &globals, &self.messages)
+            install_messages(&self.lua, &self.messages)
         })();
         if let Err(error) = installed {
             return Err(InjectFailure {

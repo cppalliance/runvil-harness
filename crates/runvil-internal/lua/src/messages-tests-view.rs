@@ -395,7 +395,6 @@ fn a_record_holds_at_most_the_bytes_of_text_one_conversion_spends() {
     // conversion counts 792 bytes under a limit of 800, and the record
     // holds 801: its call has an `arguments` key, which the table lacks.
     vm.lua().set_app_data(HeapCeiling(800));
-    vm.messages().set_compacting(true);
     assert_eq!(
         vm.refusal(
             "messages:replace(1, 0, { role = 'assistant', content = '', \
@@ -633,7 +632,6 @@ fn a_pairs_loop_that_appends_ends_after_the_records_it_started_with() {
 #[test]
 fn a_pairs_loop_stops_early_when_the_list_shrinks_below_its_next_index() {
     let vm = TestVm::new().build();
-    vm.messages().set_compacting(true);
     vm.exec("messages:user('u1'):assistant('a1'):user('u2')");
     let seen: String = vm.eval(
         "local seen = {} \
@@ -650,7 +648,6 @@ fn a_pairs_loop_stops_early_when_the_list_shrinks_below_its_next_index() {
 fn pairs_keeps_its_starting_length_while_ipairs_reads_the_live_list() {
     let walk = |iterate: &str| -> String {
         let vm = TestVm::new().build();
-        vm.messages().set_compacting(true);
         vm.exec("messages:user('u1'):assistant('a1'):user('u2')");
         vm.eval(&format!(
             "local seen = {{}} \

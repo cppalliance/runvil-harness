@@ -186,8 +186,8 @@ impl StashedFailure {
 /// installed on the `models` table.
 /// `selection`, the chain's current model, is what the `fanout` chunk's
 /// `get_selection` and `set_selection` captures read and write.
-/// `max_tool_iterations`, the run's resolved round cap, the `compactors`
-/// table, and `loop_running`, the VM's flag that refuses a loop started
+/// `max_tool_iterations`, the run's resolved round cap, and
+/// `loop_running`, the VM's flag that refuses a loop started
 /// while one runs, go to [`loop_begin`](crate::models_loop::loop_begin),
 /// which runs the loop's rules behind the shim's trampoline, and the flag
 /// also goes to [`compact_begin`](crate::models_loop::compact_begin).
@@ -238,7 +238,6 @@ pub(crate) fn install_shims(
         .map_err(map_lua)?;
     let models: Table = globals.raw_get("models").map_err(map_lua)?;
     let tools: Table = globals.raw_get("tools").map_err(map_lua)?;
-    let compactors: Table = globals.raw_get("compactors").map_err(map_lua)?;
     let error_value = lua
         .create_function(|lua, message: mlua::LuaString| {
             lua_error_table(lua, &message.to_string_lossy())
@@ -273,14 +272,9 @@ pub(crate) fn install_shims(
     let is_model_handle = lua
         .create_function(|_, value: Value| Ok(crate::models::is_handle(&value)))
         .map_err(map_lua)?;
-    let loop_begin = crate::models_loop::loop_begin(
-        lua,
-        max_tool_iterations,
-        compactors,
-        loop_running,
-        cancel_hook,
-    )?;
-    let compact_begin = crate::models_loop::compact_begin(lua, loop_running, cancel_hook)?;
+    let loop_begin =
+        crate::models_loop::loop_begin(lua, max_tool_iterations, loop_running, cancel_hook)?;
+    let compact_begin = crate::models_loop::compact_begin(lua, loop_running)?;
     let mistyped = crate::stdlib::mistyped(lua).map_err(map_lua)?;
     let argument_error = crate::stdlib::argument_error(lua).map_err(map_lua)?;
     let program = SHIM_PROGRAM.as_ref().map_err(Clone::clone)?;

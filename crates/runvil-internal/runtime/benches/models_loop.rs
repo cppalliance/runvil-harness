@@ -2,9 +2,8 @@
 //! run in Rust behind the trampoline in `__impl_coro.lua`, which yields
 //! one `chat` request per round to the scheduler) over one scripted
 //! terminal turn, which is the round-overhead gate the plan's checkpoints
-//! compare against, and the `compactors.fail` invocation on a precheck
-//! overflow, which runs zero rounds and measures the overflow failure
-//! path.
+//! compare against, and an uncompactable precheck overflow, which runs
+//! zero rounds and measures the overflow failure path.
 //!
 //! Run with `cargo bench -p runvil-runtime`.
 
@@ -117,20 +116,20 @@ fn models_loop(c: &mut Criterion) {
     );
 }
 
-/// The `compactors.fail` path: a one-token context window overflows the
-/// request precheck before any dispatch, so the default compactor raises
+/// The precheck exhaustion path: a one-token context window overflows the
+/// request precheck before any dispatch, and with only one user turn raises
 /// typed context exhaustion without a single request.
-fn compactors_fail(c: &mut Criterion) {
+fn precheck_exhaustion(c: &mut Criterion) {
     let chat = bench_chat();
     let prompt = parse_loop_prompt();
-    c.bench_function("compactors_fail", |b| {
+    c.bench_function("precheck_exhaustion", |b| {
         b.iter(|| {
             let error = run_once(&prompt, &chat, 1)
                 .expect_err("a one-token window must exhaust at the precheck");
             assert_eq!(
                 error.code,
                 ErrorCode::ContextExhausted,
-                "the default compactor is compactors.fail: {}",
+                "an uncompactable overflow raises context_exhausted: {}",
                 error.located_message()
             );
         });
@@ -142,5 +141,5 @@ fn compactors_fail(c: &mut Criterion) {
     );
 }
 
-criterion_group!(benches, models_loop, compactors_fail);
+criterion_group!(benches, models_loop, precheck_exhaustion);
 criterion_main!(benches);
