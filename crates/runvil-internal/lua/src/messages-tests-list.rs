@@ -94,40 +94,35 @@ fn four(vm: &BuiltVm) {
     vm.exec("messages:user('u1'):assistant('a1'):user('u2'):assistant('a2')");
 }
 
-/// A test VM whose list reads as compacting, so its Lua `replace` runs
-/// as a compactor's would.
-fn compacting() -> BuiltVm {
-    let vm = TestVm::new().build();
-    vm.messages().set_compacting(true);
-    vm
-}
-
 #[test]
-fn replace_raises_outside_a_compactor_before_it_reads_its_arguments() {
+fn replace_prune_and_clear_raise_while_a_loop_runs_before_reading_arguments() {
     let vm = TestVm::new().build();
     let list = vm.messages();
     four(&vm);
     let before = list.to_records();
-    let outside = "replace works only inside a compactor; rewrite history with \
-                   models.compact(compactor, reason)";
+    let running = "cannot edit messages while a loop or compaction is running in this section";
+    list.set_loop_running(true);
     vm.assert_raises(&[
-        ("messages:replace(2, 3)", outside),
+        ("messages:replace(2, 3)", running),
         (
             "messages:replace(1, 0, { role = 'user', content = 'u0' })",
-            outside,
+            running,
         ),
-        ("messages:replace(0, 9)", outside),
-        ("messages:replace(1.5, 'x', 'not a record')", outside),
+        ("messages:replace(0, 9)", running),
+        ("messages:replace(1.5, 'x', 'not a record')", running),
+        ("messages:prune()", running),
+        ("messages:clear()", running),
     ]);
     assert_eq!(
         list.to_records(),
         before,
-        "a refused replace leaves the list unchanged"
+        "a refused edit leaves the list unchanged"
     );
-    list.set_compacting(true);
+    list.set_loop_running(false);
     vm.exec("messages:replace(2, 3)");
-    list.set_compacting(false);
-    vm.assert_raises(&[("messages:replace(1, 1)", outside)]);
+    list.set_loop_running(true);
+    vm.assert_raises(&[("messages:replace(1, 1)", running)]);
+    list.set_loop_running(false);
     assert_eq!(list.to_records(), vec![user("u1"), assistant("a2")]);
 }
 
@@ -135,7 +130,7 @@ fn replace_raises_outside_a_compactor_before_it_reads_its_arguments() {
 fn replace_deletes_inserts_and_swaps_ranges() {
     use Role::{Assistant, System, User};
 
-    let vm = compacting();
+    let vm = TestVm::new().build();
     four(&vm);
     vm.exec("messages:replace(2, 3)");
     assert_eq!(
@@ -143,7 +138,7 @@ fn replace_deletes_inserts_and_swaps_ranges() {
         expect(&[(User, "u1"), (Assistant, "a2")])
     );
 
-    let vm = compacting();
+    let vm = TestVm::new().build();
     four(&vm);
     vm.exec(
         "messages:replace(3, 2, { role = 'user', content = 'mid' })\n\
@@ -163,7 +158,7 @@ fn replace_deletes_inserts_and_swaps_ranges() {
         ])
     );
 
-    let vm = compacting();
+    let vm = TestVm::new().build();
     four(&vm);
     vm.exec(
         "messages:replace(1, #messages, { role = 'system', content = 's' }, \
@@ -177,7 +172,7 @@ fn replace_deletes_inserts_and_swaps_ranges() {
 
 #[test]
 fn replace_takes_integral_floats_and_refuses_invalid_or_out_of_bounds_ranges() {
-    let vm = compacting();
+    let vm = TestVm::new().build();
     let list = vm.messages();
     four(&vm);
     let before = list.to_records();
@@ -223,14 +218,14 @@ fn replace_takes_integral_floats_and_refuses_invalid_or_out_of_bounds_ranges() {
 
 #[test]
 fn a_system_record_after_a_non_system_record_is_refused_by_every_edit() {
-    let vm = compacting();
+    let vm = TestVm::new().build();
     let list = vm.messages();
     vm.exec("messages:system('s1'):system('s2'):user('u')");
     let before = list.to_records();
     let late = |index: usize| {
         format!(
             "messages[{index}] is a system message after a non-system message; \
-             system messages lead the list, and only a compactor can change the leading block"
+             system messages lead the list, and only replace can change the leading block"
         )
     };
     let late4 = late(4);
@@ -270,7 +265,7 @@ fn a_system_record_after_a_non_system_record_is_refused_by_every_edit() {
 
 #[test]
 fn a_record_that_breaks_a_per_record_rule_is_refused_at_its_position() {
-    let vm = compacting();
+    let vm = TestVm::new().build();
     let list = vm.messages();
     vm.assert_raises(&[(
         "messages:user()",
@@ -309,7 +304,7 @@ fn a_record_that_breaks_a_per_record_rule_is_refused_at_its_position() {
 
 #[test]
 fn a_value_that_cannot_convert_to_json_is_refused_naming_where_it_was_given() {
-    let vm = compacting();
+    let vm = TestVm::new().build();
     let list = vm.messages();
     vm.exec("messages:user('u')");
     let before = list.to_records();
@@ -363,13 +358,43 @@ fn append_strips_extra_fields_and_reads_through_views() {
 }
 
 #[test]
+fn prune_and_clear_chain_and_prune_drops_discard_records_and_batches() {
+    use Role::{Assistant, Tool, User};
+
+    let vm = TestVm::new().build();
+    let same: bool = vm.eval(
+        "messages:system('s', { compact = 'discard' })\n\
+         messages:user('keep_u', { compact = 'pin' })\n\
+         messages:user('drop_u', { compact = 'discard' })\n\
+         messages:assistant('drop_batch', \
+           { { id = 'c1', name = 'echo', arguments = {} } }, \
+           { compact = 'discard' })\n\
+         messages:tool('r1', 'c1')\n\
+         messages:assistant('keep_batch', \
+           { { id = 'c2', name = 'echo', arguments = {} } })\n\
+         messages:tool('r2', 'c2')\n\
+         messages:assistant('drop_by_tool', \
+           { { id = 'c3', name = 'echo', arguments = {} } })\n\
+         messages:tool('r3', 'c3', { compact = 'discard' })\n\
+         return messages:prune() == messages",
+    );
+    assert!(same, "prune returns messages for chaining");
+    assert_eq!(
+        texts(vm.messages()),
+        expect(&[(User, "keep_u"), (Assistant, "keep_batch"), (Tool, "r2")])
+    );
+    let cleared: bool = vm.eval("return messages:clear() == messages and #messages == 0");
+    assert!(cleared, "clear empties messages and returns it");
+}
+
+#[test]
 fn index_assignment_is_refused_and_len_counts_the_records() {
     let vm = TestVm::new().build();
     assert_eq!(vm.eval::<usize>("return #messages"), 0);
     vm.exec("messages:user('u'):assistant('a')");
     assert_eq!(vm.eval::<usize>("return #messages"), 2);
     let refused = "messages cannot be assigned to by index; add records with append(record), \
-                   or rewrite history with models.compact(compactor, reason)";
+                   or rewrite history with replace, prune, or clear";
     vm.assert_raises(&[
         ("messages[1] = { role = 'user', content = 'x' }", refused),
         ("messages[3] = { role = 'user', content = 'x' }", refused),

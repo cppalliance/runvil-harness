@@ -137,6 +137,8 @@ impl SectionVm<Uninjected> {
             .map_err(error::make_lua_error)?;
         lua.set_app_data(HeapCeiling(DEFAULT_LUA_MEMORY_BYTES));
         let _held: [_; HELD_AT_ONCE] = std::array::from_fn(|_| lua.globals());
+        let loop_running = Arc::new(AtomicBool::new(false));
+        let messages = MessageList::new(Arc::clone(&loop_running));
         let mut vm = Self {
             lua,
             tool_set: Arc::new(ToolSet::default()),
@@ -144,13 +146,13 @@ impl SectionVm<Uninjected> {
             offers: Arc::new(Mutex::new(Offers::default())),
             jump_slot: Arc::new(Mutex::new(None)),
             adhoc_handler_depth: Arc::new(AtomicU32::new(0)),
-            loop_running: Arc::new(AtomicBool::new(false)),
+            loop_running,
             library_load_depth: Arc::new(AtomicU32::new(0)),
             library_programs: Arc::new(Mutex::new(Vec::new())),
             block_programs: Mutex::new(Vec::new()),
             adhoc_tools: AdhocTools::default(),
             cancel_hook: CancelHook::default(),
-            messages: MessageList::default(),
+            messages,
             state: Uninjected,
         };
         if let Err(error) = harden(&vm.lua).and_then(|()| install_untrusted(&vm.lua, nonce)) {

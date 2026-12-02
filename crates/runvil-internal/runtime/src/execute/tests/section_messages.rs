@@ -14,24 +14,20 @@ use super::*;
 /// The refusal of an assignment of the `messages` global.
 const GLOBAL_REFUSAL: &str = "messages is the section's conversation and cannot be reassigned; \
                               add records with append(record), or rewrite history with \
-                              models.compact(compactor, reason)";
+                              replace, prune, or clear";
 
 /// The refusal of an assignment by index.
 const INDEX_REFUSAL: &str = "messages cannot be assigned to by index; add records with \
                              append(record), or rewrite history with \
-                             models.compact(compactor, reason)";
+                             replace, prune, or clear";
 
 /// The refusal of a write to a record view.
 const VIEW_REFUSAL: &str = "records read from messages are read-only; rewrite history with \
-                            models.compact(compactor, reason)";
+                            replace, prune, or clear";
 
-/// The refusal of `replace` outside a compactor.
-const REPLACE_REFUSAL: &str = "replace works only inside a compactor; rewrite history with \
-                               models.compact(compactor, reason)";
-
-/// The refusal of `compactors.clear` outside a compactor.
-const CLEAR_REFUSAL: &str = "compactors.clear works only inside a compactor; empty messages with \
-                             models.compact(compactors.clear, reason)";
+/// The refusal of `replace`, `prune`, or `clear` while a loop runs.
+const EDIT_RUNNING_REFUSAL: &str =
+    "cannot edit messages while a loop or compaction is running in this section";
 
 /// The refusal of a loop started while another runs in the section.
 const LOOP_RUNNING: &str = "a loop or a compactor is already running in this section; \
@@ -216,38 +212,53 @@ fn assigning_the_global_by_index_or_through_a_view_raises_its_own_refusal() {
 }
 
 #[test]
-fn replace_and_compactors_clear_raise_outside_a_compactor_before_and_after_one_runs() {
+fn replace_prune_and_clear_raise_inside_a_running_loops_handler_and_work_before_and_after() {
     let source = PromptSource::new().section(
         "Only",
-        "messages:user('kept')
-         local out = {}
+        "local out = {}
          local function try(edit)
            local ok, err = pcall(edit)
            out[#out + 1] = tostring(ok) .. ':' .. err.kind .. ':' .. tostring(err)
          end
-         local function both()
-           try(function() messages:replace(#messages, #messages) end)
-           try(function() compactors.clear('manual') end)
-         end
-         both()
-         models.compact(function() end, 'noop')
-         both()
-         models.loop()
-         both()
+         tools.offer(tools.adhoc({ name = 'probe', description = 'Probe edits', parameters = { value = 'string' } }, function()
+           try(function() messages:replace(1, 1) end)
+           try(function() messages:prune() end)
+           try(function() messages:clear() end)
+           return 'probed'
+         end))
+         messages:user('drop', { compact = 'discard' }):user('kept')
+         messages:prune()
          out[#out + 1] = #messages .. ':' .. messages[1].content
+         models.loop()
+         messages:replace(#messages, #messages)
+         out[#out + 1] = #messages
+         messages:clear()
+         out[#out + 1] = #messages
          return table.concat(out, '\\n')",
     );
-    let (out, gateway) = run(&source, vec![text("reply")]);
-    assert_eq!(gateway.call_count(), 1, "only the loop's round runs");
+    let (out, gateway) = run(
+        &source,
+        vec![
+            calls(&[("c1", "probe", "{\"value\":\"x\"}")]),
+            text("reply"),
+        ],
+    );
+    assert_eq!(
+        gateway.call_count(),
+        2,
+        "the tool round and final reply run"
+    );
     let lines: Vec<&str> = out.lines().collect();
-    assert_eq!(lines.len(), 7, "{out}");
-    for (line, refusal) in lines.iter().zip([REPLACE_REFUSAL, CLEAR_REFUSAL].repeat(3)) {
+    assert_eq!(lines.len(), 6, "{out}");
+    assert_eq!(lines[0], "1:kept");
+    for line in &lines[1..4] {
         assert!(
-            line.starts_with("false:lua:") && line.contains(refusal),
-            "expected the lua-kind refusal {refusal:?}, got {line:?}"
+            line.starts_with("false:lua:") && line.contains(EDIT_RUNNING_REFUSAL),
+            "expected the lua-kind refusal {EDIT_RUNNING_REFUSAL:?}, got {line:?}"
         );
     }
-    assert_eq!(lines[6], "2:kept", "no refused edit changed the list");
+    assert_eq!(lines[4], "3");
+    assert_eq!(lines[5], "0");
 }
 
 #[test]

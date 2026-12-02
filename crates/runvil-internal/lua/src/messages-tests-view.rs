@@ -463,7 +463,7 @@ fn assigning_any_view_field_raises_the_read_only_error() {
         assert_eq!(
             vm.refusal(&format!("messages[3].{field} = 'x'")),
             "records read from messages are read-only; rewrite history with \
-             models.compact(compactor, reason)",
+             replace, prune, or clear",
             "{field}"
         );
     }

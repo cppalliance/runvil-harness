@@ -161,7 +161,7 @@ pub fn project_messages<R: AsRef<MessageRecord>>(messages: &[R]) -> Result<Vec<M
 
 /// The cross-record validation pass: every rule that rejects a list, each
 /// error naming the offending 1-based index (the list is Lua-authored).
-fn validate<R: AsRef<MessageRecord>>(messages: &[R]) -> Result<()> {
+pub(crate) fn validate<R: AsRef<MessageRecord>>(messages: &[R]) -> Result<()> {
     let system_len = leading_system_len(messages);
     if system_len > 1 {
         for (position, item) in messages[..system_len].iter().enumerate() {
