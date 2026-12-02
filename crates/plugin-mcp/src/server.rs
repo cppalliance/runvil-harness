@@ -415,10 +415,21 @@ async fn list_ready(
             let desc_json = json_str(&info.description)?;
             let schema_json = serde_json::to_string(&info.input_schema)
                 .map_err(|_| "the MCP server's tool catalog could not be serialized".to_owned())?;
+            let output_schema_len = match &info.output_schema {
+                Some(schema) => serde_json::to_string(schema)
+                    .map_err(|_| {
+                        "the MCP server's tool catalog could not be serialized".to_owned()
+                    })?
+                    .len(),
+                None => 0,
+            };
+            let title_len = info.title.as_deref().map_or(0, str::len);
             approx_bytes = approx_bytes
                 .saturating_add(info.name.len())
+                .saturating_add(title_len)
                 .saturating_add(info.description.len())
-                .saturating_add(schema_json.len());
+                .saturating_add(schema_json.len())
+                .saturating_add(output_schema_len);
             if !summary_tools.is_empty() {
                 full_json.push(',');
             }

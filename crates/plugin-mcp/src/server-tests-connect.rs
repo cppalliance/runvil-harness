@@ -325,10 +325,12 @@ async fn tools_list_pagination_enforces_cursor_cycle_and_catalog_size_limits() {
         server.abort();
     }
 
-    // 2. Oversized multi-page catalog and single-tool >2 MiB schema on page 0 both fail promptly
-    for (pages, schema_bytes) in [
-        (12_usize, 256 * 1024_usize),
-        (1_usize, 2 * 1024 * 1024 + 64),
+    // 2. Oversized multi-page catalog, >2 MiB inputSchema, and >2 MiB outputSchema all fail promptly
+    for (pages, schema_bytes, use_output_schema) in [
+        (12_usize, 256 * 1024_usize, false),
+        (1_usize, 2 * 1024 * 1024 + 64, false),
+        (12_usize, 256 * 1024_usize, true),
+        (1_usize, 2 * 1024 * 1024 + 64, true),
     ] {
         let page_counter = Arc::new(AtomicUsize::new(0));
         let pages_served = Arc::clone(&page_counter);
@@ -336,13 +338,21 @@ async fn tools_list_pagination_enforces_cursor_cycle_and_catalog_size_limits() {
             if method == "tools/list" {
                 let page = page_counter.fetch_add(1, Ordering::SeqCst);
                 let pad = "x".repeat(schema_bytes);
-                let mut result = json!({
-                    "tools": [{
+                let tool = if use_output_schema {
+                    json!({
+                        "name": format!("tool_{page}"),
+                        "description": "big",
+                        "inputSchema": { "type": "object" },
+                        "outputSchema": { "type": "object", "description": pad }
+                    })
+                } else {
+                    json!({
                         "name": format!("tool_{page}"),
                         "description": "big",
                         "inputSchema": { "type": "object", "description": pad }
-                    }]
-                });
+                    })
+                };
+                let mut result = json!({ "tools": [tool] });
                 if page + 1 < pages {
                     result["nextCursor"] = json!(format!("p{}", page + 1));
                 }

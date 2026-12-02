@@ -342,6 +342,14 @@ fn validate_tool(
     if tool.output_schema.as_ref().is_some_and(|s| !s.is_object()) {
         return Err("the tool's output schema is not a JSON object");
     }
+    let mut canonical = tool.clone();
+    canonical.pack = None;
+    let canonical_len = serde_json::to_string(&canonical)
+        .map_err(|_| "the tool's info is not valid ToolInfo JSON")?
+        .len();
+    if canonical_len > RV_MAX_TOOL_JSON {
+        return Err("the tool's JSON is longer than 262144 bytes");
+    }
     Ok(())
 }
 

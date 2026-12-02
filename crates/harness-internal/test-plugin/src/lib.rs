@@ -1300,10 +1300,47 @@ fn number_of(arguments: &str, key: &str) -> u64 {
         .unwrap_or(0)
 }
 
-/// Whether `arguments`, the JSON text of an object, sets the boolean
-/// `key` to true.
-fn flag_of(arguments: &str, key: &str) -> bool {
-    arguments.contains(&format!(r#""{key}":true"#))
+/// Whether `json`, the JSON text of an object, sets the root boolean
+/// property `key` to `true`, ignoring nested objects and strings.
+fn flag_of(json: &str, key: &str) -> bool {
+    let needle = format!(r#""{key}""#);
+    let mut depth = 0_usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (index, &byte) in json.as_bytes().iter().enumerate() {
+        if escaped {
+            escaped = false;
+        } else if in_string {
+            if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_string = false;
+            }
+        } else if byte == b'"' {
+            if depth == 1
+                && let Some(after_key) = json
+                    .get(index..)
+                    .and_then(|tail| tail.strip_prefix(&needle))
+                && let Some(after_colon) = after_key.trim_start().strip_prefix(':')
+            {
+                let value = after_colon.trim_start();
+                if let Some(rest) = value.strip_prefix("true")
+                    && rest
+                        .as_bytes()
+                        .first()
+                        .is_none_or(|b| matches!(b, b',' | b'}' | b' ' | b'\t' | b'\r' | b'\n'))
+                {
+                    return true;
+                }
+            }
+            in_string = true;
+        } else if byte == b'{' || byte == b'[' {
+            depth = depth.saturating_add(1);
+        } else if byte == b'}' || byte == b']' {
+            depth = depth.saturating_sub(1);
+        }
+    }
+    false
 }
 
 /// The JSON text of the object at `key` in `json`, or [`NO_PARAMETERS`]

@@ -1055,6 +1055,20 @@ pub(crate) fn bad_tool_info_cases() -> Vec<(&'static str, FakeToolInfo, &'static
             "the tool's JSON is longer than 262144 bytes",
         ),
         (
+            "re-expanded scientific notation over 262144 bytes",
+            {
+                let items = std::iter::repeat_n("1e15", 15_000)
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let raw = format!(
+                    r#"{{"name":"fetch","description":"A fake tool.","input_schema":{{"type":"object","enum":[{items}]}}}}"#
+                );
+                assert!(raw.len() < RV_MAX_TOOL_JSON);
+                FakeToolInfo::from_json(raw)
+            },
+            "the tool's JSON is longer than 262144 bytes",
+        ),
+        (
             "json null with nonzero len",
             FakeToolInfo {
                 raw_json: Some(RvStr {
