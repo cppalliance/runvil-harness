@@ -24,8 +24,8 @@ isProject: false
 
 ## Governing guides
 
-- `tools-public/rulebooks/vibe-rulebook.md` - bind for shape and discipline; execution uses the lean protocol below so the loop stays fast.
-- `tools-public/rulebooks/rust-rulebook.md` - tests land with code; `Result` for expected failures; fmt + clippy clean; documented public items with `# Errors`.
+- `../tools-public/rulebooks/vibe-rulebook.md` - bind for shape and discipline; execution uses the lean protocol below so the loop stays fast.
+- `../tools-public/rulebooks/rust-rulebook.md` - tests land with code; `Result` for expected failures; fmt + clippy clean; documented public items with `# Errors`.
 
 Scratch review file: `cabinet/_scratch/vibe-review-runvil-models/vibe-review.md` (overwrite each cycle; empty when clean).
 

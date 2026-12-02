@@ -45,7 +45,7 @@ Every model round in a `models.loop` conversation records the entire message lis
   - Any change to earlier records is an explicit `replace`, and a record read from the list cannot be changed in place.
 - Non-goals:
   - Anything outside the message list: the compactor framework, self-restore, a JSONL log backend, tool-offering interning, and log text deduplication.
-  - Porting the `models.loop` shim's logic to Rust. The separate loop plan (`.cursor/plans/models_loop_in_rust_5e81c0d4.plan.md`) does that after this plan lands.
+  - Porting the `models.loop` shim's logic to Rust. The separate loop plan (`vibe/2026-10/2026-10-09-3-models-loop-in-rust.md`) does that after this plan lands.
   - Changing the projection in `crates/runvil-internal/lua/src/projection.rs`, which already enforces the leading-system rule and cross-record pairing at dispatch.
   - Bumping the run log's `LAYOUT_VERSION`. The rule is to bump only on table-definition changes (`crates/workshop/run-log/src/schema.rs`, lines 17 to 20), and each record's payload is one JSON text column (line 47). This plan changes only that JSON. Nothing but engine tests reads the recorded Chat messages; the facade suite only round-trips whole records (`crates/runvil/tests/suite/effect.rs`, lines 187 to 190).
 - Success criteria:
@@ -167,7 +167,7 @@ The list becomes a Rust userdata in `runvil-lua` whose state is shared through a
 - Data, persistence, failure, security, and privacy constraints:
   - The run-log table layout is unchanged, so `LAYOUT_VERSION` stays at 1.
   - No run logs exist yet, so the new Chat record shape needs no migration and no version marker. User's words: "old log files don't matter, there aren't any."
-  - The messages a Chat record logs repeat text that other records already hold, once per conversation rather than once per round. A reply is also in its `AssistantReply` event (`crates/runvil-internal/types/src/event.rs`, line 360) and in its answer record (`ChatAnswerRecord.reply`, `run/effect.rs`, line 340). A tool's output, operator input included, is also in its `ToolResult` event (`event.rs`, line 400) and in its answer record (`ToolAnswerRecord.text`, `run/effect.rs`, line 371). A task notice is also in its `TaskNotice` event (`event.rs`, line 416). Answer records are logged like effects (`effect_loop.rs`, line 406), so reply and tool text is stored up to three times and notice text twice. The repetition is accepted in this plan. The separate run-log dedup plan (`.cursor/plans/run_log_blob_dedup_7c3e91a2.plan.md`) stores each long string once per `runs.db` inside `workshop-run-log`, with no change here.
+  - The messages a Chat record logs repeat text that other records already hold, once per conversation rather than once per round. A reply is also in its `AssistantReply` event (`crates/runvil-internal/types/src/event.rs`, line 360) and in its answer record (`ChatAnswerRecord.reply`, `run/effect.rs`, line 340). A tool's output, operator input included, is also in its `ToolResult` event (`event.rs`, line 400) and in its answer record (`ToolAnswerRecord.text`, `run/effect.rs`, line 371). A task notice is also in its `TaskNotice` event (`event.rs`, line 416). Answer records are logged like effects (`effect_loop.rs`, line 406), so reply and tool text is stored up to three times and notice text twice. The repetition is accepted in this plan. The separate run-log dedup plan (an untracked external Cursor plan draft `run_log_blob_dedup_7c3e91a2.plan.md` outside this repository) stores each long string once per `runs.db` inside `workshop-run-log`, with no change here.
   - A compaction that rewrites the prefix logs the kept suffix again once, on the next send. The user accepts that cost: compression or the dedup plan can reduce it later.
 
 ### Exact Rust declarations
@@ -614,8 +614,8 @@ The conversation list moves into the Engine, which records each round's request 
   - Read `AGENTS.md` at the repository root and `crates/runvil-internal/lua/AGENTS.md`.
   - Check that `git -C . rev-parse --short HEAD` prints `bae2a59ac`. If it does not, re-check the cited lines of every file named in File and public API changes, in Exact Rust declarations, and in the steps below before editing, and correct the plan where they moved.
   - Two related plans exist. Do not implement either here:
-    - the loop plan (`.cursor/plans/models_loop_in_rust_5e81c0d4.plan.md`) starts after this plan lands and replaces this plan's two shim stopgaps;
-    - the dedup plan (`.cursor/plans/run_log_blob_dedup_7c3e91a2.plan.md`) is independent.
+    - the loop plan (`vibe/2026-10/2026-10-09-3-models-loop-in-rust.md`) starts after this plan lands and replaces this plan's two shim stopgaps;
+    - the dedup plan (untracked external Cursor plan draft `run_log_blob_dedup_7c3e91a2.plan.md` outside this repository) is independent.
   - Every decision is settled, and Open questions is empty. Anything this plan does not decide goes to the user before it is built. User's words: "make sure we are not building out too much ... without direct input from me."
   - Run commands from `runvil`. The docs follow-up after the last step runs from `../runvil-docs` and is not part of this run.
 - Gates:

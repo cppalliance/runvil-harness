@@ -174,7 +174,7 @@ isProject: false
 - **runvil-docs checks:**
   - `Get-ChildItem ../runvil-docs/src -Recurse -Filter *.md | Select-String -Pattern ([string][char]0x2014)` prints nothing;
   - `git -C ../runvil-docs grep -n "takes an array of at most 100000 entries" -- src` prints exactly the two new lines, and the message text matches the format string in `offer.rs`;
-  - the site build exits 0: `Set-Location .; $env:RUNVIL_DOCS='../runvil-docs'; cargo xtask site --books-only`.
+  - the site build exits 0 from the checkout root: `$env:RUNVIL_DOCS='../runvil-docs'; cargo xtask site --books-only`.
 
 </verification-contract>
 <decision-record>
@@ -282,9 +282,9 @@ isProject: false
 
 - Component: Config UI test build
 - Tests: run each in PowerShell as written; each exits 0 unless its note says otherwise.
-  - `Set-Location crates/gateway/config-ui/ui; Remove-Item -Recurse -Force dist -ErrorAction SilentlyContinue; npm test` builds `dist/` through `pretest`, then every test passes (211 of 211 when the plan was written).
-  - `Set-Location crates/gateway/config-ui/ui; npm run typecheck`
-  - `Set-Location .; rg -n "debug \x60cargo build\x60" crates/gateway/config-ui` prints nothing and exits 1, which is rg's no-match code.
+  - `Push-Location crates/gateway/config-ui/ui; Remove-Item -Recurse -Force dist -ErrorAction SilentlyContinue; npm test; Pop-Location` builds `dist/` through `pretest`, then every test passes (211 of 211 when the plan was written).
+  - `Push-Location crates/gateway/config-ui/ui; npm run typecheck; Pop-Location`
+  - `rg -n "debug \x60cargo build\x60" crates/gateway/config-ui` prints nothing and exits 1, which is rg's no-match code.
 
 - Placement: first. This component touches only the Node package in `crates/gateway/config-ui/ui`, shares no file with any other component, and depends on nothing, so it lands ahead of the Rust work. Its two pieces, the `pretest` script (F-1) and the corrected notes (F-2), are built jointly in this one step: the new notes name the `pretest` script, so they are only true once it exists, and the checks above cover both.
 - Target: the config UI tests never run against a stale bundle, and their notes say how the bundle is built. Today `package.json` defines `build` (`node build.mjs`) and `test` (`node --test "src/**/*.test.mjs"`) but no `pretest`, and the tests import the gitignored `dist/app.js` and `dist/app.css`. A `dist/` built before `ceae9ad0f` once failed two `tab-bar.test.mjs` tests until a rebuild.
@@ -431,7 +431,7 @@ isProject: false
   - `git -C ../runvil-docs grep -n "takes an array of at most 100000 entries" -- src` prints exactly one line, the new bullet in `src/language/12-tools.md`.
   - `git -C ../runvil-docs grep -n "array length | 100,000 entries per" -- src` prints exactly one line, the new row in `src/language/17-quick-reference.md`.
   - `rg -n "takes an array of at most" crates/runvil-internal/lua/src/tools/offer.rs` prints the format string, and the documented message matches it with `{verb}` as `tools.offer` and `{HELD_KEY_LIMIT}` as `100000`.
-  - `Set-Location .; $env:RUNVIL_DOCS='../runvil-docs'; cargo xtask site --books-only`
+  - `$env:RUNVIL_DOCS='../runvil-docs'; cargo xtask site --books-only`
 
 - Placement: last. It documents Step 2's refusal, so it must match that step's final format string; its site build runs from the finished `runvil` tree; and it commits in another repository. One piece, one step.
 - Repository: `../runvil-docs`, branch `master`, HEAD `24e8143` ("Document the one offer API and bring the guide up to date"). This step makes one commit there, no `runvil` commit, and pushes nothing. The design record `vibe/2026-10-23-1-one-offer-api.md` is history and is not amended.

@@ -300,10 +300,10 @@ Each step carries its code, owning regression tests, Rust documentation, and the
 ## Vibe execution protocol
 
 1. The main context selects one numbered step, previews exactly what the implementer will receive, and dispatches an implementation subagent with this plan path and step number.
-2. The implementer reads this plan, `tools-public/how-to/rust-how-to.md`, and repository rules; implements only that step; adds its tests and documentation; and runs targeted checks.
+2. The implementer reads this plan, `../tools-public/how-to/rust-how-to.md`, and repository rules; implements only that step; adds its tests and documentation; and runs targeted checks.
 3. The main context performs only bounded status and verification checks. If commit creation has not been explicitly authorized, it stops with a verified working tree.
 4. After explicit authorization, the main context stages and creates the step commit.
-5. A fresh reviewer reads the commit diff, the general review block in `tools-public/how-to/vibe-how-to.md`, and `<project-review>`. It overwrites scratch `vibe-review.md` with actionable failures only.
+5. A fresh reviewer reads the commit diff, the general review block in `../tools-public/how-to/vibe-how-to.md`, and `<project-review>`. It overwrites scratch `vibe-review.md` with actionable failures only.
 6. A fresh fixer reads the numbered step and scratch review, applies only listed corrections, and reruns checks.
 7. Review and fix repeat until the scratch review is empty. Amend only when the commit was created in this session, remains unpushed, and amendment is authorized.
 8. A bug introduced by an earlier completed commit gets its own explicitly authorized fix commit.

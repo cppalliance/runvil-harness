@@ -41,7 +41,7 @@ isProject: false
   - *task built-ins*: `task`, `task_cancel`, `task_status`, and `await_tasks`, which the Engine answers itself after a section calls `tools.allow_tasks`.
   - *batch*: the leading catalog calls of a round's unanswered calls, issued together, even when there is only one.
   - *wire name*: a tool id with `/` and `.` replaced by `_`; the model sees only wire names.
-- This plan is Parts 1 and 2 of the subagents plan (`.cursor/plans/section()_lua_global_49057d1f.plan.md`), landed on their own. That plan still describes both parts in its own words, and where the two differ, this plan wins. Its later `subagents` part builds on the batch here and deletes the four built-ins. Nothing in this plan needs that plan's text.
+- This plan is Parts 1 and 2 of the subagents plan (an untracked external Cursor plan draft `section()_lua_global_49057d1f.plan.md` outside this repository), landed on their own. That draft still describes both parts in its own words, and where the two differ, this plan wins. Its later `subagents` part builds on the batch here and deletes the four built-ins. Nothing in this plan needs that draft's text.
 - Plan record and commits:
   - When execution starts, copy this plan to `vibe/` as `2026-10-<dd>-<n>-parallel-tool-calls.md`, using the next free number for that day (the latest record is `vibe/2026-10-11-2-native-docs-debt-removal.md`). Mark each step `[completed]` in that copy as it lands.
   - Each commit message has a one-line summary, a body, `Design:` lines, and a `Plan: vibe/<file>` trailer.
