@@ -376,12 +376,28 @@ fn prune_and_clear_chain_and_prune_drops_discard_records_and_batches() {
          messages:assistant('drop_by_tool', \
            { { id = 'c3', name = 'echo', arguments = {} } })\n\
          messages:tool('r3', 'c3', { compact = 'discard' })\n\
+         messages:assistant('pin_wins_over_discard', \
+           { { id = 'c4', name = 'echo', arguments = {} } }, \
+           { compact = 'pin' })\n\
+         messages:tool('r4', 'c4', { compact = 'discard' })\n\
+         messages:assistant('pin_tool_wins_over_discard', \
+           { { id = 'c5', name = 'echo', arguments = {} } }, \
+           { compact = 'discard' })\n\
+         messages:tool('r5', 'c5', { compact = 'pin' })\n\
          return messages:prune() == messages",
     );
     assert!(same, "prune returns messages for chaining");
     assert_eq!(
         texts(vm.messages()),
-        expect(&[(User, "keep_u"), (Assistant, "keep_batch"), (Tool, "r2")])
+        expect(&[
+            (User, "keep_u"),
+            (Assistant, "keep_batch"),
+            (Tool, "r2"),
+            (Assistant, "pin_wins_over_discard"),
+            (Tool, "r4"),
+            (Assistant, "pin_tool_wins_over_discard"),
+            (Tool, "r5"),
+        ])
     );
     let cleared: bool = vm.eval("return messages:clear() == messages and #messages == 0");
     assert!(cleared, "clear empties messages and returns it");

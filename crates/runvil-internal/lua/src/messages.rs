@@ -386,11 +386,15 @@ pub(crate) fn prune_records(records: &[Arc<MessageRecord>]) -> Vec<Arc<MessageRe
                 end += 1;
             }
             let unit = &records[index..end];
-            let discard = record.compact_hint() == CompactHint::Discard
-                || (end > index + 1
-                    && unit[1..]
-                        .iter()
-                        .all(|tool| tool.compact_hint() == CompactHint::Discard));
+            let has_pin = unit
+                .iter()
+                .any(|member| member.compact_hint() == CompactHint::Pin);
+            let discard = !has_pin
+                && (record.compact_hint() == CompactHint::Discard
+                    || (end > index + 1
+                        && unit[1..]
+                            .iter()
+                            .all(|tool| tool.compact_hint() == CompactHint::Discard)));
             if !discard {
                 kept.extend(unit.iter().map(Arc::clone));
             }
