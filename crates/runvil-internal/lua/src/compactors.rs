@@ -23,7 +23,8 @@ use serde_json::{Value, json};
 
 use crate::protocol::{CompactHint, MessageContent, MessageRecord};
 
-/// The room in bytes kept for the summarized lines in a compaction prompt.
+/// The most bytes a compaction prompt may take in total, `SUMMARY_PROMPT_PREFIX`
+/// and newline separators included.
 const SUMMARY_ROOM_BYTES: usize = 48_000;
 
 /// The most bytes of a single record's JSON-encoded content included in a
@@ -408,25 +409,26 @@ pub(crate) fn plan_compaction(records: &[Arc<MessageRecord>]) -> CompactionPlan 
 
 /// Builds the bounded summarization prompt from `records`, walking from
 /// newest to oldest within [`SUMMARY_ROOM_BYTES`] and truncating each
-/// JSON-encoded content at [`SUMMARY_RECORD_MAX_CHARS`] characters.
+/// JSON-encoded content at [`SUMMARY_RECORD_MAX_BYTES`] bytes on a UTF-8
+/// character boundary.
 fn build_summary_prompt(records: &[Arc<MessageRecord>]) -> String {
-    let mut lines = Vec::new();
-    let mut room = SUMMARY_ROOM_BYTES;
+    let mut lines: Vec<String> = Vec::new();
+    let mut room = SUMMARY_ROOM_BYTES.saturating_sub(SUMMARY_PROMPT_PREFIX.len());
     for record in records.iter().rev() {
         let encoded =
             serde_json::to_string(&record.content.to_json()).unwrap_or_else(|_| "\"\"".to_owned());
         let excerpt = &encoded[..encoded.floor_char_boundary(SUMMARY_RECORD_MAX_BYTES)];
         let line = format!("{}: {excerpt}", record.role.as_str());
-        if line.len() > room {
+        let separator = usize::from(!lines.is_empty());
+        let cost = line.len() + separator;
+        if cost > room {
             break;
         }
-        room -= line.len();
+        room -= cost;
         lines.push(line);
     }
     lines.reverse();
-    let mut prompt = String::with_capacity(
-        SUMMARY_PROMPT_PREFIX.len() + (SUMMARY_ROOM_BYTES - room) + lines.len(),
-    );
+    let mut prompt = String::with_capacity(SUMMARY_ROOM_BYTES - room);
     prompt.push_str(SUMMARY_PROMPT_PREFIX);
     prompt.push_str(&lines.join("\n"));
     prompt

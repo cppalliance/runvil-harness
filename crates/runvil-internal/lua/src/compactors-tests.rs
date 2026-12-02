@@ -172,6 +172,24 @@ fn plan_compaction_returns_discard_only_or_unchanged_when_nothing_is_summarizabl
         plan_compaction(&discard_only),
         CompactionPlan::DiscardOnly(vec![Arc::new(user("q1")), Arc::new(user("q2"))])
     );
+
+    // 1,000 forty-character user records plus two kept user turns: the
+    // complete prompt (prefix and newline separators included) must never
+    // exceed `SUMMARY_ROOM_BYTES` (48,000 bytes).
+    let mut many: Vec<Arc<MessageRecord>> = (0..1_000)
+        .map(|_| Arc::new(user(&"a".repeat(40))))
+        .collect();
+    many.push(Arc::new(user("q_prev")));
+    many.push(Arc::new(user("q_last")));
+    let CompactionPlan::Summarize(plan) = plan_compaction(&many) else {
+        panic!("expected Summarize");
+    };
+    assert!(
+        plan.prompt.len() <= super::SUMMARY_ROOM_BYTES,
+        "summary prompt length {} exceeded {}",
+        plan.prompt.len(),
+        super::SUMMARY_ROOM_BYTES
+    );
 }
 
 fn window(tokens: u32) -> NonZeroU32 {
