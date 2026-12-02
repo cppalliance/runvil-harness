@@ -27,9 +27,10 @@
 //! it, and [`detail::accept_args_value`] the arguments a chain passes when
 //! it executes the prompt.
 //!
-//! The frontmatter's `title` and `annotations` keys describe the prompt
-//! for publishing it as a tool: a display name beside its `name`, and the
-//! four behavior hints ([`Annotations`]). The Engine reads neither.
+//! The frontmatter's `name`, `title`, `description`, `args`, and
+//! `annotations` keys build the prompt's [`ToolInfo`](runvil_types::tools::ToolInfo)
+//! for publishing it as a tool ([`Prompt::tool_info`]). The Engine never
+//! reads `title` or `annotations`.
 //!
 //! The frontmatter's `prompts` key lists the prompts the prompt's Lua may
 //! run with `execute`, by the names a [`PromptFinder`] finds them under.
@@ -57,7 +58,7 @@ pub mod test_support;
 
 pub use args::ArgsSchema;
 use error::Result;
-pub use frontmatter::{Annotations, Frontmatter, MAX_TOOL_ITERATIONS, RoleRequirements};
+pub use frontmatter::{Frontmatter, MAX_TOOL_ITERATIONS, RoleRequirements};
 pub use prompt::{Block, BodyText, Prompt, PromptFinder, Section};
 
 #[cfg(test)]

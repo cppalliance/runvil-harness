@@ -9,6 +9,7 @@ use std::sync::Arc;
 use runvil_types::error::ErrorCode;
 use runvil_types::models::ModelRole;
 use runvil_types::packs::PackRef;
+use runvil_types::tools::ToolInfo;
 use serde::Deserialize;
 
 use crate::args::{check_alias, deserialize_contract_map};
@@ -31,7 +32,7 @@ pub(crate) const PROMPTS_KEY: &str = "prompts";
 /// the prompt said.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields, expecting = "a map of behavior hints")]
-pub struct Annotations {
+struct RawAnnotations {
     /// The `readOnlyHint` the prompt wrote.
     #[serde(rename = "readOnlyHint")]
     read_only: Option<bool>,
@@ -44,41 +45,6 @@ pub struct Annotations {
     /// The `openWorldHint` the prompt wrote.
     #[serde(rename = "openWorldHint")]
     open_world: Option<bool>,
-}
-
-impl Annotations {
-    /// Returns `readOnlyHint`: when true, the prompt does not modify its
-    /// environment. `None` means the prompt left it unset.
-    #[must_use]
-    pub fn read_only_hint(&self) -> Option<bool> {
-        self.read_only
-    }
-
-    /// Returns `destructiveHint`: when true, the prompt may perform
-    /// destructive updates, and when false, it only adds. It applies only
-    /// to a prompt that is not read-only. `None` means the prompt left it
-    /// unset.
-    #[must_use]
-    pub fn destructive_hint(&self) -> Option<bool> {
-        self.destructive
-    }
-
-    /// Returns `idempotentHint`: when true, running the prompt again with
-    /// the same arguments has no further effect on its environment. It
-    /// applies only to a prompt that is not read-only. `None` means the
-    /// prompt left it unset.
-    #[must_use]
-    pub fn idempotent_hint(&self) -> Option<bool> {
-        self.idempotent
-    }
-
-    /// Returns `openWorldHint`: when true, the prompt may interact with an
-    /// open world of external entities, and when false, its domain is
-    /// closed. `None` means the prompt left it unset.
-    #[must_use]
-    pub fn open_world_hint(&self) -> Option<bool> {
-        self.open_world
-    }
 }
 
 /// The requirements a prompt puts on one model role.
@@ -123,29 +89,45 @@ where
     deserialize_contract_map(deserializer, "model role")
 }
 
+/// Raw YAML deserialization target for [`Frontmatter`].
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawFrontmatter {
+    #[serde(deserialize_with = "prompt_name")]
+    name: String,
+    description: String,
+    #[serde(default, deserialize_with = "title")]
+    title: Option<String>,
+    #[serde(default)]
+    runvil: Option<u32>,
+    #[serde(default, deserialize_with = "max_tool_iterations")]
+    max_tool_iterations: Option<NonZeroU32>,
+    #[serde(default)]
+    uses: Vec<PackRef>,
+    #[serde(default)]
+    args: ArgsSchema,
+    #[serde(default, deserialize_with = "deserialize_models")]
+    models: BTreeMap<ModelRole, RoleRequirements>,
+    #[serde(default)]
+    prompts: Vec<String>,
+    #[serde(default, deserialize_with = "annotations")]
+    annotations: RawAnnotations,
+}
+
 /// The parsed frontmatter of a prompt file.
 ///
 /// Parsing accepts only the keys this schema defines. Any other key, such as
 /// a misspelled or extra one, is a prompt authoring error and fails the parse.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(from = "RawFrontmatter")]
 pub struct Frontmatter {
-    /// The prompt's identifier, from the `name:` key, in the grammar
-    /// `[A-Za-z][A-Za-z0-9_-]{0,63}`, so it is a valid tool name.
-    #[serde(deserialize_with = "prompt_name")]
-    name: String,
-    /// The prompt's one-line summary, from the `description:` key.
-    description: String,
-    /// The prompt's display name, from the `title:` key: non-empty text
-    /// on one line, with no control character and no leading or trailing
-    /// whitespace.
-    #[serde(default, deserialize_with = "title")]
-    title: Option<String>,
+    /// The unified tool metadata built from `name`, `title`, `description`,
+    /// `args`, and `annotations`.
+    tool: Arc<ToolInfo>,
     /// The runvil Engine major this file targets, when declared.
     ///
     /// Its presence marks the file as a runvil prompt; `None` means the
     /// file is not one.
-    #[serde(default)]
     runvil: Option<u32>,
     /// Maximum model rounds one `models.loop` call may start.
     ///
@@ -153,30 +135,43 @@ pub struct Frontmatter {
     /// value is a positive, bounded count: deserialization rejects `0`,
     /// negatives, and values above [`MAX_TOOL_ITERATIONS`], so no invalid
     /// cap can reach execution.
-    #[serde(default, deserialize_with = "max_tool_iterations")]
     max_tool_iterations: Option<NonZeroU32>,
     /// Packs the prompt declares, each a bare Pack id or vendor/name, in
     /// declaration order: each is required, and its prelude runs in every
     /// section.
-    #[serde(default)]
     uses: Vec<PackRef>,
     /// The arguments the prompt declares; an absent `args:` key yields
     /// the default [`ArgsSchema`].
-    #[serde(default)]
     args: ArgsSchema,
     /// The requirements declared per model role.
-    #[serde(default, deserialize_with = "deserialize_models")]
     models: BTreeMap<ModelRole, RoleRequirements>,
     /// The prompts the prompt lists, which are the ones its Lua may run
     /// with `execute`, each by the name a
     /// [`PromptFinder`](crate::PromptFinder) finds it under, in
     /// declaration order.
-    #[serde(default)]
     prompts: Vec<String>,
-    /// The behavior hints the prompt declares for publishing it as a tool;
-    /// an absent or null `annotations:` key leaves every hint unset.
-    #[serde(default, deserialize_with = "annotations")]
-    annotations: Annotations,
+}
+
+impl From<RawFrontmatter> for Frontmatter {
+    fn from(raw: RawFrontmatter) -> Self {
+        let mut tool = ToolInfo::new(raw.name, raw.description, raw.args.as_json().clone())
+            .with_read_only_hint(raw.annotations.read_only)
+            .with_destructive_hint(raw.annotations.destructive)
+            .with_idempotent_hint(raw.annotations.idempotent)
+            .with_open_world_hint(raw.annotations.open_world);
+        if let Some(title) = raw.title {
+            tool = tool.with_title(title);
+        }
+        Self {
+            tool: Arc::new(tool),
+            runvil: raw.runvil,
+            max_tool_iterations: raw.max_tool_iterations,
+            uses: raw.uses,
+            args: raw.args,
+            models: raw.models,
+            prompts: raw.prompts,
+        }
+    }
 }
 
 /// Deserializes the prompt's `name:`, refusing one outside the grammar
@@ -266,11 +261,12 @@ impl<'de> serde::de::Visitor<'de> for TitleVisitor {
 }
 
 // `serde(default)` handles an absent key, not an explicit null.
-fn annotations<'de, D>(deserializer: D) -> std::result::Result<Annotations, D::Error>
+fn annotations<'de, D>(deserializer: D) -> std::result::Result<RawAnnotations, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    <Option<Annotations> as Deserialize>::deserialize(deserializer).map(Option::unwrap_or_default)
+    <Option<RawAnnotations> as Deserialize>::deserialize(deserializer)
+        .map(Option::unwrap_or_default)
 }
 
 /// The largest explicit `max_tool_iterations` a prompt may declare.
@@ -313,13 +309,13 @@ impl Frontmatter {
     /// is a valid name for publishing the prompt as a tool.
     #[must_use]
     pub fn name(&self) -> &str {
-        &self.name
+        self.tool.name()
     }
 
     /// Returns the prompt's one-line summary.
     #[must_use]
     pub fn description(&self) -> &str {
-        &self.description
+        self.tool.description()
     }
 
     /// Returns the prompt's human-readable display name, read from the
@@ -330,7 +326,7 @@ impl Frontmatter {
     /// and errors use.
     #[must_use]
     pub fn title(&self) -> Option<&str> {
-        self.title.as_deref()
+        self.tool.title()
     }
 
     /// Returns the Engine major version that the `runvil:` key declares,
@@ -386,11 +382,11 @@ impl Frontmatter {
         &self.prompts
     }
 
-    /// Returns the behavior hints the `annotations:` key declares, each
-    /// `None` unless the prompt wrote it.
+    /// Returns the unified [`ToolInfo`] built from the prompt's `name`,
+    /// `title`, `description`, `args`, and `annotations` declarations.
     #[must_use]
-    pub fn annotations(&self) -> &Annotations {
-        &self.annotations
+    pub fn tool_info(&self) -> &Arc<ToolInfo> {
+        &self.tool
     }
 }
 

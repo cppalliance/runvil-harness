@@ -1,23 +1,24 @@
 //! Tests for the `annotations` key: the four behavior hints, unset versus
 //! written, and each refused map with its message and position.
 
+use runvil_types::tools::ToolInfo;
+
 use super::*;
-use crate::Annotations;
+
+/// The four hints of `info`, in the order MCP lists them.
+fn hints(info: &ToolInfo) -> [Option<bool>; 4] {
+    [
+        info.read_only_hint(),
+        info.destructive_hint(),
+        info.idempotent_hint(),
+        info.open_world_hint(),
+    ]
+}
 
 /// The hints the YAML block `front` declares.
 #[track_caller]
-fn declared(front: &str) -> Annotations {
-    *parse_ok(&block_prompt(front)).frontmatter().annotations()
-}
-
-/// The four hints of `annotations`, in the order MCP lists them.
-fn hints(annotations: Annotations) -> [Option<bool>; 4] {
-    [
-        annotations.read_only_hint(),
-        annotations.destructive_hint(),
-        annotations.idempotent_hint(),
-        annotations.open_world_hint(),
-    ]
+fn declared(front: &str) -> [Option<bool>; 4] {
+    hints(parse_ok(&block_prompt(front)).frontmatter().tool_info())
 }
 
 /// Asserts that the YAML block `front` fails the parse with the message
@@ -43,11 +44,10 @@ fn assert_refused(front: &str, refusal: &str, at: (u32, u32)) {
 #[test]
 fn no_key_an_empty_map_and_null_each_leave_every_hint_unset() {
     let unset = parse_ok(&prompt("", &[]));
-    assert_eq!(*unset.frontmatter().annotations(), Annotations::default());
+    assert_eq!(hints(unset.frontmatter().tool_info()), [None; 4]);
     for front in ["annotations: {}", "annotations: ~"] {
-        assert_eq!(declared(front), Annotations::default(), "{front}");
+        assert_eq!(declared(front), [None; 4], "{front}");
     }
-    assert_eq!(hints(Annotations::default()), [None; 4]);
 }
 
 #[test]
@@ -63,14 +63,14 @@ fn each_hint_written_alone_reads_back_and_leaves_the_others_unset() {
             let mut expected = [None; 4];
             expected[at] = Some(value);
             let front = format!("annotations: {{ {key}: {value} }}");
-            assert_eq!(hints(declared(&front)), expected, "{front}");
+            assert_eq!(declared(&front), expected, "{front}");
         }
     }
 }
 
 #[test]
 fn all_four_hints_together_read_back() {
-    let annotations = declared(
+    let parsed = declared(
         "
         annotations:
           readOnlyHint: false
@@ -79,16 +79,13 @@ fn all_four_hints_together_read_back() {
           openWorldHint: true
         ",
     );
-    assert_eq!(
-        hints(annotations),
-        [Some(false), Some(true), Some(false), Some(true)]
-    );
+    assert_eq!(parsed, [Some(false), Some(true), Some(false), Some(true)]);
 }
 
 #[test]
 fn a_hint_written_null_is_unset() {
-    let annotations = declared("annotations: { readOnlyHint: null, openWorldHint: false }");
-    assert_eq!(hints(annotations), [None, None, None, Some(false)]);
+    let parsed = declared("annotations: { readOnlyHint: null, openWorldHint: false }");
+    assert_eq!(parsed, [None, None, None, Some(false)]);
 }
 
 #[test]
@@ -107,9 +104,9 @@ fn an_unknown_hint_is_refused_naming_the_four_hints() {
 
 #[test]
 fn a_write_hint_written_null_beside_read_only_is_unset_and_parses() {
-    let annotations =
+    let parsed =
         declared("annotations: { readOnlyHint: true, destructiveHint: ~, idempotentHint: null }");
-    assert_eq!(hints(annotations), [Some(true), None, None, None]);
+    assert_eq!(parsed, [Some(true), None, None, None]);
 }
 
 #[test]
@@ -158,9 +155,9 @@ fn read_only_preserves_write_hints_regardless_of_their_order() {
             format!("readOnlyHint: true, destructiveHint: {value}, idempotentHint: {value}"),
             format!("idempotentHint: {value}, destructiveHint: {value}, readOnlyHint: true"),
         ] {
-            let annotations = declared(&format!("annotations: {{ {written} }}"));
+            let parsed = declared(&format!("annotations: {{ {written} }}"));
             assert_eq!(
-                hints(annotations),
+                parsed,
                 [Some(true), Some(value), Some(value), None],
                 "{written}"
             );
