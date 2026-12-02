@@ -9,7 +9,7 @@ publish = false
 [dependencies]
 # The HTTP client and `InferenceBroker` implementation, from its own
 # repository, pinned by commit.
-gateway-client = { workspace = true, default-features = false }
+gateway-client.workspace = true
 # The one crate a Host depends on: `Timer`, `BoxFuture`, `Error`, and the
 # `HostResources` in which a Host offers the Gateway to its Plugins.
 runvil.workspace = true
