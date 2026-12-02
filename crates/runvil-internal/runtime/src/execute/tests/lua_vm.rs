@@ -34,11 +34,9 @@ fn test_models() -> ModelSet {
 
 #[track_caller]
 fn stub_tool() -> ToolInfo {
-    ToolInfo::new(
-        ToolId::parse("tools/echo").expect("valid id"),
-        "echo tool",
-        json!({ "type": "object" }),
-    )
+    ToolId::parse("tools/echo")
+        .expect("valid id")
+        .into_tool_info("echo tool", json!({ "type": "object" }))
 }
 
 #[track_caller]

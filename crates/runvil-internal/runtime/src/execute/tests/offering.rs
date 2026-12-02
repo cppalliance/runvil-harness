@@ -62,7 +62,7 @@ fn the_run_catalog_keeps_its_order_and_a_pack_offer_expands_in_id_order() {
         .catalog()
         .tools()
         .iter()
-        .map(|info| info.id.to_string())
+        .map(|(id, _)| id.to_string())
         .collect();
     assert_eq!(
         ids,

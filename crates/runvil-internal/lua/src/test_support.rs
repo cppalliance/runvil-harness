@@ -10,7 +10,7 @@ use mlua::{Function, Lua, MultiValue, Table};
 use runvil_types::emitter::Emitter;
 use runvil_types::event_lifecycle;
 use runvil_types::packs::PackId;
-use runvil_types::tools::ToolInfo;
+use runvil_types::tools::{ToolId, ToolInfo};
 
 use crate::bindings::{Offers, RosterEntry, ToolBinding, ToolSet};
 use crate::coro::MODEL_TOOL_CALL_REGISTRY;
@@ -103,12 +103,14 @@ pub fn install_model_tool_call_shim(lua: &Lua) -> Result<()> {
 
 impl ToolBinding {
     /// Builds a binding for a test double: the identity and schema come
-    /// from `info`, and the description is `description`.
+    /// from `id` and `info`, and the description is `description`.
     #[must_use]
-    pub fn for_test(alias: &str, description: &str, info: &ToolInfo) -> Self {
-        let mut described = info.clone();
-        description.clone_into(&mut described.description);
-        Self::from_info(alias, &described)
+    pub fn for_test(alias: &str, description: &str, id: ToolId, info: &ToolInfo) -> Self {
+        let described = info
+            .clone()
+            .with_description(description)
+            .with_wire_name(alias);
+        Self::new(alias, id, Arc::new(described))
     }
 }
 

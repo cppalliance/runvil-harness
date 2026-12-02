@@ -3,14 +3,15 @@
 //! data and canned outputs, reported to a recorder.
 
 use runvil_types::error::ErrorCode;
-use runvil_types::tools::{OutputTrust, ToolInfo, ToolOutput, make_tool_error};
+use runvil_types::tools::{OutputTrust, ToolId, ToolInfo, ToolOutput, make_tool_error};
 
 use super::*;
 use crate::test_vm::{TEST_SECTION, echo_tool, test_nonce, tool_at};
 use crate::tests::recording::{Recorder, boundary};
 
 fn binding(alias: &str, tool: &ToolInfo) -> ToolBinding {
-    ToolBinding::for_test(alias, "fixture capability", tool)
+    let id = ToolId::from_tool_info(tool).expect("a fixture tool has a valid tool id");
+    ToolBinding::for_test(alias, "fixture capability", id, tool)
 }
 
 #[test]
@@ -56,7 +57,7 @@ fn prepare_dispatch_wraps_a_canned_untrusted_output_and_reports_it() {
     );
     assert_eq!(
         recorder.tool_result_tools(),
-        vec![echo_tool().id],
+        vec![ToolId::from_tool_info(&echo_tool()).expect("valid id")],
         "the script's result names the tool its alias is bound to"
     );
     assert_eq!(
@@ -143,7 +144,7 @@ fn a_model_issued_tool_failure_becomes_untrusted_failure_text_under_its_call_id(
 
 /// `mcp/get_dynamic_tools` as data: a tool that describes tools.
 fn listing_tool() -> ToolInfo {
-    tool_at("mcp/get_dynamic_tools").describes_tools(true)
+    tool_at("mcp/get_dynamic_tools").with_describes_tools(true)
 }
 
 #[test]
@@ -268,7 +269,7 @@ fn a_model_issued_dispatch_reports_its_result_under_the_call_id() {
     );
     assert_eq!(
         recorder.tool_result_tools(),
-        vec![echo_tool().id],
+        vec![ToolId::from_tool_info(&echo_tool()).expect("valid id")],
         "the model's result names the tool its alias is bound to"
     );
     assert_eq!(

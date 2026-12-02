@@ -46,11 +46,12 @@ struct Record {
     reason = "the PackFactory signature fixes the return type"
 )]
 fn new_record(name: &PackId) -> Result<Arc<dyn Pack>, Error> {
-    let record = ToolInfo::new(
-        ToolId::parse(&format!("{name}/record")).unwrap(),
-        "Write a file through the call's files and name the caller.",
-        json!({ "type": "object", "properties": {} }),
-    );
+    let record = ToolId::parse(&format!("{name}/record"))
+        .unwrap()
+        .into_tool_info(
+            "Write a file through the call's files and name the caller.",
+            json!({ "type": "object", "properties": {} }),
+        );
     Ok(Arc::new(Record {
         tools: vec![record],
     }))

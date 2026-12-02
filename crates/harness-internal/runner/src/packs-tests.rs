@@ -111,8 +111,7 @@ fn recorded(config: Value, built: Arc<Mutex<Vec<String>>>) -> Factory {
 }
 
 fn listed_tool(id: &str) -> ToolInfo {
-    ToolInfo::new(
-        ToolId::parse(id).unwrap(),
+    ToolId::parse(id).unwrap().into_tool_info(
         "A listed tool.",
         json!({ "type": "object", "properties": {} }),
     )
@@ -212,7 +211,7 @@ fn snapshot_ids(run: &RunPacks) -> Vec<String> {
     run.catalog
         .tools()
         .iter()
-        .map(|tool| tool.id.to_string())
+        .map(|(id, _)| id.to_string())
         .collect()
 }
 

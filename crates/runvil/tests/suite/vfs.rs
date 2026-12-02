@@ -84,8 +84,7 @@ impl Pack for Desk {
 
 /// Makes one run's [`Desk`], whose tool sits under the Pack id `id`.
 fn new_desk(id: &PackId) -> Result<Arc<dyn Pack>, Error> {
-    let read = ToolInfo::new(
-        ToolId::parse(&format!("{id}/read"))?,
+    let read = ToolId::parse(&format!("{id}/read"))?.into_tool_info(
         "Reads the notes on the desk.",
         json!({ "type": "object", "properties": {} }),
     );

@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use mlua::{Lua, LuaSerdeExt, Value};
 use runvil_types::error::ErrorCode;
-use runvil_types::tools::{ToolId, ToolInfo};
+use runvil_types::tools::ToolId;
 use serde_json::json;
 
 use super::MessageList;
@@ -50,10 +50,11 @@ fn messages_is_the_vms_one_empty_list_and_lua_reaches_no_other() {
 /// The binding of the adhoc tool named `name`.
 fn adhoc(name: &str) -> ToolBinding {
     let id = ToolId::parse(&format!("adhoc/{name}")).expect("a fixture adhoc id is a tool id");
-    ToolBinding::from_info(
-        name,
-        &ToolInfo::new(id, "fixture", json!({ "type": "object" })),
-    )
+    let info = id
+        .clone()
+        .into_tool_info("fixture", json!({ "type": "object" }))
+        .with_wire_name(name);
+    ToolBinding::new(name, id, Arc::new(info))
 }
 
 /// Frozen sets holding each of `static_names` as an adhoc tool in the

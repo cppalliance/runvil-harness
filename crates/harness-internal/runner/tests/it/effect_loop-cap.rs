@@ -104,12 +104,13 @@ impl ParkingTool {
 impl Pack for ParkingTool {
     fn tools(&self) -> Vec<ToolInfo> {
         vec![
-            ToolInfo::new(
-                ToolId::parse(TOOL).expect("the tool id is valid"),
-                "Park until the test opens the gate.",
-                json!({ "type": "object", "properties": { "name": { "type": "string" } } }),
-            )
-            .wire_name(WIRE),
+            ToolId::parse(TOOL)
+                .expect("the tool id is valid")
+                .into_tool_info(
+                    "Park until the test opens the gate.",
+                    json!({ "type": "object", "properties": { "name": { "type": "string" } } }),
+                )
+                .with_wire_name(WIRE),
         ]
     }
 

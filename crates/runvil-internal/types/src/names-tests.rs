@@ -10,7 +10,7 @@ use crate::error::{Error, ErrorCode, ErrorFact};
 use crate::ids::{ChainId, TaskId};
 use crate::models::{ModelCatalog, ModelId, ModelInfo, ThinkingMode};
 use crate::packs::PackId;
-use crate::tools::{ToolCatalog, ToolId, ToolInfo};
+use crate::tools::{ToolCatalog, ToolId};
 
 /// Asserts `error` is an invalid value that names `rejected` and keeps
 /// `message` as its message.
@@ -66,11 +66,9 @@ fn every_id_type_rejects_with_an_invalid_value_naming_the_input() {
 #[test]
 fn a_catalog_that_repeats_an_id_rejects_with_an_invalid_value_naming_it() {
     let tool = || {
-        ToolInfo::new(
-            ToolId::parse("web/fetch").expect("a valid tool id"),
-            "Fetches a page.",
-            json!({ "type": "object" }),
-        )
+        ToolId::parse("web/fetch")
+            .expect("a valid tool id")
+            .into_tool_info("Fetches a page.", json!({ "type": "object" }))
     };
     assert_invalid_id(
         &ToolCatalog::new([tool(), tool()]).expect_err("a repeated tool id is refused"),

@@ -35,8 +35,8 @@ harness-gateway-client = { path = "crates/harness-gateway-client" }
 # The chat-completions client and shared model/error/metrics/broker
 # vocabulary, from their own repository, pinned by commit. `version`
 # beside `git` keeps cargo-deny's wildcard check quiet.
-gateway-client = { version = "0.1.0", git = "https://github.com/cppalliance/gateway-client", rev = "b77b3017967b6c4f2690a556a5f14e9d33968be7", default-features = false }
-gateway-types = { version = "0.1.0", git = "https://github.com/cppalliance/gateway-client", rev = "b77b3017967b6c4f2690a556a5f14e9d33968be7" }
+gateway-client = { version = "0.1.0", git = "https://github.com/cppalliance/gateway-client", rev = "a385828ca983eb21c70d09282d24d54dd74b98b5", default-features = false }
+gateway-types = { version = "0.1.0", git = "https://github.com/cppalliance/gateway-client", rev = "a385828ca983eb21c70d09282d24d54dd74b98b5" }
 runvil-lua = { path = "crates/runvil-internal/lua" }
 runvil-markdown = { path = "crates/runvil-internal/markdown" }
 runvil-prompt = { path = "crates/runvil-internal/prompt" }

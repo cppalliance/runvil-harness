@@ -58,9 +58,9 @@ pub(crate) fn new_pack(
     };
     for mut tool in added {
         let raw_parameters = tool.raw_parameters.take();
-        let info = tool_info(id, tool)?;
+        let (tool_id, info) = tool_info(id, tool)?;
         if let Some(raw) = raw_parameters {
-            pack.raw_parameters.insert(info.id.clone(), raw);
+            pack.raw_parameters.insert(tool_id, raw);
         }
         pack.tools.push(info);
     }
@@ -69,7 +69,7 @@ pub(crate) fn new_pack(
 
 /// The catalog entry of the tool `added` under the Pack id `id`. The
 /// entry says that the tool changes files when the tool's flags did.
-fn tool_info(id: &PackId, added: AddedTool) -> Result<ToolInfo, Error> {
+fn tool_info(id: &PackId, added: AddedTool) -> Result<(ToolId, ToolInfo), Error> {
     let tool_id = ToolId::parse(&format!("{id}/{}", added.name)).map_err(|error| {
         make_tool_error(
             ErrorCode::ToolOther,
@@ -80,12 +80,14 @@ fn tool_info(id: &PackId, added: AddedTool) -> Result<ToolInfo, Error> {
         )
         .with_cause(&error)
     })?;
-    let info = ToolInfo::new(tool_id, added.description, added.parameters)
-        .changes_files(added.changes_files);
-    Ok(match added.wire_name {
-        Some(wire_name) => info.wire_name(wire_name),
+    let info = ToolInfo::new(added.name, added.description, added.parameters)
+        .with_pack(id.to_string())
+        .with_changes_files(added.changes_files);
+    let info = match added.wire_name {
+        Some(wire_name) => info.with_wire_name(wire_name),
         None => info,
-    })
+    };
+    Ok((tool_id, info))
 }
 
 /// One run's instance of a Pack that a Plugin's entry point made. It
@@ -209,13 +211,14 @@ impl EntryPack {
         let schemas: Vec<String> = offered
             .iter()
             .map(|tool| {
-                let compact = tool.parameters_schema.to_string();
+                let compact = tool.input_schema.to_string();
                 if compact.len() > RV_MAX_TOOL_TEXT {
-                    self.raw_parameters
-                        .get(&tool.id)
+                    ToolId::from_tool_info(tool)
+                        .ok()
+                        .and_then(|id| self.raw_parameters.get(&id))
                         .filter(|raw| {
                             serde_json::from_str::<Value>(raw).ok().as_ref()
-                                == Some(&tool.parameters_schema)
+                                == Some(&tool.input_schema)
                         })
                         .cloned()
                         .unwrap_or(compact)
@@ -234,7 +237,7 @@ impl EntryPack {
                 } else {
                     0
                 },
-                name: rv_str(tool.id.name()),
+                name: rv_str(&tool.name),
                 wire_name: rv_str(tool.wire_name.as_deref().unwrap_or("")),
                 description: rv_str(&tool.description),
                 parameters: rv_str(parameters),
@@ -292,7 +295,7 @@ impl EntryPack {
         }
         mem::take(&mut session.tools)
             .into_iter()
-            .map(|tool| tool_info(&self.id, tool))
+            .map(|tool| tool_info(&self.id, tool).map(|(_, info)| info))
             .collect()
     }
 }

@@ -42,17 +42,20 @@ pub struct ToolBinding {
     /// The name the call reaches the tool by: its wire name in a section's
     /// frozen sets, or the full id of a catalog tool a script calls.
     alias: String,
-    /// The tool's catalog info.
-    info: ToolInfo,
+    /// The tool's canonical identity.
+    id: ToolId,
+    /// The tool's shared metadata.
+    info: Arc<ToolInfo>,
 }
 
 impl ToolBinding {
-    /// Binds `alias` to the tool `info` describes.
+    /// Binds `alias` to `id` and `info`.
     #[must_use]
-    pub fn from_info(alias: &str, info: &ToolInfo) -> Self {
+    pub fn new(alias: impl Into<String>, id: ToolId, info: Arc<ToolInfo>) -> Self {
         Self {
-            alias: alias.to_owned(),
-            info: info.clone(),
+            alias: alias.into(),
+            id,
+            info,
         }
     }
 
@@ -62,9 +65,9 @@ impl ToolBinding {
         &self.alias
     }
 
-    /// Returns the underlying [`ToolInfo`].
+    /// Returns the shared [`ToolInfo`].
     #[must_use]
-    pub(crate) fn info(&self) -> &ToolInfo {
+    pub fn info(&self) -> &Arc<ToolInfo> {
         &self.info
     }
 
@@ -77,13 +80,13 @@ impl ToolBinding {
     /// Returns the tool's id.
     #[must_use]
     pub fn id(&self) -> &ToolId {
-        &self.info.id
+        &self.id
     }
 
     /// Returns the JSON-Schema `object` the tool's arguments must match.
     #[must_use]
     pub fn schema(&self) -> &Json {
-        &self.info.parameters_schema
+        &self.info.input_schema
     }
 
     /// Returns how a script-initiated `tools.call` resumes this binding's
@@ -128,10 +131,7 @@ impl ToolBinding {
 /// gives `web_fetch`).
 #[must_use]
 pub fn wire_name_of(info: &ToolInfo) -> Cow<'_, str> {
-    match &info.wire_name {
-        Some(wire_name) => Cow::Borrowed(wire_name),
-        None => Cow::Owned(info.id.to_string().replace(['/', '.'], "_")),
-    }
+    info.effective_wire_name()
 }
 
 /// How one roster Pack stands in its run, which the caller decides.
@@ -453,8 +453,8 @@ impl std::fmt::Display for OfferMode {
 /// binding.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OfferedTool {
-    /// A catalog tool, as the run catalog describes it.
-    Catalog(ToolInfo),
+    /// A catalog tool, with its id and shared catalog info.
+    Catalog(ToolId, Arc<ToolInfo>),
     /// An adhoc tool, bound under its name.
     Adhoc(ToolBinding),
 }
@@ -464,7 +464,7 @@ impl OfferedTool {
     #[must_use]
     pub fn id(&self) -> &ToolId {
         match self {
-            OfferedTool::Catalog(info) => &info.id,
+            OfferedTool::Catalog(id, _) => id,
             OfferedTool::Adhoc(binding) => binding.id(),
         }
     }
@@ -541,6 +541,7 @@ mod tests {
     //! reserved Pack id, so no vendor Pack can take the discovery namespace.
 
     use std::collections::BTreeMap;
+    use std::sync::Arc;
 
     use runvil_types::packs::PackId;
     use runvil_types::tools::{ToolCatalog, ToolId, ToolInfo};
@@ -563,45 +564,50 @@ mod tests {
         assert_eq!(seen, Some(1));
     }
 
+    fn fetch_id() -> ToolId {
+        ToolId::parse("tools/fetch").expect("the id is valid")
+    }
+
     /// A tool info for `tools/fetch`.
     fn tool_info(structured: bool) -> ToolInfo {
-        ToolInfo::new(
-            ToolId::parse("tools/fetch").expect("the id is valid"),
-            "Fetch a page",
-            json!({"type": "object", "properties": {"url": {"type": "string"}}}),
-        )
-        .structured(structured)
+        fetch_id()
+            .into_tool_info(
+                "Fetch a page",
+                json!({"type": "object", "properties": {"url": {"type": "string"}}}),
+            )
+            .with_structured_output(structured)
     }
 
     #[test]
     fn a_structured_tool_info_binds_with_structured_output() {
-        let info = tool_info(true);
-        let binding = ToolBinding::from_info("fetch_alias", &info);
+        let info = Arc::new(tool_info(true));
+        let binding = ToolBinding::new("fetch_alias", fetch_id(), Arc::clone(&info));
         assert_eq!(binding.output_kind(), ToolOutputKind::Structured);
         assert_eq!(binding.alias(), "fetch_alias");
-        assert_eq!(binding.id(), &info.id);
+        assert_eq!(binding.id(), &fetch_id());
         assert_eq!(binding.description(), "Fetch a page");
-        assert_eq!(binding.schema(), &info.parameters_schema);
+        assert_eq!(binding.schema(), &info.input_schema);
     }
 
     #[test]
     fn a_plain_tool_info_binds_with_plain_output() {
-        let binding = ToolBinding::from_info("fetch_alias", &tool_info(false));
+        let binding = ToolBinding::new("fetch_alias", fetch_id(), Arc::new(tool_info(false)));
         assert_eq!(binding.output_kind(), ToolOutputKind::Plain);
     }
 
     #[test]
     fn a_new_tool_info_binds_callable_by_a_script() {
         assert!(
-            !ToolBinding::from_info("fetch_alias", &tool_info(false)).model_only_call(),
+            !ToolBinding::new("fetch_alias", fetch_id(), Arc::new(tool_info(false)))
+                .model_only_call(),
             "a tool info the Pack did not mark stays callable from a script"
         );
     }
 
     #[test]
     fn a_model_only_tool_info_binds_with_the_flag_set() {
-        let info = tool_info(false).model_only_call(true);
-        let binding = ToolBinding::from_info("fetch_alias", &info);
+        let info = tool_info(false).with_model_only_call(true);
+        let binding = ToolBinding::new("fetch_alias", fetch_id(), Arc::new(info));
         assert!(
             binding.model_only_call(),
             "the binding carries the catalog's refusal"
@@ -611,7 +617,7 @@ mod tests {
     #[test]
     fn the_test_seam_overrides_only_the_description() {
         let info = tool_info(true);
-        let binding = ToolBinding::for_test("fetch_alias", "test double", &info);
+        let binding = ToolBinding::for_test("fetch_alias", "test double", fetch_id(), &info);
         assert_eq!(binding.description(), "test double");
         assert_eq!(
             binding.output_kind(),
@@ -624,12 +630,10 @@ mod tests {
     fn a_catalog_tools_wire_name_is_its_own_when_set_and_its_default_otherwise() {
         let info = tool_info(false);
         assert_eq!(wire_name_of(&info), "tools_fetch");
-        assert_eq!(wire_name_of(&info.wire_name("fetch")), "fetch");
-        let dotted = ToolInfo::new(
-            ToolId::parse("gh/issues.list").expect("the id is valid"),
-            "List issues",
-            json!({ "type": "object" }),
-        );
+        assert_eq!(wire_name_of(&info.with_wire_name("fetch")), "fetch");
+        let dotted = ToolId::parse("gh/issues.list")
+            .expect("the id is valid")
+            .into_tool_info("List issues", json!({ "type": "object" }));
         assert_eq!(
             wire_name_of(&dotted),
             "gh_issues_list",

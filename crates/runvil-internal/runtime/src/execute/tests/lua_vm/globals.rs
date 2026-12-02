@@ -13,7 +13,7 @@ use gateway_types::ModelSet;
 use mlua::Value;
 use runvil_lua::{RESERVED_NAMES, Reserved, SectionVm, ToolSet, reserved_name};
 use runvil_types::packs::PackId;
-use runvil_types::tools::{ToolId, ToolInfo};
+use runvil_types::tools::ToolId;
 use serde_json::json;
 
 use super::{VmBinds, set_up_vm};
@@ -38,11 +38,9 @@ const OFFERED_WIRE_NAMES: [&str; 2] = ["gh_search", "web_search"];
 /// the undeclared Pack's `gh/search`.
 fn offering() -> ToolSet {
     let tool = |id: &str| {
-        ToolInfo::new(
-            ToolId::parse(id).expect("valid id"),
-            "a tool",
-            json!({ "type": "object" }),
-        )
+        ToolId::parse(id)
+            .expect("valid id")
+            .into_tool_info("a tool", json!({ "type": "object" }))
     };
     ToolSet::new(
         vec![PackId::parse("web").expect("valid Pack")],

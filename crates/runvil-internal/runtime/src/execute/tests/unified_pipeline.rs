@@ -68,7 +68,7 @@ fn finite_pipeline_runs_the_unified_surface_end_to_end() {
         "the loop sends the infer result as the user message: {bodies:?}"
     );
     assert_eq!(
-        bodies[1].tools[0].name(),
+        bodies[1].tools[0].effective_wire_name(),
         "tools_echo",
         "the loop advertises the section's tool scope: {bodies:?}"
     );

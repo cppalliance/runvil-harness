@@ -2,8 +2,6 @@
 //! model, and tool calls while it loads, and the state a library the
 //! preamble requires sets in `var` for the sections after it.
 
-use gateway_types::ToolSchema;
-
 use super::*;
 use crate::execute::tests::fixtures::echo_tool;
 use crate::test_support::scripted_chat::{ScriptedChat, text};
@@ -65,7 +63,7 @@ fn a_library_the_preamble_requires_sets_state_in_var_that_the_next_section_sees(
     let round = gateway
         .last_request()
         .expect("the round reaches the gateway");
-    let offered: Vec<&str> = round.tools.iter().map(ToolSchema::name).collect();
+    let offered = round.tool_names();
     assert_eq!(
         offered,
         ["tools_echo"],

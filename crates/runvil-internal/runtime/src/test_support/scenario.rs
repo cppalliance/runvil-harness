@@ -435,14 +435,13 @@ impl Scenario {
     /// does, with no scenario tool behind it, so a call to it is refused.
     pub(crate) fn offering(mut self, bindings: Vec<ToolBinding>) -> Scenario {
         self.listed.extend(bindings.into_iter().map(|binding| {
-            ToolInfo::new(
-                binding.id().clone(),
-                binding.description(),
-                binding.schema().clone(),
-            )
-            .wire_name(binding.alias())
-            .structured(binding.output_kind() == ToolOutputKind::Structured)
-            .describes_tools(binding.describes_tools())
+            binding
+                .id()
+                .clone()
+                .into_tool_info(binding.description(), binding.schema().clone())
+                .with_wire_name(binding.alias())
+                .with_structured_output(binding.output_kind() == ToolOutputKind::Structured)
+                .with_describes_tools(binding.describes_tools())
         }));
         self
     }

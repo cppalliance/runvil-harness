@@ -912,10 +912,12 @@ pub fn current_catalog_packs(
                         )));
                     }
                 } else {
-                    let info = set.catalog().get(id).ok_or_else(|| {
-                        error::make_internal_error(format!("offered tool {id} names no tool"))
-                    })?;
-                    let pack = info.id.pack();
+                    if set.catalog().get(id).is_none() {
+                        return Err(error::make_internal_error(format!(
+                            "offered tool {id} names no tool"
+                        )));
+                    }
+                    let pack = id.pack();
                     if !packs.contains(&pack) {
                         packs.push(pack);
                     }
@@ -929,7 +931,7 @@ pub fn current_catalog_packs(
                     .catalog()
                     .tools()
                     .iter()
-                    .any(|info| info.id.pack() == *pack)
+                    .any(|(id, _)| id.pack() == *pack)
                     && !packs.contains(pack)
                 {
                     packs.push(pack.clone());
@@ -962,7 +964,9 @@ fn expanded(
                 let tool = if is_adhoc(&id.pack()) {
                     adhoc.by_id(id)?.map(OfferedTool::Adhoc)
                 } else {
-                    set.catalog().get(id).cloned().map(OfferedTool::Catalog)
+                    set.catalog()
+                        .get(id)
+                        .map(|info| OfferedTool::Catalog(id.clone(), Arc::clone(info)))
                 };
                 tools.push(tool.ok_or_else(|| {
                     error::make_internal_error(format!("offered tool {id} names no tool"))
@@ -972,14 +976,18 @@ fn expanded(
                 tools.extend(adhoc.bindings()?.into_iter().map(OfferedTool::Adhoc));
             }
             OfferTarget::Pack(pack) => {
-                let mut infos: Vec<&ToolInfo> = set
+                let mut entries: Vec<&(ToolId, Arc<ToolInfo>)> = set
                     .catalog()
                     .tools()
                     .iter()
-                    .filter(|info| info.id.pack() == *pack)
+                    .filter(|(id, _)| id.pack() == *pack)
                     .collect();
-                infos.sort_unstable_by(|left, right| left.id.cmp(&right.id));
-                tools.extend(infos.into_iter().cloned().map(OfferedTool::Catalog));
+                entries.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
+                tools.extend(
+                    entries
+                        .into_iter()
+                        .map(|(id, info)| OfferedTool::Catalog(id.clone(), Arc::clone(info))),
+                );
             }
         }
     }

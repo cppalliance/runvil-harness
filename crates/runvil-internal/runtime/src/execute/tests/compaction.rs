@@ -220,8 +220,8 @@ fn a_compaction_a_restore_and_a_clear_leave_the_rendered_tool_list_attached() {
         "the overflowed round, the summary infer, and its retry"
     );
     assert_eq!(bodies[2].tool_names(), ["echo"]);
-    let first_tools = serde_json::to_string(&bodies[0].tools).expect("tool schemas serialize");
-    let retry_tools = serde_json::to_string(&bodies[2].tools).expect("tool schemas serialize");
+    let first_tools = bodies[0].tools_json();
+    let retry_tools = bodies[2].tools_json();
     assert_eq!(
         first_tools, retry_tools,
         "the retry sends the same tool bytes"

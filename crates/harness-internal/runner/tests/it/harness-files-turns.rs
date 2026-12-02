@@ -40,11 +40,12 @@ struct ReadsPack {
 /// starts, before it asks for anything.
 fn reads_pack(started: Arc<Notify>) -> impl PackFactory {
     move |name: &PackId| -> Result<Arc<dyn Pack>, Error> {
-        let many = ToolInfo::new(
-            ToolId::parse(&format!("{name}/many")).unwrap(),
-            "Read one file many times.",
-            json!({ "type": "object", "properties": {} }),
-        );
+        let many = ToolId::parse(&format!("{name}/many"))
+            .unwrap()
+            .into_tool_info(
+                "Read one file many times.",
+                json!({ "type": "object", "properties": {} }),
+            );
         Ok(Arc::new(ReadsPack {
             tools: vec![many],
             started: Arc::clone(&started),

@@ -14,9 +14,9 @@ use runvil::effect::Round;
 use runvil::harness::{FindTextPrompt, InferenceBroker, MemoryRecorder, PieceSink};
 use runvil::model::{
     Completion, CompletionOptions, CompletionResult, Message, ModelBinding, ModelCatalog, ModelId,
-    ModelInfo, ThinkingMode, ToolCall, ToolSchema,
+    ModelInfo, ThinkingMode, ToolCall,
 };
-use runvil::{BoxFuture, Error, Harness, Host, RunReport, RunSetup};
+use runvil::{BoxFuture, Error, Harness, Host, RunReport, RunSetup, ToolInfo};
 use serde_json::json;
 
 use crate::support::{copy_fixture, remove, scratch};
@@ -65,7 +65,7 @@ impl InferenceBroker for ModelBroker {
         &self,
         _binding: ModelBinding,
         messages: Vec<Message>,
-        tools: Vec<ToolSchema>,
+        tools: Vec<Arc<ToolInfo>>,
         _options: CompletionOptions,
         _round: Round,
         _on_piece: Option<PieceSink>,
@@ -73,9 +73,12 @@ impl InferenceBroker for ModelBroker {
         let first = self.rounds.fetch_add(1, Ordering::SeqCst) == 0;
         {
             let mut shown = self.shown.lock().expect("the lock holds");
-            shown
-                .tools
-                .push(tools.iter().map(|tool| tool.name().to_owned()).collect());
+            shown.tools.push(
+                tools
+                    .iter()
+                    .map(|tool| tool.effective_wire_name().into_owned())
+                    .collect(),
+            );
             shown.last.push(
                 messages
                     .last()

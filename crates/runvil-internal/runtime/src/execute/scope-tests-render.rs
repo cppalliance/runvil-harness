@@ -138,7 +138,7 @@ fn rule_one_refuses_an_offered_tool_listed_with_other_parameters() {
     let other = json!({ "type": "object", "properties": { "url": { "type": "string" } } });
     let reshaped = || {
         let mut tool = info("web/fetch");
-        tool.parameters_schema = other.clone();
+        tool.input_schema = other.clone();
         tool
     };
     for (case, answered) in [
@@ -169,11 +169,10 @@ fn rule_one_accepts_an_offered_tool_renamed_and_described_anew_beside_a_tool_wit
 {
     let tools = catalog([info("web/fetch")]);
     let offers = SectionOffers::static_first(&[listed("web/fetch")], &[]);
-    let mut renamed = info("web/fetch").wire_name("Fetch");
+    let mut renamed = info("web/fetch").with_wire_name("Fetch");
     renamed.description = "Fetch one page.".to_owned();
     let mut lite = info("web/fetch_lite");
-    lite.parameters_schema =
-        json!({ "type": "object", "properties": { "url": { "type": "string" } } });
+    lite.input_schema = json!({ "type": "object", "properties": { "url": { "type": "string" } } });
     let frozen = merge_tool_sets(&offers, web(vec![renamed, lite], Vec::new()), &tools)
         .expect("a new name and description, and a tool only the model sees, are allowed");
     assert_eq!(
@@ -187,10 +186,10 @@ fn rule_one_keeps_the_first_copy_of_a_tool_a_render_repeats_within_a_set() {
     let tools = catalog([info("web/fetch")]);
     let rendered = web(
         vec![
-            info("web/fetch").wire_name("first"),
+            info("web/fetch").with_wire_name("first"),
             info("web/only"),
-            info("web/fetch").wire_name("second"),
-            info("web/only").wire_name("again"),
+            info("web/fetch").with_wire_name("second"),
+            info("web/only").with_wire_name("again"),
         ],
         Vec::new(),
     );

@@ -607,7 +607,7 @@ dependencies = [
 [[package]]
 name = "gateway-client"
 version = "0.1.0"
-source = "git+https://github.com/cppalliance/gateway-client?rev=b77b3017967b6c4f2690a556a5f14e9d33968be7#b77b3017967b6c4f2690a556a5f14e9d33968be7"
+source = "git+https://github.com/cppalliance/gateway-client?rev=a385828ca983eb21c70d09282d24d54dd74b98b5#a385828ca983eb21c70d09282d24d54dd74b98b5"
 dependencies = [
  "bytes",
  "gateway-types",
@@ -621,7 +621,7 @@ dependencies = [
 [[package]]
 name = "gateway-types"
 version = "0.1.0"
-source = "git+https://github.com/cppalliance/gateway-client?rev=b77b3017967b6c4f2690a556a5f14e9d33968be7#b77b3017967b6c4f2690a556a5f14e9d33968be7"
+source = "git+https://github.com/cppalliance/gateway-client?rev=a385828ca983eb21c70d09282d24d54dd74b98b5#a385828ca983eb21c70d09282d24d54dd74b98b5"
 dependencies = [
  "serde",
  "serde_json",

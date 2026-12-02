@@ -19,6 +19,7 @@ use std::fmt;
 use std::str::FromStr;
 use std::sync::Arc;
 
+pub use gateway_types::ToolInfo;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -81,6 +82,38 @@ impl ToolId {
     pub fn pack(&self) -> PackId {
         PackId::from_segment(&self.0.segments()[0])
     }
+
+    /// Parses the [`ToolId`] of `info` from its `pack` and `name`.
+    ///
+    /// # Errors
+    /// Returns an [`InvalidValue`](crate::error::ErrorCode::InvalidValue)
+    /// error when `info.pack` is `None` or contains `'/'`, or when
+    /// `"<pack>/<name>"` is not a valid [`ToolId`].
+    pub fn from_tool_info(info: &ToolInfo) -> Result<ToolId, Error> {
+        let qualified = info.qualified_name();
+        let Some(pack) = info.pack.as_deref() else {
+            return Err(make_invalid_id_error(
+                "invalid tool id: a tool in a Pack or catalog must set `pack`".to_owned(),
+                &qualified,
+            ));
+        };
+        if pack.contains('/') {
+            return Err(make_invalid_id_error(
+                "invalid tool id: `pack` is one segment, such as `web`, with no '/'".to_owned(),
+                &qualified,
+            ));
+        }
+        ToolId::parse(&qualified)
+    }
+
+    /// Builds a [`ToolInfo`] from this id, setting `pack` to its first
+    /// segment and `name` to the remaining segment path.
+    #[must_use]
+    pub fn into_tool_info(self, description: impl Into<String>, input_schema: Value) -> ToolInfo {
+        let segments = self.0.segments();
+        ToolInfo::new(segments[1..].join("/"), description, input_schema)
+            .with_pack(segments[0].clone())
+    }
 }
 
 impl PackId {
@@ -130,158 +163,6 @@ impl<'de> Deserialize<'de> for ToolId {
     }
 }
 
-/// A tool described as data.
-///
-/// A `ToolInfo` holds the tool's stable id, the name the model calls it by
-/// when one is set, the description the model reads, its parameter schema,
-/// whether its output is structured, whether a stop leaves its calls
-/// running, whether its output lists tools, whether only a model may
-/// call it, and whether it changes files.
-///
-/// The caller collects the `ToolInfo` values of every Pack it can serve
-/// into a `ToolCatalog`. The implementations stay with
-/// the caller, keyed by [`ToolId`]. Every catalog tool is available to the
-/// prompt's Lua, which calls one by id unless the tool is model-only, and a
-/// section offers one to its
-/// model with `tools.offer`. The Engine issues each tool call as an effect
-/// that names the tool's id. The caller resolves that id to the
-/// implementation.
-///
-/// A catalog tool's wire name, the name the model calls it by, is its
-/// `wire_name` when set, which a Pack may set in `Pack::tools()` as well as
-/// in a render (`Pack::render`), or else its id with `/` and `.` turned
-/// into `_`, such as `web_fetch` for `web/fetch`. A catalog tool's
-/// `wire_name` stays its wire name wherever a render passes it through. A
-/// tool that appears only in a render's answer is model-only, which Lua
-/// cannot see or call.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[non_exhaustive]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "the five flags are independent: each answers a different question about one tool, so no state machine or enum expresses them"
-)]
-pub struct ToolInfo {
-    /// The tool's stable identity. The catalog uses it as the key.
-    pub id: ToolId,
-    /// The name the model calls the tool by, or `None` for the default
-    /// derived from the id. A `None` is left out when serializing and
-    /// reads back as `None`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub wire_name: Option<String>,
-    /// The one-sentence description the model reads.
-    pub description: String,
-    /// The JSON-Schema `object` the tool's arguments must match.
-    pub parameters_schema: Value,
-    /// Whether the tool's output text is a single JSON value. When it is, a
-    /// script that calls the tool receives the output as data. Otherwise the
-    /// script receives it as a string.
-    pub structured_output: bool,
-    /// Whether a stop leaves the tool's calls in flight. A stop cancels
-    /// every other call in flight and lets the run go on; the run's end
-    /// and the early end of the task that made the call still end this
-    /// one. A tool whose calls must outlast a stop sets it. Since a stop
-    /// cannot cut such a call short, a message to the calling chain waits
-    /// for it to finish.
-    pub survives_stop: bool,
-    /// Whether the tool's output lists tools, such as the tools of the
-    /// servers a Pack reaches. A script that calls such a tool receives
-    /// its untrusted output as plain text, so the script can read the
-    /// listing, while a model's call still receives the untrusted
-    /// envelope.
-    pub describes_tools: bool,
-    /// Whether only a model may call the tool, so a script's `tools.call`
-    /// refuses it.
-    ///
-    /// A Pack sets it for a catalog tool whose calls a script has no
-    /// business making. The tool stays in the catalog, so Lua names it and
-    /// a section offers it with `tools.offer`; only the call is refused.
-    ///
-    /// It is not the way to show a model other parameters than the
-    /// catalog's. A render cannot give a catalog tool other parameters, so
-    /// the arguments of a call to it always fit the schema the catalog
-    /// lists. A tool with other parameters is a tool only the model sees,
-    /// which a render lists under a name of its own.
-    pub model_only_call: bool,
-    /// Whether a call to the tool changes files.
-    ///
-    /// The calls one model reply asks for run together, except a call to
-    /// a tool that sets this: the Engine issues it once every call the
-    /// reply lists before it has its answer, and issues the calls listed
-    /// after it once it has its own. So the changes of one reply apply
-    /// one at a time, in the order the model listed them, and a call
-    /// listed before a change never sees it. A tool that only reads
-    /// files leaves the flag clear.
-    pub changes_files: bool,
-}
-
-impl ToolInfo {
-    /// Builds a `ToolInfo` under the default wire name, with plain-text
-    /// output that a stop reaches and that lists no tools, for a tool
-    /// that a script may call and that changes no file.
-    #[must_use]
-    pub fn new(id: ToolId, description: impl Into<String>, parameters_schema: Value) -> ToolInfo {
-        ToolInfo {
-            id,
-            wire_name: None,
-            description: description.into(),
-            parameters_schema,
-            structured_output: false,
-            survives_stop: false,
-            describes_tools: false,
-            model_only_call: false,
-            changes_files: false,
-        }
-    }
-
-    /// Sets the name the model calls the tool by.
-    #[must_use]
-    pub fn wire_name(mut self, wire_name: impl Into<String>) -> ToolInfo {
-        self.wire_name = Some(wire_name.into());
-        self
-    }
-
-    /// Sets whether the tool's output is structured JSON (`true`) or plain
-    /// text (`false`).
-    #[must_use]
-    pub fn structured(mut self, structured: bool) -> ToolInfo {
-        self.structured_output = structured;
-        self
-    }
-
-    /// Sets whether a stop leaves the tool's calls in flight (`true`) or
-    /// drops them (`false`).
-    #[must_use]
-    pub fn survives_stop(mut self, survives: bool) -> ToolInfo {
-        self.survives_stop = survives;
-        self
-    }
-
-    /// Sets whether the tool's output lists tools (`true`) or not
-    /// (`false`).
-    #[must_use]
-    pub fn describes_tools(mut self, describes: bool) -> ToolInfo {
-        self.describes_tools = describes;
-        self
-    }
-
-    /// Sets whether only a model may call the tool (`true`), so a script's
-    /// `tools.call` refuses it, or a script may call it too (`false`).
-    #[must_use]
-    pub fn model_only_call(mut self, model_only: bool) -> ToolInfo {
-        self.model_only_call = model_only;
-        self
-    }
-
-    /// Sets whether a call to the tool changes files (`true`), so the
-    /// calls of one model reply run it alone and in the listed order, or
-    /// changes none (`false`).
-    #[must_use]
-    pub fn changes_files(mut self, changes: bool) -> ToolInfo {
-        self.changes_files = changes;
-        self
-    }
-}
-
 /// A catalog of the tools a run may offer, given as `ToolInfo` values.
 ///
 /// The caller builds the catalog from every Pack it can serve, declared
@@ -302,22 +183,22 @@ impl ToolInfo {
 #[derive(Clone, Default)]
 #[non_exhaustive]
 pub struct ToolCatalog {
-    tools: Arc<[ToolInfo]>,
+    entries: Arc<[(ToolId, Arc<ToolInfo>)]>,
 }
 
 impl fmt::Debug for ToolCatalog {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        struct Ids<'a>(&'a [ToolInfo]);
+        struct Ids<'a>(&'a [(ToolId, Arc<ToolInfo>)]);
         impl fmt::Debug for Ids<'_> {
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 f.debug_list()
-                    .entries(self.0.iter().map(|tool| &tool.id))
+                    .entries(self.0.iter().map(|(id, _)| id))
                     .finish()
             }
         }
         formatter
             .debug_struct("ToolCatalog")
-            .field("ids", &Ids(&self.tools))
+            .field("ids", &Ids(&self.entries))
             .finish()
     }
 }
@@ -330,36 +211,42 @@ impl ToolCatalog {
     ///
     /// # Errors
     /// Returns an [`InvalidValue`](crate::error::ErrorCode::InvalidValue)
-    /// error if two `ToolInfo` values share a [`ToolId`].
+    /// error if a `ToolInfo` lacks a valid [`ToolId`] or two `ToolInfo`
+    /// values share a [`ToolId`].
     pub fn new(tools: impl IntoIterator<Item = ToolInfo>) -> Result<Self, Error> {
-        let tools: Vec<ToolInfo> = tools.into_iter().collect();
         let mut seen = std::collections::BTreeSet::new();
-        for tool in &tools {
-            if !seen.insert(&tool.id) {
-                let id = tool.id.to_string();
+        let mut entries = Vec::new();
+        for tool in tools {
+            let id = ToolId::from_tool_info(&tool)?;
+            if !seen.insert(id.clone()) {
+                let text = id.to_string();
                 return Err(make_invalid_id_error(
-                    format!("duplicate tool identity `{id}` in the tool catalog"),
-                    &id,
+                    format!("duplicate tool identity `{text}` in the tool catalog"),
+                    &text,
                 ));
             }
+            entries.push((id, Arc::new(tool)));
         }
         Ok(Self {
-            tools: Arc::from(tools),
+            entries: Arc::from(entries),
         })
     }
 
-    /// Returns the tool info for `id`, if one is in the catalog.
+    /// Returns the shared tool info for `id`, if one is in the catalog.
     ///
-    /// The lookup scans the `ToolInfo` values one by one.
+    /// The lookup scans the catalog entries one by one.
     #[must_use]
-    pub fn get(&self, id: &ToolId) -> Option<&ToolInfo> {
-        self.tools.iter().find(|tool| tool.id == *id)
+    pub fn get(&self, id: &ToolId) -> Option<&Arc<ToolInfo>> {
+        self.entries
+            .iter()
+            .find_map(|(held, info)| (held == id).then_some(info))
     }
 
-    /// Returns the catalog's `ToolInfo` values in supplied order.
+    /// Returns the catalog's `(ToolId, Arc<ToolInfo>)` entries in supplied
+    /// order.
     #[must_use]
-    pub fn tools(&self) -> &[ToolInfo] {
-        &self.tools
+    pub fn tools(&self) -> &[(ToolId, Arc<ToolInfo>)] {
+        &self.entries
     }
 }
 

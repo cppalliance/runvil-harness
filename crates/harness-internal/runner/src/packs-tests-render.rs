@@ -66,7 +66,10 @@ impl Pack for Rendering {
             pack: self.name.to_string(),
             entry: cx.entry.to_owned(),
             model: cx.model.clone(),
-            offered: offered.iter().map(|tool| tool.id.to_string()).collect(),
+            offered: offered
+                .iter()
+                .map(|tool| tool.qualified_name().into_owned())
+                .collect(),
         });
         if self.fails {
             return Box::pin(async {
@@ -104,7 +107,12 @@ fn owned(ids: &[&str]) -> Vec<String> {
 
 /// Each Pack of `answer` with its tool ids per set, in order.
 fn ids(answer: &[PackToolSets<ToolInfo>]) -> Vec<(String, Vec<String>, Vec<String>)> {
-    let ids = |tools: &[ToolInfo]| tools.iter().map(|tool| tool.id.to_string()).collect();
+    let ids = |tools: &[ToolInfo]| {
+        tools
+            .iter()
+            .map(|tool| tool.qualified_name().into_owned())
+            .collect()
+    };
     answer
         .iter()
         .map(|sets| {

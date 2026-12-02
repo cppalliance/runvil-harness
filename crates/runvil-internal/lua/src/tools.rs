@@ -138,12 +138,13 @@ pub(crate) fn install_tools(
                     extra.type_name()
                 )));
             }
-            let (name, info) = adhoc_info(lua, &attrs, &adhoc)?;
-            let binding = ToolBinding::from_info(&name, &info);
+            let (name, id, info) = adhoc_info(lua, &attrs, &adhoc)?;
+            let info = Arc::new(info);
+            let binding = ToolBinding::new(&name, id, Arc::clone(&info));
             let handlers: Table = lua.named_registry_value(ADHOC_HANDLERS_REGISTRY)?;
             handlers.raw_set(name.as_str(), handler)?;
             let objects: Table = lua.named_registry_value(TOOL_OBJECTS_REGISTRY)?;
-            let object = lua.create_userdata(LuaToolHandle::from_info(binding.info()))?;
+            let object = lua.create_userdata(LuaToolHandle::new(binding.id().clone(), info))?;
             let id = binding.id().to_string();
             objects.raw_set(id.as_str(), object.clone())?;
             if let Err(error) = adhoc.register(binding) {
@@ -177,8 +178,12 @@ pub(crate) fn install_tools(
         .map_err(error::make_lua_error)
 }
 
-/// Reads `tools.adhoc`'s attrs as the tool's wire name and info.
-fn adhoc_info(lua: &Lua, attrs: &Table, adhoc: &AdhocTools) -> mlua::Result<(String, ToolInfo)> {
+/// Reads `tools.adhoc`'s attrs as the tool's wire name, id, and info.
+fn adhoc_info(
+    lua: &Lua,
+    attrs: &Table,
+    adhoc: &AdhocTools,
+) -> mlua::Result<(String, ToolId, ToolInfo)> {
     let attrs = &view_data(lua, attrs)?;
     let mut unknown = FirstRefusal::default();
     for pair in attrs.pairs::<Value, Value>() {
@@ -270,38 +275,45 @@ fn adhoc_info(lua: &Lua, attrs: &Table, adhoc: &AdhocTools) -> mlua::Result<(Str
     };
     validate_tool_schema(&name, &parameters)
         .map_err(|error| mlua::Error::external(format!("tools.adhoc: {error}")))?;
-    Ok((name, ToolInfo::new(id, description, parameters)))
+    let info = id
+        .clone()
+        .into_tool_info(description, parameters)
+        .with_wire_name(&name);
+    Ok((name, id, info))
 }
 
 /// One tool as Lua sees it: `id`, `description`, `parameters`, `pack`, and
 /// `model_only_call`, all read-only.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct LuaToolHandle(ToolInfo);
+pub(crate) struct LuaToolHandle {
+    id: ToolId,
+    info: Arc<ToolInfo>,
+}
 
 impl LuaToolHandle {
-    /// Builds the object for a tool from its info.
+    /// Builds the object for a tool from its canonical id and shared info.
     #[must_use]
-    pub(crate) fn from_info(info: &ToolInfo) -> Self {
-        Self(info.clone())
+    pub(crate) fn new(id: ToolId, info: Arc<ToolInfo>) -> Self {
+        Self { id, info }
     }
 
     /// Returns the tool's canonical id, which the object stands for.
     #[must_use]
     pub(crate) fn id(&self) -> &ToolId {
-        &self.0.id
+        &self.id
     }
 }
 
 impl UserData for LuaToolHandle {
     fn add_fields<F: UserDataFields<Self>>(fields: &mut F) {
-        fields.add_field_method_get("id", |_, this| Ok(this.0.id.to_string()));
-        fields.add_field_method_get("description", |_, this| Ok(this.0.description.clone()));
+        fields.add_field_method_get("id", |_, this| Ok(this.id.to_string()));
+        fields.add_field_method_get("description", |_, this| Ok(this.info.description.clone()));
         fields.add_field_method_get("parameters", |lua, this| {
-            lua.to_value(&this.0.parameters_schema)
+            lua.to_value(&this.info.input_schema)
         });
-        fields.add_field_method_get("model_only_call", |_, this| Ok(this.0.model_only_call));
+        fields.add_field_method_get("model_only_call", |_, this| Ok(this.info.model_only_call));
         fields.add_field_method_get("pack", |lua, this| {
-            pack_object(lua, &this.0.id.pack().to_string())
+            pack_object(lua, &this.id.pack().to_string())
         });
     }
 
@@ -319,12 +331,12 @@ pub(crate) fn tool_object(lua: &Lua, id: &str) -> mlua::Result<Option<AnyUserDat
 /// Builds the VM's tool-object table over the run catalog.
 fn install_tool_objects(lua: &Lua, set: &ToolSet) -> Result<()> {
     let objects = lua.create_table().map_err(error::make_lua_error)?;
-    for info in set.catalog().tools() {
+    for (id, info) in set.catalog().tools() {
         let object = lua
-            .create_userdata(LuaToolHandle::from_info(info))
+            .create_userdata(LuaToolHandle::new(id.clone(), Arc::clone(info)))
             .map_err(error::make_lua_error)?;
         objects
-            .raw_set(info.id.to_string(), object)
+            .raw_set(id.to_string(), object)
             .map_err(error::make_lua_error)?;
     }
     lua.set_named_registry_value(TOOL_OBJECTS_REGISTRY, objects)
@@ -535,10 +547,10 @@ fn install_offer(
                                 .map_err(mlua::Error::external)?;
                         }
                         OfferTarget::Pack(pack) => {
-                            for info in offering.set.catalog().tools() {
-                                if info.id.pack() == *pack {
+                            for (id, _) in offering.set.catalog().tools() {
+                                if id.pack() == *pack {
                                     counts
-                                        .ensure(&info.id.to_string())
+                                        .ensure(&id.to_string())
                                         .map_err(mlua::Error::external)?;
                                 }
                             }
@@ -666,14 +678,14 @@ impl Offering {
     }
 
     fn wire_named(&self, name: &str) -> mlua::Result<Option<ToolId>> {
-        if let Some(info) = self
+        if let Some((id, _)) = self
             .set
             .catalog()
             .tools()
             .iter()
-            .find(|info| wire_name_of(info) == name)
+            .find(|(_, info)| wire_name_of(info) == name)
         {
-            return Ok(Some(info.id.clone()));
+            return Ok(Some(id.clone()));
         }
         Ok(self
             .adhoc

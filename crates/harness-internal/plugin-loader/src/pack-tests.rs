@@ -62,7 +62,7 @@ fn a_plugins_pack_goes_into_the_registry_and_makes_instances_with_tools_and_flag
         .iter()
         .map(|tool| {
             (
-                tool.id.to_string(),
+                tool.qualified_name().into_owned(),
                 tool.wire_name.as_deref(),
                 tool.description.as_str(),
             )
@@ -76,7 +76,7 @@ fn a_plugins_pack_goes_into_the_registry_and_makes_instances_with_tools_and_flag
         ]
     );
     assert_eq!(
-        tools[0].parameters_schema,
+        tools[0].input_schema,
         json!({ "type": "object", "properties": { "url": { "type": "string" } } })
     );
     assert!(tools.iter().all(|tool| !tool.structured_output
@@ -100,7 +100,7 @@ fn a_plugins_pack_goes_into_the_registry_and_makes_instances_with_tools_and_flag
     let flagged: Vec<(String, bool)> = pack
         .tools()
         .iter()
-        .map(|tool| (tool.id.to_string(), tool.changes_files))
+        .map(|tool| (tool.qualified_name().into_owned(), tool.changes_files))
         .collect();
     assert_eq!(
         flagged,
@@ -329,7 +329,7 @@ fn tool_texts_at_their_bounds_are_accepted() {
     }));
     let tools = pack.tools();
     assert_eq!(tools.len(), 1);
-    assert_eq!(tools[0].id.name(), "t".repeat(64));
+    assert_eq!(tools[0].name(), "t".repeat(64));
     assert_eq!(tools[0].wire_name.as_deref(), Some("W".repeat(64).as_str()));
     assert_eq!(tools[0].description.len(), 65536);
 }

@@ -18,27 +18,27 @@ mod render;
 /// name.
 #[track_caller]
 fn info(id: &str) -> ToolInfo {
-    ToolInfo::new(
-        ToolId::parse(id).expect("a fixture id is a tool id"),
-        format!("{id} tool"),
-        json!({ "type": "object" }),
-    )
+    ToolId::parse(id)
+        .expect("a fixture id is a tool id")
+        .into_tool_info(format!("{id} tool"), json!({ "type": "object" }))
 }
 
 /// The catalog tool `id`, offered.
 #[track_caller]
 fn listed(id: &str) -> OfferedTool {
-    OfferedTool::Catalog(info(id))
+    let parsed = ToolId::parse(id).expect("a fixture id is a tool id");
+    OfferedTool::Catalog(parsed, Arc::new(info(id)))
 }
 
 /// The adhoc tool `name`, offered.
 #[track_caller]
 fn adhoc(name: &str) -> OfferedTool {
     let id = ToolId::parse(&format!("adhoc/{name}")).expect("a fixture adhoc id is a tool id");
-    OfferedTool::Adhoc(ToolBinding::from_info(
-        name,
-        &ToolInfo::new(id, "mine", json!({ "type": "object" })),
-    ))
+    let info = id
+        .clone()
+        .into_tool_info("mine", json!({ "type": "object" }))
+        .with_wire_name(name);
+    OfferedTool::Adhoc(ToolBinding::new(name, id, Arc::new(info)))
 }
 
 /// The run catalog of `tools`.
@@ -88,24 +88,33 @@ fn web(static_set: Vec<ToolInfo>, dynamic_set: Vec<ToolInfo>) -> Vec<PackToolSet
 #[test]
 fn rule_one_binds_each_tool_under_its_wire_name_and_keeps_a_catalog_ids_flags() {
     let search = info("web/search")
-        .structured(true)
-        .describes_tools(true)
-        .survives_stop(true)
-        .changes_files(true);
-    let fetch = info("web/fetch").wire_name("fetch");
+        .with_structured_output(true)
+        .with_describes_tools(true)
+        .with_survives_stop(true)
+        .with_changes_files(true);
+    let fetch = info("web/fetch").with_wire_name("fetch");
     let tools = catalog([search.clone(), fetch.clone()]);
     let rendered = web(
         vec![
-            info("web/search").wire_name("find"),
-            fetch.clone().survives_stop(true).changes_files(true),
+            info("web/search").with_wire_name("find"),
+            fetch
+                .clone()
+                .with_survives_stop(true)
+                .with_changes_files(true),
             info("web/only")
-                .structured(true)
-                .survives_stop(true)
-                .changes_files(true),
+                .with_structured_output(true)
+                .with_survives_stop(true)
+                .with_changes_files(true),
         ],
         Vec::new(),
     );
-    let offers = [OfferedTool::Catalog(search), OfferedTool::Catalog(fetch)];
+    let offers = [
+        OfferedTool::Catalog(
+            ToolId::parse("web/search").expect("valid"),
+            Arc::new(search),
+        ),
+        OfferedTool::Catalog(ToolId::parse("web/fetch").expect("valid"), Arc::new(fetch)),
+    ];
     let offers = SectionOffers::static_first(&offers, &[]);
     let frozen = merge_tool_sets(&offers, rendered, &tools).expect("the sets merge");
     let bound: Vec<(&str, String, ToolOutputKind, [bool; 3])> = frozen
@@ -174,8 +183,8 @@ fn rule_two_drops_a_pack_tool_whose_wire_name_an_adhoc_tool_of_its_set_takes() {
     }
     let renamed = web(
         vec![
-            info("web/fetch").wire_name("grab"),
-            info("web/extra").wire_name("extra"),
+            info("web/fetch").with_wire_name("grab"),
+            info("web/extra").with_wire_name("extra"),
         ],
         Vec::new(),
     );
@@ -315,9 +324,12 @@ fn rule_five_fails_a_wire_name_used_twice_within_one_set_or_across_the_sets() {
         ),
         "the message names each tool's set"
     );
-    let taker = info("web/discover").wire_name("GetDynamicTools");
+    let taker = info("web/discover").with_wire_name("GetDynamicTools");
     let tools = catalog([taker.clone(), info("web/search")]);
-    let offers = [OfferedTool::Catalog(taker)];
+    let offers = [OfferedTool::Catalog(
+        ToolId::parse("web/discover").expect("valid"),
+        Arc::new(taker),
+    )];
     merged(&offers, &[], &tools).expect("with no Dynamic Set the name is free");
     let discovery = merged(&offers, &[listed("web/search")], &tools)
         .expect_err("a Pack tool takes the search tool's wire name");
@@ -337,14 +349,18 @@ fn rule_five_fails_a_wire_name_used_twice_within_one_set_or_across_the_sets() {
 #[test]
 fn rule_six_fails_a_bad_wire_name_or_a_non_object_schema_alike_in_either_set() {
     let digit = info("9lives/fetch");
-    let shapeless = ToolInfo::new(
-        ToolId::parse("tools/shape").expect("a fixture id"),
-        "shape",
-        json!("scalar"),
-    );
+    let shapeless = ToolId::parse("tools/shape")
+        .expect("a fixture id")
+        .into_tool_info("shape", json!("scalar"));
     let tools = catalog([digit.clone(), shapeless.clone()]);
-    for (tool, alias) in [(digit, "9lives_fetch"), (shapeless, "tools_shape")] {
-        let offered = vec![OfferedTool::Catalog(tool)];
+    for (id_str, tool, alias) in [
+        ("9lives/fetch", digit, "9lives_fetch"),
+        ("tools/shape", shapeless, "tools_shape"),
+    ] {
+        let offered = vec![OfferedTool::Catalog(
+            ToolId::parse(id_str).expect("valid"),
+            Arc::new(tool),
+        )];
         for (static_tools, dynamic_tools) in [(offered.clone(), Vec::new()), (Vec::new(), offered)]
         {
             let error = merged(&static_tools, &dynamic_tools, &tools)

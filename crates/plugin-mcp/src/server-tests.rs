@@ -172,9 +172,35 @@ async fn listed_ready_preserves_names_descriptions_and_input_schemas() {
     assert_eq!(described, ["does a", "Title B", "c"]);
 
     let schema = json!({ "type": "object", "properties": { "id": { "type": "string" } }, "required": ["id"] });
-    let ready = listed_ready(vec![tool("get", &json!({ "inputSchema": schema }))]).await;
+    let out_schema = json!({ "type": "object", "properties": { "ok": { "type": "boolean" } } });
+    let ready = listed_ready(vec![tool(
+        "get",
+        &json!({
+            "description": "",
+            "inputSchema": schema,
+            "outputSchema": out_schema,
+            "annotations": {
+                "title": "Annotation Title",
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            }
+        }),
+    )])
+    .await;
     let entry: Value = serde_json::from_str(&ready.tools["get"]).expect("valid single tool JSON");
     assert_eq!(entry["inputSchema"], schema);
+    let info = &ready.catalog["get"];
+    assert_eq!(info.pack(), Some("ns"));
+    assert_eq!(info.title(), Some("Annotation Title"));
+    assert_eq!(info.description(), "Annotation Title");
+    assert_eq!(info.input_schema(), &schema);
+    assert_eq!(info.output_schema(), Some(&out_schema));
+    assert_eq!(info.read_only_hint(), Some(true));
+    assert_eq!(info.destructive_hint(), Some(false));
+    assert_eq!(info.idempotent_hint(), Some(true));
+    assert_eq!(info.open_world_hint(), Some(false));
 }
 
 #[tokio::test(flavor = "multi_thread")]

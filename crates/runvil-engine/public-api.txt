@@ -13,7 +13,6 @@
 #[non_exhaustive] pub struct runvil_engine::RunLimits { .. }
 #[non_exhaustive] pub struct runvil_engine::ToolCatalog { /* private fields */ }
 #[non_exhaustive] pub struct runvil_engine::ToolId(/* private fields */)
-#[non_exhaustive] pub struct runvil_engine::ToolInfo { .. }
 #[non_exhaustive] pub struct runvil_engine::ToolOutput { /* private fields */ }
 #[non_exhaustive] pub struct runvil_engine::effect::IssuedEffect { .. }
 #[non_exhaustive] pub struct runvil_engine::effect::PackToolSets<T> { .. }
@@ -84,7 +83,6 @@ auto runvil_engine::model::Temperature: Freeze, RefUnwindSafe, Send, Sync, Unpin
 auto runvil_engine::model::ThinkingMode: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
 auto runvil_engine::model::ToolArguments: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
 auto runvil_engine::model::ToolCall: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
-auto runvil_engine::model::ToolSchema: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
 auto runvil_engine::packs::GlobalName: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
 auto runvil_engine::packs::PackId: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
 auto runvil_engine::packs::PackRef: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
@@ -178,7 +176,6 @@ derives runvil_engine::model::Temperature: Clone, Copy, Debug, Eq, PartialEq
 derives runvil_engine::model::ThinkingMode: Clone, Copy, Debug, Deserialize, Eq, PartialEq
 derives runvil_engine::model::ToolArguments: Clone, Copy, Debug
 derives runvil_engine::model::ToolCall: Clone, Debug, Eq, PartialEq
-derives runvil_engine::model::ToolSchema: Clone, Debug, Eq, PartialEq, Serialize
 derives runvil_engine::packs::GlobalName: Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd
 derives runvil_engine::packs::PackId: Clone, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize
 derives runvil_engine::packs::PackRef: Clone, Debug, Deserialize, Eq, PartialEq
@@ -341,19 +338,48 @@ pub fn runvil_engine::RunParams::with_vfs(self, vfs: runvil_engine::vfs::VfsRef)
 pub fn runvil_engine::SourceLoc::line(file: impl core::convert::Into<alloc::string::String>, line: core::num::nonzero::NonZeroU32) -> runvil_engine::SourceLoc
 pub fn runvil_engine::SourceLoc::new(file: impl core::convert::Into<alloc::string::String>, start_line: core::num::nonzero::NonZeroU32, start_column: core::num::nonzero::NonZeroU32, end_line: core::num::nonzero::NonZeroU32, end_column: core::num::nonzero::NonZeroU32) -> core::option::Option<runvil_engine::SourceLoc>
 pub fn runvil_engine::Timestamp::to_rfc3339(self) -> alloc::string::String
-pub fn runvil_engine::ToolCatalog::get(&self, id: &runvil_engine::ToolId) -> core::option::Option<&runvil_engine::ToolInfo>
+pub fn runvil_engine::ToolCatalog::get(&self, id: &runvil_engine::ToolId) -> core::option::Option<&alloc::sync::Arc<runvil_engine::ToolInfo>>
 pub fn runvil_engine::ToolCatalog::new(tools: impl core::iter::traits::collect::IntoIterator<Item = runvil_engine::ToolInfo>) -> core::result::Result<Self, runvil_engine::Error>
-pub fn runvil_engine::ToolCatalog::tools(&self) -> &[runvil_engine::ToolInfo]
+pub fn runvil_engine::ToolCatalog::tools(&self) -> &[(runvil_engine::ToolId, alloc::sync::Arc<runvil_engine::ToolInfo>)]
+pub fn runvil_engine::ToolId::from_tool_info(info: &runvil_engine::ToolInfo) -> core::result::Result<runvil_engine::ToolId, runvil_engine::Error>
+pub fn runvil_engine::ToolId::into_tool_info(self, description: impl core::convert::Into<alloc::string::String>, input_schema: serde_json::value::Value) -> runvil_engine::ToolInfo
 pub fn runvil_engine::ToolId::name(&self) -> &str
 pub fn runvil_engine::ToolId::pack(&self) -> runvil_engine::packs::PackId
 pub fn runvil_engine::ToolId::parse(id: &str) -> core::result::Result<runvil_engine::ToolId, runvil_engine::Error>
-pub fn runvil_engine::ToolInfo::changes_files(self, changes: bool) -> runvil_engine::ToolInfo
-pub fn runvil_engine::ToolInfo::describes_tools(self, describes: bool) -> runvil_engine::ToolInfo
-pub fn runvil_engine::ToolInfo::model_only_call(self, model_only: bool) -> runvil_engine::ToolInfo
-pub fn runvil_engine::ToolInfo::new(id: runvil_engine::ToolId, description: impl core::convert::Into<alloc::string::String>, parameters_schema: serde_json::value::Value) -> runvil_engine::ToolInfo
-pub fn runvil_engine::ToolInfo::structured(self, structured: bool) -> runvil_engine::ToolInfo
-pub fn runvil_engine::ToolInfo::survives_stop(self, survives: bool) -> runvil_engine::ToolInfo
-pub fn runvil_engine::ToolInfo::wire_name(self, wire_name: impl core::convert::Into<alloc::string::String>) -> runvil_engine::ToolInfo
+pub fn runvil_engine::ToolInfo::changes_files(&self) -> bool
+pub fn runvil_engine::ToolInfo::describes_tools(&self) -> bool
+pub fn runvil_engine::ToolInfo::description(&self) -> &str
+pub fn runvil_engine::ToolInfo::destructive_hint(&self) -> core::option::Option<bool>
+pub fn runvil_engine::ToolInfo::effective_wire_name(&self) -> alloc::borrow::Cow<'_, str>
+pub fn runvil_engine::ToolInfo::idempotent_hint(&self) -> core::option::Option<bool>
+pub fn runvil_engine::ToolInfo::input_schema(&self) -> &serde_json::value::Value
+pub fn runvil_engine::ToolInfo::model_only_call(&self) -> bool
+pub fn runvil_engine::ToolInfo::name(&self) -> &str
+pub fn runvil_engine::ToolInfo::new(name: impl core::convert::Into<alloc::string::String>, description: impl core::convert::Into<alloc::string::String>, input_schema: serde_json::value::Value) -> runvil_engine::ToolInfo
+pub fn runvil_engine::ToolInfo::open_world_hint(&self) -> core::option::Option<bool>
+pub fn runvil_engine::ToolInfo::output_schema(&self) -> core::option::Option<&serde_json::value::Value>
+pub fn runvil_engine::ToolInfo::pack(&self) -> core::option::Option<&str>
+pub fn runvil_engine::ToolInfo::qualified_name(&self) -> alloc::borrow::Cow<'_, str>
+pub fn runvil_engine::ToolInfo::read_only_hint(&self) -> core::option::Option<bool>
+pub fn runvil_engine::ToolInfo::structured_output(&self) -> bool
+pub fn runvil_engine::ToolInfo::survives_stop(&self) -> bool
+pub fn runvil_engine::ToolInfo::title(&self) -> core::option::Option<&str>
+pub fn runvil_engine::ToolInfo::wire_name(&self) -> core::option::Option<&str>
+pub fn runvil_engine::ToolInfo::with_changes_files(self, changes: bool) -> Self
+pub fn runvil_engine::ToolInfo::with_describes_tools(self, describes: bool) -> Self
+pub fn runvil_engine::ToolInfo::with_description(self, description: impl core::convert::Into<alloc::string::String>) -> Self
+pub fn runvil_engine::ToolInfo::with_destructive_hint(self, hint: core::option::Option<bool>) -> Self
+pub fn runvil_engine::ToolInfo::with_idempotent_hint(self, hint: core::option::Option<bool>) -> Self
+pub fn runvil_engine::ToolInfo::with_input_schema(self, input_schema: serde_json::value::Value) -> Self
+pub fn runvil_engine::ToolInfo::with_model_only_call(self, model_only: bool) -> Self
+pub fn runvil_engine::ToolInfo::with_open_world_hint(self, hint: core::option::Option<bool>) -> Self
+pub fn runvil_engine::ToolInfo::with_output_schema(self, output_schema: serde_json::value::Value) -> Self
+pub fn runvil_engine::ToolInfo::with_pack(self, pack: impl core::convert::Into<alloc::string::String>) -> Self
+pub fn runvil_engine::ToolInfo::with_read_only_hint(self, hint: core::option::Option<bool>) -> Self
+pub fn runvil_engine::ToolInfo::with_structured_output(self, structured: bool) -> Self
+pub fn runvil_engine::ToolInfo::with_survives_stop(self, survives: bool) -> Self
+pub fn runvil_engine::ToolInfo::with_title(self, title: impl core::convert::Into<alloc::string::String>) -> Self
+pub fn runvil_engine::ToolInfo::with_wire_name(self, wire_name: impl core::convert::Into<alloc::string::String>) -> Self
 pub fn runvil_engine::ToolOutput::text(&self) -> &str
 pub fn runvil_engine::ToolOutput::trust(&self) -> runvil_engine::OutputTrust
 pub fn runvil_engine::ToolOutput::trusted(text: impl core::convert::Into<alloc::string::String>) -> runvil_engine::ToolOutput
@@ -500,10 +526,6 @@ pub fn runvil_engine::model::ToolCall::arguments(&self) -> runvil_engine::model:
 pub fn runvil_engine::model::ToolCall::from_parts(id: impl core::convert::Into<alloc::string::String>, name: impl core::convert::Into<alloc::string::String>, arguments: serde_json::value::Value) -> core::result::Result<runvil_engine::model::ToolCall, runvil_engine::Error>
 pub fn runvil_engine::model::ToolCall::id(&self) -> &str
 pub fn runvil_engine::model::ToolCall::name(&self) -> &str
-pub fn runvil_engine::model::ToolSchema::description(&self) -> &str
-pub fn runvil_engine::model::ToolSchema::name(&self) -> &str
-pub fn runvil_engine::model::ToolSchema::new(name: impl core::convert::Into<alloc::string::String>, description: impl core::convert::Into<alloc::string::String>, parameters: serde_json::value::Value) -> core::result::Result<runvil_engine::model::ToolSchema, runvil_engine::Error>
-pub fn runvil_engine::model::ToolSchema::parameters(&self) -> &serde_json::value::Value
 pub fn runvil_engine::model::make_completion_error(code: runvil_engine::ErrorCode, message: impl core::convert::Into<alloc::string::String>) -> runvil_engine::Error
 pub fn runvil_engine::model::make_context_overflow_error(prompt_tokens: core::option::Option<u32>, window: core::option::Option<u32>, message: impl core::convert::Into<alloc::string::String>) -> runvil_engine::Error
 pub fn runvil_engine::model::make_empty_reply_error(reasoning_present: bool) -> runvil_engine::Error
@@ -730,18 +752,25 @@ pub runvil_engine::Step::Pending::withdrawn: alloc::vec::Vec<runvil_engine::effe
 pub runvil_engine::ToolInfo::changes_files: bool
 pub runvil_engine::ToolInfo::describes_tools: bool
 pub runvil_engine::ToolInfo::description: alloc::string::String
-pub runvil_engine::ToolInfo::id: runvil_engine::ToolId
+pub runvil_engine::ToolInfo::destructive_hint: core::option::Option<bool>
+pub runvil_engine::ToolInfo::idempotent_hint: core::option::Option<bool>
+pub runvil_engine::ToolInfo::input_schema: serde_json::value::Value
 pub runvil_engine::ToolInfo::model_only_call: bool
-pub runvil_engine::ToolInfo::parameters_schema: serde_json::value::Value
+pub runvil_engine::ToolInfo::name: alloc::string::String
+pub runvil_engine::ToolInfo::open_world_hint: core::option::Option<bool>
+pub runvil_engine::ToolInfo::output_schema: core::option::Option<serde_json::value::Value>
+pub runvil_engine::ToolInfo::pack: core::option::Option<alloc::string::String>
+pub runvil_engine::ToolInfo::read_only_hint: core::option::Option<bool>
 pub runvil_engine::ToolInfo::structured_output: bool
 pub runvil_engine::ToolInfo::survives_stop: bool
+pub runvil_engine::ToolInfo::title: core::option::Option<alloc::string::String>
 pub runvil_engine::ToolInfo::wire_name: core::option::Option<alloc::string::String>
 pub runvil_engine::effect::Effect::Chat { .. }
 pub runvil_engine::effect::Effect::Chat::after: core::option::Option<(runvil_engine::ids::RoundId, u64)>
 pub runvil_engine::effect::Effect::Chat::binding: runvil_engine::model::ModelBinding
 pub runvil_engine::effect::Effect::Chat::messages: alloc::vec::Vec<runvil_engine::model::Message>
 pub runvil_engine::effect::Effect::Chat::round: runvil_engine::effect::Round
-pub runvil_engine::effect::Effect::Chat::tools: alloc::vec::Vec<runvil_engine::model::ToolSchema>
+pub runvil_engine::effect::Effect::Chat::tools: alloc::vec::Vec<alloc::sync::Arc<runvil_engine::ToolInfo>>
 pub runvil_engine::effect::Effect::Render { .. }
 pub runvil_engine::effect::Effect::Render::binding: runvil_engine::model::ModelBinding
 pub runvil_engine::effect::Effect::Render::entry: alloc::string::String
@@ -1095,9 +1124,6 @@ pub runvil_engine::model::ThinkingMode::Switchable
 pub runvil_engine::model::ToolCall::arguments: serde_json::map::Map<alloc::string::String, serde_json::value::Value>
 pub runvil_engine::model::ToolCall::id: alloc::string::String
 pub runvil_engine::model::ToolCall::name: alloc::string::String
-pub runvil_engine::model::ToolSchema::description: alloc::string::String
-pub runvil_engine::model::ToolSchema::name: alloc::string::String
-pub runvil_engine::model::ToolSchema::parameters: serde_json::value::Value
 pub runvil_engine::packs::RosterEntry::Unavailable { .. }
 pub runvil_engine::packs::RosterEntry::Unavailable::reason: alloc::string::String
 pub runvil_engine::packs::RosterEntry::Usable { .. }
@@ -1273,6 +1299,7 @@ pub struct runvil_engine::RunParams { /* private fields */ }
 pub struct runvil_engine::RunSeed(/* private fields */)
 pub struct runvil_engine::SourceLoc { .. }
 pub struct runvil_engine::Timestamp(/* private fields */)
+pub struct runvil_engine::ToolInfo { .. }
 pub struct runvil_engine::cancel::CancelHandle { /* private fields */ }
 pub struct runvil_engine::cancel::Canceled { /* private fields */ }
 pub struct runvil_engine::effect::EffectId(/* private fields */)
@@ -1298,7 +1325,6 @@ pub struct runvil_engine::model::RawExchange { .. }
 pub struct runvil_engine::model::Temperature(/* private fields */)
 pub struct runvil_engine::model::ToolArguments<'a> { /* private fields */ }
 pub struct runvil_engine::model::ToolCall { .. }
-pub struct runvil_engine::model::ToolSchema { .. }
 pub struct runvil_engine::packs::GlobalName { /* private fields */ }
 pub struct runvil_engine::packs::PackRef { /* private fields */ }
 pub struct runvil_engine::packs::Prelude { /* private fields */ }

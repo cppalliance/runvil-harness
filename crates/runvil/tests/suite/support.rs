@@ -11,10 +11,10 @@ use runvil::effect::Round;
 use runvil::harness::{Delta, FindTextPrompt, InferenceBroker, PieceSink};
 use runvil::model::{
     Completion, CompletionOptions, CompletionResult, Message, ModelBinding, ModelCatalog, ModelId,
-    ModelInfo, ThinkingMode, ToolSchema,
+    ModelInfo, ThinkingMode,
 };
 use runvil::plugin::PackRegistry;
-use runvil::{BoxFuture, Error, Harness, Host, RunSetup};
+use runvil::{BoxFuture, Error, Harness, Host, RunSetup, ToolInfo};
 
 /// The name every suite Host finds its prompt by.
 const PROMPT: &str = "prompt.md";
@@ -134,7 +134,7 @@ impl InferenceBroker for SuiteBroker {
         &self,
         _binding: ModelBinding,
         messages: Vec<Message>,
-        _tools: Vec<ToolSchema>,
+        _tools: Vec<Arc<ToolInfo>>,
         _options: CompletionOptions,
         round: Round,
         on_piece: Option<PieceSink>,

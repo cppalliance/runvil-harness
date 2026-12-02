@@ -4,6 +4,7 @@
 //! [`PackToolSets`], [`VfsAsker`], [`VfsReceipt`], [`ToolCallOrigin`],
 //! [`ToolCaller`]) and [`perform_vfs_op`].
 
+use std::borrow::Cow;
 use std::fmt;
 use std::fmt::Write as _;
 use std::sync::Arc;
@@ -12,7 +13,6 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 pub use gateway_types::Round;
 use gateway_types::{
     Completion, CompletionResult, Message, ModelBinding, ModelInfo, Temperature, ToolCall,
-    ToolSchema,
 };
 use runvil_prompt::Prompt;
 use runvil_types::error::Error;
@@ -387,8 +387,8 @@ pub enum Effect {
         /// `None` on a section's first send and on a nested `models.infer`
         /// round.
         after: Option<(RoundId, u64)>,
-        /// The tool schemas advertised to the model for this round.
-        tools: Vec<ToolSchema>,
+        /// The tools advertised to the model for this round.
+        tools: Vec<Arc<ToolInfo>>,
         /// The round's id and origin. The caller needs to forward live
         /// deltas only for a round whose origin is
         /// [`ReplyOrigin::Chat`](gateway_types::ReplyOrigin::Chat).
@@ -610,7 +610,10 @@ impl Effect {
                 };
                 let kept = usize::try_from(keep).unwrap_or(usize::MAX);
                 let messages: Vec<Value> = messages.iter().skip(kept).map(wire_value).collect();
-                let tools: Vec<&str> = tools.iter().map(ToolSchema::name).collect();
+                let tools: Vec<Cow<'_, str>> = tools
+                    .iter()
+                    .map(|tool| tool.effective_wire_name())
+                    .collect();
                 json!({
                     "Chat": {
                         "round": round.id,
@@ -633,10 +636,16 @@ impl Effect {
                 let offered: Vec<Value> = offered
                     .iter()
                     .map(|sets| {
-                        let static_set: Vec<&ToolId> =
-                            sets.static_set.iter().map(|tool| &tool.id).collect();
-                        let dynamic_set: Vec<&ToolId> =
-                            sets.dynamic_set.iter().map(|tool| &tool.id).collect();
+                        let static_set: Vec<Cow<'_, str>> = sets
+                            .static_set
+                            .iter()
+                            .map(ToolInfo::qualified_name)
+                            .collect();
+                        let dynamic_set: Vec<Cow<'_, str>> = sets
+                            .dynamic_set
+                            .iter()
+                            .map(ToolInfo::qualified_name)
+                            .collect();
                         json!({
                             "pack": sets.pack,
                             "static_set": static_set,
@@ -713,7 +722,7 @@ impl Effect {
                     messages: messages.iter().skip(kept).map(wire_value).collect(),
                     tools: tools
                         .iter()
-                        .map(|schema| schema.name().to_owned())
+                        .map(|tool| tool.effective_wire_name().into_owned())
                         .collect(),
                     temperature: invocation.temperature.map(Temperature::get),
                     max_tokens: invocation.max_tokens.map(std::num::NonZeroU32::get),
@@ -730,8 +739,12 @@ impl Effect {
                 offered: offered
                     .iter()
                     .map(|sets| {
-                        let ids =
-                            |tools: &[ToolInfo]| tools.iter().map(|tool| tool.id.clone()).collect();
+                        let ids = |tools: &[ToolInfo]| {
+                            tools
+                                .iter()
+                                .filter_map(|tool| ToolId::from_tool_info(tool).ok())
+                                .collect()
+                        };
                         PackToolSets::new(
                             sets.pack.clone(),
                             ids(&sets.static_set),

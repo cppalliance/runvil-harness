@@ -875,7 +875,7 @@ impl Scheduler {
             (Continuation::Render(binding), EffectAnswer::Render(rendered)) => {
                 return match self.chains[chain].merge_render(rendered) {
                     Ok((list, frozen)) => {
-                        self.dispatch_round(chain, &list, Some(binding), Some(frozen))
+                        self.dispatch_round(chain, &list, Some(*binding), Some(frozen))
                     }
                     Err(error) => self.answer_inline(chain, Err(error)),
                 };

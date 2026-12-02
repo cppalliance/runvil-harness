@@ -676,18 +676,26 @@ fn validated(pack: &PackId, tools: Vec<ToolInfo>, seen: &mut BTreeSet<ToolId>) -
     tools
         .into_iter()
         .filter(|tool| {
-            if !pack.contains(&tool.id) {
+            let Ok(id) = ToolId::from_tool_info(tool) else {
                 tracing::warn!(
                     pack = %pack,
-                    tool = %tool.id,
+                    tool = %tool.qualified_name(),
+                    "a Pack's tool id escapes its Pack id; dropped"
+                );
+                return false;
+            };
+            if !pack.contains(&id) {
+                tracing::warn!(
+                    pack = %pack,
+                    tool = %id,
                     "a Pack's tool id escapes its Pack id; dropped"
                 );
                 return false;
             }
-            if !seen.insert(tool.id.clone()) {
+            if !seen.insert(id.clone()) {
                 tracing::warn!(
                     pack = %pack,
-                    tool = %tool.id,
+                    tool = %id,
                     "a Pack's tool id repeats an earlier tool; dropped"
                 );
                 return false;

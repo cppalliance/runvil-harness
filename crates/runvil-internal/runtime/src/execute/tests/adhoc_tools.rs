@@ -45,10 +45,10 @@ fn adhoc_tool_handler_result_returns_to_the_model() {
 
     let bodies = gateway.requests();
     let function = &bodies[0].tools[0];
-    assert_eq!(function.name(), "grab");
+    assert_eq!(function.effective_wire_name(), "grab");
     assert_eq!(function.description(), "Grab a value");
     assert_eq!(
-        function.parameters(),
+        function.input_schema(),
         &json!({
             "type": "object",
             "properties": { "value": { "type": "string" } },

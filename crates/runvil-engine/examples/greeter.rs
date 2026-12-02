@@ -18,7 +18,7 @@ use runvil_engine::model::{
 };
 use runvil_engine::vfs::perform_vfs_op;
 use runvil_engine::{Prompt, Run, RunParams, RunSeed, Step, Timestamp};
-use runvil_engine::{ToolCatalog, ToolId, ToolInfo, ToolOutput};
+use runvil_engine::{ToolCatalog, ToolId, ToolOutput};
 
 /// Writes a note, asks the default model to reply, and shouts the reply.
 pub const GREETER: &str = concat!(
@@ -90,8 +90,7 @@ pub fn greet() -> Result<String, Box<dyn Error>> {
 
     // 3. Offer the shout tool and give the canned model the `default`
     //    role. The run's first step checks them against the prompt.
-    let shout = ToolInfo::new(
-        ToolId::parse("example/text/shout")?,
+    let shout = ToolId::parse("example/text/shout")?.into_tool_info(
         "Returns the text in capital letters.",
         serde_json::json!({"type": "object", "properties": {"text": {"type": "string"}}}),
     );

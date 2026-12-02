@@ -106,7 +106,7 @@ pub(super) enum Continuation {
     /// waits here, because a handle round's binding exists nowhere in VM
     /// state, and resolving the section's model again could pick a
     /// default another chain set meanwhile.
-    Render(ModelBinding),
+    Render(Box<ModelBinding>),
     /// A bound tool call: the tool's own output goes through the shared
     /// dispatch body (counts already taken at dispatch, then the
     /// succeeded/failed event, the trust rule, and the `ToolResult`).
@@ -206,10 +206,6 @@ pub(super) struct Pending {
 
 /// What an answer finds in the table on arrival.
 #[derive(Debug)]
-#[expect(
-    clippy::large_enum_variant,
-    reason = "an arrival lives only until `resume` matches it, and most arrivals are awaited"
-)]
 pub(super) enum Arrival {
     /// A chain awaits the answer: its entry, taken out of the table.
     Awaited(Pending),
@@ -405,7 +401,7 @@ mod tests {
 
     use runvil_lua::{ScriptReport, ToolBinding};
     use runvil_types::ids::{ChainId, Provenance, RoundId, TaskId};
-    use runvil_types::tools::{ToolId, ToolInfo};
+    use runvil_types::tools::ToolId;
     use runvil_vfs::{ExecId, Origin, VfsRef};
     use serde_json::json;
 
@@ -459,10 +455,10 @@ mod tests {
             .expect("the default backend acquires");
         let exec = access.id();
         let tool = ToolId::parse("example/test/echo").expect("a fixture id is a tool id");
-        let binding = ToolBinding::from_info(
-            "echo",
-            &ToolInfo::new(tool, "echo", json!({ "type": "object" })),
-        );
+        let info = tool
+            .clone()
+            .into_tool_info("echo", json!({ "type": "object" }));
+        let binding = ToolBinding::new("echo", tool, Arc::new(info));
         let resume = Continuation::ToolCall(ToolCallContinuation {
             binding,
             report: ScriptReport { turn: 0 },

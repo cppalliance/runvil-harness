@@ -206,11 +206,9 @@ pub(crate) fn run_chunk(
 /// A tool as data under `id`, described as `<id> tool`.
 #[track_caller]
 pub(crate) fn tool_at(id: &str) -> ToolInfo {
-    ToolInfo::new(
-        ToolId::parse(id).expect("a fixture tool id is a valid tool id"),
-        format!("{id} tool"),
-        json!({ "type": "object" }),
-    )
+    ToolId::parse(id)
+        .expect("a fixture tool id is a valid tool id")
+        .into_tool_info(format!("{id} tool"), json!({ "type": "object" }))
 }
 
 /// The `tools/echo` fixture tool as data. No implementation is ever
@@ -325,7 +323,7 @@ pub(crate) fn scoped(vm: &SectionVm) -> Vec<String> {
         .expect("the scope resolves")
         .iter()
         .map(|tool| match tool {
-            OfferedTool::Catalog(info) => crate::wire_name_of(info).into_owned(),
+            OfferedTool::Catalog(_, info) => crate::wire_name_of(info).into_owned(),
             OfferedTool::Adhoc(binding) => binding.alias().to_owned(),
         })
         .collect()

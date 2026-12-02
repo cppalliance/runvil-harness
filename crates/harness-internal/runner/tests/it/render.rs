@@ -149,11 +149,9 @@ fn renderer(seen: &Arc<Seen>, config: Value) -> impl PackFactory + use<> {
 
 /// A render Pack tool under `id` whose arguments are any object.
 fn tool(id: &str, description: &str) -> ToolInfo {
-    ToolInfo::new(
-        ToolId::parse(id).expect("a fixture tool id"),
-        description,
-        json!({ "type": "object" }),
-    )
+    ToolId::parse(id)
+        .expect("a fixture tool id")
+        .into_tool_info(description, json!({ "type": "object" }))
 }
 
 /// The render Pack's one catalog tool, as its tool list holds it.
@@ -167,12 +165,12 @@ fn echo() -> ToolInfo {
 fn shown(offered: Vec<ToolInfo>, model: &str, surviving: bool) -> Vec<ToolInfo> {
     let mut shown: Vec<ToolInfo> = offered
         .into_iter()
-        .map(|tool| tool.wire_name(format!("shout_{model}")))
+        .map(|tool| tool.with_wire_name(format!("shout_{model}")))
         .collect();
     shown.push(
         tool(SECRET, "Answer only the model.")
-            .wire_name(format!("secret_{model}"))
-            .survives_stop(surviving),
+            .with_wire_name(format!("secret_{model}"))
+            .with_survives_stop(surviving),
     );
     shown
 }
@@ -232,7 +230,10 @@ impl Pack for RenderPack {
         self.seen.renders.lock().unwrap().push(Rendered {
             entry: cx.entry.to_owned(),
             model: cx.model.clone(),
-            offered: offered.iter().map(|tool| tool.id.to_string()).collect(),
+            offered: offered
+                .iter()
+                .map(|tool| tool.qualified_name().into_owned())
+                .collect(),
         });
         if self.fails {
             return Box::pin(async {

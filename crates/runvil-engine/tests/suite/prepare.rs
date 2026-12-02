@@ -75,7 +75,7 @@ fn a_run_calls_its_tools_as_the_caller_supplied_catalog_describes_them() -> Test
         "web/fetch",
         serde_json::json!({"type": "object", "properties": {"url": {"type": "string"}}}),
     )?
-    .structured(true);
+    .with_structured_output(true);
     let fetch = Tool {
         id: "web/fetch",
         ops: Vec::new(),

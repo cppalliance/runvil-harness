@@ -139,11 +139,12 @@ struct Echo {
     reason = "the PackFactory signature fixes the return type"
 )]
 fn new_echo(name: &PackId) -> Result<Arc<dyn Pack>, Error> {
-    let echo = ToolInfo::new(
-        ToolId::parse(&format!("{name}/echo")).unwrap(),
-        "Echo the value argument.",
-        json!({"type": "object", "properties": {"value": {"type": "string"}}}),
-    );
+    let echo = ToolId::parse(&format!("{name}/echo"))
+        .unwrap()
+        .into_tool_info(
+            "Echo the value argument.",
+            json!({"type": "object", "properties": {"value": {"type": "string"}}}),
+        );
     Ok(Arc::new(Echo { tools: vec![echo] }))
 }
 

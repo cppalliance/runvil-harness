@@ -181,7 +181,9 @@ fn an_unknown_key_raises_naming_it_and_the_keys_held_never_a_discovery_or_model_
 fn tool_call_counts_seed_by_id_and_explain_an_unseeded_key() {
     let vm = lua_over(catalog_set([echo_tool(), tool_at("tools/other")]));
     let counts = vm
-        .install_tool_call_counts(&[echo_tool().id])
+        .install_tool_call_counts(&[
+            runvil_types::tools::ToolId::from_tool_info(&echo_tool()).expect("valid id")
+        ])
         .expect("the counts install");
     vm.exec("tools.adhoc({ name = 'grab', description = 'Grab a value' }, function() end)");
     let seeded: i64 = vm.eval("return tools.stats.tools['tools/echo']");
