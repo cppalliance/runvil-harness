@@ -73,7 +73,7 @@ fn each_broken_rule_raises_its_error_and_restores_the_records() {
             lua(
                 17,
                 "messages[6] is a system message after a non-system message; system messages \
-                 lead the list, and only a compactor can change the leading block",
+                 lead the list, and only replace can change the leading block",
             ),
         ),
         (

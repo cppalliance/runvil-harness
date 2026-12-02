@@ -4,8 +4,9 @@
 //! the `messages` global, served from the `_G` guard's slot table so it
 //! keeps its identity for the section's whole life and an assignment of
 //! the global raises [`ASSIGNMENT_REFUSAL`]. Its chainable
-//! `system`/`user`/`assistant`/`tool`/`append` builders and `replace` are
-//! colon methods, and `replace` works only while a compactor runs. Each
+//! `system`/`user`/`assistant`/`tool`/`append` builders, `replace`, `prune`,
+//! and `clear` are colon methods, and `replace`, `prune`, and `clear` work
+//! when no loop or compaction is running in the section. Each
 //! builder takes an optional last `meta`, which the projection never
 //! sends. Each edit validates its records as it adds
 //! them, keeps the system records leading the list, and drops fields a
@@ -32,9 +33,9 @@
 //! long as the section. Once they are attached, every offer
 //! function raises. A compaction edits the list in place and keeps a
 //! snapshot of its records to put back if the compaction fails; neither
-//! the snapshot nor `compactors.clear` touches the last send or the
-//! frozen sets.
+//! the snapshot nor `clear` touches the last send or the frozen sets.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use gateway_types::{Message, Role};
@@ -49,14 +50,17 @@ use crate::data::data_of;
 use crate::error::{self, Error, Result, author_refusal, make_lua_runtime_error};
 use crate::order::whole_i64;
 use crate::projection::project_messages;
-use crate::protocol::{JsonSize, MessageRecord, parse_record};
+use crate::protocol::{CompactHint, JsonSize, MessageRecord, parse_record};
 use crate::walk_budget::WalkBudget;
 
 /// The refusal of an assignment of the `messages` global.
 pub(crate) const ASSIGNMENT_REFUSAL: &str = "messages is the section's conversation and cannot \
                                              be reassigned; add records with append(record), \
-                                             or rewrite history with \
-                                             models.compact(compactor, reason)";
+                                             or rewrite history with replace, prune, or clear";
+
+/// The refusal of an edit made while a loop or a compaction runs in the section.
+pub(crate) const EDIT_WHILE_RUNNING_REFUSAL: &str =
+    "cannot edit messages while a loop or compaction is running in this section";
 
 /// Installs `list` as the `messages` global, served from the guard's slot.
 ///
@@ -81,7 +85,7 @@ pub struct MessageList(Arc<Mutex<ListState>>);
 pub(crate) fn make_late_system_error(index: usize) -> Error {
     make_lua_runtime_error(format!(
         "messages[{index}] is a system message after a non-system message; system messages \
-         lead the list, and only a compactor can change the leading block"
+         lead the list, and only replace can change the leading block"
     ))
 }
 
@@ -102,15 +106,39 @@ struct ListState {
     last_send: Option<(RoundId, String, Vec<Message>)>,
     /// Attached at the first successful build and never detached.
     rendered: Option<Arc<RenderedTools>>,
-    /// Set while a compactor runs over the list.
+    /// The section VM's flag set while `models.loop` or `models.compact` runs.
+    loop_running: Arc<AtomicBool>,
+    /// Set while a compaction runs over the list.
     compacting: bool,
 }
 
 impl MessageList {
+    /// A new, empty list sharing the section VM's `loop_running` flag.
+    #[must_use]
+    pub(crate) fn new(loop_running: Arc<AtomicBool>) -> Self {
+        Self(Arc::new(Mutex::new(ListState {
+            loop_running,
+            ..ListState::default()
+        })))
+    }
+
     /// The list's state. Every edit swaps in its result whole, so a lock
     /// poisoned by a panic elsewhere still guards a valid list.
     fn state(&self) -> MutexGuard<'_, ListState> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether an author edit (`replace`, `prune`, or `clear`) is refused:
+    /// while a loop or compaction runs and no Lua compactor is running.
+    fn edit_refused(&self) -> bool {
+        let state = self.state();
+        state.loop_running.load(Ordering::Relaxed) && !state.compacting
+    }
+
+    /// Sets or clears the `loop_running` flag in unit tests.
+    #[cfg(test)]
+    pub(crate) fn set_loop_running(&self, running: bool) {
+        self.state().loop_running.store(running, Ordering::Relaxed);
     }
 
     /// Returns a copy of the records in order, for a round's projection.
@@ -228,6 +256,13 @@ impl MessageList {
         Ok(())
     }
 
+    /// Drops every record or atomic tool-call unit marked
+    /// [`CompactHint::Discard`].
+    pub(crate) fn prune(&self) {
+        let mut state = self.state();
+        state.records = prune_records(&state.records);
+    }
+
     /// Validates `entry` as the record at `index` on `lua`.
     fn parsed(lua: &Lua, index: usize, entry: &Json) -> mlua::Result<MessageRecord> {
         let budget = WalkBudget::for_vm(lua);
@@ -333,6 +368,38 @@ impl MessageList {
     pub(crate) fn set_compacting(&self, compacting: bool) {
         self.state().compacting = compacting;
     }
+}
+
+/// Returns `records` with every record or atomic tool-call unit marked
+/// [`CompactHint::Discard`] removed.
+pub(crate) fn prune_records(records: &[Arc<MessageRecord>]) -> Vec<Arc<MessageRecord>> {
+    let mut kept = Vec::with_capacity(records.len());
+    let mut index = 0;
+    while index < records.len() {
+        let record = &records[index];
+        if record.role == Role::Assistant && !record.tool_calls.is_empty() {
+            let mut end = index + 1;
+            while end < records.len() && records[end].role == Role::Tool {
+                end += 1;
+            }
+            let unit = &records[index..end];
+            let discard = record.compact_hint() == CompactHint::Discard
+                || (end > index + 1
+                    && unit[1..]
+                        .iter()
+                        .all(|tool| tool.compact_hint() == CompactHint::Discard));
+            if !discard {
+                kept.extend(unit.iter().map(Arc::clone));
+            }
+            index = end;
+        } else {
+            if record.compact_hint() != CompactHint::Discard {
+                kept.push(Arc::clone(record));
+            }
+            index += 1;
+        }
+    }
+    kept
 }
 
 /// The records a compaction started from. A snapshot shares each record
@@ -537,12 +604,8 @@ impl UserData for MessageList {
             "replace",
             |lua, (this, first, last, records): (AnyUserData, Value, Value, Variadic<Value>)| {
                 let target = this.borrow::<MessageList>()?.clone();
-                if !target.compacting() {
-                    return Err(author_refusal(
-                        "replace works only inside a compactor; rewrite history with \
-                         models.compact(compactor, reason)"
-                            .to_owned(),
-                    ));
+                if target.edit_refused() {
+                    return Err(author_refusal(EDIT_WHILE_RUNNING_REFUSAL.to_owned()));
                 }
                 let first = bound("first", &first)?;
                 let last = bound("last", &last)?;
@@ -577,6 +640,22 @@ impl UserData for MessageList {
                 Ok(this)
             },
         );
+        methods.add_function("prune", |_, this: AnyUserData| {
+            let target = this.borrow::<MessageList>()?.clone();
+            if target.edit_refused() {
+                return Err(author_refusal(EDIT_WHILE_RUNNING_REFUSAL.to_owned()));
+            }
+            target.prune();
+            Ok(this)
+        });
+        methods.add_function("clear", |_, this: AnyUserData| {
+            let target = this.borrow::<MessageList>()?.clone();
+            if target.edit_refused() {
+                return Err(author_refusal(EDIT_WHILE_RUNNING_REFUSAL.to_owned()));
+            }
+            target.clear();
+            Ok(this)
+        });
         methods.add_meta_method(MetaMethod::Len, |_, this, ()| Ok(this.len()));
         methods.add_meta_method(
             MetaMethod::Index,
@@ -601,7 +680,7 @@ impl UserData for MessageList {
             |_, _, _: (Value, Value)| -> mlua::Result<()> {
                 Err(author_refusal(
                     "messages cannot be assigned to by index; add records with append(record), \
-                     or rewrite history with models.compact(compactor, reason)"
+                     or rewrite history with replace, prune, or clear"
                         .to_owned(),
                 ))
             },
@@ -623,7 +702,7 @@ impl UserData for RecordView {
             |_, _, _: (Value, Value)| -> mlua::Result<()> {
                 Err(author_refusal(
                     "records read from messages are read-only; rewrite history with \
-                     models.compact(compactor, reason)"
+                     replace, prune, or clear"
                         .to_owned(),
                 ))
             },

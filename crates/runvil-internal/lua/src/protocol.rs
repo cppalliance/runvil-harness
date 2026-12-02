@@ -35,7 +35,7 @@ pub use answer::{
     Answer, Blocked, ChatOutcome, ChatResult, TaskDelivery, TaskPhase, TaskStatus, ToolCallOutcome,
 };
 pub use parse::YieldParse;
-pub use record::{ContentPart, MessageContent, MessageRecord, ToolCallRecord};
+pub use record::{CompactHint, ContentPart, MessageContent, MessageRecord, ToolCallRecord};
 pub(crate) use record::{JsonSize, parse_record};
 pub use request::{AdhocToolOutcome, ModelCall, Request};
 

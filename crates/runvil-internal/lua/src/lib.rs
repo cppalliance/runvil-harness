@@ -158,9 +158,9 @@ pub use crate::program::LuaProgram;
 pub use crate::projection::{project_messages, reply_message};
 pub use crate::prose::{GlobalLookup, ProseState};
 pub use crate::protocol::{
-    AdhocToolOutcome, Answer, Blocked, ChatOutcome, ChatResult, ContentPart, MessageContent,
-    MessageRecord, ModelCall, NonEmpty, Request, TaskDelivery, TaskPhase, TaskStatus,
-    ToolCallOutcome, ToolCallRecord, YieldParse,
+    AdhocToolOutcome, Answer, Blocked, ChatOutcome, ChatResult, CompactHint, ContentPart,
+    MessageContent, MessageRecord, ModelCall, NonEmpty, Request, TaskDelivery, TaskPhase,
+    TaskStatus, ToolCallOutcome, ToolCallRecord, YieldParse,
 };
 pub use crate::section::{
     Library, LibraryBlock, LibraryKey, LuaBlockResult, SectionRead, SectionText,

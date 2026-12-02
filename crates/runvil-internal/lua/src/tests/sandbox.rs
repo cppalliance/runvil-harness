@@ -191,7 +191,7 @@ fn table_sort_and_table_concat_fail_on_the_callers_line_in_stock_luas_words() {
             "messages:user('a') messages:user('b') \
              table.sort(messages, function() return true end)",
             "messages cannot be assigned to by index; add records with append(record), or \
-             rewrite history with models.compact(compactor, reason)",
+             rewrite history with replace, prune, or clear",
         ),
         // A `__len` that cannot be called fails where the sort takes the
         // list's length. One that is a userdata is named by the `__name`

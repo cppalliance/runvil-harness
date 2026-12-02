@@ -161,3 +161,33 @@ fn a_json_null_meta_means_none() {
     assert!(read_nil, "a view reads no meta");
     assert_eq!(vm.messages().to_records(), vec![user("a"), user("b")]);
 }
+
+#[test]
+fn meta_compact_accepts_pin_discard_or_null_and_refuses_other_values() {
+    use crate::protocol::CompactHint;
+
+    let vm = TestVm::new().build();
+    vm.exec(
+        "messages:user('u1', { compact = 'pin' })\n\
+         messages:user('u2', { compact = 'discard' })\n\
+         messages:user('u3', { compact = json.null })\n\
+         messages:user('u4', { other = 1 })",
+    );
+    let records = vm.messages().to_records();
+    assert_eq!(records[0].compact_hint(), CompactHint::Pin);
+    assert_eq!(records[1].compact_hint(), CompactHint::Discard);
+    assert_eq!(records[2].compact_hint(), CompactHint::Default);
+    assert_eq!(records[3].compact_hint(), CompactHint::Default);
+
+    let expected = "messages[5] meta.compact must be \"pin\" or \"discard\"";
+    vm.assert_raises(&[
+        ("messages:user('bad', { compact = 'keep' })", expected),
+        ("messages:user('bad', { compact = true })", expected),
+        ("messages:user('bad', { compact = 1 })", expected),
+        (
+            "messages:append({ role = 'user', content = 'bad', meta = { compact = {} } })",
+            expected,
+        ),
+    ]);
+    assert_eq!(vm.messages().to_records(), records);
+}
