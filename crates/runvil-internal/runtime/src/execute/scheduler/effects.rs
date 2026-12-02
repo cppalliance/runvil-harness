@@ -28,8 +28,8 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use gateway_types::ModelBinding;
 use runvil_lua::{ScriptReport, ToolBinding};
-use runvil_model_client::model::ModelBinding;
 use runvil_types::event::ReplyOrigin;
 use runvil_types::ids::{Provenance, RoundId, TaskId};
 use runvil_vfs::{Access, ExecId, VfsOp};

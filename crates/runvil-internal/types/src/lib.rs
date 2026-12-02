@@ -50,13 +50,24 @@
 
 pub mod cancel;
 pub mod emitter;
-pub mod error;
+/// The universal error vocabulary, re-exported from `gateway-types`.
+pub mod error {
+    pub use gateway_types::{
+        Error, ErrorCode, ErrorFact, SourceLoc, coordinates, make_failure_error, place, with_fact,
+    };
+}
 pub mod event;
 pub use crate::event as event_lifecycle;
-pub mod future;
+/// The boxed future alias, re-exported from `gateway-types`.
+pub mod future {
+    pub use gateway_types::BoxFuture;
+}
 pub mod ids;
 pub mod metrics;
-pub mod models;
+/// The public model vocabulary, re-exported from `gateway-types`.
+pub mod models {
+    pub use gateway_types::{ModelCatalog, ModelId, ModelInfo, ModelRole, ThinkingMode};
+}
 pub mod names;
 pub mod packs;
 pub mod seed;

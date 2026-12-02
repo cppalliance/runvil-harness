@@ -37,10 +37,10 @@
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use gateway_types::{Message, Role};
 use mlua::{
     AnyUserData, Function, Lua, LuaSerdeExt, MetaMethod, UserData, UserDataMethods, Value, Variadic,
 };
-use runvil_model_client::client::{Message, Role};
 use runvil_types::ids::RoundId;
 use serde_json::{Map, Value as Json};
 

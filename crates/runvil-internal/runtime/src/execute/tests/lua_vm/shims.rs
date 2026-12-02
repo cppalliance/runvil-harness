@@ -4,14 +4,13 @@
 //! handshake, the loop's batch and its requesting turn, `models.infer` with a
 //! leading model handle, and a model handle's fields and lack of methods.
 
-use runvil_types::metrics::ToolCallEvent;
-use runvil_vfs::{VfsOp, VfsOutcome};
-use serde_json::json;
-
+use gateway_types::ModelSet;
 use runvil_lua::{
     AdhocToolOutcome, Answer, ChatOutcome, ChatResult, Request, ToolCallOutcome, YieldParse,
 };
-use runvil_model_client::model::ModelSet;
+use runvil_types::metrics::ToolCallEvent;
+use runvil_vfs::{VfsOp, VfsOutcome};
+use serde_json::json;
 
 use super::{
     parse_request, resume_with, scheduler_vm, scheduler_vm_with_tools, start, test_models,

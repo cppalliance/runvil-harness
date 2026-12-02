@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 use std::ops::{Deref, DerefMut};
 
-use runvil_model_client::client::{Completion, CompletionResult};
+use gateway_types::{Completion, CompletionResult};
 use runvil_types::event::Event;
 use runvil_types::ids::{ChainId, Provenance, RoundId, TaskId};
 use runvil_types::tools::{OutputTrust, ToolId, ToolInfo};
@@ -138,7 +138,6 @@ impl From<&Completion> for ChatAnswerRecord {
                 None,
                 calls.iter().map(|call| call.name().to_owned()).collect(),
             ),
-            _ => (None, Vec::new()),
         };
         ChatAnswerRecord {
             model: completion.model().to_owned(),

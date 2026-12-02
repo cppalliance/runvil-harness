@@ -8,6 +8,7 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+gateway-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 # The one-way derivations from the run seed: the guard nonce and the run id.

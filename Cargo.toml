@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/*", "crates/runvil-internal/types", "crates/runvil-internal/runtime", "crates/runvil-internal/lua", "crates/runvil-internal/markdown", "crates/runvil-internal/prompt", "crates/runvil-internal/vfs", "crates/runvil-internal/model-client", "crates/harness-internal/runner", "crates/harness-internal/plugin-loader", "crates/harness-internal/test-plugin"]
+members = ["crates/*", "crates/runvil-internal/types", "crates/runvil-internal/runtime", "crates/runvil-internal/lua", "crates/runvil-internal/markdown", "crates/runvil-internal/prompt", "crates/runvil-internal/vfs", "crates/harness-internal/runner", "crates/harness-internal/plugin-loader", "crates/harness-internal/test-plugin"]
 # crates/runvil-internal and crates/harness-internal are manifestless
 # containers holding their families' private crates. Cargo prunes excluded
 # subtrees from member globs, so a "crates/runvil-internal/*" glob beside
@@ -18,7 +18,6 @@ license = "BSL-1.0"
 repository = "https://github.com/cppalliance/runvil-harness"
 
 [workspace.dependencies]
-bytes = "1"
 runvil-engine = { path = "crates/runvil-engine" }
 runvil-runtime = { path = "crates/runvil-internal/runtime" }
 runvil-plugin = { path = "crates/runvil-plugin" }
@@ -33,13 +32,13 @@ runvil = { path = "crates/runvil" }
 harness-runner = { path = "crates/harness-internal/runner" }
 harness-plugin-loader = { path = "crates/harness-internal/plugin-loader" }
 harness-gateway-client = { path = "crates/harness-gateway-client" }
-# The chat-completions client, from its own repository, pinned by commit.
-# `version` beside `git` keeps cargo-deny's wildcard check quiet. The
-# `harness-gateway-client` adapter converts its types to the Engine's.
-gateway-client = { version = "0.1.0", git = "https://github.com/cppalliance/gateway-client", rev = "46ead80f5f2f16677a6a4d6530d9e37271bebfff" }
+# The chat-completions client and shared model/error/metrics/broker
+# vocabulary, from their own repository, pinned by commit. `version`
+# beside `git` keeps cargo-deny's wildcard check quiet.
+gateway-client = { version = "0.1.0", git = "https://github.com/cppalliance/gateway-client", rev = "5315394ac4e44c00f727e0e69789c34c6dfc86b5" }
+gateway-types = { version = "0.1.0", git = "https://github.com/cppalliance/gateway-client", rev = "5315394ac4e44c00f727e0e69789c34c6dfc86b5" }
 runvil-lua = { path = "crates/runvil-internal/lua" }
 runvil-markdown = { path = "crates/runvil-internal/markdown" }
-runvil-model-client = { path = "crates/runvil-internal/model-client" }
 runvil-prompt = { path = "crates/runvil-internal/prompt" }
 runvil-vfs = { path = "crates/runvil-internal/vfs" }
 # default-features off: all three users (the Markdown parser, the prompt
@@ -61,7 +60,6 @@ serde_json = { version = "1", features = ["float_roundtrip"] }
 # makes reqwest honor Windows registry and macOS proxies.
 reqwest = { version = "0.13", default-features = false, features = ["json", "query", "rustls", "stream", "system-proxy"] }
 rand = "0.9"
-url = "2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "time", "sync"] }
 # Dev-only: the mock servers that the Gateway client's and the mcp
 # Plugin's tests send real requests to.

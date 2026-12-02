@@ -3,7 +3,7 @@
 //! the metadata the projection never sends, plus the per-record
 //! validation the list's builders run as they add a record.
 
-use runvil_model_client::client::Role;
+use gateway_types::Role;
 
 use super::NonEmpty;
 use crate::compactors::ByteCounter;
@@ -368,15 +368,9 @@ pub(crate) fn parse_record(
                 "messages[{index}] is a tool message and must set a string tool_call_id"
             ));
         }
-        (_, Some(_)) => {
+        (Role::System | Role::User | Role::Assistant, Some(_)) => {
             return Err(format!(
                 "messages[{index}] sets a tool_call_id but is not a tool message"
-            ));
-        }
-        (other, None) => {
-            return Err(format!(
-                "messages[{index}] role {:?} is unknown; known roles: {CHAT_ROLES}",
-                other.as_str()
             ));
         }
     }

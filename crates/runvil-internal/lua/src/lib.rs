@@ -76,7 +76,7 @@
 //!
 //! ## Invariants
 //!
-//! - May depend on: `runvil-types`, `runvil-model-client`,
+//! - May depend on: `gateway-types`, `runvil-types`,
 //!   `runvil-markdown`, and `runvil-vfs`. `cargo test -p build-xtask`
 //!   enforces the product and container boundaries.
 //! - Scheduler state changes only through a typed `Request` yielded by the

@@ -18,8 +18,8 @@ use std::fmt::Write as _;
 use std::sync::atomic::AtomicU32;
 use std::sync::{Arc, LazyLock};
 
+use gateway_types::{ModelBinding, ModelInvocation, ModelSet};
 use runvil_lua::{RosterEntry, ToolSet};
-use runvil_model_client::model::{ModelBinding, ModelInvocation, ModelSet};
 use runvil_prompt::{Prompt, RoleRequirements};
 use runvil_types::cancel::CancelHandle;
 use runvil_types::emitter::{Emitter, EventSink};
@@ -657,14 +657,16 @@ fn fill_model_set(
         let minimum = declared.and_then(RoleRequirements::min_context);
         let thinking = declared.and_then(RoleRequirements::thinking);
         if let Some(minimum) = minimum
-            && info.context() < minimum
+            && info.context().is_none_or(|ctx| ctx < minimum)
         {
             requirements.push_model(UnmetRequirement {
                 by: by.map(str::to_owned),
                 role,
                 check: RequirementCheck::ContextMinimum,
                 required: minimum.to_string(),
-                actual: info.context().to_string(),
+                actual: info
+                    .context()
+                    .map_or_else(|| "none".to_owned(), |ctx| ctx.to_string()),
             });
         }
         if let Some((required, actual)) = failed_thinking(thinking, &info) {
@@ -697,11 +699,11 @@ fn failed_thinking(
     thinking: Option<bool>,
     info: &ModelInfo,
 ) -> Option<(&'static str, &'static str)> {
-    match thinking {
-        Some(true) if info.thinking() == ThinkingMode::Never => Some(("thinking: true", "Never")),
-        Some(false) if info.thinking() == ThinkingMode::Always => {
-            Some(("thinking: false", "Always"))
-        }
+    match (thinking, info.thinking()) {
+        (Some(true), Some(ThinkingMode::Never)) => Some(("thinking: true", "Never")),
+        (Some(true), None) => Some(("thinking: true", "none")),
+        (Some(false), Some(ThinkingMode::Always)) => Some(("thinking: false", "Always")),
+        (Some(false), None) => Some(("thinking: false", "none")),
         _ => None,
     }
 }

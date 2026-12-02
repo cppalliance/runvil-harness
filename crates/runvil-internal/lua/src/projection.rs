@@ -34,8 +34,7 @@
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 
-use runvil_model_client::client::{Message, Role};
-use runvil_model_client::detail::message_from_validated_parts;
+use gateway_types::{Message, Role};
 use serde_json::Value;
 
 use crate::error::{Result, make_lua_runtime_error};
@@ -150,7 +149,7 @@ pub fn project_messages<R: AsRef<MessageRecord>>(messages: &[R]) -> Result<Vec<M
                     .map(|call| wire_tool_call(&call.id, &call.name, &call.arguments))
                     .collect()
             });
-            message_from_validated_parts(
+            Message::from_parts(
                 record.role,
                 content,
                 record.tool_call_id.clone(),
@@ -284,7 +283,7 @@ pub fn reply_message(outcome: &crate::protocol::ChatOutcome) -> Option<Message> 
                     .map(|call| wire_tool_call(&call.id, &call.name, &call.arguments))
                     .collect()
             });
-            Some(message_from_validated_parts(
+            Some(Message::from_parts(
                 Role::Assistant,
                 Value::String(String::new()),
                 None,

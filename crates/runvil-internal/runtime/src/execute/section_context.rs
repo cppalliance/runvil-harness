@@ -22,11 +22,11 @@ use std::fmt::Write as _;
 use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex};
 
+use gateway_types::ModelBinding;
 use runvil_lua::{
     Library, LibraryKey, ProseState, ScriptReport, SectionRead, SectionVm, ToolCallCounts,
     Uninjected, install_preludes,
 };
-use runvil_model_client::model::ModelBinding;
 use runvil_prompt::BodyText;
 use runvil_types::emitter::Emitter;
 use runvil_types::event_lifecycle;

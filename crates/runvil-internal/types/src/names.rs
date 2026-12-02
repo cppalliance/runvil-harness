@@ -18,6 +18,7 @@
 use std::fmt;
 use std::str::FromStr;
 
+pub use gateway_types::is_alias;
 use serde_json::Value;
 
 use crate::error::{Error, ErrorCode, ErrorFact};
@@ -121,20 +122,6 @@ fn validate_segment(segment: &str) -> Result<(), &'static str> {
         }
     }
     Ok(())
-}
-
-/// Returns whether `name` follows the prompt-local alias grammar
-/// `[A-Za-z][A-Za-z0-9_-]{0,63}`: 1 to 64 bytes, an ASCII letter first, then
-/// ASCII letters, digits, `_`, or `-`. An alias, such as an arg name or an
-/// adhoc tool name, is never a global name.
-#[must_use]
-pub fn is_alias(name: &str) -> bool {
-    let bytes = name.as_bytes();
-    (1..=64).contains(&bytes.len())
-        && bytes[0].is_ascii_alphabetic()
-        && bytes[1..]
-            .iter()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
 }
 
 /// The error for an invalid id, or for a catalog that repeats one: an

@@ -176,12 +176,14 @@ impl Pack for EntryPack {
 /// that asks least of the model.
 fn model_text(model: &ModelInfo) -> String {
     let thinking = match model.thinking() {
-        ThinkingMode::Always => "always",
-        ThinkingMode::Switchable => "switchable",
+        Some(ThinkingMode::Always) => "always",
+        Some(ThinkingMode::Switchable) => "switchable",
         _ => "never",
     };
     let mut object = serde_json::Map::new();
-    object.insert("context".to_owned(), json!(model.context().get()));
+    if let Some(context) = model.context() {
+        object.insert("context".to_owned(), json!(context.get()));
+    }
     object.insert("description".to_owned(), json!(model.description()));
     object.insert("name".to_owned(), json!(model.id().name()));
     if let Some(provider) = model.provider() {

@@ -22,11 +22,11 @@ use std::collections::BTreeMap;
 use std::ops::Bound;
 use std::sync::{Arc, Mutex};
 
+use gateway_types::validate_tool_schema;
 use mlua::{
     AnyUserData, Function, Lua, LuaSerdeExt, LuaString, MultiValue, Table, UserData,
     UserDataFields, UserDataMethods, Value, Variadic,
 };
-use runvil_model_client::detail::validate_tool_schema;
 use runvil_types::names::is_alias;
 use runvil_types::packs::PackId;
 use runvil_types::tools::{ToolId, ToolInfo};

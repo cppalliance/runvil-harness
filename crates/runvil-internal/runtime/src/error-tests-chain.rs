@@ -7,11 +7,12 @@
 //! alone; and a store failure with no operation to render takes one fixed
 //! text.
 
+use gateway_types::{ToolSchema, make_completion_error, phrase};
+use runvil_prompt::Prompt;
 use runvil_types::error::ErrorCode;
 use runvil_vfs::VfsError;
 
 use super::*;
-use runvil_prompt::Prompt;
 
 #[test]
 fn an_internal_failure_built_with_a_cause_shows_its_text_once() {
@@ -39,7 +40,7 @@ fn an_internal_failure_built_with_a_cause_shows_its_text_once() {
 
 #[test]
 fn a_schema_build_failure_names_the_alias_and_ends_with_the_refusal() {
-    let refusal = runvil_model_client::detail::tool_schema_new("echo", "", serde_json::json!([]))
+    let refusal = ToolSchema::new("echo", "", serde_json::json!([]))
         .expect_err("an array is not an object schema");
     let error = make_bind_schema_error("echo", &refusal);
     assert_eq!(error.code, ErrorCode::ToolSchemaInvalid);
@@ -71,11 +72,8 @@ fn a_schema_build_failure_names_the_alias_and_ends_with_the_refusal() {
 #[test]
 fn a_model_failure_holds_its_cause_in_the_run_message_and_not_in_its_table() {
     let transport = ErrorCode::Transport;
-    let error = runvil_model_client::model::make_completion_error(
-        transport,
-        runvil_model_client::model::phrase(transport),
-    )
-    .with_cause(&std::io::Error::other("connection reset by peer"));
+    let error = make_completion_error(transport, phrase(transport))
+        .with_cause(&std::io::Error::other("connection reset by peer"));
     assert_eq!(
         failed(&error),
         (

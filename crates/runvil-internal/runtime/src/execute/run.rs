@@ -9,11 +9,13 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use runvil_model_client::client::{Completion, CompletionResult, Message, ToolCall, ToolSchema};
-use runvil_model_client::model::{ModelBinding, Temperature};
+pub use gateway_types::Round;
+use gateway_types::{
+    Completion, CompletionResult, Message, ModelBinding, Temperature, ToolCall, ToolSchema,
+};
 use runvil_prompt::Prompt;
 use runvil_types::error::Error;
-use runvil_types::event::{Event, ReplyOrigin};
+use runvil_types::event::Event;
 use runvil_types::ids::{ChainId, Provenance, RoundId};
 use runvil_types::packs::PackId;
 pub use runvil_types::tools::{ToolCallOrigin, ToolCaller};
@@ -254,33 +256,6 @@ impl std::fmt::Display for EffectId {
     }
 }
 
-/// The identity of one model round: its id and the path that dispatched
-/// it. Every `Effect::Chat` carries one.
-///
-/// Ids number the run's model rounds from 0 in dispatch order. Chat rounds
-/// and nested `models.infer` rounds share one sequence. The thinking,
-/// reply, and tool-call events reported from the round's answer carry the
-/// same id.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct Round {
-    /// The round's run-wide id.
-    pub id: RoundId,
-    /// The path that dispatched the round. [`ReplyOrigin::Chat`] marks a
-    /// section's `chat` round, the kind `models.loop` runs, whose live
-    /// deltas the caller can stream. [`ReplyOrigin::Infer`] marks a nested
-    /// `models.infer` round, where only the completed reply is consumed.
-    pub origin: ReplyOrigin,
-}
-
-impl Round {
-    /// Builds the identity of round `id`, dispatched from `origin`.
-    #[must_use]
-    pub fn new(id: RoundId, origin: ReplyOrigin) -> Round {
-        Round { id, origin }
-    }
-}
-
 /// One catalog Pack's tools for each set of a section entry, in order: the
 /// tools the section offered from the Pack, or the tools the Pack's render
 /// returned for them. A set the section did not offer the Pack into is
@@ -414,7 +389,8 @@ pub enum Effect {
         /// The tool schemas advertised to the model for this round.
         tools: Vec<ToolSchema>,
         /// The round's id and origin. The caller needs to forward live
-        /// deltas only for a round whose origin is [`ReplyOrigin::Chat`].
+        /// deltas only for a round whose origin is
+        /// [`ReplyOrigin::Chat`](gateway_types::ReplyOrigin::Chat).
         /// The effect's record keeps the id and drops the origin, because
         /// the request sent to the model is the same for either origin.
         round: Round,
@@ -825,7 +801,6 @@ impl EffectAnswer {
                     CompletionResult::ToolCalls(calls) => {
                         (None, calls.iter().map(ToolCall::name).collect())
                     }
-                    _ => (None, Vec::new()),
                 };
                 json!({
                     "Chat": {

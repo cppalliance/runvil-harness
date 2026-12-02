@@ -18,11 +18,10 @@ use std::num::NonZeroU32;
 use std::sync::Arc;
 
 use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
+use gateway_types::{ModelSet, Role};
 use runvil_lua::{
     LuaProgram, MessageContent, MessageRecord, SectionVm, ToolCallRecord, ToolSet, project_messages,
 };
-use runvil_model_client::client::Role;
-use runvil_model_client::model::ModelSet;
 use runvil_types::emitter::{Emitter, EventSink};
 use runvil_types::seed::RunSeed;
 use runvil_types::untrusted::GuardNonce;

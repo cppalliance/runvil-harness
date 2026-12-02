@@ -307,9 +307,8 @@ The operations are free functions because a free function in a module outside th
 
 Code outside the Engine's private crates imports them through `runvil-engine` and `runvil-plugin`. The crates are:
 
-- `runvil-types` defines ids, events, metrics, `Error`, the cancel flag, and the untrusted envelope.
+- `runvil-types` defines ids, events, metrics, the cancel flag, and the untrusted envelope, and re-exports `Error`, models, and futures from `gateway-types`.
 - `runvil-vfs` is the virtual file system.
-- `runvil-model-client` defines messages, tool schemas, completions, and model bindings.
 - `runvil-markdown` reads Markdown text into blocks, writes blocks back as text, and defines the grammars that name a section and a block.
 - `runvil-lua` runs the Lua sandbox and defines the Engine globals and the request protocol.
 - `runvil-prompt` parses a prompt and compiles its Lua, and uses `runvil-lua` for the compiled form of a block.

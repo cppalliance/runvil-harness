@@ -4,7 +4,7 @@
 //! reply event; its raw exchange feeds the debug capture; and its content
 //! events carry the round's id and the model the completion names.
 
-use runvil_model_client::client::RawExchange;
+use gateway_types::RawExchange;
 use runvil_types::emitter::EventSink;
 use runvil_types::ids::RoundId;
 use runvil_types::metrics::{CallMetrics, Usage};
@@ -312,10 +312,12 @@ fn a_raw_exchange_is_not_captured_while_debug_is_off() {
 
 #[test]
 fn an_infer_round_answered_with_tool_calls_fails_as_a_retryable_malformed_reply() {
-    use crate::test_support::recording::null_emitter;
-    use runvil_model_client::client::ToolCall;
     use std::sync::Arc;
     use std::sync::atomic::AtomicU32;
+
+    use gateway_types::ToolCall;
+
+    use crate::test_support::recording::null_emitter;
 
     let calls = CompletionResult::ToolCalls(vec![
         ToolCall::from_parts("call-1", "grab", json!({})).expect("a whole call"),

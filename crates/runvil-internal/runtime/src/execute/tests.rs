@@ -4,9 +4,8 @@ use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use gateway_types::{Message, ModelSet, Role, Temperature};
 use runvil_lua::{LuaProgram, SectionVm, current_static_set};
-use runvil_model_client::client::Role;
-use runvil_model_client::model::ModelSet;
 use runvil_prompt::Prompt;
 use runvil_types::error::ErrorCode;
 use runvil_types::tools::{ToolId, ToolOutput, make_tool_error};

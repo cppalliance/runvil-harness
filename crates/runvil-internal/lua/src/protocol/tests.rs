@@ -10,8 +10,8 @@
 
 use std::num::NonZeroU32;
 
+use gateway_types::{ModelBinding, ModelId, ModelInvocation};
 use mlua::{AnyUserData, Function, IntoLuaMulti, Lua, LuaSerdeExt, MultiValue, Value};
-use runvil_model_client::model::{ModelBinding, ModelId, ModelInvocation};
 use runvil_types::error::ErrorCode;
 use runvil_types::ids::TaskId;
 use serde_json::json;

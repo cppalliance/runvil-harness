@@ -98,23 +98,23 @@ pub mod model {
     //! Model descriptions and catalogs, the models a prompt's roles are
     //! bound to, and the chat vocabulary of a model round.
 
-    pub use runvil_model_client::client::ArgumentNames;
-    pub use runvil_model_client::client::Completion;
-    pub use runvil_model_client::client::CompletionResult;
-    pub use runvil_model_client::client::Message;
-    pub use runvil_model_client::client::RawExchange;
-    pub use runvil_model_client::client::Role;
-    pub use runvil_model_client::client::ToolArguments;
-    pub use runvil_model_client::client::ToolCall;
-    pub use runvil_model_client::client::ToolSchema;
-    pub use runvil_model_client::model::CompletionOptions;
-    pub use runvil_model_client::model::ModelBinding;
-    pub use runvil_model_client::model::ModelInvocation;
-    pub use runvil_model_client::model::Temperature;
-    pub use runvil_model_client::model::make_completion_error;
-    pub use runvil_model_client::model::make_context_overflow_error;
-    pub use runvil_model_client::model::make_empty_reply_error;
-    pub use runvil_model_client::model::phrase;
+    pub use gateway_types::ArgumentNames;
+    pub use gateway_types::Completion;
+    pub use gateway_types::CompletionOptions;
+    pub use gateway_types::CompletionResult;
+    pub use gateway_types::Message;
+    pub use gateway_types::ModelBinding;
+    pub use gateway_types::ModelInvocation;
+    pub use gateway_types::RawExchange;
+    pub use gateway_types::Role;
+    pub use gateway_types::Temperature;
+    pub use gateway_types::ToolArguments;
+    pub use gateway_types::ToolCall;
+    pub use gateway_types::ToolSchema;
+    pub use gateway_types::make_completion_error;
+    pub use gateway_types::make_context_overflow_error;
+    pub use gateway_types::make_empty_reply_error;
+    pub use gateway_types::phrase;
     pub use runvil_types::models::ModelCatalog;
     pub use runvil_types::models::ModelId;
     pub use runvil_types::models::ModelInfo;

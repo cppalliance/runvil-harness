@@ -23,11 +23,10 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use gateway_types::{Role, make_completion_error, make_empty_reply_error};
 use mlua::{
     AnyUserData, Function, Lua, MetaMethod, MultiValue, Table, UserData, UserDataMethods, Value,
 };
-use runvil_model_client::client::Role;
-use runvil_model_client::model::{make_completion_error, make_empty_reply_error};
 use runvil_types::error::{ErrorCode, ErrorFact};
 use runvil_types::metrics::ToolCallEvent;
 

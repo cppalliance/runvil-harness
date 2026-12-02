@@ -126,7 +126,7 @@ fn models_loop_repeats_model_tool_rounds_and_appends_each_exchange() {
         .messages
         .iter()
         .filter(|message| message.role() == Role::Tool)
-        .map(runvil_model_client::client::Message::content)
+        .map(Message::content)
         .collect();
     assert_eq!(
         tool_turns,
@@ -140,7 +140,7 @@ fn replayed_tool_calls_reach_the_chat_effect_in_the_openai_shape() {
     // The bug report's failing sequence: one round requests a tool, the
     // follow-up round replays the assistant call plus its result. The
     // assertions below pin the exact shape on the replayed round; the
-    // request body carries the messages verbatim, which model-client's
+    // request body carries the messages verbatim, which gateway-types's
     // `build_request_body` tests check against the OpenAI schema.
     let gateway = ScriptedChat::new(vec![
         calls(&[("call_1", "echo", "{\"value\":\"one\"}")]),

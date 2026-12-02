@@ -6,6 +6,7 @@
 //! tools, and a dropped or broken answer ending the round with nothing
 //! fixed.
 
+use gateway_types::ToolSchema;
 use runvil_prompt::test_support::{one_section, prompt};
 use runvil_types::packs::PackId;
 use runvil_types::tools::ToolInfo;
@@ -16,7 +17,6 @@ use super::*;
 use crate::test_support::drive;
 use crate::test_support::rig::Rig;
 use crate::test_support::scenario::{chat_answer, text_of};
-use runvil_model_client::client::ToolSchema;
 
 /// The one section body that offers `echo`, loops once over one user
 /// message, and returns the reply.

@@ -8,8 +8,7 @@
 //! trust; and every failure projects to its kind's tag and its display
 //! text, a model round's or a tool call's to its code's tag and its prose.
 
-use runvil_model_client::client::{CompletionResult, RawExchange, ToolCall};
-use runvil_model_client::model::make_completion_error;
+use gateway_types::{CompletionResult, RawExchange, ToolCall, make_completion_error};
 use runvil_types::error::ErrorCode;
 use runvil_types::packs::PackId;
 use runvil_types::tools::{OutputTrust, make_tool_error};

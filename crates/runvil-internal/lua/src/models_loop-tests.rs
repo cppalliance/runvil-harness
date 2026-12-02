@@ -5,8 +5,8 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use gateway_types::{ModelBinding, ModelId, ModelInvocation, make_completion_error};
 use mlua::{Function, Lua, MultiValue, Value};
-use runvil_model_client::model::{ModelBinding, ModelId, ModelInvocation};
 use runvil_types::error::{Error, ErrorCode, ErrorFact};
 use runvil_types::metrics::ToolCallEvent;
 use runvil_types::tools::ToolId;
@@ -467,7 +467,7 @@ fn act_names_each_call_return_and_raise_with_its_values() {
     let plain = Then::RaiseNormalized(value("plain"));
     assert_eq!(action(&lua, plain), tagged("raise", vec![value("plain")]));
     let typed = mlua::Error::external(crate::make_context_exhausted_error("precheck"));
-    let mut new = runvil_model_client::model::make_completion_error(ErrorCode::EmptyReply, "empty");
+    let mut new = make_completion_error(ErrorCode::EmptyReply, "empty");
     new.facts.insert(ErrorFact::FinishReason, "stop".into());
     let raised = [
         (

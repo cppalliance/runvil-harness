@@ -15,9 +15,9 @@
 //!
 //! ## Invariants
 //!
-//! - May depend on: `runvil-types`, `runvil-lua`,
-//!   `runvil-prompt`, `runvil-markdown`, `runvil-vfs`, and
-//!   `runvil-model-client`. `cargo test -p build-xtask` enforces the
+//! - May depend on: `gateway-types`, `runvil-types`, `runvil-lua`,
+//!   `runvil-prompt`, `runvil-markdown`, and `runvil-vfs`.
+//!   `cargo test -p build-xtask` enforces the
 //!   product and container boundaries.
 //! - A run ends with `Ok` holding its final text or `Err` holding the
 //!   error that ended it, never one with a caller code; a cancel is the

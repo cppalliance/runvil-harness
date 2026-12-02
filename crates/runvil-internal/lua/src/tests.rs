@@ -8,17 +8,16 @@ use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use gateway_types::{ModelSet, Role};
 use mlua::{Lua, Value};
-use runvil_model_client::model::ModelSet;
 use runvil_types::emitter::Emitter;
+use runvil_types::error::ErrorCode;
 use runvil_types::tools::{ToolId, ToolInfo};
 use runvil_vfs::{Access, VfsOp, VfsOutcome};
 use serde_json::{Value as Json, json};
 
 use self::recording::{Observation, Recorder, boundary, null_emitter};
 use super::*;
-use runvil_types::error::ErrorCode;
-
 use crate::error::{Error, Result};
 use crate::hardening::install_cancel_hook;
 use crate::program::{ENGINE_CHUNK_OPENING, without_engine_position};
@@ -181,7 +180,7 @@ fn fixture_set(tools: &[(&str, &str)]) -> ToolSet {
 
 /// A text record under `role`, with no tool calls.
 #[track_caller]
-pub(crate) fn text(role: runvil_model_client::client::Role, content: &str) -> MessageRecord {
+pub(crate) fn text(role: Role, content: &str) -> MessageRecord {
     MessageRecord {
         role,
         content: MessageContent::Text(content.to_owned()),
@@ -193,17 +192,17 @@ pub(crate) fn text(role: runvil_model_client::client::Role, content: &str) -> Me
 
 #[track_caller]
 pub(crate) fn system(content: &str) -> MessageRecord {
-    text(runvil_model_client::client::Role::System, content)
+    text(Role::System, content)
 }
 
 #[track_caller]
 pub(crate) fn user(content: &str) -> MessageRecord {
-    text(runvil_model_client::client::Role::User, content)
+    text(Role::User, content)
 }
 
 #[track_caller]
 pub(crate) fn assistant(content: &str) -> MessageRecord {
-    text(runvil_model_client::client::Role::Assistant, content)
+    text(Role::Assistant, content)
 }
 
 /// A tool result answering the call `id`, holding the text `content`.
@@ -211,7 +210,7 @@ pub(crate) fn assistant(content: &str) -> MessageRecord {
 pub(crate) fn tool_result(id: &str, content: &str) -> MessageRecord {
     MessageRecord {
         tool_call_id: Some(id.to_owned()),
-        ..text(runvil_model_client::client::Role::Tool, content)
+        ..text(Role::Tool, content)
     }
 }
 

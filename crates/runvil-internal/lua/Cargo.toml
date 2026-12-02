@@ -8,9 +8,9 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+gateway-types.workspace = true
 mlua.workspace = true
 runvil-markdown.workspace = true
-runvil-model-client.workspace = true
 runvil-types.workspace = true
 runvil-vfs.workspace = true
 serde.workspace = true

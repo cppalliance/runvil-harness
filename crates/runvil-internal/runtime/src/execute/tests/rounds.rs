@@ -3,6 +3,7 @@
 //! every content event a round's answer reports - its thinking, its reply,
 //! its tool-call batch - holds the id its `Chat` effect held.
 
+use gateway_types::{Completion, CompletionResult, ToolCall};
 use runvil_prompt::test_support::one_section;
 use runvil_types::event::{Event, ReplyOrigin};
 use runvil_types::ids::RoundId;
@@ -14,7 +15,6 @@ use crate::execute::run::{Effect, EffectAnswer, Round};
 use crate::test_support::drive;
 use crate::test_support::rig::Rig;
 use crate::test_support::scenario::{pass_through, text_of};
-use runvil_model_client::client::{Completion, CompletionResult, ToolCall};
 
 /// Offers `echo`, infers once, then loops over one tool round and its
 /// closing reply.

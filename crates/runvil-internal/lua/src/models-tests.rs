@@ -1,6 +1,6 @@
 //! Tests for the `models` namespace: `use`, `get`, and the section's current model.
 
-use runvil_model_client::model::{ModelBinding, ModelId, ModelInvocation, ModelSet, Temperature};
+use gateway_types::{ModelBinding, ModelId, ModelInvocation, ModelSet, Temperature};
 
 use crate::test_vm::{BuiltVm, TestVm};
 

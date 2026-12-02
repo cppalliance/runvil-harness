@@ -1,6 +1,6 @@
 //! Messages steering a running `models.loop`, at the run's boundary.
 
-use runvil_model_client::client::{Completion, CompletionResult, ToolCall};
+use gateway_types::{Completion, CompletionResult, ToolCall};
 use runvil_prompt::test_support::prompt;
 use runvil_types::models::ThinkingMode;
 use runvil_types::tools::ToolOutput;

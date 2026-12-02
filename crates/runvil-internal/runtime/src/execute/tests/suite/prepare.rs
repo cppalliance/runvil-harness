@@ -8,19 +8,19 @@ use std::collections::BTreeMap;
 use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex};
 
-use crate::execute::context::ChainState;
-use crate::execute::tests::context::test_params;
-use crate::execute::{Effect, EffectAnswer, RunParams};
-use crate::test_support::scenario::Scenario;
-use crate::test_support::scripted_chat::{ScriptedChat, text};
-use runvil_model_client::client::{Completion, CompletionResult};
-use runvil_model_client::model::ModelBinding;
+use gateway_types::{Completion, CompletionResult, ModelBinding, Temperature};
 use runvil_prompt::Prompt;
 use runvil_prompt::test_support::parse_ok;
 use runvil_types::error::ErrorCode;
 use runvil_types::event::Event;
 use runvil_types::models::{ModelId, ModelInfo, ModelRole, ThinkingMode};
 use runvil_vfs::VfsRef;
+
+use crate::execute::context::ChainState;
+use crate::execute::tests::context::test_params;
+use crate::execute::{Effect, EffectAnswer, RunParams};
+use crate::test_support::scenario::Scenario;
+use crate::test_support::scripted_chat::{ScriptedChat, text};
 
 /// A prompt declaring no Packs at all.
 const DECLARES_NOTHING: &str = concat!(
@@ -188,6 +188,23 @@ fn a_context_minimum_above_the_filling_models_refuses_the_run_naming_that_role()
          - role 'strong': requires a context of at least 200000 tokens; \
          the model filling it provides 32000"
     );
+
+    let unannotated = ModelInfo::new(
+        ModelId::gateway("stock").expect("a valid model id"),
+        "An unannotated model",
+        None,
+        None,
+    );
+    let notice = refusal(
+        declaring("models: { strong: { min_context: 200000 } }", "return 'x'")
+            .current_model(unannotated),
+    );
+    assert_eq!(
+        notice,
+        "the environment cannot satisfy this prompt:\n\
+         - role 'strong': requires a context of at least 200000 tokens; \
+         the model filling it provides none"
+    );
 }
 
 #[test]
@@ -209,6 +226,28 @@ fn a_thinking_requirement_the_filling_model_fails_refuses_the_run_in_role_order(
          the thinking capability of the model filling it is Never\n\
          - role 'small': requires 'thinking: false'; \
          the thinking capability of the model filling it is Always"
+    );
+
+    let unannotated = ModelInfo::new(
+        ModelId::gateway("stock").expect("a valid model id"),
+        "An unannotated model",
+        None,
+        None,
+    );
+    let notice = refusal(
+        declaring(
+            "models: { strong: { thinking: true }, small: { thinking: false } }",
+            "return 'x'",
+        )
+        .current_model(unannotated),
+    );
+    assert_eq!(
+        notice,
+        "the environment cannot satisfy this prompt:\n\
+         - role 'strong': requires 'thinking: true'; \
+         the thinking capability of the model filling it is none\n\
+         - role 'small': requires 'thinking: false'; \
+         the thinking capability of the model filling it is none"
     );
 }
 
@@ -435,7 +474,7 @@ fn models_use_of_a_handle_applies_its_options_on_top_of_the_handles_model() {
         gateway.requests()[0]
             .options
             .temperature()
-            .map(runvil_model_client::model::Temperature::get),
+            .map(Temperature::get),
         Some(0.2),
         "the temperature applies on top of the handle's own binding"
     );

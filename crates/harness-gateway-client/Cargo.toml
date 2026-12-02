@@ -7,20 +7,13 @@ repository.workspace = true
 publish = false
 
 [dependencies]
-# The one crate a Host depends on: the `InferenceBroker` trait the
-# Gateway broker implements, with its boxed future, the chat vocabulary
-# (Message, ToolSchema, Completion) and the universal error the
-# conversions build through the Engine's public constructors, the
-# canonical metrics and model catalog vocabulary, and the `HostResources`
-# in which a Host offers the Gateway to its Plugins.
+# The HTTP client and `InferenceBroker` implementation, from its own
+# repository, pinned by commit.
+gateway-client = { workspace = true, default-features = false }
+# The one crate a Host depends on: `Timer`, `BoxFuture`, `Error`, and the
+# `HostResources` in which a Host offers the Gateway to its Plugins.
 runvil.workspace = true
-# The HTTP client, from its own repository, pinned by commit. This crate
-# converts its plain types to the Engine's.
-gateway-client.workspace = true
-# Derives the wire shape of the llama.cpp `timings` section in `metrics.rs`.
-serde.workspace = true
-# The metrics sections, the error facts, and the entry that offers the
-# Gateway to a Host's Plugins are JSON.
+# The entry that offers the Gateway to a Host's Plugins is JSON.
 serde_json.workspace = true
 # The sleeps of `TokioTimer`. Non-test code spawns no task.
 tokio = { workspace = true, features = ["time"] }

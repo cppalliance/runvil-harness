@@ -18,9 +18,9 @@
 
 use std::sync::{Arc, Mutex, PoisonError};
 
-use runvil_model_client::client::{Completion, CompletionResult, Message, ToolCall, ToolSchema};
-use runvil_model_client::model::{
-    CompletionOptions, make_completion_error, make_empty_reply_error, phrase,
+use gateway_types::{
+    Completion, CompletionOptions, CompletionResult, Message, Role, ToolCall, ToolSchema,
+    make_completion_error, make_empty_reply_error, phrase,
 };
 use runvil_types::error::{Error, ErrorCode, ErrorFact};
 use runvil_types::metrics::CallMetrics;
@@ -222,7 +222,7 @@ impl ScriptedCall {
     pub(crate) fn tool_contents(&self) -> Vec<String> {
         self.messages
             .iter()
-            .filter(|message| message.role() == runvil_model_client::client::Role::Tool)
+            .filter(|message| message.role() == Role::Tool)
             .map(|message| message.content().to_owned())
             .collect()
     }
@@ -379,7 +379,7 @@ impl ScriptedChat {
 
 #[cfg(test)]
 mod tests {
-    use runvil_model_client::model::CompletionOptions;
+    use gateway_types::CompletionOptions;
 
     use super::{MOCK_MODEL, ScriptedChat, text};
 

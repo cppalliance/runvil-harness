@@ -3,8 +3,8 @@
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
+use gateway_types::{ModelBinding, ModelInvocation, ModelSet};
 use runvil_lua::{SectionVm, ToolSet};
-use runvil_model_client::model::{ModelBinding, ModelInvocation, ModelSet};
 use runvil_types::emitter::Emitter;
 use runvil_types::models::ModelId;
 use runvil_types::untrusted::GuardNonce;

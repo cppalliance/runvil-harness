@@ -2,11 +2,11 @@
 //! model, and tool calls while it loads, and the state a library the
 //! preamble requires sets in `var` for the sections after it.
 
-use crate::execute::tests::fixtures::echo_tool;
-use crate::test_support::scripted_chat::{ScriptedChat, text};
-use runvil_model_client::client::ToolSchema;
+use gateway_types::ToolSchema;
 
 use super::*;
+use crate::execute::tests::fixtures::echo_tool;
+use crate::test_support::scripted_chat::{ScriptedChat, text};
 
 /// A `require` case over `source` with the echo tool, the test model as
 /// the current model, and `chat` answering its model rounds.

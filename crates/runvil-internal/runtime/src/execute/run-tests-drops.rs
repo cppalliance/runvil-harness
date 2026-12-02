@@ -6,7 +6,7 @@
 //! A `Timer` drop is covered for the timed `tasks.join_any` and
 //! `tasks.join` waits, and under a run cancel, where the drop wakes no one.
 
-use runvil_model_client::client::{Completion, CompletionResult};
+use gateway_types::{Completion, CompletionResult};
 use runvil_types::cancel::CancelHandle;
 use runvil_types::event::ReplyOrigin;
 use runvil_types::ids::RoundId;

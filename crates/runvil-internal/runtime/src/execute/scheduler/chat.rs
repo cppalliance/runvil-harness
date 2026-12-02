@@ -4,13 +4,14 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
+use gateway_types::{
+    Completion, CompletionResult, Message, ModelBinding, RawExchange, ToolSchema,
+    make_completion_error, phrase,
+};
 use runvil_lua::{
     Answer, ChatOutcome, ChatResult, MessageList, OverflowReason, RenderedTools, output_reserve,
     precheck, project_messages, reply_message, wire_name_of,
 };
-use runvil_model_client::client::{Completion, CompletionResult, Message, ToolSchema};
-use runvil_model_client::detail;
-use runvil_model_client::model::{ModelBinding, make_completion_error, phrase};
 use runvil_types::emitter::Emitter;
 use runvil_types::error::{ErrorCode, ErrorFact};
 use runvil_types::event::{Event, ReplyOrigin};
@@ -106,18 +107,19 @@ pub(super) fn report_model_turn(
     String,
     Option<CallMetrics>,
 ) {
-    let detail::CompletionParts {
+    let Completion {
         result: outcome,
         model,
         finish_reason,
         reasoning_content,
         metrics,
-        raw,
         metadata_diagnostics,
-    } = detail::completion_into_parts(completion);
+        raw,
+    } = completion;
     if emitter.captures_debug() {
         let (request, response) = raw.map_or((Value::Null, Value::Null), |raw| {
-            detail::raw_exchange_into_parts(raw)
+            let RawExchange { request, response } = raw;
+            (request, response)
         });
         emitter.request(section, turn, request);
         emitter.response(
@@ -196,9 +198,6 @@ pub(super) fn accept_infer(
         CompletionResult::Text(text) => Ok(text),
         CompletionResult::ToolCalls(_) => Err(malformed(
             "the round sent tool calls, but no tools were advertised",
-        )),
-        _ => Err(malformed(
-            "the round sent an unrecognized outcome, and no tools were advertised",
         )),
     }
 }
@@ -352,15 +351,16 @@ impl Scheduler {
                 return Err(failure);
             }
         };
-        let context = binding.context();
-        let reserve = output_reserve(context, binding.invocation().max_tokens);
-        let anchor = chain.anchor.measured(binding.id());
-        if let Err(reason) = precheck(&conversation, context, reserve, anchor) {
-            emitter.report(section, event_lifecycle::MODEL_TURN_FAILED);
-            return Ok(Some(Answer::Chat(Box::new(overflow_result(
-                reason,
-                handles.turns.load(Ordering::Relaxed),
-            )))));
+        if let Some(context) = binding.context() {
+            let reserve = output_reserve(context, binding.invocation().max_tokens);
+            let anchor = chain.anchor.measured(binding.id());
+            if let Err(reason) = precheck(&conversation, context, reserve, anchor) {
+                emitter.report(section, event_lifecycle::MODEL_TURN_FAILED);
+                return Ok(Some(Answer::Chat(Box::new(overflow_result(
+                    reason,
+                    handles.turns.load(Ordering::Relaxed),
+                )))));
+            }
         }
         let debug_request = debug_request_body(emitter, &binding, &conversation, &tools);
         self.chains[id]
@@ -495,7 +495,7 @@ impl Scheduler {
                             ToolCallEvent::new(
                                 call.id(),
                                 call.name(),
-                                detail::tool_call_arguments(call),
+                                Value::Object(call.arguments.clone()),
                             )
                             .with_tool(tool.cloned())
                             .with_vendor(vendor.map(str::to_owned))
@@ -535,9 +535,6 @@ impl Scheduler {
                         })
                     }
                 }
-                _ => Err(error::make_internal_error(
-                    "unrecognized completion outcome",
-                )),
             };
             let usage = metrics.and_then(|metrics| metrics.usage);
             (result, usage)

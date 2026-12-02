@@ -2,9 +2,8 @@
 
 use std::num::NonZeroU32;
 
+use gateway_types::{Message, Role};
 use mlua::Lua;
-use runvil_model_client::client::{Message, Role};
-use runvil_model_client::detail::message_from_validated_parts;
 use runvil_types::error::{ErrorCode, ErrorFact};
 use runvil_types::ids::RoundId;
 use runvil_types::metrics::Usage;
@@ -410,7 +409,7 @@ fn precheck_counts_tool_call_arguments_and_part_text() {
     let context = window(16);
     // An assistant tool-call turn whose visible text is empty still sends
     // its arguments onto the wire; the estimate must count them.
-    let calls = vec![message_from_validated_parts(
+    let calls = vec![Message::from_parts(
         Role::Assistant,
         Value::String(String::new()),
         None,
@@ -424,7 +423,7 @@ fn precheck_counts_tool_call_arguments_and_part_text() {
         .expect_err("tool-call arguments count toward the estimate");
     assert_eq!(reason, OverflowReason::Precheck);
     // A multimodal parts array contributes its text parts.
-    let parts = vec![message_from_validated_parts(
+    let parts = vec![Message::from_parts(
         Role::User,
         json!([{ "type": "text", "text": "x".repeat(4096) }]),
         None,

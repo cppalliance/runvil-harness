@@ -29,6 +29,7 @@
 use std::fmt;
 use std::str::FromStr;
 
+pub use gateway_types::RoundId;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::error::Error;
@@ -201,34 +202,6 @@ impl Provenance {
     #[must_use]
     pub fn new(task: TaskId, seq: u32) -> Provenance {
         Provenance { task, seq }
-    }
-}
-
-/// Numbers one model round by its position in the run's dispatch order.
-///
-/// Rounds count from 0. One counter for the whole run numbers every round,
-/// both a section's chat rounds and its nested `models.infer` rounds. A
-/// round's `Chat` effect holds its id, and so do the thinking, reply, and
-/// tool-call events reported from the round's answer. The caller can use
-/// the id to pair the partial output it shows while a round runs with the
-/// events that report the round's answer. When tasks run concurrently, the
-/// order in which the caller answers effects can change which round gets
-/// which number. Serializes as a bare number.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct RoundId(u64);
-
-impl RoundId {
-    /// Returns the round numbered `id`.
-    #[must_use]
-    pub const fn new(id: u64) -> Self {
-        Self(id)
-    }
-
-    /// Returns the round's number.
-    #[must_use]
-    pub const fn get(self) -> u64 {
-        self.0
     }
 }
 

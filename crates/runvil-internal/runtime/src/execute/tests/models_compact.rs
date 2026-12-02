@@ -30,11 +30,7 @@ fn compacting_with_clear_starts_the_conversation_over_and_a_later_loop_runs_norm
     assert_eq!(trace.text(), "0|2|a2");
     let bodies = gateway.requests();
     assert_eq!(bodies.len(), 2);
-    let sent: Vec<&str> = bodies[1]
-        .messages
-        .iter()
-        .map(runvil_model_client::client::Message::content)
-        .collect();
+    let sent: Vec<&str> = bodies[1].messages.iter().map(Message::content).collect();
     assert_eq!(sent, ["two"], "the later round sends only the new record");
 }
 

@@ -9,12 +9,11 @@
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 
+use gateway_types::ToolSchema;
 use runvil_lua::{
     DiscoveryTool, OfferMode, OfferedTool, RenderedTools, SectionVm, ToolBinding, ToolSet,
     current_catalog_packs, current_dynamic_set, current_static_set, wire_name_of,
 };
-use runvil_model_client::client::ToolSchema;
-use runvil_model_client::detail;
 use runvil_types::emitter::Emitter;
 use runvil_types::event_lifecycle;
 use runvil_types::packs::PackId;
@@ -489,7 +488,7 @@ fn refuse_clash(static_set: &[Laid], dynamic_set: &[Laid]) -> Result<()> {
 /// # Errors
 /// Returns a `ToolSchemaInvalid` failure that names the refusal.
 pub(super) fn tool_schema(binding: &ToolBinding) -> Result<ToolSchema> {
-    detail::tool_schema_new(
+    ToolSchema::new(
         binding.alias().to_owned(),
         binding.description().to_owned(),
         binding.schema().clone(),

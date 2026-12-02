@@ -1,7 +1,7 @@
 #![cfg(test)]
-//! The mock-gateway helpers the broker's and converter's tests share: a
-//! loopback server, shared `GatewayBroker` and `ModelBinding` constructors,
-//! SSE helpers, and diagnostic sanitization assertions.
+//! The mock-gateway helpers the request round-trip tests share: a loopback
+//! server, shared `GatewayBroker` and `ModelBinding` constructors, and SSE
+//! helpers.
 
 use std::num::NonZeroU32;
 
@@ -43,18 +43,6 @@ pub(crate) fn binding() -> ModelBinding {
     )
 }
 
-/// A mock gateway serving `data` at `/v1/models` and `/models`.
-pub(crate) fn models_app(data: &Value) -> axum::Router {
-    let list = json!({ "object": "list", "data": data });
-    let handler = move || {
-        let list = list.clone();
-        async move { axum::Json(list) }
-    };
-    axum::Router::new()
-        .route("/v1/models", axum::routing::get(handler.clone()))
-        .route("/models", axum::routing::get(handler))
-}
-
 /// Renders `events` as SSE `data:` lines closed by the `[DONE]` sentinel.
 pub(crate) fn sse_body(events: &[Value]) -> String {
     let mut body = String::new();
@@ -67,41 +55,10 @@ pub(crate) fn sse_body(events: &[Value]) -> String {
     body
 }
 
-/// A mock gateway that answers every completion with the given SSE body.
-pub(crate) fn sse_app(body: String) -> axum::Router {
-    axum::Router::new().route(
-        "/v1/chat/completions",
-        axum::routing::post(move || {
-            let body = body.clone();
-            async move {
-                (
-                    [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
-                    body,
-                )
-            }
-        }),
-    )
-}
-
 /// One streamed chunk with a content fragment.
 pub(crate) fn content_chunk(text: &str) -> Value {
     json!({
         "model": "qwen3-30b",
         "choices": [{ "index": 0, "delta": { "content": text }, "finish_reason": null }]
     })
-}
-
-/// Asserts that a metadata diagnostic line is bounded to at most 2000 Unicode
-/// scalar values and contains no unescaped control characters.
-#[track_caller]
-pub(crate) fn assert_bounded_clean_diagnostic(line: &str) {
-    assert!(
-        line.chars().count() <= 2000,
-        "diagnostic too long: {} chars",
-        line.chars().count()
-    );
-    assert!(
-        !line.chars().any(char::is_control),
-        "diagnostic contains raw control chars: {line:?}"
-    );
 }

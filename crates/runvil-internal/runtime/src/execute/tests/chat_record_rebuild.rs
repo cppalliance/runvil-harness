@@ -8,7 +8,7 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
-use runvil_model_client::model::make_context_overflow_error;
+use gateway_types::{make_completion_error, make_context_overflow_error};
 use runvil_prompt::test_support::one_section;
 use runvil_types::error::ErrorCode;
 use runvil_types::ids::RoundId;
@@ -17,7 +17,6 @@ use super::fixtures::echo_tool;
 use super::models_loop::loop_scenario;
 use super::*;
 use crate::test_support::scenario::chat_answer;
-use runvil_model_client::model::make_completion_error;
 
 /// One issued round as the driver saw it: its record, and the wire
 /// messages the live effect sent.

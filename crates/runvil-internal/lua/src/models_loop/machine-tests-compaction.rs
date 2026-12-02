@@ -4,7 +4,7 @@
 //! retry appends, which its restore keeps. Each test edits the list from
 //! Rust where a compactor would edit it from Lua.
 
-use runvil_model_client::client::Role;
+use gateway_types::Role;
 use serde_json::json;
 
 use super::{

@@ -5,8 +5,8 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, LazyLock};
 
+use gateway_types::ModelBinding;
 use runvil_lua::{Answer, MessageList, RenderedTools};
-use runvil_model_client::model::ModelBinding;
 use runvil_types::event::Event;
 use runvil_types::ids::{ChainId, TaskId};
 

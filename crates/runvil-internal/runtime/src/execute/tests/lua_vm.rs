@@ -11,12 +11,12 @@ mod shims;
 use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex};
 
+use gateway_types::ModelSet;
 use mlua::{MultiValue, Thread};
 use runvil_lua::test_support::answer_envelope;
 use runvil_lua::{
     Answer, Library, LibraryKey, LuaProgram, Request, SectionRead, SectionVm, ToolSet, YieldParse,
 };
-use runvil_model_client::model::ModelSet;
 use runvil_types::tools::{ToolId, ToolInfo};
 use runvil_types::untrusted::GuardNonce;
 use serde_json::json;

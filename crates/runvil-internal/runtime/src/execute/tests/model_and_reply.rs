@@ -65,10 +65,7 @@ fn models_use_forwards_binding_completion_options_to_the_gateway() {
     assert_eq!(selected.options.model(), "small-model");
     assert_eq!(selected.options.thinking(), Some(false));
     assert_eq!(
-        selected
-            .options
-            .temperature()
-            .map(runvil_model_client::model::Temperature::get),
+        selected.options.temperature().map(Temperature::get),
         Some(0.0)
     );
     assert_eq!(

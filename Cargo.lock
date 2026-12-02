@@ -607,17 +607,24 @@ dependencies = [
 [[package]]
 name = "gateway-client"
 version = "0.1.0"
-source = "git+https://github.com/cppalliance/gateway-client?rev=46ead80f5f2f16677a6a4d6530d9e37271bebfff#46ead80f5f2f16677a6a4d6530d9e37271bebfff"
+source = "git+https://github.com/cppalliance/gateway-client?rev=5315394ac4e44c00f727e0e69789c34c6dfc86b5#5315394ac4e44c00f727e0e69789c34c6dfc86b5"
 dependencies = [
  "bytes",
- "libc",
+ "gateway-types",
  "reqwest",
  "serde",
  "serde_json",
- "thiserror",
  "tokio",
  "url",
- "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "gateway-types"
+version = "0.1.0"
+source = "git+https://github.com/cppalliance/gateway-client?rev=5315394ac4e44c00f727e0e69789c34c6dfc86b5#5315394ac4e44c00f727e0e69789c34c6dfc86b5"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -679,7 +686,6 @@ dependencies = [
  "reqwest",
  "runvil",
  "runvil-engine",
- "serde",
  "serde_json",
  "tokio",
 ]
@@ -699,6 +705,7 @@ name = "harness-runner"
 version = "0.3.0"
 dependencies = [
  "futures-util",
+ "gateway-types",
  "harness-plugin-loader",
  "rand 0.9.5",
  "runvil-engine",
@@ -1679,8 +1686,8 @@ dependencies = [
 name = "runvil-engine"
 version = "0.3.0"
 dependencies = [
+ "gateway-types",
  "runvil-lua",
- "runvil-model-client",
  "runvil-prompt",
  "runvil-runtime",
  "runvil-types",
@@ -1693,9 +1700,9 @@ name = "runvil-lua"
 version = "0.3.0"
 dependencies = [
  "criterion",
+ "gateway-types",
  "mlua",
  "runvil-markdown",
- "runvil-model-client",
  "runvil-types",
  "runvil-vfs",
  "serde",
@@ -1710,15 +1717,6 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml_ng",
-]
-
-[[package]]
-name = "runvil-model-client"
-version = "0.3.0"
-dependencies = [
- "runvil-types",
- "serde",
- "serde_json",
 ]
 
 [[package]]
@@ -1753,11 +1751,11 @@ name = "runvil-runtime"
 version = "0.3.0"
 dependencies = [
  "criterion",
+ "gateway-types",
  "mlua",
  "regex",
  "runvil-lua",
  "runvil-markdown",
- "runvil-model-client",
  "runvil-prompt",
  "runvil-types",
  "runvil-vfs",
@@ -1770,6 +1768,7 @@ dependencies = [
 name = "runvil-types"
 version = "0.3.0"
 dependencies = [
+ "gateway-types",
  "serde",
  "serde_json",
  "sha2",

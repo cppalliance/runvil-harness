@@ -23,9 +23,8 @@
 use std::io;
 use std::num::NonZeroU32;
 
+use gateway_types::Message;
 use mlua::{Function, Lua, Table};
-use runvil_model_client::client::Message;
-use runvil_model_client::detail::{message_content_value, message_raw_tool_calls};
 use runvil_types::metrics::Usage;
 use serde_json::Value;
 
@@ -285,7 +284,7 @@ impl io::Write for ByteCounter {
 /// One message's estimated character weight: its text (a plain string, or
 /// the text parts of a multimodal array) plus its serialized tool calls.
 fn message_chars(message: &Message) -> u64 {
-    let content = match message_content_value(message) {
+    let content = match &message.content {
         Value::String(text) => text.len() as u64,
         Value::Array(parts) => parts
             .iter()
@@ -294,7 +293,7 @@ fn message_chars(message: &Message) -> u64 {
             .sum(),
         _ => 0,
     };
-    let calls = message_raw_tool_calls(message).map_or(0, |calls| {
+    let calls = message.tool_calls.as_deref().map_or(0, |calls| {
         let mut counter = ByteCounter(0);
         for call in calls {
             let _ = serde_json::to_writer(&mut counter, call);

@@ -152,6 +152,24 @@ fn a_render_is_lent_the_entry_the_model_as_sorted_json_and_the_tools_as_the_cata
             "{word}"
         );
     }
+
+    let unannotated = ModelInfo::new(
+        ModelId::new("local", "q").expect("a valid model id"),
+        "Unannotated",
+        None,
+        None,
+    );
+    let empty = render(&pack, &unannotated, Vec::new()).expect("the render succeeds");
+    assert!(empty.is_empty());
+    let (_entry, model_text, _, _, _) = keeping::SEEN
+        .lock()
+        .expect("the lock holds")
+        .take()
+        .expect("the Plugin was asked to render");
+    assert_eq!(
+        model_text,
+        r#"{"description":"Unannotated","name":"q","server":"local","thinking":"never"}"#
+    );
 }
 
 #[test]

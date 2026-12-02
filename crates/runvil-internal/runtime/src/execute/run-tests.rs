@@ -6,9 +6,7 @@
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
-use runvil_model_client::client::Message;
-use runvil_model_client::detail::tool_schema_new;
-use runvil_model_client::model::{ModelBinding, ModelInvocation, Temperature};
+use gateway_types::{Message, ModelBinding, ModelInvocation, Temperature, ToolSchema};
 use runvil_prompt::test_support::one_section;
 use runvil_types::cancel::CancelHandle;
 use runvil_types::error::ErrorCode;
@@ -91,7 +89,7 @@ fn a_chat_effect_records_its_round_alias_messages_tools_and_invocation() {
         messages: vec![Message::user("ask")],
         after: None,
         tools: vec![
-            tool_schema_new("grab", "Grab a value", json!({ "type": "object" }))
+            ToolSchema::new("grab", "Grab a value", json!({ "type": "object" }))
                 .expect("a valid schema"),
         ],
         round: Round {

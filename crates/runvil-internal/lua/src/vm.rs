@@ -5,9 +5,9 @@ use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
+use gateway_types::{ModelBinding, ModelSet};
 use mlua::thread::ThreadStatus;
 use mlua::{Function, Lua, LuaOptions, LuaSerdeExt, MultiValue, StdLib, Table, Thread, Value};
-use runvil_model_client::model::{ModelBinding, ModelSet};
 use runvil_types::emitter::Emitter;
 use runvil_types::error::{ErrorCode, place};
 use runvil_types::event_lifecycle;

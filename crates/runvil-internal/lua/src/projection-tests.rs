@@ -1,10 +1,9 @@
 //! Tests for projecting Lua message records onto the wire conversation shape.
 
+use gateway_types::Role;
 use mlua::{Lua, Value};
-use serde_json::json;
-
-use runvil_model_client::client::Role;
 use runvil_types::error::ErrorCode;
+use serde_json::json;
 
 use super::project_messages;
 use crate::protocol::{

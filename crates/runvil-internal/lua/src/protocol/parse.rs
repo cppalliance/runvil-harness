@@ -9,8 +9,8 @@ use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::time::Duration;
 
+use gateway_types::ModelBinding;
 use mlua::{Lua, MultiValue, Value};
-use runvil_model_client::model::ModelBinding;
 use runvil_types::ids::TaskId;
 use runvil_vfs::VfsOp;
 

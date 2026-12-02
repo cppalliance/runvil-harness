@@ -4,11 +4,9 @@
 //! `@`-named chunk errors rendering verbatim, and scalar returns and VM
 //! state rolling forward across block coroutines.
 
-use runvil_lua::LuaProgram;
+use gateway_types::ModelSet;
+use runvil_lua::{CoroStep, LuaBlockResult, LuaProgram, Request, YieldParse};
 use runvil_types::cancel::CancelHandle;
-
-use runvil_lua::{CoroStep, LuaBlockResult, Request, YieldParse};
-use runvil_model_client::model::ModelSet;
 
 use super::{compile_block, scheduler_vm};
 

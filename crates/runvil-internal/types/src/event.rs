@@ -38,6 +38,7 @@
 //! name in `snake_case`) with the two coordinates and then the payload
 //! fields beside it.
 
+pub use gateway_types::ReplyOrigin;
 use serde::{Deserialize, Serialize};
 
 use crate::ids::{AbandonReason, Provenance, RoundId, TaskId};
@@ -109,25 +110,6 @@ macro_rules! events {
             }
         }
     };
-}
-
-/// The kind of model round that produced an [`Event::AssistantReply`]: a
-/// user-facing chat turn ([`Chat`](Self::Chat)) or a programmatic
-/// inference round ([`Infer`](Self::Infer)).
-///
-/// The default is `chat`. A `Chat` effect's round carries the same value
-/// in its `origin` field.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-#[non_exhaustive]
-pub enum ReplyOrigin {
-    /// A user-facing chat turn: the reply belongs in the conversation.
-    #[default]
-    Chat,
-    /// A programmatic inference round started by `models.infer`. The reply
-    /// is a model result that the application may handle apart from the
-    /// conversation.
-    Infer,
 }
 
 events! {

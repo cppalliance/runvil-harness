@@ -1,7 +1,7 @@
 //! Tests for the Rust-backed [`MessageList`]: its builders, `replace`, the
 //! leading-system rule, and the send record `commit` keeps.
 
-use runvil_model_client::client::{Message, Role};
+use gateway_types::{Message, Role};
 use serde_json::json;
 
 use crate::messages::{MessageList, make_late_system_error};

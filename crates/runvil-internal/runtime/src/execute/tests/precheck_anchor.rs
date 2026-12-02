@@ -7,12 +7,12 @@
 //! compactor that receives it in `models_loop_compactors`. What a refused
 //! send leaves in the run log is in `resend`.
 
+use gateway_types::{ModelBinding, ModelInvocation};
 use runvil_prompt::test_support::{one_section, prompt};
 use runvil_types::metrics::{CallMetrics, Usage};
 
 use super::models_loop::{loop_models, loop_scenario};
 use super::*;
-use runvil_model_client::model::{ModelBinding, ModelInvocation};
 
 #[path = "precheck_anchor-resend.rs"]
 mod resend;
@@ -376,4 +376,19 @@ fn a_max_tokens_above_the_window_still_admits_a_small_request() {
     let (out, gateway) = run_with_max_tokens(&one_round(8400), 100_000, vec![]);
     assert_eq!(out, "context_exhausted:precheck");
     assert_eq!(gateway.call_count(), 0);
+}
+
+#[test]
+fn a_binding_with_no_context_window_skips_the_client_side_precheck() {
+    let mut set = ModelSet::default();
+    set.push(ModelBinding::new(
+        "default",
+        "An unannotated model",
+        runvil_types::models::ModelId::gateway("test-model").expect("valid model id"),
+        ModelInvocation::new(),
+        None,
+    ));
+    let (out, gateway) = run_over(set, &one_round(20_000), vec![text("ok")]);
+    assert_eq!(out, "sent");
+    assert_eq!(gateway.call_count(), 1);
 }

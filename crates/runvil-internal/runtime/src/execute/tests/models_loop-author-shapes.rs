@@ -2,11 +2,11 @@
 //! against a canned model: the `prompts/research-person.md` section and
 //! the shipped chat agent's turn loop.
 
+use gateway_types::{ModelBinding, ModelInvocation};
 use runvil_prompt::test_support::{PromptSource, one_section};
+use runvil_types::models::ModelId;
 
 use super::*;
-use runvil_model_client::model::{ModelBinding, ModelInvocation};
-use runvil_types::models::ModelId;
 
 #[test]
 fn the_research_person_shape_returns_the_last_reply() {
@@ -95,11 +95,7 @@ fn the_chat_agent_shape_completes_both_turns() {
     assert_eq!(trace.text(), "4|first reply|second reply");
     let bodies = gateway.requests();
     assert_eq!(bodies.len(), 2, "one request per turn");
-    let second: Vec<&str> = bodies[1]
-        .messages
-        .iter()
-        .map(runvil_model_client::client::Message::content)
-        .collect();
+    let second: Vec<&str> = bodies[1].messages.iter().map(Message::content).collect();
     assert_eq!(
         second,
         ["first question", "first reply", "second question"],
@@ -144,7 +140,7 @@ fn the_chat_agent_shape_cuts_a_multibyte_excerpt_on_a_character_boundary() {
     let prompts: Vec<&str> = bodies
         .iter()
         .flat_map(|body| &body.messages)
-        .map(runvil_model_client::client::Message::content)
+        .map(Message::content)
         .filter(|content| content.starts_with("Summarize this conversation:"))
         .collect();
     let [prompt] = prompts[..] else {
@@ -241,7 +237,7 @@ fn the_chat_agent_shape_leaves_the_oldest_records_out_of_a_summary_past_its_budg
     let prompts: Vec<&str> = bodies
         .iter()
         .flat_map(|body| &body.messages)
-        .map(runvil_model_client::client::Message::content)
+        .map(Message::content)
         .filter(|content| content.starts_with("Summarize this conversation:"))
         .collect();
     let [prompt] = prompts[..] else {

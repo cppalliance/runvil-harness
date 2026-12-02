@@ -3,8 +3,8 @@
 //! section's list, which only the Engine sets. The per-record rules run as
 //! the list adds a record, so their tests sit with the list.
 
+use gateway_types::Role;
 use mlua::IntoLua;
-use runvil_model_client::client::Role;
 
 use super::*;
 use crate::{MessageList, NonEmpty};

@@ -10,6 +10,7 @@
 //! by hand, so it sees exactly what each step issued and withdrew, and
 //! answers each section's render with its tools unchanged.
 
+use gateway_types::{Completion, CompletionResult, ToolCall};
 use runvil_prompt::test_support::one_section;
 use runvil_types::event::{Event, ReplyOrigin};
 
@@ -18,7 +19,6 @@ use super::models_loop::loop_scenario;
 use super::*;
 use crate::execute::run::{Effect, EffectAnswer, EffectId, IssuedEffect, Step};
 use crate::test_support::scenario::{chat_answer, only_effect, pass_through, text_of};
-use runvil_model_client::client::{Completion, CompletionResult, ToolCall};
 
 /// The effects one step issued, in issue order, and the events it
 /// reported. Panics when the run is over.

@@ -23,9 +23,9 @@
 //! design, so the loop answers it inline.
 
 use std::any::Any;
-use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+pub use gateway_types::{Delta, PieceSink};
 use runvil_engine::effect::Round;
 use runvil_engine::model::{
     Completion, CompletionOptions, Message, ModelBinding, ModelCatalog, ToolSchema,
@@ -41,27 +41,6 @@ pub(crate) fn panic_message(payload: &(dyn Any + Send)) -> &str {
         .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
         .unwrap_or("a panic with no message")
 }
-
-/// One live piece of a model reply: a fragment of the answer text or of
-/// the model's reasoning text.
-///
-/// A broker hands each piece to the `on_piece` callback of its
-/// [`InferenceBroker::chat`] call as the model produces it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum Delta {
-    /// A fragment of the answer text.
-    Text(String),
-    /// A fragment of the model's reasoning text.
-    Reasoning(String),
-}
-
-/// The callback a broker calls with each [`Delta`] of a reply as it forms.
-///
-/// The callback returns at once, and it calls neither the broker nor the
-/// Harness. It is an `Arc` so that a broker which wraps another broker
-/// can hand the same callback to the one it wraps.
-pub type PieceSink = Arc<dyn Fn(Delta) + Send + Sync>;
 
 /// The model inference the Host supplies to the Harness.
 ///

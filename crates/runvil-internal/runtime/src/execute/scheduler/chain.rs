@@ -6,10 +6,9 @@ use std::num::{NonZeroU32, NonZeroUsize};
 use std::ops::{Index, IndexMut};
 use std::sync::{Arc, LazyLock, Mutex};
 
+use gateway_types::{Message, ModelBinding};
 use mlua::Thread;
 use runvil_lua::{Answer, Blocked, LibraryKey, UsageAnchor};
-use runvil_model_client::client::Message;
-use runvil_model_client::model::ModelBinding;
 use runvil_prompt::{Block, BodyText, Section};
 use runvil_types::error::{ErrorCode, place};
 use runvil_types::ids::{AbandonReason, ChainId, TaskId};
@@ -1034,8 +1033,8 @@ mod tests {
 
     use std::num::NonZeroUsize;
 
+    use gateway_types::Message;
     use runvil_lua::UsageAnchor;
-    use runvil_model_client::client::Message;
     use runvil_types::ids::ChainId;
     use runvil_types::metrics::Usage;
     use runvil_types::models::ModelId;

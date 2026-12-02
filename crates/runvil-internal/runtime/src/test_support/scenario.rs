@@ -20,13 +20,15 @@ use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
-use runvil_lua::ToolOutputKind;
-use runvil_model_client::model::ModelInvocation;
+use gateway_types::{ModelBinding, ModelInvocation, ModelSet, make_completion_error};
+use runvil_lua::{ToolBinding, ToolOutputKind};
+use runvil_prompt::Prompt;
 use runvil_prompt::test_support::{PromptSource, one_section, prompt};
 use runvil_types::cancel::CancelHandle;
 use runvil_types::error::ErrorCode;
 use runvil_types::event::Event;
 use runvil_types::ids::TaskId;
+use runvil_types::models::{ModelId, ModelInfo, ModelRole, ThinkingMode};
 use runvil_types::seed::RunSeed;
 use runvil_types::timestamp::Timestamp;
 use runvil_types::tools::{ToolCatalog, ToolId, ToolInfo, make_tool_error};
@@ -39,10 +41,6 @@ use super::scripted_chat::ScriptedChat;
 use super::{FnTool, answer_vfs, drive_step, forward};
 use crate::Error;
 use crate::execute::{Effect, EffectAnswer, EffectId, Run, RunLimits, RunParams};
-use runvil_lua::ToolBinding;
-use runvil_model_client::model::{ModelBinding, ModelSet, make_completion_error};
-use runvil_prompt::Prompt;
-use runvil_types::models::{ModelId, ModelInfo, ModelRole, ThinkingMode};
 
 pub(crate) use super::scenario_serial::{
     AnswerRecord, Batching, ChatAnswerRecord, EffectRecord, StepRig, chat_answer, drive_batched,

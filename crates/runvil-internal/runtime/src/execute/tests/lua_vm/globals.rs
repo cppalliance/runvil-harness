@@ -9,17 +9,15 @@
 //! a declared Pack and of another one, since a tool is never a global
 //! either.
 
+use gateway_types::ModelSet;
 use mlua::Value;
-use serde_json::json;
-
-use runvil_lua::{RESERVED_NAMES, Reserved, reserved_name};
+use runvil_lua::{RESERVED_NAMES, Reserved, SectionVm, ToolSet, reserved_name};
 use runvil_types::packs::PackId;
 use runvil_types::tools::{ToolId, ToolInfo};
+use serde_json::json;
 
 use super::{VmBinds, set_up_vm};
 use crate::test_support::scenario::test_binding;
-use runvil_lua::{SectionVm, ToolSet};
-use runvil_model_client::model::ModelSet;
 
 /// The role labels every fully bound VM fills.
 const ROLE_LABELS: [&str; 2] = ["default", "strong"];

@@ -256,7 +256,7 @@ fn every_rs_file_under_the_facade_and_the_container_is_scanned() {
         "crates/runvil-engine/benches/surface.rs",
         "crates/runvil-internal/lua/src/nested/deep.rs",
         "crates/runvil-internal/lua/build.rs",
-        "crates/runvil-internal/model-client/src/client/wire.rs",
+        "crates/runvil-internal/types/src/nested/wire.rs",
         "crates/runvil-internal/stray.rs",
     ];
     let mut files = BANNED_DIR_LIBS.to_vec();

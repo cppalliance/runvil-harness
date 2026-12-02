@@ -15,8 +15,8 @@
 use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex};
 
+use gateway_types::{ModelBinding, ModelSet, Temperature};
 use mlua::{BorrowedStr, Lua, MultiValue, Table, UserData, UserDataFields, Value};
-use runvil_model_client::model::{ModelBinding, ModelSet, Temperature};
 use runvil_types::models::ModelRole;
 
 use crate::error::{self, Result};
@@ -56,7 +56,9 @@ impl UserData for LuaModelHandle {
         fields.add_field_method_get("description", |lua, this| {
             lua.create_string(this.binding.description())
         });
-        fields.add_field_method_get("context", |_, this| Ok(this.binding.context().get()));
+        fields.add_field_method_get("context", |_, this| {
+            Ok(this.binding.context().map(NonZeroU32::get))
+        });
         fields.add_field_method_get("provider", |lua, this| {
             this.binding
                 .provider()

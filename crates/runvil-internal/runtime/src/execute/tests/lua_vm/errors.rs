@@ -9,14 +9,11 @@
 
 use std::num::NonZeroU32;
 
+use gateway_types::ModelSet;
 use mlua::MultiValue;
-
-use runvil_lua::LuaProgram;
 use runvil_lua::test_support::answer_envelope;
+use runvil_lua::{CoroStep, LuaBlockResult, LuaProgram};
 use runvil_types::error::{ErrorCode, place};
-
-use runvil_lua::{CoroStep, LuaBlockResult};
-use runvil_model_client::model::ModelSet;
 
 use super::{TEST_FILE, compile_block, scheduler_vm, start, test_models};
 

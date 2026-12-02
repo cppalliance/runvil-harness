@@ -1,7 +1,8 @@
 //! The `default` role as the baseline a section starts on.
 
+use gateway_types::CompletionOptions;
+
 use super::*;
-use runvil_model_client::model::CompletionOptions;
 
 #[test]
 fn a_section_starts_on_the_default_role_without_use() {
