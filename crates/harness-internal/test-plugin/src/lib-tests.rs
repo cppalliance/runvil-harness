@@ -37,6 +37,8 @@ thread_local! {
     /// this test's thread added.
     static ADDED: RefCell<Vec<(String, String, String, bool)>> =
         const { RefCell::new(Vec::new()) };
+    /// Raw JSON text passed to `add_tool` on this test's thread.
+    static RAW_ADDED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     /// How many `add_tool` calls answer `RV_OK` before one answers
     /// `RV_ERR_MISUSE`.
     static ADDS_ALLOWED: Cell<usize> = const { Cell::new(usize::MAX) };
@@ -124,6 +126,7 @@ unsafe extern "C" fn add_tool(ctx: *mut c_void, info: *const RvToolInfo) -> RvSt
             flag_of(&json, "changes_files"),
         ));
     });
+    RAW_ADDED.with_borrow_mut(|all| all.push(json));
     RV_OK
 }
 
@@ -1103,8 +1106,10 @@ fn the_shape_model_is_shown_hello_under_another_name_and_the_tool_only_it_sees()
     let mut call = loaded(&host);
     assert_eq!(new_pack(&mut call), RV_OK);
     ADDED.with_borrow_mut(Vec::clear);
+    RAW_ADDED.with_borrow_mut(Vec::clear);
+    let nested_schema = r#"{"type":"object","properties":{"changes_files":true}}"#;
     let offered = [
-        tool_json(HELLO, "", "Says hello.", NO_PARAMETERS, false),
+        tool_json(HELLO, "", "Says hello.", nested_schema, false),
         tool_json(STEPS, "", "Takes steps.", NO_PARAMETERS, false),
     ];
     assert_eq!(render(&mut call, r#"{"name":"shape"}"#, &offered), RV_OK);
@@ -1114,7 +1119,7 @@ fn the_shape_model_is_shown_hello_under_another_name_and_the_tool_only_it_sees()
             (
                 "hello".to_owned(),
                 "shown_hello".to_owned(),
-                NO_PARAMETERS.to_owned(),
+                nested_schema.to_owned(),
                 false
             ),
             (
@@ -1126,6 +1131,15 @@ fn the_shape_model_is_shown_hello_under_another_name_and_the_tool_only_it_sees()
         ],
         "hello is renamed and keeps its parameters, steps is left out, and lite is added"
     );
+    RAW_ADDED.with_borrow(|raw| {
+        assert_eq!(
+            raw[0],
+            format!(
+                r#"{{"name":"hello","wire_name":"shown_hello","description":"{SHOWN_HELLO_DESCRIPTION}","input_schema":{nested_schema}}}"#
+            ),
+            "nested changes_files inside input_schema must not set root changes_files"
+        );
+    });
     assert_eq!(delete_pack(&mut call), RV_OK);
     assert_eq!(unload(&mut call), RV_OK);
 }
@@ -1796,6 +1810,10 @@ fn a_number_is_the_digits_after_its_key_and_a_flag_is_set_only_by_true() {
     assert!(flag_of(r#"{"path":"/d","recursive":true}"#, "recursive"));
     assert!(!flag_of(r#"{"path":"/d","recursive":false}"#, "recursive"));
     assert!(!flag_of(r#"{"path":"/d"}"#, "recursive"));
+    assert!(!flag_of(
+        r#"{"name":"hello","input_schema":{"properties":{"changes_files":true}}}"#,
+        "changes_files"
+    ));
 
     let nested = r#"{"name":"hello","input_schema": {"type":"object","properties":{"msg":{"type":"string","description":"brace } and \"quote\""}}},"changes_files":true}"#;
     assert_eq!(
