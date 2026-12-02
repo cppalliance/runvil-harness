@@ -86,6 +86,35 @@ fn plan_compaction_keeps_system_and_last_two_user_turns_and_summarizes_earlier_t
             user("q3"),
         ]
     );
+
+    let with_tools = vec![
+        Arc::new(user("set safe mode")),
+        Arc::new(MessageRecord {
+            tool_calls: vec![ToolCallRecord {
+                id: "c1".to_owned(),
+                name: "set_config".to_owned(),
+                arguments: json!({ "mode": "safe" }),
+            }],
+            ..assistant("")
+        }),
+        Arc::new(tool_result("c1", "ok")),
+        Arc::new(assistant("configured")),
+        Arc::new(user("q2")),
+        Arc::new(user("q3")),
+    ];
+    let CompactionPlan::Summarize(tool_plan) = plan_compaction(&with_tools) else {
+        panic!("expected a summarization plan for tool-call turn");
+    };
+    assert_eq!(
+        tool_plan.prompt,
+        concat!(
+            "Summarize this conversation:\n",
+            "user: \"set safe mode\"\n",
+            "assistant: {\"tool_calls\":[{\"id\":\"c1\",\"name\":\"set_config\",\"arguments\":{\"mode\":\"safe\"}}]}\n",
+            "tool: {\"tool_call_id\":\"c1\",\"content\":\"ok\"}\n",
+            "assistant: \"configured\"",
+        )
+    );
 }
 
 #[test]
