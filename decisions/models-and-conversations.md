@@ -1,6 +1,6 @@
 # Model calls and conversations: design decisions
 
-This page covers how a prompt calls a model and what a conversation is: the `models` API, model roles, the model loop, replies, limits on a round, messages, compaction, and the client that sends a model request. A prompt names a model role, and the Host decides which model fills each role. Lua starts every model request: `models.infer` sends one prompt, and `models.loop` runs rounds of model replies and tool calls over `messages`, the one conversation of a section entry. A compactor, a Lua function, shortens the conversation when it exceeds the model's context window. The Engine asks for each round as an effect, and the Host's broker sends it. The standard broker uses the Gateway client.
+This page covers how a prompt calls a model and what a conversation is: the `models` API, model roles, the model loop, replies, limits on a round, messages, compaction, and the client that sends a model request. A prompt names a model role, and the Host decides which model fills each role. Lua starts every model request: `models.infer` sends one prompt, `models.loop` runs rounds of model replies and tool calls over `messages`, the one conversation of a section entry, and `models.compact` compacts `messages` on demand. When `messages` exceeds the model's context window, the Engine compacts the conversation in Rust. The Engine asks for each round as an effect, and the Host's broker sends it. The standard broker uses the Gateway client.
 
 ## 1. Model roles and the models that fill them
 
@@ -54,7 +54,7 @@ The options are arguments of `models.use` because a prompt needs to set `max_tok
 
 ### A model handle is a value with fields only, and a `models` function takes it as its first argument
 
-`models.use`, `models.get`, and `models.current` return a handle, a userdata over a frozen `ModelBinding`. Lua reads `name`, `label`, `model_id`, `description`, `context`, `provider`, `thinking`, `temperature`, and `max_tokens`. `provider` is the provider id that the Host's catalog names, or nil. A prompt writes a call on a handle as `models.infer(model, prompt)` or `models.loop(model, compactor?)`.
+`models.use`, `models.get`, and `models.current` return a handle, a userdata over a frozen `ModelBinding`. Lua reads `name`, `label`, `model_id`, `description`, `context`, `provider`, `thinking`, `temperature`, and `max_tokens`. `provider` is the provider id that the Host's catalog names, or nil. A prompt writes a call on a handle as `models.infer(model, prompt)`, `models.loop(model)`, or `models.compact(model)`.
 
 A handle has only its fields, so the `models` functions are the one way to run a model. The owner's reason: "Simpler implementation. Simpler mental model for authors. This is best for AI because only one way to do things."
 
@@ -74,11 +74,11 @@ Every request is an explicit call because a loop that the Engine started implici
 
 ### `models.infer` sends one prompt as one round, on a fresh conversation with an empty tool list
 
-`models.infer(prompt)` runs on the chain's current model, and `models.infer(model, prompt)` runs on a handle. The Engine issues one `Effect::Chat` with a single user message and returns the reply text. The call leaves `messages` untouched, so it works inside a tool handler and inside a compactor. A reply with tool calls fails with the code `MalformedResponse`, which a Host may retry.
+`models.infer(prompt)` runs on the chain's current model, and `models.infer(model, prompt)` runs on a handle. The Engine issues one `Effect::Chat` with a single user message and returns the reply text. The call leaves `messages` untouched, so it works inside a tool handler. A reply with tool calls fails with the code `MalformedResponse`, which a Host may retry.
 
 ### `models.loop` runs model rounds over the section's `messages` and returns nil
 
-`models.loop(compactor?)` sends the section's `messages` to the chain's current model. When the model asks for tools, the loop runs the calls ([Tools and Packs](tools-and-packs.md)), appends an assistant record and the tool results, and sends the next round. When the model replies with text, the loop appends one assistant record and returns nil. The caller reads the reply as `messages[#messages].content`.
+`models.loop()` sends the section's `messages` to the chain's current model, and `models.loop(model)` sends every round to the model handle's binding. When the model asks for tools, the loop runs the calls ([Tools and Packs](tools-and-packs.md)), appends an assistant record and the tool results, and sends the next round. When the model replies with text, the loop appends one assistant record and returns nil. The caller reads the reply as `messages[#messages].content`.
 
 The call leaves the list implicit because a section has exactly one, so a list argument would have one legal value. It returns nil because `messages[#messages].content` is the final reply.
 
@@ -88,11 +88,11 @@ The loop yields each model request and each tool request from the block's corout
 
 The yields are in Lua because a loop written as async Rust on the scheduler's thread would make every other arm wait while one arm's loop waited on a model. The rules are in Rust so that typed tests can check them.
 
-### A section runs one loop or one compactor at a time
+### A section runs one loop or one compaction at a time
 
-A `models.loop` call that starts while a loop or a compactor runs in the same section raises an error of kind `lua`, whose text includes "ask a side question with models.infer(prompt)". Such a call can start from the handler of an adhoc tool ([Tools and Packs](tools-and-packs.md)) or from a compactor, and `models.infer` and `tools.call` work in both places.
+A `models.loop` or `models.compact` call that starts while a loop or a compaction runs in the same section raises an error of kind `lua`. For `models.loop`, the text includes "ask a side question with models.infer(prompt)". Such a call can start from the handler of an adhoc tool ([Tools and Packs](tools-and-packs.md)), where `models.infer` and `tools.call` work.
 
-The Engine refuses the nested loop because its records would precede the records of the outer loop's batch of tool calls.
+The Engine refuses the nested loop or compaction because its records would interleave with the outer loop's in-flight batch of tool calls.
 
 ### A prompt writes its own chat loop from `tasks.receive` and `models.loop`
 
@@ -102,7 +102,7 @@ A conversation with a person is a Lua loop in one section: `messages:user(tasks.
 
 ### The loop judges each answer in a fixed order
 
-The loop reads a round's answer in this order. For an overflow, the loop calls the compactor. For tool calls, it starts a batch of calls. For a text reply, it appends an assistant record and returns. For an empty reply that finished with `stop`, after this call answered a tool call, it returns as well. For any other answer, it raises an error of kind `empty_model_reply`.
+The loop reads a round's answer in this order. For an overflow, the loop runs the built-in compactor. For tool calls, it starts a batch of calls. For a text reply, it appends an assistant record and returns. For an empty reply that finished with `stop`, after this call answered a tool call, it returns as well. For any other answer, it raises an error of kind `empty_model_reply`.
 
 A reply with tool calls starts a tool round whatever its finish reason, because llama.cpp and vLLM routinely finish a tool-call round with `stop`.
 
@@ -142,11 +142,11 @@ Each entry into a section builds a fresh VM, so `messages` starts empty in a sec
 
 The owner's rule: "the whole point of Runvil is that sections clear the history! if someone wants history preserved, they stay in the section".
 
-### A section appends records, and a compactor rewrites them with `replace`
+### A section appends records and rewrites them with `replace`, `prune`, and `clear` outside a running loop
 
-The methods `system`, `user`, `assistant`, `tool`, and `append` add one record at the end of the list and return the list. `messages:replace(first, last, records...)` swaps a range of records for other records. Outside a compactor it raises an error whose text includes "replace works only inside a compactor", and an assignment such as `messages[2] = x` raises an error too.
+The methods `system`, `user`, `assistant`, `tool`, and `append` add one record at the end of the list and return the list. `messages:replace(first, last, records...)` swaps a range of records for other records and checks the cross-record structural rules before committing the edit. `messages:prune()` removes every record and tool-call batch marked `meta.compact = "discard"`, and `messages:clear()` removes every record while keeping the last send and the frozen tool sets. While `models.loop` or `models.compact` is running in the section, `replace`, `prune`, and `clear` raise an error, and an assignment such as `messages[2] = x` always raises an error.
 
-`replace` works only inside a compactor so that the request's prefix changes only at an explicit compaction. A request that repeats the first messages of the previous request can use the provider's prompt cache.
+`replace`, `prune`, and `clear` are refused while a loop runs so that an adhoc tool handler cannot mutate the conversation underneath an in-flight batch of tool calls.
 
 ### Lua reads a record as a read-only view
 
@@ -168,9 +168,9 @@ The first check runs at the builder call so that a malformed record fails there,
 
 ### A record can have `meta`, which Lua reads and the projection omits
 
-`meta` is any JSON value of at most 8192 bytes as compact JSON. Lua sets it as the last argument of a builder or as a field of an appended record, and reads it from a view. The projection sends `role`, `content`, `tool_call_id`, and `tool_calls` to the model. The records that the loop appends have plain text content and omit `meta`.
+`meta` is any JSON value of at most 8192 bytes as compact JSON. Lua sets it as the last argument of a builder or as a field of an appended record, and reads it from a view. When `meta` is an object with a `compact` field, the list checks at the builder call that `meta.compact` is `"pin"` or `"discard"` (or `null`). The projection sends `role`, `content`, `tool_call_id`, and `tool_calls` to the model. The records that the loop appends have plain text content and omit `meta`.
 
-The field exists because a compactor needs hints that survive in the list, and each read of a record returns a new view.
+The field exists so that a prompt can attach metadata and compaction hints (`meta.compact`) that survive in the list, while each read of a record returns a new view.
 
 ### A Chat record logs the messages that are new since the list's previous send
 
@@ -186,39 +186,25 @@ This check is the precheck. It estimates four characters per token plus four tok
 
 The estimate omits tool schemas and image parts. A count for both is planned work.
 
-### A compactor is a Lua function that edits `messages` in place under a snapshot
+### The Engine compacts `messages` in Rust under a snapshot, guided by `meta.compact`
 
-A request overflows when the precheck refuses it or when the provider rejects it as too large. The loop then takes a snapshot of the records and calls `compactor(reason)`, where the reason is `precheck` or `provider`. The compactor edits the list with `replace`. When it raises an error or leaves a list that breaks a rule, the Engine restores the snapshot and raises.
+A request overflows when the precheck refuses it or when the provider rejects it as too large. The loop then takes a snapshot of the records and runs the built-in Rust compactor over `messages`. The compactor keeps the leading `system` block and the last two `user` turns intact. In the compaction window before the last two `user` turns, it groups each `assistant` tool-call record with its `tool` result records as an atomic unit, drops any record or unit marked `meta.compact = "discard"`, keeps any record or unit marked `meta.compact = "pin"` in order, and summarizes the remaining records in the window through an `infer` round into one `user` record prefixed with `Summary of the earlier conversation: ` and marked `meta = { summary = true }`. The summarization prompt walks backward through the summarizable records with a 48,000-byte budget and caps each JSON-encoded content excerpt at 1,500 bytes on a UTF-8 character boundary.
 
-### `compactors.fail` is the default compactor, and `compactors.clear` empties the list
+### Discarding alone skips the summarization round when nothing in the window needs a summary
 
-`models.loop()` uses `compactors.fail`, which raises an error of kind `context_exhausted` with the reason. An uncaught one ends the run with the code `ContextExhausted`. `compactors.clear` removes every record. A prompt runs it as a compactor, as in `models.compact(compactors.clear, reason)`, and a call from outside a compactor raises an error.
+When `meta.compact = "discard"` records are dropped and no summarizable records remain in the compaction window, the Engine applies the discard without issuing an `infer` round. When nothing in the window is discardable or summarizable, the Engine restores the snapshot and raises an error of kind `context_exhausted` with `reason` set to `precheck` or `provider`. An uncaught `context_exhausted` error ends the run with the code `ContextExhausted`.
 
-The Engine refuses `compactors.clear` outside a compactor because the snapshot that restores `messages` exists only while a compactor runs. A direct `compactors.fail(reason)` call in a block raises `context_exhausted` as well, and the run ends the same way.
+### A compacted list after an overflow must shrink
 
-### A compacted list must pass the structural rules, and after an overflow it must shrink
-
-When a compactor returns, the Engine runs the projection's checks on the list: tool calls paired with results, unique call ids, and system records first. After an overflow, the list's token estimate must also be below the snapshot's. A failed check restores the snapshot. A structural failure raises an error of kind `lua`, and a list that failed to shrink raises `context_exhausted`.
-
-An empty list passes. Stricter rules, such as unchanged system records or more records than the system block, would each refuse the result of `compactors.clear`.
+After compaction, the Engine checks that the projected list's token estimate is below the snapshot's. When the list did not shrink, or when the summary `infer` round fails, the Engine restores the snapshot and raises `context_exhausted` (or the `infer` failure).
 
 ### An overflowed round compacts once, and its retry is outside the round cap
 
 After a compaction the loop sends the round again and leaves the round count as it was. When the retry overflows as well, the Engine restores the snapshot and raises `context_exhausted`. A retry that fails another way, such as a provider error or a stop, leaves the compacted records in the list.
 
-The loop calls the compactor once for a round because a compactor can loop inside itself.
+### `models.compact` runs the built-in compactor on demand, and `messages:prune` drops discardable records synchronously
 
-### `models.compact` runs a compactor on demand
-
-`models.compact(compactor, reason)` calls `compactor(reason)` once over `messages`, outside a loop, with the same snapshot and restore. The reason is a string that the caller chooses, and only the structural rules apply to the result. The call raises an error while a loop or a compactor runs in the section.
-
-The call and `compactors.clear` let a section start over or rewrite its history and then continue in the same section.
-
-### A compactor may call `models.infer` and `tools.call`
-
-Inside a compactor, Lua may ask a model for a summary with `models.infer` and may call a tool with `tools.call`. The built-in chat prompt's compactor summarizes older turns with `models.infer`.
-
-A failed compaction restores the records and leaves a tool's side effects in place. The Engine allows the tool call because a refusal would only block a call that works.
+`models.compact()` and `models.compact(model)` run the built-in compactor once over `messages` outside a loop, using the chain's current model or the given model handle for any summary `infer` round, and return nil. When nothing before the last two user turns can be discarded or summarized, `models.compact` leaves `messages` as it is and returns nil. The call raises an error while a loop or a compaction runs in the section. For synchronous cleanup with no model call, `messages:prune()` drops every record and tool-call batch marked `meta.compact = "discard"` across the list.
 
 ## 7. The broker and the Gateway client
 
@@ -281,7 +267,7 @@ Beside its own requests, the client hands the key out only through the entry tha
 - **A model for each role.** A model that the Host selects for each role. `RunSetup` has a `selected_model`, and the Harness passes that model as `default`, so it fills every role.
 - **A model swap that the Engine knows about.** A swap that also changes the Engine's binding for the role. After a swap by the broker, the Engine's precheck, `sys.model`, and the request's thinking switch and token cap describe the first model.
 - **A scoped model switch.** A Lua form that switches the model for one block of work and restores it afterward. `models.use` switches the model for the rest of the chain, and a prompt restores the earlier model with a handle saved from `models.current()`.
-- **A role for compaction.** A role beside the fixed set that names the model for compaction. A compactor calls `models.infer` on the chain's current model or on a handle, and the item waits for evidence of what compaction needs.
+- **A role for compaction.** A role beside the fixed set that names the model for compaction. Compaction runs its summary `infer` round on the loop's model or on the handle passed to `models.compact`, and the item waits for evidence of what compaction needs.
 - **Tool schemas and images in the precheck.** A token count for tool schemas and image parts. The estimate omits both, and the item waits until retries overflow at the provider or image summaries fail the shrink rule.
 - **Tool ids in records.** A record whose tool call names the tool by its id, such as `web/fetch`, as Lua does. The record has the wire name, such as `web_fetch`.
 - **A log entry for a compaction.** An entry in the run log for each compaction. The log omits compactions, and the item waits for a debugger.
