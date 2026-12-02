@@ -271,14 +271,18 @@ fn compact(
                 };
                 let then = match answer(lua, truthy(&ok), value, text)? {
                     Ok(summary) => {
-                        let compacted = plan.into_records(&summary);
-                        list.set_records(compacted);
-                        match check(&list, &snapshot, None) {
-                            Ok(()) => Then::Return,
-                            Err(refused) => {
-                                list.restore(snapshot);
-                                Then::RaiseNew(refused)
+                        if let Some(compacted) = plan.try_into_records(&summary) {
+                            list.set_records(compacted);
+                            match check(&list, &snapshot, None) {
+                                Ok(()) => Then::Return,
+                                Err(refused) => {
+                                    list.restore(snapshot);
+                                    Then::RaiseNew(refused)
+                                }
                             }
+                        } else {
+                            list.restore(snapshot);
+                            Then::RaiseNew(make_empty_reply_error(true))
                         }
                     }
                     Err(failure) => {
@@ -665,7 +669,11 @@ impl<V: Clone> Machine<V> {
                 return Then::Raise(failure);
             }
         };
-        self.list.set_records(plan.into_records(&summary));
+        let Some(compacted) = plan.try_into_records(&summary) else {
+            self.list.restore(snapshot);
+            return Then::RaiseNew(make_context_exhausted_error(reason.tag()));
+        };
+        self.list.set_records(compacted);
         match check(&self.list, &snapshot, Some(reason)) {
             Ok(()) => self.chat(Some(snapshot)),
             Err(refused) => {

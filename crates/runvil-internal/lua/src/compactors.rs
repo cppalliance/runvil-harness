@@ -6,9 +6,11 @@
 //! the broker reports `ContextOverflow`. Compaction runs a stepped
 //! deterministic ladder first (`meta.compact = "discard"` removal, completed
 //! tool-argument elision, and old tool-output clipping) and returns
-//! [`CompactionPlan::Rewrite`] without an `infer` round whenever a
-//! deterministic step frees enough room; otherwise it summarizes older turns
-//! through an `infer` round into one user record marked `meta.summary = true`.
+//! `CompactionPlan::Rewrite` without an `infer` round whenever a
+//! deterministic step frees enough room; otherwise it dispatches
+//! `compact_small_window` (`<= 32,768` tokens) or `compact_large_window`
+//! (`> 32,768` tokens) to summarize older turns through an `infer` round into
+//! one user record marked `meta.summary = true`.
 
 mod prompt;
 mod prune;
@@ -22,16 +24,22 @@ use runvil_types::metrics::Usage;
 use serde_json::{Value, json};
 
 #[cfg(test)]
+pub(crate) use self::prompt::{
+    ShrinkLevel, SummaryProfile, build_handover_prompt, encode_record_at_level,
+    encode_summary_record, extract_file_activity, extract_standing_instructions, partition_window,
+    sanitize_summary, select_cut_point, serialize_for_summary, summary_prompt_budget,
+};
+#[cfg(test)]
 pub(crate) use self::prune::{
     CLIP_OUTPUT_HEAD_BYTES, CLIP_OUTPUT_MIN_BYTES, CLIP_OUTPUT_TAIL_BYTES, ELIDE_ARG_MIN_BYTES,
 };
 pub(crate) use self::prune::{
-    clip_old_tool_outputs, elide_completed_tool_args, flatten_units, group_units, prune_discard,
-    split_leading_system,
+    RecordUnit, clip_old_tool_outputs, elide_completed_tool_args, flatten_units, group_units,
+    prune_discard, split_leading_system,
 };
 use crate::messages::MessageList;
 use crate::projection::project_messages;
-use crate::protocol::{CompactHint, ContentPart, MessageContent, MessageRecord};
+use crate::protocol::{ContentPart, MessageContent, MessageRecord};
 
 /// The most bytes a compaction prompt may take in total, `SUMMARY_PROMPT_PREFIX`
 /// and newline separators included.
@@ -46,9 +54,6 @@ pub(crate) const SUMMARY_PROMPT_PREFIX: &str = "Summarize this conversation:\n";
 
 /// The prefix of the replacement user record a summary produces.
 pub(crate) const SUMMARY_RECORD_PREFIX: &str = "Summary of the earlier conversation: ";
-
-/// The number of recent user turns preserved intact at the tail of the list.
-const KEPT_RECENT_USER_TURNS: usize = 2;
 
 /// Rough characters-per-token divisor for the pre-dispatch estimate.
 pub(crate) const CHARS_PER_TOKEN: u64 = 4;
@@ -83,6 +88,9 @@ const REWRITE_MIN_SAVINGS_PERCENT: u64 = 15;
 /// Minimum estimated tokens in the summarizable window before a soft
 /// [`near_limit`] check triggers an `infer` summary.
 const MIN_PROACTIVE_SUMMARIZE_TOKENS: u64 = 512;
+
+/// Maximum kept-recent token budget on large context windows.
+const LARGE_KEEP_RECENT_CAP: u64 = 20_000;
 
 /// Why a request cannot fit the model's context window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -247,8 +255,8 @@ impl CompactionBudget {
         }
     }
 
-    /// How many recent tool-call batches deterministic pruning leaves
-    /// untouched.
+    /// How many recent tool-call batches deterministic pruning and mid-turn
+    /// cutting leave untouched.
     #[must_use]
     pub(crate) const fn keep_recent_batches(self) -> usize {
         match self.tier() {
@@ -329,8 +337,8 @@ pub fn precheck(
 
 /// Checks whether a request that passed [`precheck`] has crossed the soft
 /// `85%` threshold of usable input (`context - reserve`) and holds
-/// compactable history (either a deterministic [`CompactionPlan::Rewrite`] or
-/// at least [`MIN_PROACTIVE_SUMMARIZE_TOKENS`] of summarizable records).
+/// compactable history (either a deterministic `CompactionPlan::Rewrite` or
+/// at least `512` estimated tokens of summarizable records).
 #[must_use]
 pub fn near_limit(
     list: &MessageList,
@@ -479,10 +487,25 @@ pub(crate) struct SummaryPlan {
 }
 
 impl SummaryPlan {
-    /// Assembles the compacted record list once the `infer` round returns
-    /// `summary`.
+    /// Sanitizes `summary` (stripping `<think>` and `<analysis>` blocks) and
+    /// assembles the compacted record list, returning `None` when nothing
+    /// non-blank remains after sanitization.
+    #[must_use]
+    pub(crate) fn try_into_records(self, summary: &str) -> Option<Vec<Arc<MessageRecord>>> {
+        let cleaned = prompt::sanitize_summary(summary)?;
+        Some(self.build_records(&cleaned))
+    }
+
+    /// Assembles the compacted record list with `summary` (used directly in
+    /// unit tests after sanitization).
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn into_records(self, summary: &str) -> Vec<Arc<MessageRecord>> {
+        let cleaned = prompt::sanitize_summary(summary).unwrap_or_else(|| summary.to_owned());
+        self.build_records(&cleaned)
+    }
+
+    fn build_records(self, summary: &str) -> Vec<Arc<MessageRecord>> {
         let mut out =
             Vec::with_capacity(self.leading_system.len() + 1 + self.pinned.len() + self.tail.len());
         out.extend(self.leading_system);
@@ -514,6 +537,7 @@ pub(crate) fn plan_compaction(records: &[Arc<MessageRecord>]) -> CompactionPlan 
 /// reduces the projected token estimate and either leaves no summarizable
 /// records before the kept tail or frees at least `15%` of `usable_input`
 /// while bringing estimated tokens to or below `75%` of `usable_input`.
+/// Otherwise dispatches [`compact_small_window`] or [`compact_large_window`].
 #[must_use]
 pub(crate) fn plan_compaction_with_budget(
     records: &[Arc<MessageRecord>],
@@ -552,49 +576,148 @@ pub(crate) fn plan_compaction_with_budget(
         }
     }
 
-    let pruned = flatten_units(units);
-    let mut cut = 0;
-    let mut turns = 0;
-    for (index, record) in pruned.iter().enumerate().rev() {
-        if record.role == Role::User {
-            turns += 1;
-            if turns == KEPT_RECENT_USER_TURNS {
-                cut = index;
-                break;
-            }
-        }
+    match budget.tier() {
+        WindowTier::Small => compact_small_window(leading_system, units, before_tokens, budget),
+        WindowTier::Large => compact_large_window(leading_system, units, before_tokens, budget),
     }
+}
 
-    let window = &pruned[..cut];
-    let tail: Vec<Arc<MessageRecord>> = pruned[cut..].iter().map(Arc::clone).collect();
-
-    let mut pinned = Vec::new();
-    let mut summarizable = Vec::new();
-    for unit in group_units(window) {
-        if unit.compact_hint() == CompactHint::Pin {
-            pinned.extend(unit.records().iter().map(Arc::clone));
-        } else {
-            summarizable.extend(unit.records().iter().map(Arc::clone));
-        }
-    }
-
-    if summarizable.is_empty() {
-        let candidate = combine_records(&leading_system, &pruned);
+/// Compaction driver for small context windows (`<= 32,768` tokens).
+///
+/// Uses a `20%` kept-recent token budget, `2` kept tool batches for mid-turn
+/// cuts, standing-instruction carry-forward, a window-scaled summary prompt
+/// budget, and [`prompt::SummaryProfile::Compact`].
+#[must_use]
+pub(crate) fn compact_small_window(
+    leading_system: Vec<Arc<MessageRecord>>,
+    units: Vec<RecordUnit>,
+    before_tokens: u64,
+    budget: CompactionBudget,
+) -> CompactionPlan {
+    let keep_recent_tokens = budget.usable_input().map(|usable| (usable / 5).max(256));
+    let cut_unit = prompt::select_cut_point(
+        &units,
+        budget,
+        keep_recent_tokens,
+        budget.keep_recent_batches(),
+    );
+    let partitioned = prompt::partition_window(&units[..cut_unit]);
+    if partitioned.summarizable.is_empty() {
+        let flat = flatten_units(units);
+        let candidate = combine_records(&leading_system, &flat);
         if estimate_records_tokens(&candidate) < before_tokens {
             return CompactionPlan::Rewrite(candidate);
         }
         return CompactionPlan::Unchanged;
     }
 
-    let summarizable_tokens = estimate_records_tokens(&summarizable);
-    let prompt = prompt::build_summary_prompt(&summarizable);
+    let tail = flatten_units(units[cut_unit..].iter().cloned());
+    if is_tail_futile(&leading_system, &partitioned.pinned, &tail, budget) {
+        return CompactionPlan::Unchanged;
+    }
+
+    let summarizable_tokens: u64 = partitioned
+        .summarizable
+        .iter()
+        .map(RecordUnit::estimate_tokens)
+        .sum();
+    let standing = prompt::extract_standing_instructions(&partitioned.summarizable, 600);
+    let prompt_budget = prompt::summary_prompt_budget(budget);
+    let prompt = prompt::build_handover_prompt(
+        &partitioned.summarizable,
+        prompt_budget,
+        Some(prompt::SummaryProfile::Compact),
+        partitioned.previous_summary.as_deref(),
+        standing.as_deref(),
+        None,
+    );
     CompactionPlan::Summarize(SummaryPlan {
         prompt,
         summarizable_tokens,
         leading_system,
-        pinned,
+        pinned: partitioned.pinned,
         tail,
     })
+}
+
+/// Compaction driver for large context windows (`> 32,768` tokens) or
+/// bindings without a window.
+///
+/// Uses a `min(25% of usable_input, 20,000)` kept-recent token budget, `5`
+/// kept tool batches for mid-turn cuts, cumulative `<file_activity>`
+/// extraction, and [`prompt::SummaryProfile::Detailed`].
+#[must_use]
+pub(crate) fn compact_large_window(
+    leading_system: Vec<Arc<MessageRecord>>,
+    units: Vec<RecordUnit>,
+    before_tokens: u64,
+    budget: CompactionBudget,
+) -> CompactionPlan {
+    let keep_recent_tokens = budget
+        .usable_input()
+        .map(|usable| (usable / 4).min(LARGE_KEEP_RECENT_CAP));
+    let cut_unit = prompt::select_cut_point(
+        &units,
+        budget,
+        keep_recent_tokens,
+        budget.keep_recent_batches(),
+    );
+    let partitioned = prompt::partition_window(&units[..cut_unit]);
+    if partitioned.summarizable.is_empty() {
+        let flat = flatten_units(units);
+        let candidate = combine_records(&leading_system, &flat);
+        if estimate_records_tokens(&candidate) < before_tokens {
+            return CompactionPlan::Rewrite(candidate);
+        }
+        return CompactionPlan::Unchanged;
+    }
+
+    let tail = flatten_units(units[cut_unit..].iter().cloned());
+    if is_tail_futile(&leading_system, &partitioned.pinned, &tail, budget) {
+        return CompactionPlan::Unchanged;
+    }
+
+    let summarizable_tokens: u64 = partitioned
+        .summarizable
+        .iter()
+        .map(RecordUnit::estimate_tokens)
+        .sum();
+    let files = prompt::extract_file_activity(&partitioned.summarizable);
+    let prompt_budget = prompt::summary_prompt_budget(budget);
+    let profile = budget.context.map(|_| prompt::SummaryProfile::Detailed);
+    let prompt = prompt::build_handover_prompt(
+        &partitioned.summarizable,
+        prompt_budget,
+        profile,
+        partitioned.previous_summary.as_deref(),
+        None,
+        files.as_deref(),
+    );
+    CompactionPlan::Summarize(SummaryPlan {
+        prompt,
+        summarizable_tokens,
+        leading_system,
+        pinned: partitioned.pinned,
+        tail,
+    })
+}
+
+/// Checks whether the non-summarizable records (`leading_system + pinned +
+/// tail`) alone exceed `usable_input`, making an `infer` summary futile.
+fn is_tail_futile(
+    leading_system: &[Arc<MessageRecord>],
+    pinned: &[Arc<MessageRecord>],
+    tail: &[Arc<MessageRecord>],
+    budget: CompactionBudget,
+) -> bool {
+    let Some(usable) = budget.usable_input() else {
+        return false;
+    };
+    let mut fixed = Vec::with_capacity(leading_system.len() + pinned.len() + tail.len());
+    fixed.extend(leading_system.iter().map(Arc::clone));
+    fixed.extend(pinned.iter().map(Arc::clone));
+    fixed.extend(tail.iter().map(Arc::clone));
+    estimate_records_tokens(&fixed) > usable
 }
 
 /// Combines `leading_system` and `body` into a single record vector.

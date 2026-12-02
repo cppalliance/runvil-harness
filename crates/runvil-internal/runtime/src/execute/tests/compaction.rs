@@ -284,3 +284,37 @@ fn proactive_near_limit_compacts_at_85_percent_before_hitting_the_gateway() {
         "proactive summary infer followed by the compacted chat round"
     );
 }
+
+#[test]
+fn compaction_strips_think_tags_and_compacts_single_turn_multi_tool_loops() {
+    // A single user prompt followed by 3 tool rounds on the 4,096-token window:
+    // when the 4th round overflows at the provider, `select_cut_point` cuts
+    // mid-turn before the newest 2 tool batches, summarizes the prompt + batch 1,
+    // and strips `<think>...</think>` from the summary infer reply.
+    let gateway = ScriptedChat::new(vec![
+        calls(&[("c1", "echo", r#"{"value":"one"}"#)]),
+        calls(&[("c2", "echo", r#"{"value":"two"}"#)]),
+        calls(&[("c3", "echo", r#"{"value":"three"}"#)]),
+        fail(
+            ErrorCode::ContextOverflow,
+            400,
+            "This model's maximum context length is 4096 tokens.",
+        ),
+        text("<think>internal scratchpad</think>\nGoal: echo three values"),
+        text("all three echoed"),
+    ]);
+    let source = one_section(
+        "tools.offer('tools/echo')
+         messages:user('run three echoes')
+         models.loop()
+         return #messages .. '|' .. messages[1].content .. '|' .. messages[#messages].content",
+    );
+    let trace = loop_scenario(source)
+        .offer("echo", echo_tool())
+        .chat(&gateway)
+        .run();
+    assert_eq!(
+        trace.text(),
+        "6|Summary of the earlier conversation: Goal: echo three values|all three echoed"
+    );
+}

@@ -7,6 +7,7 @@ use std::sync::Arc;
 use gateway_types::Role;
 use serde_json::{Map, Value};
 
+use super::{CHARS_PER_TOKEN, MESSAGE_OVERHEAD_TOKENS, record_chars};
 use crate::protocol::{CompactHint, MessageContent, MessageRecord, ToolCallRecord};
 
 /// Minimum UTF-8 byte length of a JSON string argument leaf before
@@ -89,6 +90,25 @@ impl RecordUnit {
                 }
             }
         }
+    }
+
+    /// Whether this unit is a `Role::User` record.
+    #[must_use]
+    pub(crate) fn is_user_turn(&self) -> bool {
+        matches!(self, RecordUnit::Single(record) if record.role == Role::User)
+    }
+
+    /// Whether this unit is an atomic `assistant` + `tool` batch.
+    #[must_use]
+    pub(crate) fn is_tool_batch(&self) -> bool {
+        matches!(self, RecordUnit::ToolBatch(_))
+    }
+
+    /// Estimated token weight of this unit under the precheck heuristic.
+    #[must_use]
+    pub(crate) fn estimate_tokens(&self) -> u64 {
+        let chars: u64 = self.records().iter().map(|r| record_chars(r)).sum();
+        chars / CHARS_PER_TOKEN + MESSAGE_OVERHEAD_TOKENS * self.records().len() as u64
     }
 }
 

@@ -17,6 +17,9 @@ use crate::error::make_context_exhausted_error;
 use crate::protocol::{MessageContent, MessageRecord, ToolCallRecord};
 use crate::tests::{assistant, system, tool_result, user};
 
+#[path = "compactors-tests-prompt.rs"]
+mod prompt;
+
 #[path = "compactors-tests-prune.rs"]
 mod prune;
 

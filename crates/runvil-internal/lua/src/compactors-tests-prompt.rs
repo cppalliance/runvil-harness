@@ -1,0 +1,237 @@
+//! Tests for `select_cut_point`, `partition_window`, fixed-tail futility,
+//! 5-level `serialize_for_summary`, `SummaryProfile` (`Compact` vs
+//! `Detailed`), `<previous_summary>` / `<standing_instructions>` /
+//! `<file_activity>` extraction, and `sanitize_summary`.
+
+use std::sync::Arc;
+
+use serde_json::{Value, json};
+
+use super::super::{
+    CompactionBudget, CompactionPlan, SUMMARY_RECORD_PREFIX, ShrinkLevel, SummaryProfile,
+    build_handover_prompt, encode_record_at_level, encode_summary_record, extract_file_activity,
+    extract_standing_instructions, group_units, partition_window, plan_compaction_with_budget,
+    sanitize_summary, select_cut_point, serialize_for_summary, summary_prompt_budget,
+};
+use super::{window, with_meta};
+use crate::protocol::{MessageRecord, ToolCallRecord};
+use crate::tests::{assistant, system, tool_result, user};
+
+fn tool_batch(call_id: &str, name: &str, args: Value, result: &str) -> Vec<Arc<MessageRecord>> {
+    vec![
+        Arc::new(MessageRecord {
+            tool_calls: vec![ToolCallRecord {
+                id: call_id.to_owned(),
+                name: name.to_owned(),
+                arguments: args,
+            }],
+            ..assistant("")
+        }),
+        Arc::new(tool_result(call_id, result)),
+    ]
+}
+
+#[test]
+fn select_cut_point_cuts_at_oversized_second_to_last_turn_or_mid_turn_tool_batches() {
+    let budget = CompactionBudget::new(Some(window(4_096)), 512);
+    // Usable = 3,584 tokens; small keep_recent_tokens = 716 tokens.
+    // 1. When turn 2 ('q2' + 'a2') is huge (~1,000 tokens > 716), cut lands on turn 3 ('q3')
+    //    so turn 2 is summarized along with turn 1.
+    let oversized_prev = vec![
+        Arc::new(user("q1")),
+        Arc::new(assistant("a1")),
+        Arc::new(user(&"m".repeat(4_000))),
+        Arc::new(assistant("a2")),
+        Arc::new(user("q3")),
+    ];
+    let units = group_units(&oversized_prev);
+    let cut = select_cut_point(&units, budget, Some(716), 2);
+    assert_eq!(
+        cut, 4,
+        "cuts at the final user turn when turn 2 exceeds keep_recent_tokens"
+    );
+
+    // 2. When a single user prompt is followed by 4 tool batches (> recent_tool_batches = 2),
+    //    cuts mid-turn before the newest 2 tool batches.
+    let mut single_turn_tools = vec![Arc::new(user("investigate"))];
+    for idx in 1..=4 {
+        single_turn_tools.extend(tool_batch(
+            &format!("c{idx}"),
+            "read",
+            json!({ "path": format!("f{idx}.rs") }),
+            "content",
+        ));
+    }
+    let tool_units = group_units(&single_turn_tools);
+    let mid_cut = select_cut_point(&tool_units, budget, Some(716), 2);
+    assert_eq!(
+        mid_cut, 3,
+        "cuts before the newest 2 tool batches (index 3 of 5 units: 1 user + 4 batches)"
+    );
+}
+
+#[test]
+fn partition_window_is_idempotent_on_a_lone_summary_and_extracts_previous_summary_when_new_turns_join()
+ {
+    let summary_record = with_meta(
+        user(&format!("{SUMMARY_RECORD_PREFIX}earlier state")),
+        json!({ "summary": true }),
+    );
+    let lone = group_units(&[Arc::clone(&summary_record)]);
+    let partitioned_lone = partition_window(&lone);
+    assert!(
+        partitioned_lone.summarizable.is_empty(),
+        "a window holding only an existing summary record does not re-summarize itself"
+    );
+
+    let with_new = group_units(&[
+        summary_record,
+        Arc::new(user("new question")),
+        Arc::new(assistant("new answer")),
+    ]);
+    let partitioned_new = partition_window(&with_new);
+    assert_eq!(partitioned_new.summarizable.len(), 3);
+    assert_eq!(
+        partitioned_new.previous_summary.as_deref(),
+        Some("earlier state")
+    );
+}
+
+#[test]
+fn fixed_tail_futility_guard_returns_unchanged_when_non_summarizable_records_exceed_usable_input() {
+    let budget = CompactionBudget::new(Some(window(4_096)), 512);
+    // Usable = 3,584 tokens; pinned record alone is 16,000 bytes (~4,004 tokens > 3,584).
+    let records = vec![
+        Arc::new(user("q1")),
+        Arc::new(assistant("a1")),
+        with_meta(user(&"p".repeat(16_000)), json!({ "compact": "pin" })),
+        Arc::new(user("q2")),
+        Arc::new(assistant("a2")),
+        Arc::new(user("q3")),
+    ];
+    assert_eq!(
+        plan_compaction_with_budget(&records, budget),
+        CompactionPlan::Unchanged,
+        "when pinned + tail already exceeds usable_input, summarizing q1/a1 is futile"
+    );
+}
+
+#[test]
+fn five_level_progressive_shrink_degrades_old_tool_outputs_before_dropping_units() {
+    let mut records = vec![
+        Arc::new(user("first goal")),
+        Arc::new(assistant("starting")),
+    ];
+    records.extend(tool_batch(
+        "c1",
+        "read",
+        json!({ "path": "src/lib.rs" }),
+        &"x".repeat(1_400),
+    ));
+    records.push(Arc::new(user("second goal")));
+    records.push(Arc::new(assistant("done")));
+
+    let units = group_units(&records);
+    let full_tool = encode_summary_record(&records[3]);
+    let clipped_tool = encode_record_at_level(&records[3], ShrinkLevel::OutputsClipped);
+    let omitted_tool = encode_record_at_level(&records[3], ShrinkLevel::OutputsRemoved);
+    assert!(clipped_tool.len() < full_tool.len());
+    assert!(omitted_tool.contains("[tool output omitted]"));
+
+    // With a 400-byte transcript budget and progressive = true, the tool batch is degraded
+    // so both "first goal" and "second goal" survive in the serialized transcript.
+    let serialized = serialize_for_summary(&units, 400, true);
+    assert!(serialized.contains("first goal"), "got: {serialized}");
+    assert!(serialized.contains("second goal"), "got: {serialized}");
+}
+
+#[test]
+fn small_and_large_drivers_emit_tiered_handover_prompts_with_standing_instructions_and_file_activity()
+ {
+    let instruction =
+        "Always preserve exact error codes and never remove existing unit tests when refactoring.";
+    let mut records = vec![
+        Arc::new(system("system rules")),
+        Arc::new(user(instruction)),
+    ];
+    records.extend(tool_batch(
+        "c1",
+        "store_read",
+        json!({ "path": "src/compactors.rs" }),
+        "contents",
+    ));
+    records.extend(tool_batch(
+        "c2",
+        "store_write",
+        json!({ "path": "src/compactors/prune.rs", "contents": "fn x() {}" }),
+        "ok",
+    ));
+    records.push(Arc::new(assistant("refactored")));
+    records.push(Arc::new(user("q2")));
+    records.push(Arc::new(assistant("a2")));
+    records.push(Arc::new(user("q3")));
+
+    let units = group_units(&records[1..6]);
+    assert_eq!(
+        extract_standing_instructions(&units, 600).as_deref(),
+        Some(format!("- {instruction}").as_str())
+    );
+    assert_eq!(
+        extract_file_activity(&units).as_deref(),
+        Some("modified: src/compactors/prune.rs\nread: src/compactors.rs")
+    );
+
+    // Small window driver (16k window): uses Compact profile and <standing_instructions>.
+    let small_budget = CompactionBudget::new(Some(window(16_384)), 2_048);
+    assert!(summary_prompt_budget(small_budget) < 48_000);
+    let CompactionPlan::Summarize(small_plan) = plan_compaction_with_budget(&records, small_budget)
+    else {
+        panic!("expected small Summarize plan");
+    };
+    assert!(small_plan.prompt.contains("<standing_instructions>"));
+    assert!(small_plan.prompt.contains("- Open items"));
+
+    // Large window driver (128k window): uses Detailed profile and <file_activity>.
+    let large_budget = CompactionBudget::new(Some(window(131_072)), 8_192);
+    let CompactionPlan::Summarize(large_plan) = plan_compaction_with_budget(&records, large_budget)
+    else {
+        panic!("expected large Summarize plan");
+    };
+    assert!(large_plan.prompt.contains("<file_activity>"));
+    assert!(
+        large_plan
+            .prompt
+            .contains("modified: src/compactors/prune.rs")
+    );
+    assert!(
+        large_plan
+            .prompt
+            .contains("- Progress (Done, In progress, Blocked)")
+    );
+
+    // Explicit build_handover_prompt with previous_summary includes <previous_summary>.
+    let with_prev = build_handover_prompt(
+        &units,
+        8_000,
+        Some(SummaryProfile::Detailed),
+        Some("prior checkpoint"),
+        None,
+        None,
+    );
+    assert!(with_prev.contains("<previous_summary>\nprior checkpoint\n</previous_summary>"));
+}
+
+#[test]
+fn sanitize_summary_strips_think_and_analysis_blocks_and_rejects_empty_output() {
+    assert_eq!(
+        sanitize_summary("<think>\ninternal reasoning\n</think>\n\nActual summary."),
+        Some("Actual summary.".to_owned())
+    );
+    assert_eq!(
+        sanitize_summary("<analysis>scratchpad</analysis>\nGoal: ship it"),
+        Some("Goal: ship it".to_owned())
+    );
+    assert_eq!(sanitize_summary("<think>only thinking</think>   "), None);
+    assert_eq!(sanitize_summary("<think>unclosed thinking"), None);
+    assert_eq!(sanitize_summary("   \n\t  "), None);
+}
