@@ -8,6 +8,7 @@ use std::mem;
 use std::ptr;
 use std::sync::Arc;
 
+use runvil_plugin::detail::NativePrelude;
 use runvil_plugin::{
     BoxFuture, Error, ErrorCode, ModelInfo, Pack, PackId, RenderContext, ThinkingMode, ToolContext,
     ToolId, ToolInfo, ToolOutput, make_tool_error,
@@ -43,12 +44,14 @@ pub(crate) fn new_pack(
     id: &PackId,
 ) -> Result<Arc<dyn Pack>, Error> {
     let (instance, added) = send_pack_new(plugin, pack_name)?;
-    // The instance owns `instance` from here, so a tool that cannot be
+    // The handle owns `instance` from here, so a tool that cannot be
     // named below still gets its RV_PACK_DELETE.
     let mut pack = EntryPack {
-        plugin: Arc::clone(plugin),
+        handle: Arc::new(PackHandle {
+            plugin: Arc::clone(plugin),
+            instance,
+        }),
         id: id.clone(),
-        instance,
         tools: Vec::with_capacity(added.len()),
     };
     for tool in added {
@@ -74,20 +77,17 @@ fn tool_info(id: &PackId, tool: ToolInfo) -> Result<ToolInfo, Error> {
     Ok(stamped)
 }
 
-/// One run's instance of a Pack that a Plugin's entry point made. It
-/// holds an `Arc` of the Plugin, so the Plugin outlives it, and dropping
-/// it sends RV_PACK_DELETE once.
-pub(crate) struct EntryPack {
+/// Shared owner of one run's Pack instance pointer (`pack_run`). Dropping
+/// the last `Arc<PackHandle>` sends `RV_PACK_DELETE` once, keeping the
+/// instance alive for both tool calls and any native prelude opener.
+pub(crate) struct PackHandle {
     pub(crate) plugin: Arc<Plugin>,
-    /// The Pack's id, which the ids of its tools start with.
-    id: PackId,
-    /// The pointer RV_PACK_NEW set, which each of the instance's calls
+    /// The pointer `RV_PACK_NEW` set, which each of the instance's calls
     /// passes back and the loader never reads through.
     instance: *mut c_void,
-    tools: Vec<ToolInfo>,
 }
 
-impl EntryPack {
+impl PackHandle {
     /// An `RvCall` that sends `verb` to this instance.
     pub(crate) fn new_call(&self, verb: u32) -> RvCall {
         RvCall {
@@ -108,24 +108,54 @@ impl EntryPack {
     }
 }
 
-impl Drop for EntryPack {
+impl Drop for PackHandle {
     fn drop(&mut self) {
         let mut call = self.new_call(RV_PACK_DELETE);
-        // SAFETY: `instance` is the pointer a successful RV_PACK_NEW set,
-        // and this drop is its only delete. Each tool call of the instance
-        // borrows it, so every one of them has ended.
+        // SAFETY: `instance` is the pointer a successful `RV_PACK_NEW` set,
+        // and this drop is its only delete.
         let _status = session::closed(|| unsafe { self.send(&mut call) });
     }
 }
 
 // SAFETY: the `# Threads and lifetime` section of `runvil-plugin-sys` lets
-// RV_PACK_DELETE, each render, and each tool call come on any thread, and
-// the loader never reads through `instance`.
-unsafe impl Send for EntryPack {}
-// SAFETY: the same section lets tool calls and renders of one Pack instance
-// run at the same time, and `&self` only hands out the pointer those calls
-// pass back.
-unsafe impl Sync for EntryPack {}
+// `RV_PACK_DELETE`, `RV_PACK_RENDER`, `RV_PACK_OPEN`, and `RV_TOOL_CALL`
+// come on any thread, and the loader never reads through `instance`.
+unsafe impl Send for PackHandle {}
+// SAFETY: the same section lets calls of one Pack instance run at the same
+// time, and `&self` only hands out the pointer those calls pass back.
+unsafe impl Sync for PackHandle {}
+
+/// One run's instance of a Pack that a Plugin's entry point made. It
+/// holds an `Arc<PackHandle>`, so the Pack instance and its Plugin stay
+/// alive until every call and native prelude opener has dropped.
+pub(crate) struct EntryPack {
+    pub(crate) handle: Arc<PackHandle>,
+    /// The Pack's id, which the ids of its tools start with.
+    id: PackId,
+    tools: Vec<ToolInfo>,
+}
+
+impl EntryPack {
+    /// The Plugin that made this Pack instance.
+    pub(crate) fn plugin(&self) -> &Plugin {
+        &self.handle.plugin
+    }
+
+    /// An `RvCall` that sends `verb` to this instance.
+    pub(crate) fn new_call(&self, verb: u32) -> RvCall {
+        self.handle.new_call(verb)
+    }
+
+    /// Sends `call` through the Plugin's entry point.
+    ///
+    /// # Safety
+    /// `call` must follow the C contract for its verb, with this
+    /// instance's pointers, and its `args` must stay valid for the call.
+    pub(crate) unsafe fn send(&self, call: &mut RvCall) -> RvStatus {
+        // SAFETY: forwarded to `PackHandle::send`.
+        unsafe { self.handle.send(call) }
+    }
+}
 
 impl Pack for EntryPack {
     fn tools(&self) -> Vec<ToolInfo> {
@@ -149,6 +179,13 @@ impl Pack for EntryPack {
         offered: Vec<ToolInfo>,
     ) -> BoxFuture<'a, Result<Vec<ToolInfo>, Error>> {
         Box::pin(std::future::ready(self.send_render(&cx, offered)))
+    }
+
+    fn native_prelude(&self) -> Option<NativePrelude> {
+        let handle = Arc::clone(&self.handle);
+        Some(NativePrelude::new(move |host, env, pack_id| {
+            crate::lua::open_prelude(&handle, host, env, pack_id)
+        }))
     }
 }
 
@@ -244,14 +281,14 @@ impl EntryPack {
         if let Some(reason) = session.refusal.take() {
             return Err(failed(format!(
                 "the Plugin {} declined to render the Pack {}: {reason}",
-                self.plugin.name(),
+                self.plugin().name(),
                 self.id
             )));
         }
         if let Some(misuse) = session.misuse.take() {
             return Err(failed(format!(
                 "the Plugin {} misused the render functions for the Pack {}: {misuse}",
-                self.plugin.name(),
+                self.plugin().name(),
                 self.id
             )));
         }
@@ -261,7 +298,7 @@ impl EntryPack {
             other => {
                 return Err(failed(format!(
                     "the Plugin {} answered RV_PACK_RENDER for the Pack {} with status {other}",
-                    self.plugin.name(),
+                    self.plugin().name(),
                     self.id
                 )));
             }

@@ -10,8 +10,8 @@ use std::slice;
 
 use runvil_plugin::{Error, ToolInfo, ToolOutput, VfsOp};
 use runvil_plugin_sys::{
-    RV_ERR_MISUSE, RV_ERR_REFUSED, RV_MAX_LINE, RV_PACK_NEW, RV_PACK_RENDER, RV_PLUGIN_LOAD,
-    RvStatus, RvStr, RvVerb,
+    RV_ERR_MISUSE, RV_ERR_REFUSED, RV_MAX_LINE, RV_PACK_NEW, RV_PACK_OPEN, RV_PACK_RENDER,
+    RV_PLUGIN_LOAD, RvStatus, RvStr, RvVerb,
 };
 
 #[cfg(test)]
@@ -37,8 +37,9 @@ pub(crate) struct Session {
     pub(crate) refusal: Option<String>,
     /// The name and version a load described the Plugin with.
     pub(crate) described: Option<(String, String)>,
-    /// The Packs `(name, description)` a load inserted, in order.
-    pub(crate) packs: Vec<(String, String)>,
+    /// The Packs `(name, description, lua_prelude)` a load inserted, in
+    /// order.
+    pub(crate) packs: Vec<(String, String, String)>,
     /// The tools an `RV_PACK_NEW` or an `RV_PACK_RENDER` added, in order.
     pub(crate) tools: Vec<ToolInfo>,
     /// The result a step finished its call with.
@@ -131,6 +132,10 @@ pub(crate) fn answer(
         RV_PACK_RENDER => (
             "a render function was handed a ctx other than the open RV_PACK_RENDER call's",
             "a render function was called outside RV_PACK_RENDER",
+        ),
+        RV_PACK_OPEN => (
+            "an open function was handed a ctx other than the open RV_PACK_OPEN call's",
+            "an open function was called outside RV_PACK_OPEN",
         ),
         _ => (
             "a tool call function was handed a ctx other than the open RV_TOOL_CALL step's",

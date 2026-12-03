@@ -639,7 +639,7 @@ pub(crate) fn contract_holds(call: *mut RvCall, verb: RvVerb) -> bool {
         && args_hold
         && table.size == size_u32::<RvHost>()
         && table.api_major == 0
-        && table.api_minor == 9
+        && table.api_minor == 10
         && table.reserved == 0
 }
 
@@ -823,6 +823,10 @@ pub(crate) fn pack_info(name: RvStr, description: RvStr) -> RvPackInfo {
         reserved: 0,
         name,
         description,
+        lua_prelude: RvStr {
+            ptr: ptr::null(),
+            len: 0,
+        },
     }
 }
 

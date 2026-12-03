@@ -316,7 +316,7 @@ impl<'a> Steps<'a> {
     /// the Host's resources are read once, as they are now, and the call
     /// takes a slot for its waker. Nothing is sent until the first poll.
     pub(crate) fn new(pack: &'a EntryPack, cx: &ToolContext<'a>, arguments: &Value) -> Steps<'a> {
-        let plugin = &pack.plugin;
+        let plugin = pack.plugin();
         // The text is built before the slot is taken. Reading a resource
         // runs the Host's code, which may panic, and a call that never
         // comes to be gives no slot back.
@@ -374,7 +374,7 @@ impl<'a> Steps<'a> {
             // it.
             let _status = session::closed(|| unsafe { self.pack.send(&mut call) });
         }
-        self.pack.plugin.slots.give_back(&self.parked);
+        self.pack.plugin().slots.give_back(&self.parked);
     }
 }
 
