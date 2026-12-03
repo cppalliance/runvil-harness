@@ -726,6 +726,7 @@ dependencies = [
  "libloading",
  "runvil",
  "runvil-plugin",
+ "runvil-plugin-sys",
  "serde_json",
  "tokio",
 ]

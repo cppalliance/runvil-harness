@@ -16,6 +16,7 @@
 mod host;
 mod insert;
 mod lifecycle;
+mod prelude;
 mod render;
 mod run;
 mod support;

@@ -181,11 +181,11 @@ impl Pack for EntryPack {
         Box::pin(std::future::ready(self.send_render(&cx, offered)))
     }
 
-    fn native_prelude(&self) -> Option<NativePrelude> {
+    fn native_prelude(&self) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
         let handle = Arc::clone(&self.handle);
-        Some(NativePrelude::new(move |host, env, pack_id| {
+        Some(Arc::new(NativePrelude::new(move |host, env, pack_id| {
             crate::lua::open_prelude(&handle, host, env, pack_id)
-        }))
+        })))
     }
 }
 
