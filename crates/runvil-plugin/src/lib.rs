@@ -58,7 +58,7 @@
 //!
 //! ## Invariants
 //!
-//! - May depend on: `runvil-types` and `runvil-vfs` among
+//! - May depend on: `runvil-lua`, `runvil-types`, and `runvil-vfs` among
 //!   workspace crates. As an Engine crate it declares no async runtime, no
 //!   `async-trait`, and no HTTP client. `cargo test -p build-xtask`
 //!   enforces the Engine manifest guard and the product and container
@@ -141,3 +141,12 @@ pub use runvil_types::tools::{
     OutputTrust, ToolCallOrigin, ToolCaller, ToolId, ToolInfo, ToolOutput, make_tool_error,
 };
 pub use runvil_vfs::{Entry, FileType, PathReason, Stat, VfsError, VfsOp, VfsOutcome};
+
+/// Engine-internal native prelude host types for `harness-plugin-loader`
+/// and `harness-runner`.
+pub mod detail {
+    pub use runvil_lua::{
+        LuaHost, LuaIter, LuaKind, LuaMark, LuaStatus, LuaValue, MAX_LINE_BYTES, MAX_NAME_BYTES,
+        MAX_USER_VALUES, MAX_VALUES, NativeCallback, NativePrelude, UserdataSpec,
+    };
+}

@@ -1723,6 +1723,7 @@ dependencies = [
 name = "runvil-plugin"
 version = "0.3.0"
 dependencies = [
+ "runvil-lua",
  "runvil-types",
  "runvil-vfs",
  "serde_json",

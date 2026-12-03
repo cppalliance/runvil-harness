@@ -22,7 +22,7 @@
 -- handler of the author's that it cannot index fails in Lua's words
 -- alone, `attempt to index a number value`, with no variable of this
 -- chunk after them.
-local globals, state, refuse_args, refuse_prose, refuse_messages, argument_error = ...
+local globals, state, refuse_args, refuse_prose, refuse_messages, argument_error, ud_type_name = ...
 
 local base_setmetatable, base_getmetatable = setmetatable, getmetatable
 local rawequal, rawget, rawset = rawequal, rawget, rawset
@@ -146,6 +146,10 @@ local function read_metatable(...)
     local protected = rawget(author, "__metatable")
     if protected ~= nil then return protected end
     return author
+  end
+  if select("#", ...) >= 1 then
+    local name = ud_type_name((...))
+    if name ~= nil then return name end
   end
   local ok, result = pcall(base_getmetatable, ...)
   if not ok then error(named(result, "getmetatable"), 2) end

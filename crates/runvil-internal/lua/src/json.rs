@@ -393,12 +393,7 @@ fn encode(lua: &Lua, (value, options): (Value, Value)) -> mlua::Result<LuaString
 
 /// The JSON value `value` converts to under the `json.encode` rules, in
 /// debug mode when `debug` is set.
-pub(crate) fn to_json(
-    lua: &Lua,
-    prefix: &'static str,
-    debug: bool,
-    value: &Value,
-) -> mlua::Result<Json> {
+pub(crate) fn to_json(lua: &Lua, prefix: &str, debug: bool, value: &Value) -> mlua::Result<Json> {
     Encoder::new(lua, prefix, debug).value(value, 1)
 }
 
@@ -514,7 +509,7 @@ pub(crate) fn too_deep() -> String {
 
 /// One walk over a value.
 struct Encoder<'a> {
-    prefix: &'static str,
+    prefix: &'a str,
     target: Option<&'a dyn Fn() -> String>,
     keeps_floats: bool,
     debug: bool,
@@ -527,7 +522,7 @@ struct Encoder<'a> {
 }
 
 impl<'a> Encoder<'a> {
-    fn new(lua: &'a Lua, prefix: &'static str, debug: bool) -> Self {
+    fn new(lua: &'a Lua, prefix: &'a str, debug: bool) -> Self {
         Self {
             prefix,
             target: None,

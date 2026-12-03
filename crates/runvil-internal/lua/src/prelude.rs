@@ -1,8 +1,9 @@
-//! Pack preludes: the Lua source each Pack the prompt declares
-//! contributes, installed into every section VM before `require`.
+//! Pack preludes: the native prelude opener and/or Lua source each Pack
+//! the prompt declares contributes, installed into every section VM before
+//! `require`.
 //!
-//! A prelude runs once per VM as a main chunk whose `...` is its Pack's
-//! id, in an environment table of its own. That table's metatable `__index` is a lookup table of the base
+//! A prelude runs once per VM in an environment table of its own. That
+//! table's metatable `__index` is a lookup table of the base
 //! functions that survive hardening, the `string`, `table`, `math`, and `utf8`
 //! libraries, `tools`, `store`, `untrusted`, `json`, and a view of `var` that is
 //! read-only at every depth, each read from `_G` when the prelude installs. Reading them then means
@@ -14,21 +15,66 @@
 //! as nil. Functions the prelude defines keep this environment when author
 //! code calls them later.
 //!
+//! When a Pack has a native prelude, it runs first on the environment
+//! table through [`native::LuaHost`]. When the Pack also has Lua source,
+//! that chunk runs second in the same environment with `...` set to the
+//! Pack's id.
+//!
 //! The environment has no `__newindex`, so every global the prelude assigns
-//! lands in the environment table itself, and once the chunk returns, that
-//! table's own entries are exactly the prelude's globals. Each one is
+//! lands in the environment table itself, and once both return, that
+//! table's own entries are the prelude's globals. Each one is
 //! checked for a collision, a table is sealed at its top level the way
 //! `sys` is, and each is raw-set into `_G`.
 
+pub(crate) mod native;
+
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::sync::Arc;
 
 use mlua::chunk::ChunkMode;
 use mlua::{Lua, Table, Value};
-use runvil_types::packs::{PackId, Prelude};
+use runvil_types::error::ErrorCode;
+use runvil_types::packs::{PackId, Prelude, detail as pack_detail};
 
-use crate::error::{self, Result, TRACEBACK_HEADING, make_lua_runtime_error, raised_text};
+use self::native::{LuaHost, LuaValue};
+use crate::error::{self, Error, Result, TRACEBACK_HEADING, make_lua_runtime_error, raised_text};
 use crate::order::FirstRefusal;
 use crate::proxy::{key_text, read_only_proxy};
+
+type OpenFn =
+    dyn Fn(&mut LuaHost<'_>, LuaValue, &PackId) -> std::result::Result<(), String> + Send + Sync;
+
+/// A Pack's native prelude opener, invoked once per section VM of a prompt
+/// that declares the Pack under `uses:`.
+#[derive(Clone)]
+pub struct NativePrelude(Arc<OpenFn>);
+
+impl fmt::Debug for NativePrelude {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("NativePrelude").finish_non_exhaustive()
+    }
+}
+
+impl NativePrelude {
+    /// Wraps `open` as a [`NativePrelude`] opener.
+    #[must_use]
+    pub fn new<F>(open: F) -> NativePrelude
+    where
+        F: Fn(&mut LuaHost<'_>, LuaValue, &PackId) -> std::result::Result<(), String>
+            + Send
+            + Sync
+            + 'static,
+    {
+        NativePrelude(Arc::new(open))
+    }
+
+    /// Attaches this native prelude opener to `prelude`.
+    #[must_use]
+    pub fn attach(self, prelude: Prelude) -> Prelude {
+        pack_detail::with_native(prelude, Arc::new(self))
+    }
+}
 
 /// The `_G` names a prelude's environment reads, as bound when it installs.
 const VISIBLE_GLOBALS: [&str; 21] = [
@@ -83,30 +129,40 @@ pub fn install_preludes(lua: &Lua, preludes: &[Prelude]) -> Result<()> {
             env.set_metatable(Some(metatable))
                 .map_err(error::make_lua_error)?;
 
-            lua.load(prelude.source())
-                .set_name(format!("@pack:{pack}"))
-                .set_mode(ChunkMode::Text)
-                .set_environment(env.clone())
-                .call::<()>(pack.to_string())
-                .map_err(|error| {
-                    let rendered = match &error {
-                        mlua::Error::RuntimeError(message) => raised_text(message).into_owned(),
-                        other => error::lua_text(other),
-                    };
-                    let (head, traceback) = match rendered.split_once(TRACEBACK_HEADING) {
-                        Some((head, traceback)) => (head, Some(traceback)),
-                        None => (rendered.as_str(), None),
-                    };
-                    let mut message = format!(
-                        "Pack `{pack}`: its prelude failed to load: {head}. A prelude only \
-                         defines functions; it must not call tools or the store while loading."
-                    );
-                    if let Some(traceback) = traceback {
-                        message.push_str(TRACEBACK_HEADING);
-                        message.push_str(traceback);
-                    }
-                    make_lua_runtime_error(message)
-                })?;
+            if let Some(any_native) = pack_detail::native(prelude)
+                && let Some(native) = any_native.downcast_ref::<NativePrelude>()
+            {
+                let opener = Arc::clone(&native.0);
+                LuaHost::run_open(lua, &env, |host, env_val| opener(host, env_val, pack))
+                    .map_err(|err| make_native_failure_error(pack, err))?;
+            }
+
+            if !prelude.source().is_empty() || pack_detail::native(prelude).is_none() {
+                lua.load(prelude.source())
+                    .set_name(format!("@pack:{pack}"))
+                    .set_mode(ChunkMode::Text)
+                    .set_environment(env.clone())
+                    .call::<()>(pack.to_string())
+                    .map_err(|error| {
+                        let rendered = match &error {
+                            mlua::Error::RuntimeError(message) => raised_text(message).into_owned(),
+                            other => error::lua_text(other),
+                        };
+                        let (head, traceback) = match rendered.split_once(TRACEBACK_HEADING) {
+                            Some((head, traceback)) => (head, Some(traceback)),
+                            None => (rendered.as_str(), None),
+                        };
+                        let mut message = format!(
+                            "Pack `{pack}`: its prelude failed to load: {head}. A prelude only \
+                             defines functions; it must not call tools or the store while loading."
+                        );
+                        if let Some(traceback) = traceback {
+                            message.push_str(TRACEBACK_HEADING);
+                            message.push_str(traceback);
+                        }
+                        make_lua_runtime_error(message)
+                    })?;
+            }
             let defined = defined_globals(pack, &env)?;
             for name in &defined {
                 let collides_with = if let Some(owner) = installed.get(name.as_str()) {
@@ -186,6 +242,19 @@ fn defined_globals(pack: &PackId, env: &Table) -> Result<BTreeSet<String>> {
         ))
     })?;
     Ok(defined)
+}
+
+fn make_native_failure_error(pack: &PackId, error: Error) -> Error {
+    if matches!(
+        error.code,
+        ErrorCode::Canceled | ErrorCode::LuaQuota | ErrorCode::Internal
+    ) {
+        return error;
+    }
+    make_lua_runtime_error(format!(
+        "Pack `{pack}`: its native prelude failed: {}",
+        error.message
+    ))
 }
 
 #[cfg(test)]

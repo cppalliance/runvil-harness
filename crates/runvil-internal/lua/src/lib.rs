@@ -155,7 +155,11 @@ pub use crate::error_value::{
 };
 pub use crate::globals::{RESERVED_NAMES, Reserved, reserved_name};
 pub use crate::messages::MessageList;
-pub use crate::prelude::install_preludes;
+pub use crate::prelude::native::{
+    LuaHost, LuaIter, LuaKind, LuaMark, LuaStatus, LuaValue, MAX_LINE_BYTES, MAX_NAME_BYTES,
+    MAX_USER_VALUES, MAX_VALUES, NativeCallback, UserdataSpec,
+};
+pub use crate::prelude::{NativePrelude, install_preludes};
 pub use crate::program::LuaProgram;
 pub use crate::projection::{project_messages, reply_message};
 pub use crate::prose::{GlobalLookup, ProseState};

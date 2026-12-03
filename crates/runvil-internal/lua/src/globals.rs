@@ -83,6 +83,9 @@ pub(crate) fn install(lua: &Lua) -> Result<()> {
     let refuse_prose = refusal(lua, crate::prose::ASSIGNMENT_REFUSAL)?;
     let refuse_messages = refusal(lua, crate::messages::ASSIGNMENT_REFUSAL)?;
     let argument_error = crate::stdlib::argument_error(lua).map_err(error::make_lua_error)?;
+    let ud_type_name = lua
+        .create_function(|_, v: Value| Ok(crate::prelude::native::userdata_type_name(&v)))
+        .map_err(error::make_lua_error)?;
     let (guard, replace_metatable, read_metatable): (Table, Function, Function) = GLOBALS_PROGRAM
         .as_ref()
         .map_err(Error::clone)?
@@ -94,6 +97,7 @@ pub(crate) fn install(lua: &Lua) -> Result<()> {
             refuse_prose,
             refuse_messages,
             argument_error,
+            ud_type_name,
         ))
         .map_err(error::make_lua_error)?;
     lua.set_named_registry_value(STATE_REGISTRY, state)
