@@ -269,7 +269,7 @@ Lua reads `tool.description`, `tool.parameters`, and a Pack's `name` and `tools`
 
 ### The shipped Packs (`std`, `bash`, `web`) return trusted output
 
-The guard-nonce envelope is optional in the API, and the shipped library Packs (`std`, `bash`, `web`) currently do not use it: they return `ToolOutput::trusted` for their outputs. On `Caller::Model`, they also return domain, argument, and fetch errors as plain-text `ToolOutput::trusted` so the model can recover without emitting `ToolCallFailed`, while on `Caller::Script` they return structured `ToolError` values. A discovery listing is untrusted because Packs and their servers write the descriptions. `tasks.receive()` returns the operator's messages as plain text, because a wrapped answer would hide the operator's own words from the script.
+The guard-nonce envelope is optional in the API, and the shipped library Packs (`std`, `bash`, `web`) currently do not use it: they return `ToolOutput::trusted` for their outputs so tool text reaches the model verbatim without `<` escaping or tag noise while section-level `tools.offer` scoping remains the control that keeps exfiltration tools away from sensitive sections. On `Caller::Model`, they also return domain, argument, and fetch errors as plain-text `ToolOutput::trusted` so the model can recover without emitting `ToolCallFailed`, while on `Caller::Script` they return structured `ToolError` values. A discovery listing is untrusted because Packs and their servers write the descriptions. `tasks.receive()` returns the operator's messages as plain text, because a wrapped answer would hide the operator's own words from the script.
 
 ### The `mcp` Pack marks listings untrusted and calls by caller
 
