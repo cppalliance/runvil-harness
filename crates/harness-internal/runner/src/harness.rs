@@ -176,7 +176,12 @@ pub struct RunSetup {
     /// `None` draws a new seed from the OS random source.
     pub seed: Option<RunSeed>,
     /// The stops of the run this one resumes, in the order its recorder
-    /// noted them.
+    /// noted them. The loop passes each of these stops to
+    /// `RunRecorder::record_stop` again where it acts on it, and a Host
+    /// that resumes the run holds each answer recorded after a stop until
+    /// the loop has noted that stop; a stop the Host raises before then is
+    /// noted as one more stop, unless the loop sees it at the check of one
+    /// of these stops, where the two are one stop.
     pub stops: Vec<StopAt>,
 }
 
@@ -281,7 +286,12 @@ impl RunSetup {
         self
     }
 
-    /// Sets the stops of the run this one resumes.
+    /// Sets the stops of the run this one resumes. The loop passes each of
+    /// these stops to `RunRecorder::record_stop` again where it acts on it,
+    /// and a Host that resumes the run holds each answer recorded after a
+    /// stop until the loop has noted that stop; a stop the Host raises
+    /// before then is noted as one more stop, unless the loop sees it at
+    /// the check of one of these stops, where the two are one stop.
     #[must_use]
     pub fn stops(mut self, stops: Vec<StopAt>) -> RunSetup {
         self.stops = stops;
@@ -359,12 +369,14 @@ pub struct RunReport {
 
 /// The failure that stops a run before `Harness::run` can record its
 /// result: the recorder refused a write for run `run`, or refused to
-/// begin it when `run` is `None`.
+/// begin it when `run` is `None`, or a resumed run's stops differ from
+/// [`RunSetup::stops`].
 ///
 /// It is `RecorderFailed`, with the refusal after `the run could not be
-/// recorded: ` in its message, the refusal's facts, and the run's `Run`
-/// fact when the recorder issued one. Every other way a run ends is a
-/// recorded result in a [`RunReport`].
+/// recorded: ` in its message, the refusal's facts, the refusal's prose
+/// when its `Reason` fact is `stops_differ`, and the run's `Run` fact when the
+/// recorder issued one. Every other way a run ends is a recorded result
+/// in a [`RunReport`].
 fn unrecorded(run: Option<RunId>, refusal: &Error) -> Error {
     let code = ErrorCode::RecorderFailed;
     let prose = if refusal
