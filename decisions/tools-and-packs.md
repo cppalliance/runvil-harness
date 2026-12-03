@@ -205,7 +205,7 @@ The model calls the tools in its section's Static Set and Dynamic Set, by wire n
 
 ### A Pack tool's failure returns to the model as text and raises in a script
 
-When the model made the call, the Engine converts the failure into the call's result, wrapped as untrusted text, and the loop continues. When a script made the call, the failure raises at the call site with kind `tool`. The model receives the failure as text so that it can read it and recover, because the failure of a Pack tool's backend is outside the prompt author's control.
+On `Caller::Model`, the shipped Packs (`std`, `bash`, `web`) return domain, argument, and fetch errors as plain-text `ToolOutput::trusted` so the model can read the message and recover without emitting `ToolCallFailed`, while on `Caller::Script` they return structured `ToolError` values that raise at the call site with kind `tool`. When a Pack does return a `ToolError` for a model call, the Engine converts that failure into the call's result, wrapped as untrusted text, and the loop continues so the model can still recover when a backend fails outside the prompt author's control.
 
 Some failures raise at `models.loop` itself. A model call to a name outside the Static Set and the Dynamic Set fails the whole round with `out_of_scope_tool`. A call that the Harness drops, after a stop or a cancel, raises the canceled error.
 
@@ -243,7 +243,7 @@ A tool whose `ToolInfo` sets `survives_stop` continues to run through a stop. Th
 
 ### The Pack marks each output, and the Engine wraps untrusted text
 
-`Pack::call` returns `ToolOutput::trusted(text)` or `ToolOutput::untrusted(text)`. A library Plugin ends a call with the result kind `RV_RESULT_TRUSTED` or `RV_RESULT_UNTRUSTED`, and the loader builds the same `ToolOutput` from it. A Pack marks as untrusted any output that embeds data an attacker can influence. The Engine wraps untrusted text in an envelope before the model or the script receives it. The exception is a script's call of a tool flagged `describes_tools`: the script receives the untrusted listing as written. The code's docs describe the envelope as "defense in depth, not a security boundary".
+`Pack::call` returns `ToolOutput::trusted(text)` or `ToolOutput::untrusted(text)`. A library Plugin ends a call with the result kind `RV_RESULT_TRUSTED` or `RV_RESULT_UNTRUSTED`, and the loader builds the same `ToolOutput` from it. Marking output as untrusted is optional in the API, available for Hosts and Packs that opt in to wrapping text that embeds attacker-influenced data. When a Pack returns untrusted text, the Engine wraps it in a guard-nonce envelope before the model or the script receives it. The exception is a script's call of a tool flagged `describes_tools`: the script receives the untrusted listing as written. The code's docs describe the envelope as "defense in depth, not a security boundary".
 
 ### The envelope is a tag named with a per-run nonce
 
@@ -267,9 +267,9 @@ The control that works is the prompt author's, applied with `tools.offer`: the a
 
 Lua reads `tool.description`, `tool.parameters`, and a Pack's `name` and `tools` as the declared text, outside the envelope. The owner's rule: "when Lua asks for tool descriptions and such, it should never arrive in the untrusted envelope". Strings from `json.decode` are plain Lua strings as well, and an author who sends them to a model wraps them with `untrusted(s)`.
 
-### The shipped Packs mark outside text as untrusted
+### The shipped Packs (`std`, `bash`, `web`) return trusted output
 
-`web/fetch` and `web/search` return untrusted output. `std` marks file content and file names as untrusted. It marks as trusted its fixed stub text, the answers of Write, StrReplace, and Delete, which hold fixed text and counts, and a Grep answer for zero matches that holds only fixed text and counts. `bash/shell` marks the output of each command as untrusted. A discovery listing is untrusted because Packs and their servers write the descriptions. `tasks.receive()` returns the operator's messages as plain text, because a wrapped answer would hide the operator's own words from the script.
+The guard-nonce envelope is optional in the API, and the shipped library Packs (`std`, `bash`, `web`) currently do not use it: they return `ToolOutput::trusted` for their outputs. On `Caller::Model`, they also return domain, argument, and fetch errors as plain-text `ToolOutput::trusted` so the model can recover without emitting `ToolCallFailed`, while on `Caller::Script` they return structured `ToolError` values. A discovery listing is untrusted because Packs and their servers write the descriptions. `tasks.receive()` returns the operator's messages as plain text, because a wrapped answer would hide the operator's own words from the script.
 
 ### The `mcp` Pack marks listings untrusted and calls by caller
 
@@ -312,8 +312,8 @@ The owner's rule: "The tool can't keep the access. ... it has to give it up, aft
 ### The rules that every `Pack::call` follows
 
 1. Return to the poll quickly. A call sends blocking or CPU-heavy work to the Host's runtime, because the Harness polls every effect of a run on the same task. A call awaits a file operation that it asks for through its files, and the Harness performs it between two polls of the call.
-2. Report failure as an `Error`. The Harness answers a panicking call as `Dropped` and logs the panic.
-3. Mark as untrusted any output that embeds data an attacker can influence.
+2. Report failure as an `Error` on `Caller::Script`, or as plain-text `ToolOutput::trusted` on `Caller::Model` when the Pack wants the model to recover from a domain, argument, or fetch error without emitting `ToolCallFailed`. The Harness answers a panicking call as `Dropped` and logs the panic.
+3. Use `ToolOutput::untrusted` if the Pack opts into guard-nonce marking for attacker-influenced data; the guard-nonce envelope is optional in the API and currently unused by the shipped Packs (`std`, `bash`, `web`), which return `ToolOutput::trusted`.
 4. Expect to be dropped. The Harness drops the call's future on a stop, on a cancel, and when the calling task ends.
 5. Finish independently of the run's other calls. A call that waits for a sibling queued behind the limit on calls in progress can stall the run.
 
@@ -423,7 +423,7 @@ The Pack copies Cursor's text because the model was trained against that exact t
 
 `bash` is the Pack of a library Plugin. The bashkit Plugin has a repository of its own, `runvil-plugin-bashkit`, and is written against `runvil-plugin-sdk`. It reports the name `bashkit` and inserts the Pack `runvil/bash`. The Pack's tool is `bash/shell`, and the model sees it as `Shell`, which is Cursor's name for its shell tool. The definition is Cursor's, with a recorded list of edits. Workshop loads the Plugin's library from the Plugin directory, beside the library of `std`. The built-in chat prompt requires `bash` under `uses:` and offers it.
 
-The shell is a bash interpreter from the `bashkit` crate, and it runs inside the run. Every command is built into bashkit and runs in the Host's process, and the bashkit features that reach the network are off. Each call builds a shell of its own, which starts at the root of the run's files and goes when the call ends. The working directory, variables, and functions of one call end with it, so the run's files, as the earlier calls left them, are all that a call finds of an earlier call. A tool's result depends on the call's arguments, the run's files, and what the tool reaches outside the run (see Writing a Pack), and a shell for each call is how the shell follows that rule. The owner's reason: "Its the easiest to implement and doesn't expand the API surface." A command ends after 30 seconds, or after the `block_until_ms` of its call when that is less. The answer is the exit code and the output, marked untrusted.
+The shell is a bash interpreter from the `bashkit` crate, and it runs inside the run. Every command is built into bashkit and runs in the Host's process, and the bashkit features that reach the network are off. Each call builds a shell of its own, which starts at the root of the run's files and goes when the call ends. The working directory, variables, and functions of one call end with it, so the run's files, as the earlier calls left them, are all that a call finds of an earlier call. A tool's result depends on the call's arguments, the run's files, and what the tool reaches outside the run (see Writing a Pack), and a shell for each call is how the shell follows that rule. The owner's reason: "Its the easiest to implement and doesn't expand the API surface." A command ends after 30 seconds, or after the `block_until_ms` of its call when that is less. The answer is the exit code and the output, returned as `ToolOutput::trusted` (like `std` and `web`, `bash` currently does not use the optional guard-nonce envelope; on `Caller::Model`, domain and argument errors also return plain-text `ToolOutput::trusted`, while `Caller::Script` receives structured `ToolError`).
 
 The shell's files are the run's files. The call that runs a script performs each file operation of the shell, a read or a change, through the contract's file functions, so every operation goes through the Host: the run's policy applies to it, and the run's record holds it. Redirects, `tee`, `sed -i`, `cp -r`, `mv`, `rm -r`, `mkdir -p`, `touch`, and `mktemp` work. The tool sets `changes_files`, so the Engine runs the Shell calls of one reply one after another, in the order the model listed them (see Tool calls). Each operation that goes to the Host ends a step of the call, so the Host can abandon a script between two operations, and a change that reached the Host before then has happened.
 
