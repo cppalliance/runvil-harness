@@ -2,7 +2,9 @@
 //! the calls waiting for a slot without starting them, and a waiting call
 //! that survives stops starts once the stop frees a slot. A task's early
 //! end spares no call that survives stops: canceling a task drops its
-//! held call that survives stops while the run goes on.
+//! held call that survives stops while the run goes on. A cancel raised
+//! while the loop notes a stop never starts a waiting call that survives
+//! stops, and the calls the stop reached are answered before the rest.
 
 use std::fmt::Write as _;
 use std::io;

@@ -56,8 +56,9 @@ struct AskedQueue {
     calls: VecDeque<EffectId>,
     /// The loop's waker, kept from the last poll that found no call.
     waker: Option<Waker>,
-    /// The requests whose calls the loop took from the queue since it
-    /// last gave its executor a turn.
+    /// How many requests the loop took from the queue since it last gave
+    /// its executor a turn, less the ones it put back; a request put back
+    /// after it gave a turn counts as the last before the next.
     taken: u32,
 }
 
@@ -98,7 +99,7 @@ impl Asked {
     /// Counts one request whose call the loop took from the queue, and
     /// says whether the loop owes its executor a turn before it reports
     /// that request: once in every [`REQUESTS_PER_TURN`] requests of the
-    /// run.
+    /// run; a request put back after its turn owes the next one.
     pub(crate) fn turn_due(&self) -> bool {
         let mut queue = lock(&self.queue);
         queue.taken += 1;

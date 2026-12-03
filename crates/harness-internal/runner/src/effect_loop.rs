@@ -29,16 +29,21 @@
 //! request joins the run's queue of the calls that asked, which the loop
 //! reads beside the effects in flight, before and after it polls them.
 //! For a request from a call still in flight, the loop reports the
-//! operation to the run with `Run::request_file` and steps, and the run
-//! issues it as a Vfs effect whose asker is the call. The loop performs
+//! operation to the run with `Run::request_file` and steps, with no stop
+//! check before or after that step, and the run issues it as a Vfs
+//! effect whose asker is the call. The loop performs
 //! it on the run's filesystem through the call's own access, inside a
 //! guard that turns a panic of the Host's policy or backend into a
 //! backend failure, appends the answer's record, resumes the run with
 //! the receipt of the outcome, and hands the whole outcome to the call's
 //! desk, which wakes the call. The tool call stays in flight throughout.
+//! When the loop sees a stop and no cancel as it takes a request, it
+//! leaves the request at the call's desk and acts on the stop instead.
 //! A request from a call that has landed or was aborted is dropped, and a
 //! Vfs effect whose call has gone since it asked is answered `Dropped`
-//! unperformed.
+//! unperformed, which no stop or cancel lets happen: the step after a
+//! file request has no stop check, and a cancel answers that step's
+//! effects before it drops the call.
 //!
 //! While the recorder answers at once, the loop performs a request and
 //! wakes its call without returning to its executor, so it makes that
@@ -66,11 +71,12 @@
 //! to `Done`. A stop aborts every effect in flight except tool calls that
 //! survive stops and answers each `Dropped`, leaving the cancel flag
 //! clear, so the run decides what a dropped call means: a `pcall` catches
-//! it, and an uncaught one ends the run canceled. The loop also looks for
-//! a stop before each step and before it starts a step's effects, and
-//! lowers each stop it sees once it has dropped what the stop reached,
-//! none included, so a stop never reaches an effect started after the
-//! loop saw it. A stop seen before a step drops the round in flight
+//! it, and an uncaught one ends the run canceled. The loop looks for a
+//! stop before each step and after each step before it starts the step's
+//! effects, except around the step right after it hands the run a tool
+//! call's file request, and while it waits; it notes each stop it acts
+//! on through `RunRecorder::record_stop` before it drops anything.
+//! A stop seen before a step drops the round in flight
 //! before the step applies a message delivered meanwhile, so the run
 //! applies the drop first and the message stays queued. A stop first seen
 //! after a step that withdrew a model round for a message also drops,
@@ -96,7 +102,8 @@
 //! last step, so a reply that landed first is recorded first, then the
 //! message's `InboxMessage` event. A message sent before the run starts
 //! is delivered before its first step, and a later one the next time the
-//! loop waits, and then the loop steps again. A stop
+//! loop waits, or, when the loop sees a stop as it takes the message, at
+//! a later wait, and then the loop steps again. A stop
 //! raised before a send is handled first, and so is every answer that
 //! landed beside it, so a round whose answer arrived is not withdrawn for
 //! the message. A message the loop never delivers before the run ends
@@ -184,7 +191,8 @@ impl RunControl {
     /// Harness, or the future `Harness::run` returned, has been dropped.
     /// Text sent before the run starts is delivered before its first step.
     /// True means accepted, not read: text the run never reads comes back
-    /// on `RunReport::unread`.
+    /// on `RunReport::unread`, unless `Harness::run` returns an error,
+    /// which leaves no report.
     ///
     /// Once the run has started, the loop that drives it delivers each
     /// message the next time it waits, or at a later wait when it sees a
@@ -192,7 +200,11 @@ impl RunControl {
     /// raised before a send first. So a Host that stops and then sends
     /// always gets the stop: the round in flight is dropped, and the
     /// message waits for the run's next read of its inbox instead of
-    /// steering that round.
+    /// steering that round. A model round the run issues before that
+    /// later wait starts and is withdrawn when the message reaches the
+    /// run, which costs one model request, unless the round's answer is
+    /// ready at its first poll, and the run takes that answer before the
+    /// message.
     #[must_use]
     pub fn send(&self, text: String) -> bool {
         self.sends.push(text)
@@ -335,8 +347,9 @@ impl fmt::Debug for SendQueue {
     }
 }
 
-/// A stop raised from any thread and lowered by the run's effect loop once
-/// it has dropped what the stop reached.
+/// A stop raised from any thread and lowered by the run's effect loop as
+/// it acts on it, before it notes the stop and drops what the stop
+/// reached.
 #[derive(Default)]
 pub(crate) struct StopSignal {
     raised: AtomicBool,
@@ -370,9 +383,7 @@ impl StopSignal {
         }
     }
 
-    /// Lowers the stop. A stop raised while the loop was dropping what an
-    /// earlier one reached is lowered with it, since nothing it could
-    /// reach is left in flight.
+    /// Lowers the stop.
     pub(crate) fn lower(&self) {
         self.raised.store(false, Ordering::SeqCst);
     }
@@ -462,7 +473,8 @@ struct Driver<'a> {
     /// `Render` landed beside `Woken::Sent`) or saved for `unread` on cancel.
     pending_sends: Vec<String>,
     /// Tasks whose `EffectAnswer::Render(_)` resumed `Run` since the
-    /// previous step completed.
+    /// previous step completed, except those a before-step stop moved to
+    /// `carried`.
     rendered_tasks: Vec<TaskId>,
     carried: Vec<TaskId>,
     appended: u64,
@@ -501,6 +513,8 @@ impl Driver<'_> {
             // stepping, so a cancel never lets `act_on_stop` launch waiting
             // stop-surviving tool calls, and a stop raised after a `Render`
             // landed still reaches the `Chat` round queued inside `Run`.
+            // The step after a file request has no stop check, and the loop
+            // notes each stop to the recorder before it drops anything.
             let requested = std::mem::take(&mut self.requested);
             let mut stopped = if self.control.cancel.is_canceled() {
                 self.rendered_tasks.clear();
@@ -646,11 +660,13 @@ impl Driver<'_> {
         self.drop_in_flight(Reach::All).await
     }
 
-    /// Waits for the next answer, then answers every effect already
-    /// landed behind it, or acts on a cancel or a stop as soon as one is
-    /// raised, or delivers what the Host sent, or reports a tool call's
-    /// file request to the run, after a turn of the executor when the
-    /// run's queue of requests says one is due.
+    /// Waits for the next thing that lets the run go on. At entry, unless
+    /// the run is canceled, it acts on a replayed note due at this wait
+    /// before anything is polled, and refuses the run when the next note
+    /// sits at this record with a later check. A stop seen with no cancel
+    /// as it takes messages or a file request puts them back and ends the
+    /// wait with the stop noted; any other request taken goes to the run,
+    /// and stale requests are skipped.
     ///
     /// Before a delivery, a stop raised before the messages were sent is
     /// handled, so a Host that stops and then sends gets the stop, and
@@ -736,9 +752,13 @@ impl Driver<'_> {
         }
     }
 
-    /// Acts on a raised stop: drops whatever is in flight that `reach` takes,
-    /// which may be nothing, then lowers the stop. Returns whether it answered
-    /// any effect, since each answer resumes a chain the run must step.
+    /// Acts on a raised or replayed stop: refuses a resumed run whose note
+    /// of this stop names another count of reached effects, else lowers the
+    /// stop, notes it through the recorder, then drops whatever is in
+    /// flight that `reach` takes, which may be nothing, and, when a cancel
+    /// arrived meanwhile, everything else after those. Returns whether it
+    /// answered any effect, since each answer resumes a chain the run must
+    /// step.
     async fn act_on_stop(&mut self, reach: Reach<'_>, stop: StopAt) -> Result<bool, Error> {
         let stop = StopAt {
             reached: self.flights.reached(reach),

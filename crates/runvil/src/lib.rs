@@ -95,6 +95,10 @@ pub mod harness {
     //! beside an in-memory recorder, and three stock prompt finders: one
     //! prompt from text, one from a file, and a set a Host fills from
     //! text, files, and directories.
+    //! The loop hands the recorder the note of each stop through
+    //! `RunRecorder::record_stop` as a [`StopAt`], whose [`StopCheck`]
+    //! says where the loop acted, and a Host that resumes a run passes the
+    //! notes back through `RunSetup::stops`.
     //! A run's setup takes its recorder, its broker, and its timer each
     //! in the form in which the Host holds it, the service itself, an
     //! `Arc` of it, or an `Arc<dyn ..>` of its trait, and [`IntoShared`]

@@ -8,8 +8,9 @@
 //! requests are pending drops the call. A request whose effect went out
 //! before the loop saw the stop or the cancel is performed and recorded,
 //! the effect of a request the loop reported as it was raised is
-//! answered `Dropped` unperformed, and a request the loop had not taken
-//! is never issued.
+//! answered `Dropped` unperformed only for a cancel, since a stop puts
+//! the request back, and a request the loop had not taken is never
+//! issued.
 
 use std::sync::Arc;
 
@@ -421,8 +422,8 @@ impl Raise {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum At {
     /// As `files/pair` starts, before it asks for its two writes. The
-    /// loop takes the call's first request off its desk and reports it to
-    /// the run, and then sees what was raised.
+    /// loop sees the stop as it takes the call's first request and puts
+    /// the request back; it reports a request only for a cancel.
     TheAsk,
     /// As the loop records the effect of the call's first request, before
     /// it performs it. The second request is still at the call's desk.

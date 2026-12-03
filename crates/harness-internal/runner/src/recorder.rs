@@ -28,7 +28,10 @@
 //! ends before the Engine runs it ends with an error of its own: the
 //! cancel, when a cancel comes before or during the model lookup, or the
 //! lookup's failure. A run the effect loop loses track of ends with an
-//! `Internal` error.
+//! `Internal` error. A resumed run that would end any of these ways with
+//! notes of `RunSetup::stops` left is refused as `RecorderFailed` instead
+//! and never ends at the recorder, unless a cancel ends it with the
+//! `canceled` error.
 
 use std::fmt;
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -73,10 +76,12 @@ pub(crate) fn refused(run: RunId, mut error: Error) -> Error {
 /// then [`append`](Self::append) for the record of every effect and
 /// answer, [`append_event`](Self::append_event) for every event, and
 /// [`record_stop`](Self::record_stop) for every stop the loop acts on,
-/// then [`end_run`](Self::end_run) once. The recorder issues each run's
-/// [`RunId`]. If a write returns an error, the Harness stops the run it
-/// belongs to and hands the error on as a `RecorderFailed` refusal,
-/// whatever code the recorder gave it.
+/// then [`end_run`](Self::end_run) once, unless the run is refused: a
+/// write the recorder refused, or a resumed run whose stops differ from
+/// `RunSetup::stops`. The recorder issues each run's [`RunId`]. If a
+/// write returns an error, the Harness stops the run it belongs to and
+/// hands the error on as a `RecorderFailed` refusal, whatever code the
+/// recorder gave it.
 ///
 /// Each method returns a [`BoxFuture`] that can be sent between threads
 /// and borrows the recorder.
@@ -127,19 +132,22 @@ pub trait RunRecorder: Send + Sync {
     }
 
     /// Notes a stop the effect loop acts on, before the answers of the
-    /// effects it drops. The default does nothing. A recorder that wraps
-    /// another passes the call on. The loop lowers the stop before this
-    /// call, so a stop the recorder raises on its own run from here is a
-    /// new one that the loop notes at its next check, and a recorder that
-    /// raises one from every call keeps the loop noting stops without ever
-    /// waiting.
+    /// effects it drops. On a resumed run the loop calls it again for each
+    /// stop of `RunSetup::stops` it reaches. The default does nothing. A
+    /// recorder that wraps another passes the call on. The loop lowers the
+    /// stop before this call, so a stop the recorder raises on its own run
+    /// from here is a new one that the loop notes at its next check, and a
+    /// recorder that raises one from every call keeps the loop noting
+    /// stops without ever waiting.
     fn record_stop(&self, _run: RunId, _stop: StopAt) -> BoxFuture<'_, Result<(), Error>> {
         Box::pin(std::future::ready(Ok(())))
     }
 
     /// Closes a run with its result: the run's final text, or the error
     /// that ended it, where a cancel is the error whose code is
-    /// `canceled`. The Harness calls it once for each run it began.
+    /// `canceled`. The Harness calls it once for each run it began, unless
+    /// the run is refused: a write the recorder refused, or a resumed run
+    /// whose stops differ from `RunSetup::stops`.
     ///
     /// # Errors
     ///
@@ -242,7 +250,8 @@ pub enum StopCheck {
 }
 
 impl StopCheck {
-    /// The text that stores this check.
+    /// The text that stores this check: `before_step`, `after_step`, or
+    /// `waiting`.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
