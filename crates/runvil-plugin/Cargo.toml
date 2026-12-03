@@ -9,6 +9,7 @@ publish = false
 # Every crate that defines a re-exported item, so a Plugin crate depends on
 # this one crate for the whole contract.
 [dependencies]
+runvil-lua.workspace = true
 runvil-types.workspace = true
 runvil-vfs.workspace = true
 # The JSON every tool call's arguments arrive as.

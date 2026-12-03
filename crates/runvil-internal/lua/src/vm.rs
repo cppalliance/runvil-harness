@@ -318,7 +318,8 @@ impl<S> SectionVm<S> {
     /// running chunk as a `Canceled` failure. A VM without one is never
     /// canceled. The first install wins.
     pub fn set_cancel(&self, cancel: runvil_types::cancel::CancelHandle) {
-        self.cancel_hook.set_cancel(cancel);
+        self.cancel_hook.set_cancel(cancel.clone());
+        self.lua.set_app_data(cancel);
     }
 
     /// The section's offers: what `tools.offer` and `tools.offer_dynamic`

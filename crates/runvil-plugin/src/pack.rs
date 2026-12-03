@@ -150,6 +150,13 @@ pub trait Pack: Send + Sync {
     ) -> BoxFuture<'a, Result<Vec<ToolInfo>, Error>> {
         Box::pin(async move { Ok(offered) })
     }
+
+    /// Returns this Pack instance's native prelude opener, when the Pack
+    /// defines a native prelude (`RV_PACK_OPEN`). The default returns
+    /// `None`.
+    fn native_prelude(&self) -> Option<runvil_lua::NativePrelude> {
+        None
+    }
 }
 
 /// Makes each run's instance of one installed Pack.

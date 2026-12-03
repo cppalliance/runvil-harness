@@ -557,8 +557,26 @@ impl RunPacks {
             .filter(|Declared { entry, .. }| seen_preludes.insert(entry.id()))
             .filter_map(|Declared { entry, .. }| {
                 let info = usable_infos.get(entry.id())?;
-                info.prelude
-                    .map(|source| Prelude::new(entry.id().clone(), source))
+                let native = usable.get(entry.id()).and_then(|pack| {
+                    match catch_unwind(AssertUnwindSafe(|| pack.native_prelude())) {
+                        Ok(native) => native,
+                        Err(panic) => {
+                            tracing::error!(
+                                pack = %entry.id(),
+                                panic = panic_message(&*panic),
+                                "Pack panicked in native_prelude"
+                            );
+                            None
+                        }
+                    }
+                });
+                match (native, info.prelude) {
+                    (None, None) => None,
+                    (None, Some(source)) => Some(Prelude::new(entry.id().clone(), source)),
+                    (Some(native), source) => Some(
+                        native.attach(Prelude::new(entry.id().clone(), source.unwrap_or_default())),
+                    ),
+                }
             })
             .collect();
         RunPacks {

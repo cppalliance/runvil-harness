@@ -14,7 +14,10 @@
 //! registry a Plugin inserts its Packs into - is in `runvil-plugin`, and
 //! building Packs is the caller's; the Engine never builds a Pack.
 
+use std::any::Any;
+use std::fmt;
 use std::str::FromStr;
+use std::sync::Arc;
 
 use crate::error::Error;
 use crate::names::{GlobalName, make_invalid_id_error};
@@ -206,23 +209,51 @@ impl serde::de::Visitor<'_> for PackRefVisitor {
     }
 }
 
-/// Holds the Lua source a Pack adds to the VM of every section of a
-/// prompt that declares it.
+/// Holds the Lua source and/or native prelude opener a Pack adds to the
+/// VM of every section of a prompt that declares it.
 ///
 /// A prelude defines tables and functions, such as `sh.run(script)`, that
-/// call the Pack's own tools through `tools.call`. The Engine runs
-/// the source knowing only the Pack's id, which names the prelude in
-/// tracebacks and error messages. The chunk receives the Pack's id as
-/// `...`, so `local pack = ...` lets it call `tools.call(pack .. "/ask")`
-/// without spelling the id out.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// call the Pack's own tools through `tools.call` or run native Pack
+/// computations. The Engine runs the prelude knowing only the Pack's id,
+/// which names the prelude in tracebacks and error messages. When Lua
+/// source is present, the chunk receives the Pack's id as `...`, so
+/// `local pack = ...` lets it call `tools.call(pack .. "/ask")` without
+/// spelling the id out.
+#[derive(Clone)]
 pub struct Prelude {
-    /// The Pack that contributed the source.
+    /// The Pack that contributed the prelude.
     pack: PackId,
     /// The Lua source, compiled from text in every section VM that
-    /// installs it.
+    /// installs it; empty when the Pack contributes only a native prelude.
     source: String,
+    /// Optional Engine-internal native prelude opener (`runvil_lua::NativePrelude`),
+    /// erased so `runvil-types` depends on no Lua crate.
+    native: Option<Arc<dyn Any + Send + Sync>>,
 }
+
+impl fmt::Debug for Prelude {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Prelude")
+            .field("pack", &self.pack)
+            .field("source", &self.source)
+            .field("native", &self.native.is_some())
+            .finish()
+    }
+}
+
+impl PartialEq for Prelude {
+    fn eq(&self, other: &Self) -> bool {
+        self.pack == other.pack
+            && self.source == other.source
+            && match (&self.native, &other.native) {
+                (None, None) => true,
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                _ => false,
+            }
+    }
+}
+
+impl Eq for Prelude {}
 
 impl Prelude {
     /// Pairs a Pack's id with the prelude source it contributes.
@@ -231,6 +262,7 @@ impl Prelude {
         Prelude {
             pack,
             source: source.into(),
+            native: None,
         }
     }
 
@@ -244,6 +276,29 @@ impl Prelude {
     #[must_use]
     pub fn source(&self) -> &str {
         &self.source
+    }
+}
+
+/// Crate-family internal constructors and accessors for attaching a native
+/// prelude opener to a [`Prelude`] without exposing the type-erased slot on
+/// the public facade.
+pub mod detail {
+    use std::any::Any;
+    use std::sync::Arc;
+
+    use super::Prelude;
+
+    /// Attaches a type-erased native opener to `prelude`.
+    #[must_use]
+    pub fn with_native(mut prelude: Prelude, native: Arc<dyn Any + Send + Sync>) -> Prelude {
+        prelude.native = Some(native);
+        prelude
+    }
+
+    /// Borrows the type-erased native opener on `prelude`, when present.
+    #[must_use]
+    pub fn native(prelude: &Prelude) -> Option<&Arc<dyn Any + Send + Sync>> {
+        prelude.native.as_ref()
     }
 }
 
