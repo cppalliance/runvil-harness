@@ -32,7 +32,7 @@
 //! - The entry point never unwinds: it has no `unwrap`, `expect`,
 //!   indexing, or arithmetic that can panic.
 //! - `RV_PLUGIN_LOAD` loads only when the `RvHost` table reports exactly
-//!   version 0.9, and checks that before it reads `args`.
+//!   version 0.10, and checks that before it reads `args`.
 //! - `RV_PLUGIN_LOAD` describes the Plugin exactly once, as `test-plugin`
 //!   at `0.1.0`, inserts its one Pack, and sets the instance pointer only
 //!   when both succeed. A failing load frees what it made, and so does a
@@ -142,7 +142,7 @@ const RV_CALLER_SCRIPT: RvCaller = 1;
 /// The contract's major version, which the `RvHost` table must report.
 const RV_API_MAJOR: u32 = 0;
 /// The contract's minor version, which the `RvHost` table must report.
-const RV_API_MINOR: u32 = 9;
+const RV_API_MINOR: u32 = 10;
 
 /// The name this Plugin gives `describe_plugin`.
 const NAME: &str = "test-plugin";
@@ -329,6 +329,8 @@ struct RvPackInfo {
     name: RvStr,
     /// One line saying what the Pack offers.
     description: RvStr,
+    /// Optional Lua prelude source.
+    lua_prelude: RvStr,
 }
 
 /// What a Pack instance tells `add_tool` about one of its tools.
@@ -863,6 +865,10 @@ unsafe fn load(call: *mut RvCall) -> RvStatus {
         reserved: 0,
         name: rv_str(PACK),
         description: rv_str(PACK_DESCRIPTION),
+        lua_prelude: RvStr {
+            ptr: std::ptr::null(),
+            len: 0,
+        },
     };
     // SAFETY: as above, for `insert_pack`.
     let status = unsafe { (args.insert_pack)(args.ctx, &raw const pack) };

@@ -13,8 +13,9 @@ use std::{fmt, io, mem, ptr};
 
 use runvil_plugin::{Error, ErrorCode, ErrorFact, PackId, PackInfo, PackRegistry};
 use runvil_plugin_sys::{
-    PluginEntry, RV_API_MAJOR, RV_API_MINOR, RV_MAX_LINE, RV_MAX_NAME, RV_OK, RV_PLUGIN_LOAD,
-    RV_PLUGIN_UNLOAD, RvCall, RvHost, RvLoadArgs, RvPackInfo, RvPluginInfo, RvStatus, RvVerb,
+    PluginEntry, RV_API_MAJOR, RV_API_MINOR, RV_MAX_LINE, RV_MAX_NAME, RV_MAX_TOOL_TEXT, RV_OK,
+    RV_PLUGIN_LOAD, RV_PLUGIN_UNLOAD, RvCall, RvHost, RvLoadArgs, RvPackInfo, RvPluginInfo,
+    RvStatus, RvVerb,
 };
 use serde_json::{Map, Value};
 
@@ -59,6 +60,7 @@ const PACK_INFO: Shape = shape!("insert_pack", "info", "RvPackInfo");
 /// Two segments of 64 bytes and the `/` between them.
 const PACK_NAME: Field = field!("the Pack's name", 129, 2 * RV_MAX_NAME + 1);
 const PACK_DESCRIPTION: Field = field!("the Pack's description", 1024, RV_MAX_LINE);
+const PACK_LUA_PRELUDE: Field = field!("the Pack's Lua prelude", 65536, RV_MAX_TOOL_TEXT);
 
 /// Reads one resource as it is now, or `None` when the Host has none to
 /// offer right now.
@@ -235,7 +237,11 @@ pub(crate) unsafe extern "C" fn insert_pack(ctx: *mut c_void, info: *const RvPac
                 "the Pack's name is not a vendor and a Pack id joined by `/`, such as `acme/url`",
             );
         }
-        if session.packs.iter().any(|(existing, _)| *existing == name) {
+        if session
+            .packs
+            .iter()
+            .any(|(existing, _, _)| *existing == name)
+        {
             return Err("two Packs of one Plugin share a name");
         }
         // SAFETY: as above.
@@ -243,7 +249,9 @@ pub(crate) unsafe extern "C" fn insert_pack(ctx: *mut c_void, info: *const RvPac
         if description.chars().any(char::is_control) {
             return Err("the Pack's description has a control character");
         }
-        session.packs.push((name, description));
+        // SAFETY: as above.
+        let lua_prelude = unsafe { PACK_LUA_PRELUDE.read(info.lua_prelude) }?;
+        session.packs.push((name, description, lua_prelude));
         Ok(RV_OK)
     })
 }
@@ -518,6 +526,8 @@ fn with_path(mut error: Error, path: &Path) -> Error {
     error
 }
 
+type InsertedPack = (String, String, String);
+
 /// Sends `entry` RV_PLUGIN_LOAD and, when that succeeds, makes the Plugin
 /// that owns its instance and `library` and keeps a clone of `resources`,
 /// beside the Packs it inserted. When it fails, `library` drops at once,
@@ -532,7 +542,7 @@ unsafe fn load(
     entry: PluginEntry,
     library: Option<libloading::Library>,
     resources: &HostResources,
-) -> Result<(Plugin, Vec<(String, String)>), Error> {
+) -> Result<(Plugin, Vec<InsertedPack>), Error> {
     let mut call = new_call(RV_PLUGIN_LOAD, ptr::null_mut());
     let mut session = Box::new(Session::new(RV_PLUGIN_LOAD));
     let status = session::open_in(&mut session, |ctx| {
@@ -716,13 +726,16 @@ impl PluginReport {
         &mut self,
         packs: &mut PackRegistry,
         plugin: Plugin,
-        inserted: Vec<(String, String)>,
+        inserted: Vec<InsertedPack>,
         path: Option<&Path>,
     ) {
         let plugin = Arc::new(plugin);
-        for (name, description) in inserted {
+        for (name, description, lua_prelude) in inserted {
             let fqn: &'static str = String::leak(name);
-            let info = PackInfo::new(fqn).description(String::leak(description));
+            let mut info = PackInfo::new(fqn).description(String::leak(description));
+            if !lua_prelude.is_empty() {
+                info = info.prelude(String::leak(lua_prelude));
+            }
             let owner = Arc::clone(&plugin);
             let factory = move |id: &PackId| crate::pack::new_pack(&owner, fqn, id);
             if let Err(refusal) = packs.insert(info, factory) {
