@@ -149,4 +149,5 @@ pub mod detail {
         LuaHost, LuaIter, LuaKind, LuaMark, LuaStatus, LuaValue, MAX_LINE_BYTES, MAX_NAME_BYTES,
         MAX_USER_VALUES, MAX_VALUES, NativeCallback, NativePrelude, UserdataSpec,
     };
+    pub use runvil_types::packs::detail::with_native;
 }

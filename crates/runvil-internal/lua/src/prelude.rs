@@ -133,7 +133,7 @@ pub fn install_preludes(lua: &Lua, preludes: &[Prelude]) -> Result<()> {
                 && let Some(native) = any_native.downcast_ref::<NativePrelude>()
             {
                 let opener = Arc::clone(&native.0);
-                LuaHost::run_open(lua, &env, |host, env_val| opener(host, env_val, pack))
+                LuaHost::run_open(lua, &env, |cx, env_val| opener(cx, env_val, pack))
                     .map_err(|err| make_native_failure_error(pack, err))?;
             }
 

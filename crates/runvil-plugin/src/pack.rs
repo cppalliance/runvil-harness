@@ -154,7 +154,7 @@ pub trait Pack: Send + Sync {
     /// Returns this Pack instance's native prelude opener, when the Pack
     /// defines a native prelude (`RV_PACK_OPEN`). The default returns
     /// `None`.
-    fn native_prelude(&self) -> Option<runvil_lua::NativePrelude> {
+    fn native_prelude(&self) -> Option<std::sync::Arc<dyn std::any::Any + Send + Sync>> {
         None
     }
 }

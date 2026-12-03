@@ -573,9 +573,10 @@ impl RunPacks {
                 match (native, info.prelude) {
                     (None, None) => None,
                     (None, Some(source)) => Some(Prelude::new(entry.id().clone(), source)),
-                    (Some(native), source) => Some(
-                        native.attach(Prelude::new(entry.id().clone(), source.unwrap_or_default())),
-                    ),
+                    (Some(native), source) => Some(runvil_plugin::detail::with_native(
+                        Prelude::new(entry.id().clone(), source.unwrap_or_default()),
+                        native,
+                    )),
                 }
             })
             .collect();

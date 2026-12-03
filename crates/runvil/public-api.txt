@@ -591,6 +591,7 @@ pub fn runvil::packs::PackId::parse(name: &str) -> core::result::Result<runvil::
 pub fn runvil::packs::PackRef::id(&self) -> &runvil::packs::PackId
 pub fn runvil::packs::PackRef::vendor(&self) -> &str
 pub fn runvil::plugin::Pack::call<'a>(&'a self, cx: runvil::plugin::ToolContext<'a>, args: serde_json::value::Value) -> runvil::BoxFuture<'a, core::result::Result<runvil::ToolOutput, runvil::Error>>
+pub fn runvil::plugin::Pack::native_prelude(&self) -> core::option::Option<alloc::sync::Arc<dyn core::any::Any + core::marker::Send + core::marker::Sync>> { .. }
 pub fn runvil::plugin::Pack::ready(&self) -> runvil::BoxFuture<'_, core::result::Result<(), runvil::Error>> { .. }
 pub fn runvil::plugin::Pack::render<'a>(&'a self, _cx: runvil::plugin::RenderContext<'a>, offered: alloc::vec::Vec<runvil::ToolInfo>) -> runvil::BoxFuture<'a, core::result::Result<alloc::vec::Vec<runvil::ToolInfo>, runvil::Error>> { .. }
 pub fn runvil::plugin::Pack::tools(&self) -> alloc::vec::Vec<runvil::ToolInfo>

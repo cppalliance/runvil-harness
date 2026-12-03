@@ -1,4 +1,4 @@
-//! Native preludes and the handle-based Lua host (`LuaHost`, `LuaValue`,
+//! Native preludes and the handle-based Lua context (`LuaHost`, `LuaValue`,
 //! `LuaKind`, `LuaMark`, `LuaIter`, `LuaStatus`, and `UserdataSpec`).
 //!
 //! A Pack's native prelude runs once per section VM in the Pack's prelude
@@ -317,16 +317,16 @@ impl UserData for PackUserdata {
                 let type_id = spec.id;
                 let type_name = spec.name.clone();
                 let m_name = name.to_owned();
-                let wrapped: NativeCallback = Arc::new(move |host, args| {
+                let wrapped: NativeCallback = Arc::new(move |cx, args| {
                     let Some(&first) = args.first() else {
-                        return host
+                        return cx
                             .raise(&format!("{type_name}.{m_name} expects {type_name} as self"));
                     };
-                    if host.userdata_data(first, type_id).is_err() {
-                        return host
+                    if cx.userdata_data(first, type_id).is_err() {
+                        return cx
                             .raise(&format!("{type_name}.{m_name} expects {type_name} as self"));
                     }
-                    cb(host, args)
+                    cb(cx, args)
                 });
                 let f = create_native_function(lua, wrapped, None)?;
                 return Ok(Value::Function(f));
@@ -514,18 +514,18 @@ impl<'lua> LuaHost<'lua> {
         F: FnOnce(&mut LuaHost<'lua>, LuaValue) -> Result<(), String>,
     {
         let counter = vm_counter(lua);
-        let mut host = LuaHost::new(lua, true, counter).map_err(error::make_lua_error)?;
-        let env_val = host
+        let mut cx = LuaHost::new(lua, true, counter).map_err(error::make_lua_error)?;
+        let env_val = cx
             .push_value(Value::Table(env.clone()))
             .map_err(error::make_lua_error)?;
-        let result = body(&mut host, env_val);
-        if let Some(fatal) = host.take_fatal() {
+        let result = body(&mut cx, env_val);
+        if let Some(fatal) = cx.take_fatal() {
             return Err(classify_mlua_error(lua, &fatal));
         }
         match result {
             Ok(()) => Ok(()),
             Err(message) => {
-                if let Some(held) = host.held_error.take() {
+                if let Some(held) = cx.held_error.take() {
                     if held.status == LuaStatus::ErrFatal
                         && let Some(err) = held.lua_error
                     {
@@ -1641,28 +1641,28 @@ fn create_native_function(
             return Err(author_refusal("more than 255 arguments passed".to_owned()));
         }
         let counter = vm_counter(lua);
-        let mut host = LuaHost::new(lua, false, counter)?;
+        let mut cx = LuaHost::new(lua, false, counter)?;
         let mut arg_handles = Vec::with_capacity(args.len());
         for arg in args {
-            arg_handles.push(host.push_value(arg)?);
+            arg_handles.push(cx.push_value(arg)?);
         }
-        let status =
-            match panic::catch_unwind(AssertUnwindSafe(|| callback(&mut host, &arg_handles))) {
-                Ok(status) => status,
-                Err(payload) => {
-                    std::mem::forget(payload);
-                    return Err(mlua::Error::external(error::make_internal_error(
-                        "native prelude callback panicked",
-                    )));
-                }
-            };
-        if let Some(fatal) = host.take_fatal() {
+        let status = match panic::catch_unwind(AssertUnwindSafe(|| callback(&mut cx, &arg_handles)))
+        {
+            Ok(status) => status,
+            Err(payload) => {
+                std::mem::forget(payload);
+                return Err(mlua::Error::external(error::make_internal_error(
+                    "native prelude callback panicked",
+                )));
+            }
+        };
+        if let Some(fatal) = cx.take_fatal() {
             return Err(fatal);
         }
         if status == LuaStatus::Ok {
-            return Ok(MultiValue::from_vec(host.returns));
+            return Ok(MultiValue::from_vec(cx.returns));
         }
-        if let Some(held) = host.held_error.take() {
+        if let Some(held) = cx.held_error.take() {
             if let Some(err) = held.lua_error {
                 return Err(err);
             }
@@ -1703,19 +1703,17 @@ mod tests {
     fn native_prelude_installs_table_functions_userdata_and_runs_before_lua_prelude() {
         let drops = Arc::new(AtomicUsize::new(0));
         let drops_for_open = Arc::clone(&drops);
-        let native = NativePrelude::new(move |host, env, pack_id| {
-            let tbl = host
-                .new_table(0, 2, 0)
-                .map_err(|_| "new_table".to_owned())?;
-            let id_str = host
+        let native = NativePrelude::new(move |cx, env, pack_id| {
+            let tbl = cx.new_table(0, 2, 0).map_err(|_| "new_table".to_owned())?;
+            let id_str = cx
                 .new_string(pack_id.to_string().as_bytes())
                 .map_err(|_| "new_string".to_owned())?;
-            if host.set_field(tbl, "id", id_str) != LuaStatus::Ok {
+            if cx.set_field(tbl, "id", id_str) != LuaStatus::Ok {
                 return Err("set_field id".to_owned());
             }
 
             // Function that parses JSON and encodes it back
-            let echo_fn = host
+            let echo_fn = cx
                 .new_function(
                     "kit.echo",
                     Arc::new(|h, args| {
@@ -1737,7 +1735,7 @@ mod tests {
                     Arc::new(()),
                 )
                 .map_err(|_| "new_function".to_owned())?;
-            if host.set_field(tbl, "echo", echo_fn) != LuaStatus::Ok {
+            if cx.set_field(tbl, "echo", echo_fn) != LuaStatus::Ok {
                 return Err("set_field echo".to_owned());
             }
 
@@ -1772,24 +1770,22 @@ mod tests {
                     h.return_values(&[n])
                 })),
             });
-            let ud = host
+            let ud = cx
                 .new_userdata(
                     spec,
                     ptr::without_provenance_mut::<c_void>(99),
                     Arc::new(DropCounter(Arc::clone(&drops_for_open))),
                 )
                 .map_err(|_| "new_userdata".to_owned())?;
-            let label = host
-                .new_string(b"boxed-uv")
-                .map_err(|_| "label".to_owned())?;
-            if host.set_user_value(ud, 0x1234, 1, 0, label) != LuaStatus::Ok {
+            let label = cx.new_string(b"boxed-uv").map_err(|_| "label".to_owned())?;
+            if cx.set_user_value(ud, 0x1234, 1, 0, label) != LuaStatus::Ok {
                 return Err("set_user_value".to_owned());
             }
-            if host.set_field(tbl, "box", ud) != LuaStatus::Ok {
+            if cx.set_field(tbl, "box", ud) != LuaStatus::Ok {
                 return Err("set_field box".to_owned());
             }
 
-            if host.set_field(env, "kit", tbl) != LuaStatus::Ok {
+            if cx.set_field(env, "kit", tbl) != LuaStatus::Ok {
                 return Err("set_field kit".to_owned());
             }
             Ok(())
@@ -1827,38 +1823,38 @@ mod tests {
 
     #[test]
     fn arena_mark_and_release_to_invalidate_released_handles_and_iteration_is_deterministic() {
-        let native = NativePrelude::new(|host, env, _pack| {
-            let mark = host.mark().map_err(|_| "mark".to_owned())?;
-            let temp = host.new_string(b"temp").map_err(|_| "temp".to_owned())?;
-            assert_eq!(host.release_to(mark), LuaStatus::Ok);
-            assert_eq!(host.string_bytes(temp), Err(LuaStatus::ErrMisuse));
-            assert_eq!(host.clear_error(), LuaStatus::Ok);
+        let native = NativePrelude::new(|cx, env, _pack| {
+            let mark = cx.mark().map_err(|_| "mark".to_owned())?;
+            let temp = cx.new_string(b"temp").map_err(|_| "temp".to_owned())?;
+            assert_eq!(cx.release_to(mark), LuaStatus::Ok);
+            assert_eq!(cx.string_bytes(temp), Err(LuaStatus::ErrMisuse));
+            assert_eq!(cx.clear_error(), LuaStatus::Ok);
 
-            let t = host.new_table(2, 2, 0).map_err(|_| "t".to_owned())?;
-            let s_b = host.new_string(b"b").map_err(|_| "b".to_owned())?;
-            let s_a = host.new_string(b"a").map_err(|_| "a".to_owned())?;
-            assert_eq!(host.set(t, s_b, LuaValue::integer(2)), LuaStatus::Ok);
-            assert_eq!(host.set(t, s_a, LuaValue::integer(1)), LuaStatus::Ok);
+            let t = cx.new_table(2, 2, 0).map_err(|_| "t".to_owned())?;
+            let s_b = cx.new_string(b"b").map_err(|_| "b".to_owned())?;
+            let s_a = cx.new_string(b"a").map_err(|_| "a".to_owned())?;
+            assert_eq!(cx.set(t, s_b, LuaValue::integer(2)), LuaStatus::Ok);
+            assert_eq!(cx.set(t, s_a, LuaValue::integer(1)), LuaStatus::Ok);
             assert_eq!(
-                host.set(t, LuaValue::integer(1), LuaValue::integer(10)),
+                cx.set(t, LuaValue::integer(1), LuaValue::integer(10)),
                 LuaStatus::Ok
             );
 
-            let iter = host.iter_begin(t).map_err(|_| "iter_begin".to_owned())?;
-            let first = host.iter_next(iter).map_err(|_| "1".to_owned())?.unwrap();
+            let iter = cx.iter_begin(t).map_err(|_| "iter_begin".to_owned())?;
+            let first = cx.iter_next(iter).map_err(|_| "1".to_owned())?.unwrap();
             assert_eq!(first, (LuaValue::integer(1), LuaValue::integer(10)));
-            let second = host.iter_next(iter).map_err(|_| "2".to_owned())?.unwrap();
-            assert_eq!(host.string_bytes(second.0).unwrap(), b"a");
-            let third = host.iter_next(iter).map_err(|_| "3".to_owned())?.unwrap();
-            assert_eq!(host.string_bytes(third.0).unwrap(), b"b");
-            assert_eq!(host.iter_next(iter).map_err(|_| "end".to_owned())?, None);
+            let second = cx.iter_next(iter).map_err(|_| "2".to_owned())?.unwrap();
+            assert_eq!(cx.string_bytes(second.0).unwrap(), b"a");
+            let third = cx.iter_next(iter).map_err(|_| "3".to_owned())?.unwrap();
+            assert_eq!(cx.string_bytes(third.0).unwrap(), b"b");
+            assert_eq!(cx.iter_next(iter).map_err(|_| "end".to_owned())?, None);
 
             assert_eq!(
-                host.set_field(env, "walked", LuaValue::boolean(true)),
+                cx.set_field(env, "walked", LuaValue::boolean(true)),
                 LuaStatus::Ok
             );
             assert_eq!(
-                host.set_field(
+                cx.set_field(
                     env,
                     "k",
                     LuaValue {

@@ -16,6 +16,7 @@
 
 use std::any::Any;
 use std::fmt;
+use std::panic::AssertUnwindSafe;
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -219,7 +220,6 @@ impl serde::de::Visitor<'_> for PackRefVisitor {
 /// source is present, the chunk receives the Pack's id as `...`, so
 /// `local pack = ...` lets it call `tools.call(pack .. "/ask")` without
 /// spelling the id out.
-#[derive(Clone)]
 pub struct Prelude {
     /// The Pack that contributed the prelude.
     pack: PackId,
@@ -228,7 +228,20 @@ pub struct Prelude {
     source: String,
     /// Optional Engine-internal native prelude opener (`runvil_lua::NativePrelude`),
     /// erased so `runvil-types` depends on no Lua crate.
-    native: Option<Arc<dyn Any + Send + Sync>>,
+    native: Option<AssertUnwindSafe<Arc<dyn Any + Send + Sync>>>,
+}
+
+impl Clone for Prelude {
+    fn clone(&self) -> Self {
+        Prelude {
+            pack: self.pack.clone(),
+            source: self.source.clone(),
+            native: self
+                .native
+                .as_ref()
+                .map(|AssertUnwindSafe(arc)| AssertUnwindSafe(Arc::clone(arc))),
+        }
+    }
 }
 
 impl fmt::Debug for Prelude {
@@ -247,7 +260,7 @@ impl PartialEq for Prelude {
             && self.source == other.source
             && match (&self.native, &other.native) {
                 (None, None) => true,
-                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (Some(AssertUnwindSafe(a)), Some(AssertUnwindSafe(b))) => Arc::ptr_eq(a, b),
                 _ => false,
             }
     }
@@ -284,6 +297,7 @@ impl Prelude {
 /// the public facade.
 pub mod detail {
     use std::any::Any;
+    use std::panic::AssertUnwindSafe;
     use std::sync::Arc;
 
     use super::Prelude;
@@ -291,14 +305,14 @@ pub mod detail {
     /// Attaches a type-erased native opener to `prelude`.
     #[must_use]
     pub fn with_native(mut prelude: Prelude, native: Arc<dyn Any + Send + Sync>) -> Prelude {
-        prelude.native = Some(native);
+        prelude.native = Some(AssertUnwindSafe(native));
         prelude
     }
 
     /// Borrows the type-erased native opener on `prelude`, when present.
     #[must_use]
     pub fn native(prelude: &Prelude) -> Option<&Arc<dyn Any + Send + Sync>> {
-        prelude.native.as_ref()
+        prelude.native.as_ref().map(|AssertUnwindSafe(arc)| arc)
     }
 }
 
