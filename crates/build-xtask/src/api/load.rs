@@ -111,16 +111,17 @@ fn internal_packages(root: &Path, container: &str) -> Result<Vec<String>, String
     let mut packages = Vec::new();
     for dir in dirs {
         let manifest = dir.join("Cargo.toml");
-        let name = std::fs::read_to_string(&manifest)
-            .ok()
-            .and_then(|text| toml::from_str::<toml::Value>(&text).ok())
-            .and_then(|value| {
-                value
-                    .get("package")
-                    .and_then(|package| package.get("name"))
-                    .and_then(toml::Value::as_str)
-                    .map(str::to_owned)
-            })
+        let text = std::fs::read_to_string(&manifest)
+            // lint-allow(flattened-error): build-xtask CLI reports String diagnostics
+            .map_err(|err| format!("{}: {err}", manifest.display()))?;
+        let value = toml::from_str::<toml::Value>(&text)
+            // lint-allow(flattened-error): build-xtask CLI reports String diagnostics
+            .map_err(|err| format!("{}: {err}", manifest.display()))?;
+        let name = value
+            .get("package")
+            .and_then(|package| package.get("name"))
+            .and_then(toml::Value::as_str)
+            .map(str::to_owned)
             .ok_or_else(|| format!("{}: no readable package name", manifest.display()))?;
         packages.push(name);
     }
@@ -195,6 +196,7 @@ fn run_cargo_doc(
     }
     let output = command
         .output()
+        // lint-allow(flattened-error): build-xtask CLI reports String diagnostics
         .map_err(|error| format!("cannot run cargo: {error}"))?;
     if output.status.success() {
         return Ok(());
@@ -214,6 +216,7 @@ fn run_cargo_doc(
 fn read_crate(doc: &Path, name: &str) -> Result<Crate, String> {
     let path: PathBuf = doc.join(format!("{name}.json"));
     let text = std::fs::read_to_string(&path)
+        // lint-allow(flattened-error): build-xtask CLI reports String diagnostics
         .map_err(|error| format!("{}: unreadable rustdoc JSON: {error}", path.display()))?;
     let wrong_version = |found: u64| {
         format!(
@@ -224,6 +227,7 @@ fn read_crate(doc: &Path, name: &str) -> Result<Crate, String> {
             PINNED.rustdoc_types
         )
     };
+    // lint-allow(flattened-error): build-xtask CLI reports String diagnostics
     let krate = serde_json::from_str::<Crate>(&text).map_err(|error| {
         let version = serde_json::from_str::<serde_json::Value>(&text)
             .ok()

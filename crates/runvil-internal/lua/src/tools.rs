@@ -198,6 +198,7 @@ fn adhoc_info(
             unknown.refuse(&key, shown);
         }
     }
+    // lint-allow(flattened-error): FirstRefusal::into_result returns a String key description
     unknown.into_result().map_err(|key| {
         mlua::Error::external(format!(
             "tools.adhoc: unknown key {key:?}; accepted keys are name, description, parameters"
@@ -236,9 +237,9 @@ fn adhoc_info(
     let description = attr_text("description")?.to_string_lossy();
     let id =
         ToolId::parse(&format!("{ADHOC_PACK}/{}", name.to_ascii_lowercase())).map_err(|error| {
-            mlua::Error::external(error::make_internal_error(format!(
-                "an adhoc tool's id is a tool id: {error}"
-            )))
+            mlua::Error::external(
+                error::make_internal_error("an adhoc tool's id is a tool id").with_cause(&error),
+            )
         })?;
     if adhoc
         .by_wire_name(&name)
@@ -274,6 +275,7 @@ fn adhoc_info(
         }
     };
     validate_tool_schema(&name, &parameters)
+        // lint-allow(flattened-error): validate_tool_schema returns a String reason with no source chain
         .map_err(|error| mlua::Error::external(format!("tools.adhoc: {error}")))?;
     let info = id
         .clone()
@@ -756,6 +758,7 @@ fn array(lua: &Lua, verb: &str, table: &Table) -> mlua::Result<Vec<Value>> {
             outside.refuse(&key, key_text(&key));
         }
     }
+    // lint-allow(flattened-error): FirstRefusal::into_result returns a String key description
     outside.into_result().map_err(|key| {
         mlua::Error::external(format!(
             "{verb} takes an array, got a table with the key {key}"

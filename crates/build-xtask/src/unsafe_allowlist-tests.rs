@@ -2,28 +2,8 @@
 //! relaxing `unsafe_code` outside the owned crates fails at its line,
 //! text that only spells the attribute passes, and an empty scan fails.
 
-use std::path::Path;
-
 use super::*;
-use crate::product::test_support::workspace_root;
-
-/// Writes a crate at `crates/<dir>/` holding each `(path, text)` under its
-/// `src/`.
-fn write_crate(root: &Path, dir: &str, files: &[(&str, &str)]) {
-    let krate = dir
-        .split('/')
-        .fold(root.join("crates"), |path, part| path.join(part));
-    let src = krate.join("src");
-    std::fs::create_dir_all(&src).expect("the crate source directory creates");
-    std::fs::write(
-        krate.join("Cargo.toml"),
-        format!("[package]\nname = \"{}\"\n", dir.replace('/', "-")),
-    )
-    .expect("the manifest writes");
-    for (path, text) in files {
-        std::fs::write(src.join(path), text).expect("the source file writes");
-    }
-}
+use crate::product::test_support::{workspace_root, write_crate_files as write_crate};
 
 const RELAXES: &str = "#![expect(unsafe_code, reason = \"raw FFI\")]\n\
     #[cfg_attr(windows, allow(unsafe_code))]\nmod sys {}\n";

@@ -28,6 +28,20 @@ fn with_meta(mut record: MessageRecord, meta: Value) -> Arc<MessageRecord> {
     Arc::new(record)
 }
 
+fn tool_batch(call_id: &str, name: &str, args: Value, result: &str) -> Vec<Arc<MessageRecord>> {
+    vec![
+        Arc::new(MessageRecord {
+            tool_calls: vec![ToolCallRecord {
+                id: call_id.to_owned(),
+                name: name.to_owned(),
+                arguments: args,
+            }],
+            ..assistant("")
+        }),
+        Arc::new(tool_result(call_id, result)),
+    ]
+}
+
 #[test]
 fn exhaustion_detail_formats_overflow_reasons() {
     for reason in [OverflowReason::Precheck, OverflowReason::Provider] {

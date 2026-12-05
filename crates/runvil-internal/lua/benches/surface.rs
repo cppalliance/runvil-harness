@@ -9,10 +9,6 @@
     missing_docs,
     reason = "the criterion_group! macro expansion generates an undocumented public entry point; bench targets have no docs contract"
 )]
-#![expect(
-    clippy::expect_used,
-    reason = "bench setup panics on construction failure, which is the desired behavior"
-)]
 
 use std::num::NonZeroU32;
 use std::sync::Arc;
@@ -37,6 +33,10 @@ fn emitter() -> Emitter {
 
 /// A section VM with Engine values injected, so the section's `messages`
 /// list is installed as the executor installs it.
+#[expect(
+    clippy::expect_used,
+    reason = "bench setup panics on construction failure, which is the desired behavior"
+)]
 fn builder_vm() -> SectionVm {
     SectionVm::new_for_section(
         &GuardNonce::from_seed(&RunSeed::from_bytes([1; 32])),
@@ -54,6 +54,10 @@ fn builder_vm() -> SectionVm {
 /// the chainable builder calls, each validating the record it adds. Each
 /// iteration runs on a fresh VM, built and dropped outside the measured
 /// time, so every run starts from an empty list.
+#[expect(
+    clippy::expect_used,
+    reason = "bench setup panics on construction failure, which is the desired behavior"
+)]
 fn message_building(c: &mut Criterion) {
     let program = LuaProgram::compile(
         "messages:system('you are careful')\n\
@@ -82,6 +86,10 @@ fn message_building(c: &mut Criterion) {
 
 /// Projects one conversation covering the active shapes: leading system,
 /// alternating user and assistant text, and one complete tool exchange.
+#[expect(
+    clippy::expect_used,
+    reason = "bench setup panics on construction failure, which is the desired behavior"
+)]
 fn projection(c: &mut Criterion) {
     let text = |role: Role, body: &str| MessageRecord {
         role,

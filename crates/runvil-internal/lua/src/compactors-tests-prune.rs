@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use gateway_types::{ModelBinding, ModelId, ModelInvocation};
-use serde_json::{Value, json};
+use serde_json::json;
 
 use super::super::{
     CLIP_OUTPUT_HEAD_BYTES, CLIP_OUTPUT_MIN_BYTES, CLIP_OUTPUT_TAIL_BYTES, CompactionBudget,
@@ -14,24 +14,10 @@ use super::super::{
     elide_completed_tool_args, flatten_units, group_units, near_limit_records,
     plan_compaction_with_budget,
 };
-use super::{window, with_meta};
+use super::{tool_batch, window, with_meta};
 use crate::projection::project_messages;
-use crate::protocol::{MessageContent, MessageRecord, ToolCallRecord};
-use crate::tests::{assistant, system, tool_result, user};
-
-fn tool_batch(call_id: &str, name: &str, args: Value, result: &str) -> Vec<Arc<MessageRecord>> {
-    vec![
-        Arc::new(MessageRecord {
-            tool_calls: vec![ToolCallRecord {
-                id: call_id.to_owned(),
-                name: name.to_owned(),
-                arguments: args,
-            }],
-            ..assistant("")
-        }),
-        Arc::new(tool_result(call_id, result)),
-    ]
-}
+use crate::protocol::MessageContent;
+use crate::tests::{assistant, system, user};
 
 #[test]
 fn binding_output_reserve_uses_max_output_when_present_and_clamps_to_caps() {

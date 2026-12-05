@@ -52,6 +52,7 @@ impl PackId {
     /// `.`.
     pub fn parse(name: &str) -> Result<PackId, Error> {
         PackId::validate(name)
+            // lint-allow(flattened-error): validate returns &'static str with no source chain
             .map_err(|reason| make_invalid_id_error(format!("invalid Pack id: {reason}"), name))
     }
 
@@ -127,6 +128,7 @@ impl serde::de::Visitor<'_> for PackIdVisitor {
 
     fn visit_str<E: serde::de::Error>(self, text: &str) -> Result<PackId, E> {
         PackId::validate(text)
+            // lint-allow(flattened-error): serde de::Error::custom takes a Display message
             .map_err(|reason| E::custom(format!("invalid Pack id `{text}`: {reason}")))
     }
 }
@@ -206,6 +208,7 @@ impl serde::de::Visitor<'_> for PackRefVisitor {
 
     fn visit_str<E: serde::de::Error>(self, text: &str) -> Result<PackRef, E> {
         PackRef::parse(text)
+            // lint-allow(flattened-error): serde de::Error::custom takes a Display message
             .map_err(|reason| E::custom(format!("invalid uses entry `{text}`: {reason}")))
     }
 }

@@ -8,6 +8,7 @@
 //! and locks the backend's access object per call.
 
 mod claims;
+pub(crate) use claims::path_segments;
 mod scope;
 #[cfg(test)]
 mod tests;
@@ -810,6 +811,7 @@ impl Access {
 
 impl Drop for Access {
     fn drop(&mut self) {
+        // lint-allow(drop-call-result): Drop cannot propagate release errors
         let _ = self.release();
     }
 }

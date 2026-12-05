@@ -917,9 +917,7 @@ fn check(
     let Some(reason) = overflow else {
         return Ok(());
     };
-    let before = snapshot
-        .project()
-        .map_or(u64::MAX, |sent| estimate_tokens(&sent));
+    let before = estimate_tokens(&snapshot.project()?);
     if estimate_tokens(&projected) < before {
         Ok(())
     } else {

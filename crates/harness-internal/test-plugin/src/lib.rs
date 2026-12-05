@@ -60,7 +60,6 @@
 //! - A file operation that fails never fails its call: a tool that makes
 //!   one request ends its call with a text that says so, and `read_many`
 //!   counts the failure and goes on.
-#![expect(unsafe_code, reason = "exports a C entry point")]
 
 use std::ffi::{c_char, c_void};
 use std::sync::Arc;
@@ -69,6 +68,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 #[cfg(test)]
+#[expect(unsafe_code, reason = "tests call C entry points and fake callbacks")]
 #[path = "lib-tests.rs"]
 mod tests;
 
@@ -599,10 +599,12 @@ struct ThreadWaker(RvWaker);
 // SAFETY: the contract lets a Plugin call `wake` with its waker's `ctx`
 // on any thread until `RV_PLUGIN_UNLOAD` returns, and nothing here reads
 // through `ctx`, so the pair may move to a thread of the Plugin.
+#[expect(unsafe_code, reason = "waker ctx is thread-safe until unload")]
 unsafe impl Send for ThreadWaker {}
 
 impl ThreadWaker {
     /// Wakes the call.
+    #[expect(unsafe_code, reason = "calls the C waker callback")]
     fn wake(&self) {
         // SAFETY: the Host keeps what the `ctx` of a waker points at
         // valid until `RV_PLUGIN_UNLOAD` returns, and the state of the
@@ -693,6 +695,7 @@ impl Drop for CallState {
 
 /// Successful `RV_PLUGIN_LOAD` calls since this copy of the library was
 /// opened.
+#[expect(unsafe_code, reason = "exports a C entry point")]
 #[unsafe(no_mangle)]
 pub extern "C" fn harness_test_plugin_loads() -> u32 {
     LOADS.load(Ordering::Relaxed)
@@ -700,6 +703,7 @@ pub extern "C" fn harness_test_plugin_loads() -> u32 {
 
 /// `RV_PLUGIN_UNLOAD` calls that freed an instance since this copy of the
 /// library was opened.
+#[expect(unsafe_code, reason = "exports a C entry point")]
 #[unsafe(no_mangle)]
 pub extern "C" fn harness_test_plugin_unloads() -> u32 {
     UNLOADS.load(Ordering::Relaxed)
@@ -707,6 +711,7 @@ pub extern "C" fn harness_test_plugin_unloads() -> u32 {
 
 /// Instances made and not yet dropped: incremented when an instance is
 /// made, decremented in its `Drop`.
+#[expect(unsafe_code, reason = "exports a C entry point")]
 #[unsafe(no_mangle)]
 pub extern "C" fn harness_test_plugin_live() -> u32 {
     LIVE.load(Ordering::Relaxed)
@@ -714,6 +719,7 @@ pub extern "C" fn harness_test_plugin_live() -> u32 {
 
 /// Pack instances made by `RV_PACK_NEW` and not yet freed by
 /// `RV_PACK_DELETE`.
+#[expect(unsafe_code, reason = "exports a C entry point")]
 #[unsafe(no_mangle)]
 pub extern "C" fn harness_test_plugin_packs() -> u32 {
     PACKS.load(Ordering::Relaxed)
@@ -721,6 +727,7 @@ pub extern "C" fn harness_test_plugin_packs() -> u32 {
 
 /// Tool calls that hold state between steps: made by a call's first step,
 /// freed by its last step or by `RV_TOOL_CANCEL`.
+#[expect(unsafe_code, reason = "exports a C entry point")]
 #[unsafe(no_mangle)]
 pub extern "C" fn harness_test_plugin_calls() -> u32 {
     CALLS.load(Ordering::Relaxed)
@@ -728,6 +735,7 @@ pub extern "C" fn harness_test_plugin_calls() -> u32 {
 
 /// `RV_TOOL_CALL` steps that named a tool since this copy of the library
 /// was opened. A test reads it to see that a parked call got no step.
+#[expect(unsafe_code, reason = "exports a C entry point")]
 #[unsafe(no_mangle)]
 pub extern "C" fn harness_test_plugin_steps() -> u32 {
     STEPPED.load(Ordering::Relaxed)
@@ -753,6 +761,7 @@ fn rv_str(text: &str) -> RvStr {
 /// # Safety
 /// When `s.len` is nonzero, `s.ptr` must be valid for reads of `s.len`
 /// bytes for the lifetime `'a`.
+#[expect(unsafe_code, reason = "reads and writes C ABI pointers")]
 unsafe fn text<'a>(s: RvStr) -> &'a str {
     if s.len == 0 || s.ptr.is_null() {
         return "";
@@ -770,6 +779,7 @@ unsafe fn text<'a>(s: RvStr) -> &'a str {
 /// `call` must point to a valid `RvCall` whose `args` is NULL or points to
 /// one of the contract's arguments structs, each of which begins with its
 /// `size`, as long as that `size` says, for the lifetime `'a`.
+#[expect(unsafe_code, reason = "reads and writes C ABI pointers")]
 unsafe fn args<'a, T>(call: *mut RvCall) -> Result<&'a T, RvStatus> {
     // SAFETY: the caller guarantees `call` is valid.
     let args = unsafe { (*call).args }.cast::<T>();
@@ -792,6 +802,7 @@ unsafe fn args<'a, T>(call: *mut RvCall) -> Result<&'a T, RvStatus> {
 /// its `host` points to a valid `RvHost`, its `args` is NULL or points to
 /// the arguments struct of its verb, at least as long as its `size` says,
 /// and its Plugin pointers are the ones this entry point set.
+#[expect(unsafe_code, reason = "exports a C entry point")]
 #[unsafe(no_mangle)]
 #[expect(
     private_interfaces,
@@ -824,6 +835,7 @@ pub unsafe extern "C" fn runvil_plugin(call: *mut RvCall) -> RvStatus {
 /// # Safety
 /// `call` points to a valid `RvCall` whose `host` and `args` are as the
 /// entry point's own safety contract requires.
+#[expect(unsafe_code, reason = "reads and writes C ABI pointers")]
 unsafe fn load(call: *mut RvCall) -> RvStatus {
     // SAFETY: the caller guarantees `call` is valid.
     let host = unsafe { (*call).host };
@@ -887,6 +899,7 @@ unsafe fn load(call: *mut RvCall) -> RvStatus {
 /// # Safety
 /// `call` points to a valid `RvCall` whose `plugin` is NULL or the pointer
 /// this entry point's `RV_PLUGIN_LOAD` set, not yet unloaded.
+#[expect(unsafe_code, reason = "reads and writes C ABI pointers")]
 unsafe fn unload(call: *mut RvCall) -> RvStatus {
     // SAFETY: the caller guarantees `call` is valid.
     let plugin = unsafe { (*call).plugin };
@@ -991,6 +1004,7 @@ fn tool_json(
 /// # Safety
 /// `call` points to a valid `RvCall` whose `args` is NULL or an
 /// `RvPackNewArgs` as long as its `size` says.
+#[expect(unsafe_code, reason = "reads and writes C ABI pointers")]
 unsafe fn pack_new(call: *mut RvCall) -> RvStatus {
     // SAFETY: for this verb `args` is NULL or an `RvPackNewArgs`.
     let args = match unsafe { args::<RvPackNewArgs>(call) } {
@@ -1046,6 +1060,7 @@ fn model_name(model: &str) -> &str {
 /// pointer `RV_PACK_NEW` set, and whose `args` is NULL or an
 /// `RvPackRenderArgs` as long as its `size` says, with `offered` NULL or
 /// pointing at `offered_len` readable tools.
+#[expect(unsafe_code, reason = "reads and writes C ABI pointers")]
 unsafe fn pack_render(call: *mut RvCall) -> RvStatus {
     // SAFETY: for this verb `args` is NULL or an `RvPackRenderArgs`.
     let args = match unsafe { args::<RvPackRenderArgs>(call) } {
@@ -1104,6 +1119,7 @@ unsafe fn pack_render(call: *mut RvCall) -> RvStatus {
 /// # Safety
 /// `args` belongs to the `RV_PACK_RENDER` call open on this thread, and
 /// each string of `offered` is valid for the call.
+#[expect(unsafe_code, reason = "reads and writes C ABI pointers")]
 unsafe fn shape(args: &RvPackRenderArgs, offered: &[RvToolInfo]) -> RvStatus {
     for info in offered {
         // SAFETY: the caller guarantees the offered strings are valid.
@@ -1141,6 +1157,7 @@ unsafe fn shape(args: &RvPackRenderArgs, offered: &[RvToolInfo]) -> RvStatus {
 /// # Safety
 /// `call` points to a valid `RvCall` whose `pack_run` is NULL or the
 /// pointer this entry point's `RV_PACK_NEW` set, not yet deleted.
+#[expect(unsafe_code, reason = "reads and writes C ABI pointers")]
 unsafe fn pack_delete(call: *mut RvCall) -> RvStatus {
     // SAFETY: the caller guarantees `call` is valid.
     let pack_run = unsafe { (*call).pack_run };
@@ -1164,6 +1181,7 @@ unsafe fn pack_delete(call: *mut RvCall) -> RvStatus {
 /// `call` points to a valid `RvCall` whose `tool_call` is NULL or the
 /// state the call's last step left, and whose `args` is NULL or an
 /// `RvToolCallArgs` as long as its `size` says.
+#[expect(unsafe_code, reason = "reads and writes C ABI pointers")]
 unsafe fn tool_call(call: *mut RvCall) -> RvStatus {
     // SAFETY: the caller guarantees `call` is valid, and a non-NULL
     // `tool_call` is the `Box<CallState>` the last step leaked.
@@ -1393,6 +1411,7 @@ fn object_of<'a>(json: &'a str, key: &str) -> &'a str {
 ///
 /// # Safety
 /// `args` must be the arguments of the step open on this thread.
+#[expect(unsafe_code, reason = "reads and writes C ABI pointers")]
 unsafe fn file_step(
     args: &RvToolCallArgs,
     tool: &str,
@@ -1415,6 +1434,7 @@ unsafe fn file_step(
 ///
 /// # Safety
 /// `args` must be the arguments of the step open on this thread.
+#[expect(unsafe_code, reason = "reads and writes C ABI pointers")]
 unsafe fn ask(args: &RvToolCallArgs, tool: &str, arguments: &str) -> RvStatus {
     let path = rv_str(string_of(arguments, "path"));
     let (from, to) = (
@@ -1452,6 +1472,7 @@ unsafe fn ask(args: &RvToolCallArgs, tool: &str, arguments: &str) -> RvStatus {
 ///
 /// # Safety
 /// `args` must be the arguments of the step open on this thread.
+#[expect(unsafe_code, reason = "reads and writes C ABI pointers")]
 unsafe fn answer_text(args: &RvToolCallArgs, tool: &str) -> String {
     // SAFETY: the loader keeps the answer, and what it points to, valid
     // for the step, and this function copies all of it it reads.
@@ -1485,6 +1506,7 @@ unsafe fn answer_text(args: &RvToolCallArgs, tool: &str) -> String {
 ///
 /// # Safety
 /// `args` must be the arguments of the step open on this thread.
+#[expect(unsafe_code, reason = "reads and writes C ABI pointers")]
 unsafe fn read_many_step(
     args: &RvToolCallArgs,
     arguments: &str,
@@ -1532,6 +1554,7 @@ fn stat_text(stat: RvStat) -> String {
 ///
 /// # Safety
 /// The name of each entry must be valid for reads of its length.
+#[expect(unsafe_code, reason = "reads and writes C ABI pointers")]
 unsafe fn list_text(entries: &[RvDirEntry]) -> String {
     let mut listed = String::new();
     for entry in entries {
@@ -1553,6 +1576,7 @@ unsafe fn list_text(entries: &[RvDirEntry]) -> String {
 /// # Safety
 /// When `ptr` is not NULL and `len` is nonzero, `ptr` must be valid for
 /// reads of `len` values for the lifetime `'a`.
+#[expect(unsafe_code, reason = "reads and writes C ABI pointers")]
 unsafe fn lent<'a, T>(ptr: *const T, len: usize) -> &'a [T] {
     if ptr.is_null() || len == 0 {
         return &[];
@@ -1567,6 +1591,7 @@ unsafe fn lent<'a, T>(ptr: *const T, len: usize) -> &'a [T] {
 /// # Safety
 /// `call` points to a valid `RvCall` whose `tool_call` is NULL or the
 /// state the call's last step left.
+#[expect(unsafe_code, reason = "reads and writes C ABI pointers")]
 unsafe fn tool_cancel(call: *mut RvCall) -> RvStatus {
     // SAFETY: the caller guarantees `call` is valid.
     let state = unsafe { (*call).tool_call }.cast::<CallState>();

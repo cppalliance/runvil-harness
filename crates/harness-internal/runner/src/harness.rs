@@ -414,11 +414,7 @@ impl Harness {
         let started_at = setup.timer.now();
         let run_id = setup
             .recorder
-            .begin_run(RunMeta {
-                seed,
-                flags: 0,
-                started_at,
-            })
+            .begin_run(RunMeta { seed, started_at })
             .await
             .map_err(|refusal| unrecorded(None, &refusal))?;
         let params = RunParams::new(seed, started_at);

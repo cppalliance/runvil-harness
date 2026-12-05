@@ -334,7 +334,7 @@ fn a_poisoned_selection_reaches_the_caller_as_an_internal_error() {
     let vm = models_vm();
     let poisoner = std::sync::Arc::clone(&vm.selection);
     let _ = std::thread::spawn(move || {
-        let _guard = poisoner.lock();
+        let _guard = poisoner.lock().expect("unpoisoned");
         panic!("poison the model selection");
     })
     .join();
@@ -356,7 +356,7 @@ fn a_poisoned_selection_raises_the_internal_failure_inside_lua() {
     let vm = TestVm::new().models(models).shims().build();
     let poisoner = std::sync::Arc::clone(&vm.selection);
     let _ = std::thread::spawn(move || {
-        let _guard = poisoner.lock();
+        let _guard = poisoner.lock().expect("unpoisoned");
         panic!("poison the model selection");
     })
     .join();

@@ -1009,7 +1009,7 @@ mod tests {
     fn poison<T: Send + 'static>(lock: &Arc<Mutex<T>>) {
         let held = Arc::clone(lock);
         let _ = std::thread::spawn(move || {
-            let _guard = held.lock();
+            let _guard = held.lock().expect("unpoisoned");
             panic!("poison the lock");
         })
         .join();

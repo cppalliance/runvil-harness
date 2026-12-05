@@ -30,7 +30,6 @@ fn assert_refused(error: &runvil_engine::Error, run: i64, reason: &str) {
 fn meta() -> RunMeta {
     RunMeta {
         seed: TEST_SEED,
-        flags: 0,
         started_at: Timestamp::from_unix_millis(1_700_000_000_000),
     }
 }
