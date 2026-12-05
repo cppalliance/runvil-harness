@@ -152,6 +152,7 @@ fn a_request_whose_future_is_dropped_before_the_loop_takes_it_is_never_reported(
     let mut kept = desk.request(write("/kept.md", "y"));
     assert!(poll(&mut dropped, &woken).is_pending());
     assert!(poll(&mut kept, &woken).is_pending());
+    // lint-allow(drop-call-result): test drops the pending request future to verify queue removal
     drop(dropped);
 
     // The run's queue still holds the dropped request's entry, and the
@@ -175,6 +176,7 @@ fn the_outcome_of_a_request_whose_future_is_dropped_after_the_loop_took_it_is_di
     assert!(poll(&mut kept, &woken).is_pending());
     assert_eq!(desk.next_request(), Some(write("/dropped.md", "x")));
     assert_eq!(desk.next_request(), Some(write("/kept.md", "y")));
+    // lint-allow(drop-call-result): test drops the in-flight request future to verify outcome discard
     drop(dropped);
 
     // The operation still happened. Its outcome reaches no one, and the

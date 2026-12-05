@@ -191,26 +191,24 @@ impl Recorder {
             .collect()
     }
 
-    /// The tool each `ToolResult` content report names, in order.
-    pub(crate) fn tool_result_tools(&self) -> Vec<ToolId> {
+    fn tool_result_map<T>(&self, mut f: impl FnMut(&ToolId, &Option<String>) -> T) -> Vec<T> {
         self.events()
             .iter()
             .filter_map(|event| match event {
-                Event::ToolResult { tool, .. } => Some(tool.clone()),
+                Event::ToolResult { tool, vendor, .. } => Some(f(tool, vendor)),
                 _ => None,
             })
             .collect()
     }
 
+    /// The tool each `ToolResult` content report names, in order.
+    pub(crate) fn tool_result_tools(&self) -> Vec<ToolId> {
+        self.tool_result_map(|tool, _| tool.clone())
+    }
+
     /// The vendor every `ToolResult` the emitter saw names, in order.
     pub(crate) fn tool_result_vendors(&self) -> Vec<Option<String>> {
-        self.events()
-            .iter()
-            .filter_map(|event| match event {
-                Event::ToolResult { vendor, .. } => Some(vendor.clone()),
-                _ => None,
-            })
-            .collect()
+        self.tool_result_map(|_, vendor| vendor.clone())
     }
 }
 

@@ -183,6 +183,7 @@ impl Packs {
     /// two built-in Packs, which no registry holds.
     pub(crate) fn new(packs: PackRegistry) -> Packs {
         let inserted = packs.into_entries().map(|(info, id, factory)| {
+            // lint-allow(flattened-error): full error is logged via tracing::warn; String is stored for Clone
             let factory = factory.map_err(|error| {
                 tracing::warn!(
                     pack = %id,

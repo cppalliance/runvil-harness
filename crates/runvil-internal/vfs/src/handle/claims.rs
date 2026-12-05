@@ -703,6 +703,7 @@ fn subtree_covers(subtree: &str, path: &str) -> bool {
 /// Compiles a canonical glob `pattern` once for repeated matching.
 fn compile_pattern(pattern: &str) -> Option<Vec<GlobToken>> {
     validate_glob_grammar(pattern)
+        // lint-allow(swallowed-error): invalid glob pattern conservatively matches everything
         .ok()
         .map(|()| compile_glob(pattern.as_bytes()))
 }
@@ -713,7 +714,7 @@ fn tokens_match_path(tokens: Option<&[GlobToken]>, path: &str) -> bool {
 }
 
 /// Splits a canonical path into its non-empty `/`-separated segments.
-fn path_segments(path: &str) -> impl Iterator<Item = &str> {
+pub(crate) fn path_segments(path: &str) -> impl Iterator<Item = &str> {
     let trimmed = path.trim_start_matches('/');
     (!trimmed.is_empty())
         .then(|| trimmed.split('/'))

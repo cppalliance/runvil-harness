@@ -240,6 +240,7 @@ fn a_resource_that_panics_as_it_is_read_ends_that_call_alone_and_sends_it_nothin
 
     let call = test_call("tool");
     let started = catch_unwind(AssertUnwindSafe(|| {
+        // lint-allow(drop-call-result): call() panics before returning; catch_unwind asserts the panic
         drop(pack.call(call.context(), json!({})));
     }));
     assert!(started.is_err());
@@ -284,6 +285,7 @@ fn dropping_a_pending_unpolled_or_stateless_call_follows_cancel_contract() {
     // Never-polled call sends nothing.
     let pack = made(script_step(|_call| RV_PENDING));
     let call = test_call("tool");
+    // lint-allow(drop-call-result): test drops a never-polled call future to verify no cancel is sent
     drop(pack.call(call.context(), json!({})));
     assert_eq!(scripted_counts().2, 0);
 

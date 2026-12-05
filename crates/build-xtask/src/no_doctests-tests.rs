@@ -5,14 +5,7 @@
 use std::path::{Path, PathBuf};
 
 use super::*;
-
-fn workspace_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .ancestors()
-        .nth(2)
-        .expect("build-xtask lives at <root>/crates/build-xtask")
-        .to_path_buf()
-}
+use crate::product::test_support::{assert_line_violation, tree, workspace_root};
 
 fn check(text: &str) -> Vec<String> {
     source_violations(Path::new("lib.rs"), text)
@@ -20,12 +13,7 @@ fn check(text: &str) -> Vec<String> {
 
 /// Asserts `text` has exactly one violation, a doctest at `line`.
 fn assert_doctest_at(text: &str, line: usize) {
-    let violations = check(text);
-    assert_eq!(violations.len(), 1, "{text}\n{violations:?}");
-    assert!(
-        violations[0].starts_with(&format!("lib.rs:{line}: {RULE}: required ")),
-        "{text}\n{violations:?}"
-    );
+    assert_line_violation(source_violations, RULE, text, line);
 }
 
 fn assert_clean(text: &str) {
@@ -38,18 +26,6 @@ fn assert_clean(text: &str) {
 fn at(root: &Path, path: &str) -> PathBuf {
     path.split('/')
         .fold(root.to_path_buf(), |dir, part| dir.join(part))
-}
-
-/// A fake workspace root holding each `(path, text)`.
-fn tree(files: &[(&str, &[u8])]) -> tempfile::TempDir {
-    let root = tempfile::TempDir::new().expect("tempdir");
-    for (path, text) in files {
-        let file = at(root.path(), path);
-        let dir = file.parent().expect("a fixture file has a directory");
-        std::fs::create_dir_all(dir).expect("the fixture directory creates");
-        std::fs::write(&file, text).expect("the fixture file writes");
-    }
-    root
 }
 
 const MANIFEST: &[u8] = b"[package]\nname = \"tool\"\n";

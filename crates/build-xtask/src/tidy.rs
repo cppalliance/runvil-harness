@@ -50,24 +50,28 @@ pub(crate) fn all_violations(root: &Path) -> Vec<String> {
 fn lint_inheritance_violations(root: &Path) -> Vec<String> {
     let mut violations = Vec::new();
     let root_manifest = root.join("Cargo.toml");
-    match fs::read_to_string(&root_manifest)
-        .ok()
-        .and_then(|text| toml::from_str::<toml::Value>(&text).ok())
-    {
-        Some(manifest) => {
-            let set = manifest
-                .get("workspace")
-                .and_then(|w| w.get("lints"))
-                .and_then(|l| l.get("rust"))
-                .and_then(|r| r.get("unreachable_pub"));
-            if set.is_none() {
-                violations.push(
-                    "workspace root does not set `unreachable_pub` in [workspace.lints.rust]"
-                        .to_owned(),
-                );
+    match fs::read_to_string(&root_manifest) {
+        Ok(text) => match toml::from_str::<toml::Value>(&text) {
+            Ok(manifest) => {
+                let set = manifest
+                    .get("workspace")
+                    .and_then(|w| w.get("lints"))
+                    .and_then(|l| l.get("rust"))
+                    .and_then(|r| r.get("unreachable_pub"));
+                if set.is_none() {
+                    violations.push(
+                        "workspace root does not set `unreachable_pub` in [workspace.lints.rust]"
+                            .to_owned(),
+                    );
+                }
             }
+            Err(err) => {
+                violations.push(format!("{}: {err}", root_manifest.display()));
+            }
+        },
+        Err(err) => {
+            violations.push(format!("{}: {err}", root_manifest.display()));
         }
-        None => violations.push(format!("{}: unparseable manifest", root_manifest.display())),
     }
     let walk = crate::product::workspace_crates(root);
     let dirs: Vec<&PathBuf> = walk
@@ -85,15 +89,30 @@ fn lint_inheritance_violations(root: &Path) -> Vec<String> {
     }
     for dir in dirs {
         let manifest_path = root.join(dir).join("Cargo.toml");
-        let inherits = fs::read_to_string(&manifest_path)
-            .ok()
-            .and_then(|text| toml::from_str::<toml::Value>(&text).ok())
-            .and_then(|manifest| {
-                manifest
-                    .get("lints")
-                    .and_then(|l| l.get("workspace"))
-                    .and_then(toml::Value::as_bool)
-            })
+        let text = match fs::read_to_string(&manifest_path) {
+            Ok(text) => text,
+            Err(err) => {
+                violations.push(format!(
+                    "{} could not be read (cannot verify `[lints] workspace = true`): {err}",
+                    manifest_path.display()
+                ));
+                continue;
+            }
+        };
+        let manifest = match toml::from_str::<toml::Value>(&text) {
+            Ok(manifest) => manifest,
+            Err(err) => {
+                violations.push(format!(
+                    "{} could not be parsed (cannot verify `[lints] workspace = true`): {err}",
+                    manifest_path.display()
+                ));
+                continue;
+            }
+        };
+        let inherits = manifest
+            .get("lints")
+            .and_then(|l| l.get("workspace"))
+            .and_then(toml::Value::as_bool)
             .unwrap_or(false);
         if !inherits {
             violations.push(format!(
@@ -167,6 +186,7 @@ pub(crate) fn rust_files(dir: &Path) -> Vec<PathBuf> {
 }
 
 fn collect_rust_files(dir: &Path, files: &mut Vec<PathBuf>) {
+    // lint-allow(swallowed-error): absent or unreadable dir yields no rust files in this walk
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };

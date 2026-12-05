@@ -59,6 +59,7 @@ impl GlobalName {
     /// - a segment contains any other character outside the set.
     pub fn parse(s: &str) -> Result<GlobalName, Error> {
         GlobalName::validate(s)
+            // lint-allow(flattened-error): validate returns &'static str with no source chain
             .map_err(|reason| make_invalid_id_error(format!("invalid global name: {reason}"), s))
     }
 

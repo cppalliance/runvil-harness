@@ -301,13 +301,24 @@ jobs:
             exit 1
           fi
 
+  deslopfy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install cargo-deslopfy
+        run: cargo install --locked --git https://github.com/Miki000000/deslopfy --rev 32338b2e05d9691fb2991f48dc01e04c332c81e0
+
+      - name: Deslopfy
+        run: cargo deslopfy --format github
+
   # Single required status check for branch protection: it fails when any
   # job fails or is cancelled, so a cancelled job cannot read as green.
   # needs: is a static list, so every newly added job must be added to it
   # or that job bypasses this gate.
   ci-green:
     runs-on: ubuntu-latest
-    needs: [fmt, clippy, test, test-windows, docs, wording, supply-chain, api-surface, dylint, msrv, live]
+    needs: [fmt, clippy, test, test-windows, docs, wording, supply-chain, api-surface, dylint, msrv, live, deslopfy]
     if: always()
     steps:
       - name: Verify every job succeeded

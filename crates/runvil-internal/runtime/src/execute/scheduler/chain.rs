@@ -714,7 +714,6 @@ impl ChainIndex {
 /// [`ChainIndex`].
 pub(in crate::execute::scheduler) struct ChainArena {
     chains: Vec<Chain>,
-    #[cfg(test)]
     max_chains: usize,
 }
 
@@ -723,18 +722,13 @@ impl ChainArena {
     pub(in crate::execute::scheduler) fn new() -> ChainArena {
         ChainArena {
             chains: Vec::new(),
-            #[cfg(test)]
             max_chains: MAX_CHAINS,
         }
     }
 
     /// Adds `chain` and returns the index that names it.
     pub(in crate::execute::scheduler) fn push(&mut self, chain: Chain) -> Result<ChainIndex> {
-        #[cfg(test)]
-        let max_chains = self.max_chains;
-        #[cfg(not(test))]
-        let max_chains = MAX_CHAINS;
-        if self.chains.len() >= max_chains {
+        if self.chains.len() >= self.max_chains {
             return Err(error::make_internal_error(
                 "a run's chain count cannot exceed u32",
             ));

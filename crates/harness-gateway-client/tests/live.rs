@@ -72,6 +72,7 @@ impl Gateway {
             .join("../../prompts")
             .join(HELLO);
         let hello =
+            // lint-allow(flattened-error): adds file path context to test failure
             fs::read_to_string(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
         let host = Host::builder(FindTextPrompt::new(HELLO, hello)).build();
         let prompt = host.parse(HELLO)?;

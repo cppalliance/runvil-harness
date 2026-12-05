@@ -24,6 +24,53 @@ pub(crate) fn write_crate(root: &Path, dir_name: &str, package: &str, deps: &str
     .expect("the manifest writes");
 }
 
+/// Writes a fake workspace root holding each `(path, text)`.
+pub(crate) fn tree(files: &[(&str, &[u8])]) -> tempfile::TempDir {
+    let root = tempfile::TempDir::new().expect("tempdir");
+    for (path, text) in files {
+        let file = path
+            .split('/')
+            .fold(root.path().to_path_buf(), |dir, part| dir.join(part));
+        let dir = file.parent().expect("a fixture file has a directory");
+        std::fs::create_dir_all(dir).expect("the fixture directory creates");
+        std::fs::write(&file, text).expect("the fixture file writes");
+    }
+    root
+}
+
+/// Writes a crate at `crates/<dir>/` holding each `(path, text)` under its
+/// `src/`.
+pub(crate) fn write_crate_files(root: &Path, dir: &str, files: &[(&str, &str)]) {
+    let krate = dir
+        .split('/')
+        .fold(root.join("crates"), |path, part| path.join(part));
+    let src = krate.join("src");
+    std::fs::create_dir_all(&src).expect("the crate source directory creates");
+    std::fs::write(
+        krate.join("Cargo.toml"),
+        format!("[package]\nname = \"{}\"\n", dir.replace('/', "-")),
+    )
+    .expect("the manifest writes");
+    for (path, text) in files {
+        std::fs::write(src.join(path), text).expect("the source file writes");
+    }
+}
+
+/// Asserts `check_fn("lib.rs", text)` returns one violation at `line` for `rule`.
+pub(crate) fn assert_line_violation(
+    check_fn: fn(&Path, &str) -> Vec<String>,
+    rule: &str,
+    text: &str,
+    line: usize,
+) {
+    let violations = check_fn(Path::new("lib.rs"), text);
+    assert_eq!(violations.len(), 1, "{text}\n{violations:?}");
+    assert!(
+        violations[0].starts_with(&format!("lib.rs:{line}: {rule}: required ")),
+        "{text}\n{violations:?}"
+    );
+}
+
 /// A fixture root `clippy.toml`: one setting and one `disallowed-methods`
 /// entry for the Engine files to repeat.
 pub(crate) const ROOT_CLIPPY_TOML: &str = "allow-unwrap-in-tests = true\n\

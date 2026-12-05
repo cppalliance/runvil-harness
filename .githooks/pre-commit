@@ -4,3 +4,6 @@ set -e
 
 echo "==> Running cargo fmt --all --check..."
 cargo fmt --all --check
+
+echo "==> Running cargo deslopfy..."
+cargo deslopfy

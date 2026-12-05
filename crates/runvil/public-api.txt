@@ -1061,7 +1061,6 @@ pub runvil::harness::Record::task_seq: u32
 pub runvil::harness::RecordKind::Answer
 pub runvil::harness::RecordKind::Effect
 pub runvil::harness::RecordKind::Event
-pub runvil::harness::RunMeta::flags: u32
 pub runvil::harness::RunMeta::seed: runvil::RunSeed
 pub runvil::harness::RunMeta::started_at: runvil::Timestamp
 pub runvil::ids::AbandonReason::OwnerAborted

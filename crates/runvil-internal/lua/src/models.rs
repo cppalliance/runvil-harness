@@ -215,6 +215,7 @@ pub(crate) fn install_models(
                                                 ));
                                             }
                                         };
+                                        // lint-allow(flattened-error): invalid temperature range message for Lua caller
                                         temperature = Some(Temperature::new(number).map_err(
                                             |error| {
                                                 if number.is_finite() {
