@@ -71,6 +71,7 @@ pub(super) fn rename(
         Ok(()) => Ok(()),
         Err(err) => {
             if replace_empty_dir {
+                // lint-allow(drop-call-result): best-effort directory restore after failed rename
                 let _ = fs::create_dir(to);
             }
             Err((false, err))

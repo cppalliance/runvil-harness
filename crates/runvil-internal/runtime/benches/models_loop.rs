@@ -13,10 +13,6 @@
     missing_docs,
     reason = "the criterion_group! macro expansion generates an undocumented public entry point; bench targets have no docs contract"
 )]
-#![expect(
-    clippy::expect_used,
-    reason = "bench setup panics on construction failure, which is the desired behavior"
-)]
 
 use std::collections::BTreeMap;
 use std::num::NonZeroU32;
@@ -49,6 +45,10 @@ fn bench_chat() -> ScriptedChat {
 
 /// The model catalog the bench prompts resolve against; `context` sizes the
 /// one model's window.
+#[expect(
+    clippy::expect_used,
+    reason = "bench setup panics on construction failure, which is the desired behavior"
+)]
 fn bench_catalog(context: u32) -> ModelCatalog {
     ModelCatalog::new([ModelInfo::new(
         ModelId::gateway("bench-model").expect("the bench model id is valid"),
@@ -69,6 +69,10 @@ const LOOP_PROMPT: &str = "---\nname: bench_loop\ndescription: d\nrunvil: 0\n---
     ```\n";
 
 /// Parses the loop prompt once for the whole benchmark.
+#[expect(
+    clippy::expect_used,
+    reason = "bench setup panics on construction failure, which is the desired behavior"
+)]
 fn parse_loop_prompt() -> Prompt {
     Prompt::parse(&|_: &str| Ok(LOOP_PROMPT.to_owned()), "prompt").expect("the bench prompt parses")
 }
@@ -119,6 +123,10 @@ fn models_loop(c: &mut Criterion) {
 /// The precheck exhaustion path: a one-token context window overflows the
 /// request precheck before any dispatch, and with only one user turn raises
 /// typed context exhaustion without a single request.
+#[expect(
+    clippy::expect_used,
+    reason = "bench setup panics on construction failure, which is the desired behavior"
+)]
 fn precheck_exhaustion(c: &mut Criterion) {
     let chat = bench_chat();
     let prompt = parse_loop_prompt();

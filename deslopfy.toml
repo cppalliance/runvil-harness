@@ -1,0 +1,6 @@
+[rules]
+redundant-doc = "off"
+bool-literal-arg = "off"
+
+[options.blanket-expect]
+skip-tests = true

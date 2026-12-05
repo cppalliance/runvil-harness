@@ -120,7 +120,6 @@ async fn a_run_left_with_nothing_to_await_ends_recorded_with_an_internal_error()
     let recorder = Arc::new(MemoryRecorder::new());
     let meta = RunMeta {
         seed: SEED,
-        flags: 0,
         started_at: Timestamp::UNIX_EPOCH,
     };
     let run_id = recorder.begin_run(meta).await.unwrap();
@@ -161,7 +160,6 @@ async fn a_run_left_with_nothing_to_await_reports_the_message_it_never_delivered
     });
     let meta = RunMeta {
         seed: SEED,
-        flags: 0,
         started_at: Timestamp::UNIX_EPOCH,
     };
     let run_id = recorder.begin_run(meta).await.unwrap();

@@ -302,10 +302,10 @@ fn check_set(
     for tool in tools {
         let id = ToolId::from_tool_info(&tool).map_err(|cause| {
             error::make_tool_sets_error(format!(
-                "the {pack} Pack's render returned `{}` in the {set}, which is not a valid tool \
-                 id: {cause}",
+                "the {pack} Pack's render returned `{}` in the {set}, which is not a valid tool id",
                 tool.qualified_name()
             ))
+            .with_cause(&cause)
         })?;
         if offered.is_empty() {
             return Err(error::make_tool_sets_error(format!(

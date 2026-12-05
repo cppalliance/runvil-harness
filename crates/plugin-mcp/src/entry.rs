@@ -99,6 +99,7 @@ fn parse_remote(entry: &Map<String, Value>, vars: &Vars<'_>) -> Result<RemoteEnt
         ));
     }
     let url = string_field(entry, "url")?.unwrap_or_default();
+    // lint-allow(flattened-error): expand returns a String reason with no source chain
     let url = expand(url, vars).map_err(|why| make_refuse_error(format!("`url` {why}")))?;
     let scheme_ok = ["http://", "https://"].iter().any(|scheme| {
         url.get(..scheme.len())
@@ -139,6 +140,7 @@ fn header(key: &str, raw: &str, vars: &Vars<'_>) -> Result<(HeaderName, HeaderVa
         )));
     }
     let text =
+        // lint-allow(flattened-error): expand returns a String reason with no source chain
         expand(raw, vars).map_err(|why| make_refuse_error(format!("header `{key}` {why}")))?;
     let mut value = HeaderValue::from_str(&text).map_err(|_| {
         make_refuse_error(format!(

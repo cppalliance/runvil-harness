@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use serde_json::{Value, json};
+use serde_json::json;
 
 use super::super::{
     CompactionBudget, CompactionPlan, SUMMARY_RECORD_PREFIX, ShrinkLevel, SummaryProfile,
@@ -13,23 +13,8 @@ use super::super::{
     extract_standing_instructions, group_units, partition_window, plan_compaction_with_budget,
     sanitize_summary, select_cut_point, serialize_for_summary, summary_prompt_budget,
 };
-use super::{window, with_meta};
-use crate::protocol::{MessageRecord, ToolCallRecord};
-use crate::tests::{assistant, system, tool_result, user};
-
-fn tool_batch(call_id: &str, name: &str, args: Value, result: &str) -> Vec<Arc<MessageRecord>> {
-    vec![
-        Arc::new(MessageRecord {
-            tool_calls: vec![ToolCallRecord {
-                id: call_id.to_owned(),
-                name: name.to_owned(),
-                arguments: args,
-            }],
-            ..assistant("")
-        }),
-        Arc::new(tool_result(call_id, result)),
-    ]
-}
+use super::{tool_batch, window, with_meta};
+use crate::tests::{assistant, system, user};
 
 #[test]
 fn select_cut_point_cuts_at_oversized_second_to_last_turn_or_mid_turn_tool_batches() {

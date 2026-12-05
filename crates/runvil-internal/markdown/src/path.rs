@@ -133,6 +133,7 @@ fn index(
     else {
         return Ok(None);
     };
+    // lint-allow(result-to-default): overflowing index digits clamp to i64 bounds
     let n = digits.parse::<i64>().unwrap_or(if digits.starts_with('-') {
         i64::MIN
     } else {

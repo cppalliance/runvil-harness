@@ -403,6 +403,7 @@ mod tests {
         let options = CompletionOptions::new(MOCK_MODEL);
         let first = chat.complete_now(&[], &[], &options);
         assert!(first.is_ok(), "the script answers round 1: {first:?}");
+        // lint-allow(drop-call-result): should_panic test expects complete_now to panic
         let _ = chat.complete_now(&[], &[], &options);
     }
 }
