@@ -258,14 +258,30 @@ async fn two_runs_draw_different_seeds_and_both_begin_at_the_recorder_at_the_wal
 
 #[tokio::test]
 async fn a_run_given_a_seed_begins_with_that_seed() {
+    let draws = "---\nname: draws\ndescription: d\nrunvil: 0\n---\n\n\
+        ## Only\n\n```lua\n\
+        return tostring(math.random(0)) .. '|' .. tostring(math.random(0)) .. '|' .. tostring(math.random(0))\n\
+        ```\n";
     let recorder = recorder();
     let seed = RunSeed::from_bytes([7; 32]);
-    let report = report_of(PLAIN, bare_host(), setup_over(&recorder).seed(seed)).await;
+    let first = report_of(draws, bare_host(), setup_over(&recorder).seed(seed)).await;
+    let second = report_of(draws, bare_host(), setup_over(&recorder).seed(seed)).await;
+    let other = report_of(
+        draws,
+        bare_host(),
+        setup_over(&recorder).seed(RunSeed::from_bytes([8; 32])),
+    )
+    .await;
 
     let meta = recorder
-        .meta(report.run_id)
+        .meta(first.run_id)
         .expect("the recorder began the run");
     assert_eq!(meta.seed, seed, "the run begins with the seed of its setup");
+    let first_draws = first.result.expect("the first run succeeded");
+    let second_draws = second.result.expect("the second run succeeded");
+    let other_draws = other.result.expect("the other run succeeded");
+    assert_eq!(first_draws, second_draws);
+    assert_ne!(first_draws, other_draws);
 }
 
 /// A Host's clock that always reads one instant; no test here reaches

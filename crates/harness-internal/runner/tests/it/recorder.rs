@@ -7,7 +7,8 @@ use std::fmt;
 use std::sync::Arc;
 
 use harness_runner::recorder::{
-    MemoryRecorder, Record, RecordKind, RunId, RunMeta, RunRecorder, make_recorder_error,
+    MemoryRecorder, Record, RecordKind, RunId, RunMeta, RunRecorder, StopAt, StopCheck,
+    make_recorder_error,
 };
 use runvil_engine::{ErrorCode, ErrorFact, Timestamp};
 use serde_json::json;
@@ -289,6 +290,43 @@ async fn an_arc_dyn_recorder_drives_a_whole_run() {
     assert_eq!(memory.result(run), Some(Ok("ok".to_owned())));
 }
 
+#[tokio::test]
+async fn record_stop_keeps_order_and_refuses_unknown_or_ended_runs() {
+    let recorder = MemoryRecorder::new();
+    let run = recorder.begin_run(meta()).await.unwrap();
+    let first = StopAt {
+        after: 1,
+        check: 1,
+        at: StopCheck::BeforeStep,
+        reached: 0,
+    };
+    let second = StopAt {
+        after: 3,
+        check: 2,
+        at: StopCheck::Waiting,
+        reached: 2,
+    };
+
+    assert_eq!(recorder.stops(RunId::from_raw(99)), Vec::new());
+    let unknown = recorder
+        .record_stop(RunId::from_raw(99), first)
+        .await
+        .expect_err("run 99 was never begun");
+    assert_refused(&unknown, 99, "unknown_run");
+
+    recorder.record_stop(run, first).await.unwrap();
+    recorder.record_stop(run, second).await.unwrap();
+    assert_eq!(recorder.stops(run), [first, second]);
+
+    recorder.end_run(run, Ok("done".to_owned())).await.unwrap();
+    let ended = recorder
+        .record_stop(run, first)
+        .await
+        .expect_err("an ended run accepts no more stops");
+    assert_refused(&ended, 1, "run_ended");
+    assert_eq!(recorder.stops(run), [first, second]);
+}
+
 #[derive(Debug)]
 struct DiskFull;
 
@@ -347,4 +385,18 @@ fn record_kind_text_round_trips_and_rejects_unknown_text() {
     }
     assert_eq!(RecordKind::parse("Effect"), None, "the text is exact");
     assert_eq!(RecordKind::parse("nope"), None);
+}
+
+#[test]
+fn stop_check_text_round_trips_and_rejects_unknown_text() {
+    for (check, text) in [
+        (StopCheck::BeforeStep, "before_step"),
+        (StopCheck::AfterStep, "after_step"),
+        (StopCheck::Waiting, "waiting"),
+    ] {
+        assert_eq!(check.as_str(), text);
+        assert_eq!(StopCheck::parse(text), Some(check));
+    }
+    assert_eq!(StopCheck::parse("Waiting"), None, "the text is exact");
+    assert_eq!(StopCheck::parse("nope"), None);
 }

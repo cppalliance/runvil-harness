@@ -355,3 +355,63 @@ async fn recorder_refusals_keep_non_recorder_facts_and_strip_stray_run_on_begin(
     assert_eq!(begin_err.code, ErrorCode::RecorderFailed);
     assert_eq!(run_of(&begin_err), None);
 }
+
+#[tokio::test]
+async fn recorder_refusal_with_stops_differ_reason_keeps_recorder_failed_prose() {
+    let stores = lua_prompt("store.write('a.md', '1')\nreturn store.read('a.md')");
+    let err = harness_with(
+        &stores,
+        RunSetup::new(
+            Arc::new(StopsDifferReasonRecorder),
+            ScriptedBroker::replying(),
+            PendingTimer::default(),
+        ),
+    )
+    .run()
+    .await
+    .expect_err("append refusal is returned");
+
+    assert_eq!(err.code, ErrorCode::RecorderFailed);
+    assert_eq!(err.prose, ErrorCode::RecorderFailed.prose());
+    assert_eq!(
+        err.facts.get(&ErrorFact::Reason),
+        Some(&serde_json::json!("stops_differ"))
+    );
+}
+
+struct StopsDifferReasonRecorder;
+
+impl harness_runner::recorder::RunRecorder for StopsDifferReasonRecorder {
+    fn begin_run(
+        &self,
+        _meta: harness_runner::recorder::RunMeta,
+    ) -> runvil_engine::BoxFuture<'_, Result<RunId, Error>> {
+        Box::pin(async { Ok(RunId::from_raw(1)) })
+    }
+
+    fn append(
+        &self,
+        _run: RunId,
+        _record: harness_runner::recorder::Record,
+    ) -> runvil_engine::BoxFuture<'_, Result<(), Error>> {
+        Box::pin(async {
+            let mut error = Error::new(
+                ErrorCode::RecorderFailed,
+                "custom refusal",
+                "custom recorder prose",
+            );
+            error
+                .facts
+                .insert(ErrorFact::Reason, serde_json::Value::from("stops_differ"));
+            Err(error)
+        })
+    }
+
+    fn end_run(
+        &self,
+        _run: RunId,
+        _result: Result<String, Error>,
+    ) -> runvil_engine::BoxFuture<'_, Result<(), Error>> {
+        Box::pin(async { Ok(()) })
+    }
+}

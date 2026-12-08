@@ -16,7 +16,7 @@ use runvil_engine::model::{ModelId, ModelInfo, ModelRole};
 use runvil_engine::vfs::VfsRef;
 use runvil_engine::{Error, ErrorCode, ErrorFact, Prompt, Run, RunLimits, RunParams, RunSeed};
 
-use crate::effect_loop::{RunControl, SendQueue, drive, finish_run, unreached};
+use crate::effect_loop::{DriveError, RunControl, SendQueue, drive, finish_run, unreached};
 use crate::host::Host;
 use crate::packs::RunPacks;
 use crate::performers::{Delta, InferenceBroker, Timer, panic_message};
@@ -374,20 +374,14 @@ pub struct RunReport {
 ///
 /// It is `RecorderFailed`, with the refusal after `the run could not be
 /// recorded: ` in its message, the refusal's facts, the refusal's prose
-/// when its `Reason` fact is `stops_differ`, and the run's `Run` fact when the
+/// for [`DriveError::StopsDiffer`], and the run's `Run` fact when the
 /// recorder issued one. Every other way a run ends is a recorded result
 /// in a [`RunReport`].
-fn unrecorded(run: Option<RunId>, refusal: &Error) -> Error {
+fn unrecorded(run: Option<RunId>, refusal: &DriveError) -> Error {
     let code = ErrorCode::RecorderFailed;
-    let prose = if refusal
-        .facts
-        .get(&ErrorFact::Reason)
-        .and_then(serde_json::Value::as_str)
-        == Some(crate::effect_loop::STOPS_DIFFER_REASON)
-    {
-        refusal.prose.as_str()
-    } else {
-        code.prose()
+    let (refusal, prose) = match refusal {
+        DriveError::Recorder(refusal) => (refusal, code.prose()),
+        DriveError::StopsDiffer(refusal) => (refusal, refusal.prose.as_str()),
     };
     let mut error = Error::new(code, "the run could not be recorded", prose).with_cause(refusal);
     error.facts.clone_from(&refusal.facts);
@@ -479,9 +473,9 @@ impl Harness {
                 started_at,
             })
             .await
-            .map_err(|refusal| unrecorded(None, &refusal))?;
+            .map_err(|refusal| unrecorded(None, &DriveError::Recorder(refusal)))?;
         let params = RunParams::new(seed, started_at);
-        let recorded = |refusal: Error| unrecorded(Some(run_id), &refusal);
+        let recorded = |refusal: DriveError| unrecorded(Some(run_id), &refusal);
 
         let selected = setup.selected_model.as_ref();
         let resolving = pin!(current_model(selected, &*setup.broker));
@@ -500,6 +494,7 @@ impl Harness {
                 .map_err(recorded)?;
                 return finish_run(&*setup.recorder, run_id, control.sends.end(), Err(error))
                     .await
+                    .map_err(DriveError::Recorder)
                     .map_err(recorded);
             }
         };
@@ -514,6 +509,7 @@ impl Harness {
                 Err(Error::canceled()),
             )
             .await
+            .map_err(DriveError::Recorder)
             .map_err(recorded);
         };
 

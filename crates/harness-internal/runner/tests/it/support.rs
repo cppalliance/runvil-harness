@@ -480,6 +480,13 @@ impl RunRecorder for FailingRecorder {
         })
     }
 
+    fn record_stop(&self, run: RunId, stop: StopAt) -> BoxFuture<'_, Result<(), Error>> {
+        Box::pin(async move {
+            self.count()?;
+            self.inner.record_stop(run, stop).await
+        })
+    }
+
     fn end_run(
         &self,
         run: RunId,

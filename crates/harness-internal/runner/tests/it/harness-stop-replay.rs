@@ -38,7 +38,9 @@ async fn a_stop_seen_between_steps_is_noted_there_and_a_run_given_it_drops_the_s
         setup(hooked, held_broker(&Arc::default())),
     );
     slot.set(harness.control()).unwrap();
-    let first = harness.run().await.expect("the run is reported");
+    let first = run_beside(harness, |_control| async {})
+        .await
+        .expect("the run is reported");
     let recorded = memory.records(first.run_id);
     let stops = memory.stops(first.run_id);
     assert_eq!(
@@ -115,7 +117,9 @@ async fn a_stop_the_host_raises_right_before_a_notes_check_is_one_stop_with_the_
         setup(hooked, held_broker(&Arc::default())),
     );
     slot.set(harness.control()).unwrap();
-    let first = harness.run().await.expect("the run is reported");
+    let first = run_beside(harness, |_control| async {})
+        .await
+        .expect("the run is reported");
     let recorded = memory.records(first.run_id);
     let stops = memory.stops(first.run_id);
 
@@ -369,7 +373,7 @@ async fn a_stop_raised_as_a_call_asks_for_a_file_is_noted_at_the_wait_and_the_re
             again.stops(second.run_id)
         ),
         (first.result, recorded, stops),
-        "a run given the note puts the request back at the same wait and drops the same call"
+        "a run given the note drops the same call at the same wait before the request goes out"
     );
 }
 
@@ -444,17 +448,46 @@ async fn a_stop_a_surviving_call_raises_as_it_asks_for_a_file_keeps_its_request_
         .expect("the run is reported");
     let recorded = memory.records(first.run_id);
     let stops = memory.stops(first.run_id);
+    let stop_after = usize::try_from(stops[0].after).unwrap();
+    let vfs_effects = recorded
+        .iter()
+        .enumerate()
+        .filter(|(_, record)| {
+            record.kind == RecordKind::Effect && record.payload.get("Vfs").is_some()
+        })
+        .map(|(at, record)| {
+            (
+                at > stop_after,
+                record.effect_id,
+                record.payload["Vfs"]["op"].clone(),
+            )
+        })
+        .collect::<Vec<_>>();
+    let vfs_id = vfs_effects.first().and_then(|(_, id, _)| *id);
+    let vfs_answers = recorded
+        .iter()
+        .filter(|record| {
+            record.kind == RecordKind::Answer && record.payload.get("VfsReceipt").is_some()
+        })
+        .map(|record| (record.effect_id, record.payload.clone()))
+        .collect::<Vec<_>>();
     assert_eq!(
         (
             first.result.clone(),
             stops
                 .iter()
                 .map(|stop| (stop.at, stop.reached))
-                .collect::<Vec<_>>()
+                .collect::<Vec<_>>(),
+            vfs_id.is_some(),
+            vfs_effects,
+            vfs_answers
         ),
         (
             Ok("chat:false:canceled|tool:true".to_owned()),
-            Vec::from([(StopCheck::Waiting, 1)])
+            Vec::from([(StopCheck::Waiting, 1)]),
+            true,
+            Vec::from([(true, vfs_id, json!({ "Exists": { "path": "/note.md" } }))]),
+            Vec::from([(vfs_id, json!({ "VfsReceipt": { "Ok": { "Bool": false } } }))])
         )
     );
 
@@ -834,6 +867,28 @@ async fn messages_one_wait_took_replay_when_sent_together_at_the_first_ones_reco
 
 #[tokio::test]
 async fn a_resume_canceled_as_it_records_the_step_before_a_notes_wait_ends_canceled() {
+    let probe = Arc::new(MemoryRecorder::new());
+    let (hooked, slot) = hooked_recorder(&probe, |record, control| {
+        if record.kind == RecordKind::Effect && record.payload.get("Chat").is_some() {
+            control.cancel();
+        }
+    });
+    let harness = launch(
+        bare_host(),
+        INFERS,
+        setup(hooked, held_broker(&Arc::default())),
+    );
+    slot.set(harness.control()).unwrap();
+    let probed = harness.run().await.expect("the canceled run is reported");
+    let chat_after = probe
+        .records(probed.run_id)
+        .iter()
+        .position(|record| {
+            record.kind == RecordKind::Effect && record.payload.get("Chat").is_some()
+        })
+        .map(|at| u64::try_from(at + 1).unwrap())
+        .expect("the run recorded its chat effect");
+
     let mut ended = Vec::new();
     for check in [5, 1] {
         let memory = Arc::new(MemoryRecorder::new());
@@ -843,7 +898,7 @@ async fn a_resume_canceled_as_it_records_the_step_before_a_notes_wait_ends_cance
             }
         });
         let note = StopAt {
-            after: 4,
+            after: chat_after,
             check,
             at: StopCheck::Waiting,
             reached: 0,
@@ -923,20 +978,199 @@ async fn a_stop_raised_while_the_loop_notes_another_is_acted_on_at_the_next_chec
                 .map(|report| report.result)
                 .map_err(|error| error.message)
         });
+    let trail = records.records(FIRST_RUN);
+    let stops = records.stops(FIRST_RUN);
+
+    let again = Arc::new(MemoryRecorder::new());
+    let seed = records.meta(FIRST_RUN).expect("the run began").seed;
+    let harness = launch(
+        bare_host(),
+        WRITES_BESIDE_A_ROUND,
+        setup(again.clone(), held_broker(&Arc::default()))
+            .seed(seed)
+            .stops(stops.clone()),
+    );
+    let second = run_beside(harness, |_control| async {})
+        .await
+        .expect("the run is reported");
 
     assert_eq!(
         (
             ended,
-            records
-                .stops(FIRST_RUN)
+            stops
                 .iter()
                 .map(|stop| (stop.check, stop.at, stop.reached))
-                .collect::<Vec<_>>()
+                .collect::<Vec<_>>(),
+            second.result,
+            again.records(second.run_id),
+            again.stops(second.run_id)
         ),
         (
             Ok(Ok(Ok("chat:false:canceled".to_owned()))),
-            Vec::from([(1, StopCheck::AfterStep, 0), (1, StopCheck::BeforeStep, 1)])
+            Vec::from([(1, StopCheck::AfterStep, 0), (1, StopCheck::BeforeStep, 1)]),
+            Ok("chat:false:canceled".to_owned()),
+            trail,
+            stops
         )
+    );
+}
+
+#[tokio::test]
+async fn a_stop_after_a_step_that_withdrew_a_round_replays_and_drops_the_reissue_unstarted() {
+    let chat = Arc::new(Held::default());
+    let memory = Arc::new(MemoryRecorder::new());
+    let (hooked, slot) = hooked_recorder(&memory, |record, control| {
+        if record.kind == RecordKind::Event
+            && record.payload["kind"] == "inbox_message"
+            && record.task_id == "0.0"
+        {
+            control.stop_round();
+        }
+    });
+    let harness = launch(bare_host(), STEERS_CHILD, setup(hooked, held_broker(&chat)));
+    slot.set(harness.control()).unwrap();
+    let watched = Arc::clone(&chat);
+    let first = run_beside(harness, |control| async move {
+        until("the child's round is in flight", || watched.started() == 1).await;
+        assert!(control.send("steer".to_owned()));
+    })
+    .await
+    .expect("the run is reported");
+    let recorded = memory.records(first.run_id);
+    let stops = memory.stops(first.run_id);
+    let main_message = recorded
+        .iter()
+        .position(|record| {
+            record.kind == RecordKind::Event
+                && record.payload["kind"] == "inbox_message"
+                && record.task_id == "0"
+        })
+        .map(|at| u64::try_from(at).unwrap())
+        .expect("the main chain received the steer message");
+
+    let replayed = Arc::new(Held::default());
+    let again = Arc::new(MemoryRecorder::new());
+    let seed = memory.meta(FIRST_RUN).expect("the run began").seed;
+    let appended = AtomicU64::new(0);
+    let (hooked, slot) = hooked_recorder(&again, move |_record, control| {
+        if appended.fetch_add(1, Ordering::SeqCst) + 1 == main_message {
+            assert!(control.send("steer".to_owned()));
+        }
+    });
+    let harness = launch(
+        bare_host(),
+        STEERS_CHILD,
+        setup(hooked, held_broker(&replayed))
+            .seed(seed)
+            .stops(stops.clone()),
+    );
+    slot.set(harness.control()).unwrap();
+    let second = run_beside(harness, |_control| async {})
+        .await
+        .expect("the run is reported");
+
+    assert_eq!(
+        (
+            stops
+                .iter()
+                .map(|stop| (stop.at, stop.reached))
+                .collect::<Vec<_>>(),
+            first.result.clone(),
+            second.result,
+            again.records(second.run_id),
+            again.stops(second.run_id),
+            (replayed.started(), replayed.dropped())
+        ),
+        (
+            Vec::from([(StopCheck::AfterStep, 1)]),
+            Ok("false:canceled".to_owned()),
+            first.result,
+            recorded,
+            stops,
+            (1, 1)
+        )
+    );
+}
+
+#[tokio::test]
+async fn two_stops_at_the_same_record_with_increasing_checks_replay() {
+    let memory = Arc::new(MemoryRecorder::new());
+    let harness = launch(
+        bare_host(),
+        RECEIVES,
+        setup(memory.clone(), held_broker(&Arc::default())),
+    );
+    let watched = memory.clone();
+    let first = run_beside(harness, |control| async move {
+        until("the run waits for input", || {
+            watched
+                .records(FIRST_RUN)
+                .iter()
+                .any(|record| record.payload["kind"] == "inbox_waiting")
+        })
+        .await;
+        control.stop_round();
+        until("the first stop is noted", || {
+            watched.stops(FIRST_RUN).len() == 1
+        })
+        .await;
+        control.stop_round();
+        until("the second stop is noted", || {
+            watched.stops(FIRST_RUN).len() == 2
+        })
+        .await;
+        assert!(control.send("m".to_owned()));
+    })
+    .await
+    .expect("the run is reported");
+    let recorded = memory.records(first.run_id);
+    let stops = memory.stops(first.run_id);
+    let after = stops[0].after;
+    assert_eq!(
+        stops,
+        [
+            StopAt {
+                after,
+                check: 2,
+                at: StopCheck::Waiting,
+                reached: 0,
+            },
+            StopAt {
+                after,
+                check: 5,
+                at: StopCheck::Waiting,
+                reached: 0,
+            },
+        ]
+    );
+
+    let again = Arc::new(MemoryRecorder::new());
+    let seed = memory.meta(FIRST_RUN).expect("the run began").seed;
+    let appended = AtomicU64::new(0);
+    let (hooked, slot) = hooked_recorder(&again, move |_record, control| {
+        if appended.fetch_add(1, Ordering::SeqCst) + 1 == after {
+            assert!(control.send("m".to_owned()));
+        }
+    });
+    let harness = launch(
+        bare_host(),
+        RECEIVES,
+        setup(hooked, held_broker(&Arc::default()))
+            .seed(seed)
+            .stops(stops.clone()),
+    );
+    slot.set(harness.control()).unwrap();
+    let second = run_beside(harness, |_control| async {})
+        .await
+        .expect("the run is reported");
+
+    assert_eq!(
+        (
+            second.result,
+            again.records(second.run_id),
+            again.stops(second.run_id)
+        ),
+        (first.result, recorded, stops)
     );
 }
 
@@ -1119,6 +1353,17 @@ const RECEIVES_TWICE: &str = "---\nname: receives\ndescription: d\nrunvil: 0\n--
     local second = tasks.receive()\n\
     local ok, err = pcall(models.infer, 'held')\n\
     return first .. second .. ':' .. tostring(ok) .. ':' .. err.kind\n```\n";
+
+const STEERS_CHILD: &str = "---\nname: steers\ndescription: d\nrunvil: 0\n---\n\n\
+    ## Main\n\n```lua\n\
+    local child = tasks.spawn('../Child')\n\
+    tasks.send(child, (tasks.receive()))\n\
+    local _t, _ok, report = tasks.join_any({ child })\n\
+    return report\n```\n\n\
+    ## Child\n\n```lua\n\
+    messages:user('hold')\n\
+    local ok, err = pcall(models.loop)\n\
+    return tostring(ok) .. ':' .. err.kind\n```\n";
 
 struct StopsAgainAsItNotes {
     records: Arc<MemoryRecorder>,
