@@ -389,6 +389,12 @@ impl StopSignal {
     }
 }
 
+#[derive(Debug)]
+pub(crate) enum DriveError {
+    Recorder(Error),
+    StopsDiffer(Error),
+}
+
 /// Ends `run_id` at `recorder` with `result` and returns the [`RunReport`],
 /// or a [`refused`] `RecorderFailed` error when the recorder refuses `end_run`.
 pub(crate) async fn finish_run(
@@ -416,7 +422,7 @@ pub(crate) async fn drive(
     packs: RunPacks,
     run_id: RunId,
     control: &RunControl,
-) -> Result<RunReport, Error> {
+) -> Result<RunReport, DriveError> {
     let mut driver = Driver {
         run,
         setup,
@@ -432,7 +438,6 @@ pub(crate) async fn drive(
         checks: 0,
         checked_after: 0,
         stops: setup.stops.iter().copied().collect(),
-        expected: None,
         requested: false,
     };
     Box::pin(driver.drive()).await
@@ -442,14 +447,14 @@ pub(crate) fn unreached(
     next: Option<StopAt>,
     canceled: bool,
     ended: Option<&Error>,
-) -> Result<(), Error> {
+) -> Result<(), DriveError> {
     match next {
         Some(note) if !canceled => {
-            let refusal = differs(note, "the run ended");
-            Err(match ended {
+            let refusal = differs_error(note, "the run ended");
+            Err(DriveError::StopsDiffer(match ended {
                 Some(error) => refusal.with_cause(error),
                 None => refusal,
-            })
+            }))
         }
         _ => Ok(()),
     }
@@ -481,7 +486,6 @@ struct Driver<'a> {
     checks: u32,
     checked_after: u64,
     stops: VecDeque<StopAt>,
-    expected: Option<StopAt>,
     requested: bool,
 }
 
@@ -501,7 +505,7 @@ enum Woken {
 
 impl Driver<'_> {
     /// Drives the run to its end.
-    async fn drive(&mut self) -> Result<RunReport, Error> {
+    async fn drive(&mut self) -> Result<RunReport, DriveError> {
         let early = self.control.sends.take();
         if self.control.cancel.is_canceled() {
             self.pending_sends = early;
@@ -522,8 +526,10 @@ impl Driver<'_> {
                 Vec::new()
             } else if requested {
                 Vec::new()
-            } else if let Some(stop) = self.stop_due(StopCheck::BeforeStep)? {
-                let answered = self.act_on_stop(Reach::AllButSurvivors, stop).await?;
+            } else if let Some((stop, expected)) = self.stop_due(StopCheck::BeforeStep)? {
+                let answered = self
+                    .act_on_stop(Reach::AllButSurvivors, stop, expected)
+                    .await?;
                 self.carried.append(&mut self.rendered_tasks);
                 if answered {
                     continue;
@@ -549,7 +555,9 @@ impl Driver<'_> {
                     self.commit_events(events).await?;
                     // `Done` is returned only once every effect is
                     // answered, so nothing is in flight.
-                    return finish_run(&*self.setup.recorder, self.run_id, unread, result).await;
+                    return finish_run(&*self.setup.recorder, self.run_id, unread, result)
+                        .await
+                        .map_err(DriveError::Recorder);
                 }
                 Step::Pending {
                     effects,
@@ -572,7 +580,7 @@ impl Driver<'_> {
                     } else {
                         self.stop_due(StopCheck::AfterStep)?
                     };
-                    let mut answered = if let Some(stop) = due {
+                    let mut answered = if let Some((stop, expected)) = due {
                         stopped.extend(self.flights.round_tasks(&withdrawn));
                         for issued in &effects {
                             if matches!(issued.effect, Effect::Chat { round, .. } if round.origin == ReplyOrigin::Chat)
@@ -587,7 +595,7 @@ impl Driver<'_> {
                         } else {
                             Reach::StopOrWithdrawn(&withdrawn)
                         };
-                        self.act_on_stop(reach, stop).await?
+                        self.act_on_stop(reach, stop, expected).await?
                     } else {
                         self.rendered_tasks.clear();
                         if withdrawn.is_empty() {
@@ -640,7 +648,8 @@ impl Driver<'_> {
                             unread,
                             Err(stalled),
                         )
-                        .await;
+                        .await
+                        .map_err(DriveError::Recorder);
                     }
                     self.await_answer().await?;
                 }
@@ -650,7 +659,7 @@ impl Driver<'_> {
 
     /// Commits and answers `Dropped` for every effect of a canceled step,
     /// then drops everything still in flight.
-    async fn drop_step_effects(&mut self, effects: Vec<IssuedEffect>) -> Result<(), Error> {
+    async fn drop_step_effects(&mut self, effects: Vec<IssuedEffect>) -> Result<(), DriveError> {
         self.rendered_tasks.clear();
         for issued in effects {
             self.commit_effect(&issued).await?;
@@ -673,11 +682,13 @@ impl Driver<'_> {
     /// every effect already landed is answered, so the next step finds a
     /// round whose answer arrived answered and does not withdraw it for the
     /// message.
-    async fn await_answer(&mut self) -> Result<(), Error> {
+    async fn await_answer(&mut self) -> Result<(), DriveError> {
         let waiting = self.checkpoint(StopCheck::Waiting);
-        if !self.control.cancel.is_canceled() && self.replayed(waiting)? {
+        if !self.control.cancel.is_canceled()
+            && let Some(expected) = self.replayed(waiting)?
+        {
             return self
-                .act_on_stop(Reach::AllButSurvivors, waiting)
+                .act_on_stop(Reach::AllButSurvivors, waiting, Some(expected))
                 .await
                 .map(drop);
         }
@@ -694,7 +705,7 @@ impl Driver<'_> {
                     return if self.control.cancel.is_canceled() {
                         self.drop_in_flight(Reach::All).await
                     } else {
-                        self.act_on_stop(Reach::AllButSurvivors, waiting)
+                        self.act_on_stop(Reach::AllButSurvivors, waiting, None)
                             .await
                             .map(drop)
                     };
@@ -707,7 +718,7 @@ impl Driver<'_> {
                     if self.control.stop.is_raised() {
                         self.control.sends.prepend(texts);
                         return self
-                            .act_on_stop(Reach::AllButSurvivors, waiting)
+                            .act_on_stop(Reach::AllButSurvivors, waiting, None)
                             .await
                             .map(drop);
                     }
@@ -734,7 +745,7 @@ impl Driver<'_> {
                     if self.control.stop.is_raised() && !self.control.cancel.is_canceled() {
                         self.asked.put_back(call, turned);
                         return self
-                            .act_on_stop(Reach::AllButSurvivors, waiting)
+                            .act_on_stop(Reach::AllButSurvivors, waiting, None)
                             .await
                             .map(drop);
                     }
@@ -759,12 +770,17 @@ impl Driver<'_> {
     /// arrived meanwhile, everything else after those. Returns whether it
     /// answered any effect, since each answer resumes a chain the run must
     /// step.
-    async fn act_on_stop(&mut self, reach: Reach<'_>, stop: StopAt) -> Result<bool, Error> {
+    async fn act_on_stop(
+        &mut self,
+        reach: Reach<'_>,
+        stop: StopAt,
+        expected: Option<StopAt>,
+    ) -> Result<bool, DriveError> {
         let stop = StopAt {
             reached: self.flights.reached(reach),
             ..stop
         };
-        if let Some(note) = self.expected.take()
+        if let Some(note) = expected
             && note.reached != stop.reached
         {
             let reached = effect_count(stop.reached);
@@ -775,7 +791,7 @@ impl Driver<'_> {
             .recorder
             .record_stop(self.run_id, stop)
             .await
-            .map_err(|error| refused(self.run_id, error))?;
+            .map_err(|error| DriveError::Recorder(refused(self.run_id, error)))?;
         let owed = self.flights.len();
         let aborted = if self.control.cancel.is_canceled() {
             self.flights.abort_all_from(reach)
@@ -786,10 +802,10 @@ impl Driver<'_> {
         Ok(self.flights.len() < owed)
     }
 
-    fn stop_due(&mut self, at: StopCheck) -> Result<Option<StopAt>, Error> {
+    fn stop_due(&mut self, at: StopCheck) -> Result<Option<(StopAt, Option<StopAt>)>, DriveError> {
         let here = self.checkpoint(at);
-        let replayed = self.replayed(here)?;
-        Ok((replayed || self.control.stop.is_raised()).then_some(here))
+        let expected = self.replayed(here)?;
+        Ok((expected.is_some() || self.control.stop.is_raised()).then_some((here, expected)))
     }
 
     fn checkpoint(&mut self, at: StopCheck) -> StopAt {
@@ -806,19 +822,18 @@ impl Driver<'_> {
         }
     }
 
-    fn replayed(&mut self, here: StopAt) -> Result<bool, Error> {
+    fn replayed(&mut self, here: StopAt) -> Result<Option<StopAt>, DriveError> {
         let Some(&next) = self.stops.front() else {
-            return Ok(false);
+            return Ok(None);
         };
         if (next.after, next.check) > (here.after, here.check) {
-            return Ok(false);
+            return Ok(None);
         }
         if (next.after, next.check, next.at) != (here.after, here.check, here.at) {
             return Err(differs(next, &place(here)));
         }
         self.stops.pop_front();
-        self.expected = Some(next);
-        Ok(true)
+        Ok(Some(next))
     }
 
     /// Waits for the cancel flag, a raised stop, a sent message, a tool
@@ -857,7 +872,7 @@ impl Driver<'_> {
     }
 
     /// Answers every effect that has already landed, without waiting.
-    async fn answer_landed(&mut self) -> Result<(), Error> {
+    async fn answer_landed(&mut self) -> Result<(), DriveError> {
         while let Some((id, provenance, answer)) = self.flights.landed_now() {
             self.answer(id, provenance, answer).await?;
         }
@@ -868,12 +883,15 @@ impl Driver<'_> {
     /// flight that `reach` takes. The aborted futures are then torn down,
     /// so whatever a dropped performer held is gone before the run steps
     /// on; an effect `reach` spared that landed meanwhile is answered too.
-    async fn drop_in_flight(&mut self, reach: Reach<'_>) -> Result<(), Error> {
+    async fn drop_in_flight(&mut self, reach: Reach<'_>) -> Result<(), DriveError> {
         let aborted = self.flights.abort(reach);
         self.drop_aborted(aborted).await
     }
 
-    async fn drop_aborted(&mut self, aborted: Vec<(EffectId, Provenance)>) -> Result<(), Error> {
+    async fn drop_aborted(
+        &mut self,
+        aborted: Vec<(EffectId, Provenance)>,
+    ) -> Result<(), DriveError> {
         for (id, provenance) in aborted {
             self.answer(id, provenance, EffectAnswer::Dropped).await?;
         }
@@ -886,7 +904,7 @@ impl Driver<'_> {
         id: EffectId,
         provenance: Provenance,
         answer: EffectAnswer,
-    ) -> Result<(), Error> {
+    ) -> Result<(), DriveError> {
         let rendered = matches!(answer, EffectAnswer::Render(_));
         let rec = record(
             &provenance,
@@ -905,7 +923,7 @@ impl Driver<'_> {
     /// Puts the future of a chat, render, tool-call, or timer effect in
     /// flight (where a tool call may wait for a slot) and returns `Ok(false)`,
     /// or performs a Vfs effect inline and returns `Ok(true)`.
-    async fn perform(&mut self, issued: IssuedEffect) -> Result<bool, Error> {
+    async fn perform(&mut self, issued: IssuedEffect) -> Result<bool, DriveError> {
         let IssuedEffect {
             id,
             provenance,
@@ -1021,7 +1039,7 @@ impl Driver<'_> {
     /// for the next step to apply, and records the events each delivery
     /// returns, in order, as it is made: those of the answers resumed
     /// since the last step, then the message's `InboxMessage` event.
-    async fn deliver(&mut self, texts: Vec<String>) -> Result<(), Error> {
+    async fn deliver(&mut self, texts: Vec<String>) -> Result<(), DriveError> {
         for text in texts {
             let events = self.run.deliver(text);
             self.commit_events(events).await?;
@@ -1030,23 +1048,24 @@ impl Driver<'_> {
     }
 
     /// Appends one step's events to the recorder.
-    async fn commit_events(&mut self, events: Vec<Event>) -> Result<(), Error> {
+    async fn commit_events(&mut self, events: Vec<Event>) -> Result<(), DriveError> {
         for event in events {
-            let payload = serde_json::to_value(&event)
-                .map_err(|error| refused(self.run_id, make_recorder_error(error)))?;
+            let payload = serde_json::to_value(&event).map_err(|error| {
+                DriveError::Recorder(refused(self.run_id, make_recorder_error(error)))
+            })?;
             let event_record = record(event.provenance(), RecordKind::Event, None, payload);
             self.setup
                 .recorder
                 .append_event(self.run_id, event_record, &event)
                 .await
-                .map_err(|error| refused(self.run_id, error))?;
+                .map_err(|error| DriveError::Recorder(refused(self.run_id, error)))?;
             self.appended += 1;
         }
         Ok(())
     }
 
     /// Appends one issued effect's record.
-    async fn commit_effect(&mut self, issued: &IssuedEffect) -> Result<(), Error> {
+    async fn commit_effect(&mut self, issued: &IssuedEffect) -> Result<(), DriveError> {
         self.append(record(
             &issued.provenance,
             RecordKind::Effect,
@@ -1056,12 +1075,12 @@ impl Driver<'_> {
         .await
     }
 
-    async fn append(&mut self, record: Record) -> Result<(), Error> {
+    async fn append(&mut self, record: Record) -> Result<(), DriveError> {
         self.setup
             .recorder
             .append(self.run_id, record)
             .await
-            .map_err(|error| refused(self.run_id, error))?;
+            .map_err(|error| DriveError::Recorder(refused(self.run_id, error)))?;
         self.appended += 1;
         Ok(())
     }
@@ -1486,12 +1505,12 @@ fn place(here: StopAt) -> String {
     format!("the loop was at check {check} {at} after record {after}")
 }
 
-pub(crate) const STOPS_DIFFER_REASON: &str = "stops_differ";
+const STOPS_DIFFER_REASON: &str = "stops_differ";
 
-pub(crate) const STOPS_DIFFER_PROSE: &str = "The resumed run took another path than its first run, \
+const STOPS_DIFFER_PROSE: &str = "The resumed run took another path than its first run, \
     so it stopped. Resume it with the setup it first ran with, or abandon it.";
 
-fn differs(note: StopAt, what: &str) -> Error {
+fn differs_error(note: StopAt, what: &str) -> Error {
     let StopAt {
         after,
         check,
@@ -1511,6 +1530,10 @@ fn differs(note: StopAt, what: &str) -> Error {
         .facts
         .insert(ErrorFact::Reason, STOPS_DIFFER_REASON.into());
     error
+}
+
+fn differs(note: StopAt, what: &str) -> DriveError {
+    DriveError::StopsDiffer(differs_error(note, what))
 }
 
 #[cfg(test)]

@@ -22,7 +22,7 @@ A Host names its Plugins on the builder. A Rust Plugin is a function, and the Ho
 
 The facade keeps `insert_plugin_dir`, a function of the loader, which fills a `PackRegistry` and returns a `PluginReport` directly (reporting an unreadable directory as a `directory` failure and recording per-file metadata failures without stopping sibling libraries, matching `HostBuilder::with_plugin_dir`). It is for code that fills a registry apart from a `Host`, such as a tool that lists what a Plugin directory holds.
 
-The owner's goal: "I want the outside world to only see one runvil crate, not runvil-*."
+The owner's goal: "I want the outside world to only see one runvil crate, not runvil-\*."
 
 ### `runvil` leaves out the Engine's stepping API
 
@@ -332,7 +332,7 @@ The loop lowers the flag even when the set of effects in flight is empty, so a s
 ### A stop raised before a send takes effect first
 
 For a Host that calls `stop_round` and then `send`, the stop applies first: the loop drops the round in flight, `models.loop` raises the canceled error, and the message waits in the inbox for the chain's next read.
-The loop checks for a stop as it takes a message and before each step, so a stop always applies before the step that applies the message.
+The loop checks for a stop as it takes a message and before the step that applies it, so a stop drops the round before the step applies the message.
 The Engine withdraws a model round that is in flight when a message is delivered, and issues it again with the message.
 A stop that the loop first sees after that step drops the reissued round unstarted, because the reissued round is the request that the Host stopped.
 
@@ -342,8 +342,8 @@ A message leaves tool calls running. To cut a long tool call short, the Host sto
 
 The loop hands its recorder each stop it acts on through `RunRecorder::record_stop`, before the answers of the effects the stop drops.
 The note holds how many records the run had handed the recorder, which of the loop's checks for a stop since that record acted on it, the kind of that check, and how many effects the stop reached, in flight or waiting for a slot, those the step withdrew included.
-An effect the loop drops before it starts, in the same step or the next one, is not counted.
-The loop checks for a stop before each step, after each step before its effects start, and while it waits, and a wait counts as one check however often it wakes with nothing to do.
+An effect of the step that the loop drops before it starts, in the same step or the next one, is not counted.
+The loop checks for a stop before each step, after each step before its effects start (except around the step right after it hands the run a tool call's file request), and while it waits, and a wait counts as one check however often it wakes with nothing to do.
 A stop before a step that answered any effect is followed by another check before that step, because a Host that resumes the run frees the answer that comes after a note once the loop notes it, so the resumed loop takes inside the stop an answer the first run took at a later wait.
 A stop the loop sees as it takes messages is noted as the check of that wait, and the messages go back to the front of the queue, because a Host that resumes the run sends them again together at the first one's record.
 If the main chain starts another model round first, the message then withdraws and reissues it, which costs one model request, or, when that round's answer is ready at its first poll, the run takes the answer without the message, which waits for the chain's next read; that needs a stop raised from another thread just before the loop takes the message.
@@ -354,7 +354,11 @@ So a stop raised after the loop handed a request to the run, from another thread
 The loop waits for `record_stop` before it drops anything, so a stop takes effect one recorder call later, and a recorder that refuses the note ends the run with the recorder's error before anything is dropped.
 The loop lowers the stop before it writes the note, so a stop raised while it writes the note or drops what the first one reached stays raised, and the loop notes it and acts on it at its next check, before the effects that check reaches are polled.
 A Host that resumes a run passes the notes back through `RunSetup::stops`, and the loop acts on each one at the check it names, as if the Host had raised a stop just before it.
-The loop reaches that check when the resumed run gets the same seed, the same start time, the same setup but its stops, and the same answers at the same records, and when its tool calls ask for the same files and each file request is made once the run has handed the recorder the records before the one that shows it, and not earlier, the messages whose records follow each other with no note between them are made together once the run has handed the records before the first of them, and not earlier, because a wait delivers every message it took before the next step, and each answer whose record comes after a note reaches the run only once the loop has noted that stop again; the waits where a message lands beside answers, below, are the exceptions.
+The loop reaches that check when the resumed run gets the same seed, the same start time, the same setup apart from its stops, and the same answers at the same records.
+Each answer whose record comes after a note must reach the run only after the loop has noted that stop again.
+Tool calls must ask for the same files, and each file request must be made once the run has handed the recorder the records before the one that shows it, and not earlier.
+Messages whose records follow each other with no note between them must be sent together once the run has handed the recorder the records before the first of them, and not earlier, because a wait delivers every message it took before the next step.
+The waits where a message lands beside answers, below, are the exceptions to that message timing.
 The loop refuses the run as `RecorderFailed`, with the `Reason` fact `stops_differ` and a message that names the note and what differed, and the run's own error as its cause when the run ended with one, when it passes a note, reaches a note's check with another kind or another count of effects, waits where a note at the same record names a later check, or ends with a note left, a failed model lookup included, because the resumed run then took another path.
 `Harness::run` keeps that refusal's `Reason` fact and prose on the `RecorderFailed` error it returns.
 Once the run's cancel flag is set, the loop stops refusing a passed note, another kind, another count, or a wait at a note's record; a run that ends with a note left is exempt only when the flag is set and its result is the `canceled` error, so a canceled resume ends with its recorded `canceled` error, while a run that a stop alone ended `canceled`, and a canceled run that ended with another result, are refused.
