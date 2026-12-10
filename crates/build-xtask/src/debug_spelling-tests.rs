@@ -3,32 +3,12 @@
 //! and a crate whose manifest was never read, an unreadable file, or a scan
 //! that found nothing is not shown clean.
 
-use std::path::Path;
-
 use super::*;
-use crate::product::test_support::workspace_root;
+use crate::product::test_support::{workspace_root, write_crate_files as write_crate};
 
 /// The trait's bare name, as a group import lists it, kept out of this
 /// file's own group imports so no line here lists it in one.
 const BARE: &str = "Debug";
-
-/// Writes a crate at `crates/<dir>/` holding each `(path, text)` under its
-/// `src/`.
-fn write_crate(root: &Path, dir: &str, files: &[(&str, &str)]) {
-    let krate = dir
-        .split('/')
-        .fold(root.join("crates"), |path, part| path.join(part));
-    let src = krate.join("src");
-    std::fs::create_dir_all(&src).expect("the crate source directory creates");
-    std::fs::write(
-        krate.join("Cargo.toml"),
-        format!("[package]\nname = \"{}\"\n", dir.replace('/', "-")),
-    )
-    .expect("the manifest writes");
-    for (path, text) in files {
-        std::fs::write(src.join(path), text).expect("the source file writes");
-    }
-}
 
 /// The violation the rule reports for `line` of `lib`, the `src/lib.rs` of
 /// the fixture crate at `crates/fixture/`.

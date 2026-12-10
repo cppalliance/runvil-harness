@@ -148,12 +148,7 @@ fn run_resolves_cap_from_frontmatter_else_default() {
 
     let absent = "---\nname: t\ndescription: d\n---\n\n## S\n\np\n";
     let p = Prompt::parse(&|_: &str| Ok(absent.to_owned()), "prompt").unwrap();
-    assert_eq!(
-        p.frontmatter()
-            .max_tool_iterations()
-            .map_or(default_cap, |cap| cap.get() as usize),
-        default_cap
-    );
+    assert_eq!(p.frontmatter().max_tool_iterations(), None);
 }
 
 #[test]

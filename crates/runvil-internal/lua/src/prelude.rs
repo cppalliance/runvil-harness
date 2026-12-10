@@ -235,6 +235,7 @@ fn defined_globals(pack: &PackId, env: &Table) -> Result<BTreeSet<String>> {
             },
         );
     }
+    // lint-allow(flattened-error): FirstRefusal::into_result returns a String key description
     refused.into_result().map_err(|key| {
         make_lua_runtime_error(format!(
             "Pack `{pack}`: its prelude defines a global under {key}; a global's \

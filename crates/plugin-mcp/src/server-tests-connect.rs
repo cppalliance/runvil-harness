@@ -247,6 +247,7 @@ async fn handshake_timeout_and_abort_close_hanging_tcp_and_sse_sockets() {
                     let mut buf = [0_u8; 4096];
                     if send_sse_headers {
                         let _ = socket.read(&mut buf).await;
+                        // lint-allow(drop-call-result): mock test server ignores client disconnect during SSE write
                         let _ = socket
                             .write_all(
                                 b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n",

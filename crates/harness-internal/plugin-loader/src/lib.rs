@@ -91,18 +91,38 @@
 //! - What a Plugin hands the loader is checked as `testing` in
 //!   `runvil-plugin-sdk` checks it: the same order, the same bounds, and
 //!   the same words for each misuse.
-#![expect(
+#[expect(
     unsafe_code,
     reason = "opens dynamic libraries and calls C entry points"
 )]
-
 mod call;
 #[cfg(test)]
+#[expect(
+    unsafe_code,
+    reason = "fake C Plugin callbacks for plugin-loader tests"
+)]
 mod fakes;
+#[expect(
+    unsafe_code,
+    reason = "C file callbacks read raw pointers from the Plugin"
+)]
 mod file;
+#[expect(
+    unsafe_code,
+    reason = "C Lua host callbacks read and write raw pointers"
+)]
 mod lua;
+#[expect(
+    unsafe_code,
+    reason = "calls C pack entry points and reads raw tool info"
+)]
 mod pack;
+#[expect(
+    unsafe_code,
+    reason = "opens dynamic libraries and calls C plugin entry points"
+)]
 mod plugin;
+#[expect(unsafe_code, reason = "reads C session pointers and raw strings")]
 mod session;
 
 pub use plugin::{
